@@ -1,8 +1,10 @@
-"""Shared host-only helpers for warpdrive tests."""
+"""Shared helpers for warpdrive tests."""
 
+import inspect
 from collections.abc import Callable
 
 import pytest
+import torch
 
 from attn_gym.warpdrive import ProtocolError, WarpSpecialized
 
@@ -10,6 +12,27 @@ from attn_gym.warpdrive import ProtocolError, WarpSpecialized
 # CuTeDSL may report the name or, on a fresh process's first launch, code 1
 # (cudaErrorInvalidValue). The wording also varies by version and cache state.
 INVALID_LAUNCH = r"cudaErrorInvalidValue|CUDA Error Code: 1\b"
+
+
+def record_work_counts(monkeypatch: pytest.MonkeyPatch, driver) -> list[torch.Tensor]:
+    """Record the work-item count each uncut or split table launch of a GDN or KDA ``driver``
+    module (``run_warmup_forward``/``run_warmup_backward``) leaves in its count cell, copied on the
+    launch stream right after the launch: the cell is part of the call's scratch."""
+    counts = []
+
+    def recording(run):
+        signature = inspect.signature(run)
+
+        def launch(*args, **kwargs):
+            result = run(*args, **kwargs)
+            counts.append(signature.bind(*args, **kwargs).arguments["work_count"].clone())
+            return result
+
+        return launch
+
+    for name in ("run_warmup_forward", "run_warmup_backward"):
+        monkeypatch.setattr(driver, name, recording(getattr(driver, name)))
+    return counts
 
 
 def raises_protocol(match: str, fn: Callable[[], object]) -> None:

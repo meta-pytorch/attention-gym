@@ -3,8 +3,9 @@
 """Plans and scratch buffers shared by the GDN and KDA drivers.
 
 Everything here is a pure function of one call's shapes and device. The plan schemes are
-memoized on the full shape (and SM count); scratch buffers are allocated per call. The compiled
-launches are cached by the kernel builders on their static configuration.
+memoized on the full shape (and SM count); a call's scratch buffers are views of one allocation
+(``carve``). The compiled launches are cached by the kernel builders on their static
+configuration.
 """
 
 from __future__ import annotations
@@ -17,10 +18,7 @@ from typing import NamedTuple
 import torch
 
 from attn_gym._backends.arch import get_device_properties
-from attn_gym.warpdrive.primitives.ragged_tma import (
-    new_tma_slots,
-    tma_slot_rows,
-)
+from attn_gym.warpdrive.primitives.ragged_tma import DESCRIPTOR_WORDS, tma_slot_rows
 
 from ..piece_chain import (
     CHAIN_MAX_PIECES,
@@ -136,12 +134,63 @@ def _summary_span(tokens: int, num_seqs: int, heads: int, num_sm: int, b_t: int,
     return best
 
 
+# A scratch buffer's ``(shape, dtype)``; ``carve`` makes the buffers of one call.
+Spec = tuple[tuple[int, ...], torch.dtype]
+# Byte alignment of every carved view; the TMA descriptor slots and KDA's prep operands assume 128.
+SCRATCH_ALIGN = 128
+
+
+def carve(device, *specs: Spec | None) -> tuple[torch.Tensor | None, ...]:
+    """One uninitialized, compact, ``SCRATCH_ALIGN``-aligned view per spec (None for None), all
+    of one allocation. The sizes come from host shapes, never from device contents, so a
+    CUDA-graph capture replays the same buffer."""
+    nbytes, layout = _scratch_layout(specs)
+    buffer = torch.empty(nbytes, dtype=torch.uint8, device=device)
+    typed = {}
+    views = []
+    for part in layout:
+        if part is None:
+            views.append(None)
+            continue
+        dtype, shape, strides, offset = part
+        if dtype not in typed:
+            typed[dtype] = buffer.view(dtype)
+        views.append(typed[dtype].as_strided(shape, strides, offset))
+    return tuple(views)
+
+
+@functools.lru_cache(maxsize=256)
+def _scratch_layout(specs: tuple[Spec | None, ...]) -> tuple[int, tuple]:
+    """``carve``'s allocation size in bytes and ``(dtype, shape, strides, element offset)`` per
+    spec, with the strides ``torch.empty`` gives. Memoized for the calls that repeat a shape,
+    such as fixed-batch decode steps: a hit costs about 0.2 us and a miss 3-7 us."""
+    layout, end = [], 0
+    for spec in specs:
+        if spec is None:
+            layout.append(None)
+            continue
+        shape, dtype = spec
+        start = -(-end // SCRATCH_ALIGN) * SCRATCH_ALIGN
+        strides, step = [], 1
+        for size in reversed(shape):
+            strides.append(step)
+            step *= max(size, 1)
+        layout.append((dtype, shape, tuple(reversed(strides)), start // dtype.itemsize))
+        end = start + math.prod(shape) * dtype.itemsize
+    return -(-end // SCRATCH_ALIGN) * SCRATCH_ALIGN, tuple(layout)
+
+
 def int32(n: int, device) -> torch.Tensor:
     return torch.empty(n, dtype=torch.int32, device=device)
 
 
-def work_item_table(rows: int, device) -> torch.Tensor:
-    """Allocate a ``[rows, WORK_ITEM_FIELDS]`` work-item table.
+def counters(n: int) -> Spec:
+    """``n`` int32 counter cells, which their kernels zero before use."""
+    return (n,), torch.int32
+
+
+def work_table(rows: int) -> Spec:
+    """A ``[rows, WORK_ITEM_FIELDS]`` work-item table.
 
     The warpdrive kernels index the table and count its items in int32, so a call that would
     plan ``2**31`` table elements or more is rejected here, before any planner runs.
@@ -153,7 +202,13 @@ def work_item_table(rows: int, device) -> torch.Tensor:
             f"piece), but its int32 work table holds at most {limit:,}; split the call into "
             "fewer sequences"
         )
-    return torch.empty(rows, WORK_ITEM_FIELDS, dtype=torch.int32, device=device)
+    return (rows, WORK_ITEM_FIELDS), torch.int32
+
+
+def work_item_table(rows: int, device) -> torch.Tensor:
+    """Allocate a ``work_table`` on its own."""
+    shape, dtype = work_table(rows)
+    return torch.empty(shape, dtype=dtype, device=device)
 
 
 def _num_sm(device) -> int:
@@ -333,26 +388,22 @@ def split_scratch(
     num_sm: int,
     n_tiles: int,
     b_t: int,
-    device,
-):
-    """``(ideal_chunks, work_item_rows, item_scratch, chunk_scratch)`` of the warmup work table;
-    without ``split`` one row per tile and no scratch."""
+) -> tuple[int | None, int, Spec | None, Spec | None]:
+    """``(ideal_chunks, work_item_rows, item_scratch, chunk_scratch)`` of the warmup work table,
+    the scratch as specs; without ``split`` one row per tile and no scratch."""
     if not split:
         return None, n_tiles, None, None
     ideal = compute_ideal_chunks(tokens, heads_out, num_sm, b_t)
     rows = max_work_items(tokens, num_seqs, heads_out, ideal, b_t, num_sm)
-    item_scratch = work_item_table(rows, device)
-    chunk_scratch = torch.empty(
-        chunk_scratch_rows(tokens, num_seqs, b_t), heads_out, dtype=torch.float32, device=device
-    )
-    return ideal, rows, item_scratch, chunk_scratch
+    chunk_scratch = (chunk_scratch_rows(tokens, num_seqs, b_t), heads_out), torch.float32
+    return ideal, rows, work_table(rows), chunk_scratch
 
 
-def tma_slots(*, tensors: int, b_t: int, keys: int, device) -> torch.Tensor:
+def tma_slots(*, tensors: int, b_t: int, keys: int) -> Spec:
     """One TMA descriptor slot buffer shared by the kernels of a forward or backward call. They
     run one after another; each uses at most ``tensors`` ragged tensors and ``keys`` item keys
-    (ordering contract: ``ragged_tma.segment_descriptors``)."""
-    return new_tma_slots(tma_slot_rows(tensors, b_t, keys), device)
+    (ordering contract: ``ragged_tma.segment_descriptors``). Every slot is written before use."""
+    return (max(tma_slot_rows(tensors, b_t, keys), 1), DESCRIPTOR_WORDS), torch.int64
 
 
 def saved_states(forward: ForwardPlan, backward: BackwardPlan, *, entries: bool) -> str | None:
@@ -470,46 +521,52 @@ def chain_buffers(
     summary_scheduler: bool = True,
     state_x: torch.Tensor | None = None,
     state_m: torch.Tensor | None = None,
+    scratch: dict[str, Spec | None] | None = None,
 ) -> dict:
     """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain
-    of ``piece_slots`` slots (``PieceTable.slots``). ``state_x`` and ``state_m`` place the
-    piece entry states and transitions in buffers the caller keeps (``saved_state_views``):
-    those a forward saves for its backward, or the backward reading them, which then builds no
-    ``H`` (NOTE [Piece entry states] in ``drivers.kda``)."""
+    of ``piece_slots`` slots (``PieceTable.slots``), carved with the caller's other ``scratch``
+    (returned under its names). ``state_x`` and ``state_m`` place the piece entry states and
+    transitions in buffers the caller keeps (``saved_state_views``): those a forward saves for its
+    backward, or the backward reading them, which then builds no ``H`` (NOTE [Piece entry
+    states] in ``drivers.kda``)."""
     table = piece_table_layout(num_seqs, piece_slots, heads_out)
-    piece_table = torch.zeros(table.nbytes // 4, dtype=torch.int32, device=device)
+    state = (piece_slots, heads_out, dim_v, dim_k), torch.float32
+    specs = {
+        "piece_table": ((table.nbytes // 4,), torch.int32),
+        "work_items": work_table(piece_slots * heads_out),
+        "work_items_summary": work_table(table.item_rows),
+        "state_h": None if backward and state_x is not None else state,
+        "state_m": ((piece_slots, heads_out, dim_k, dim_k), torch.float32) if state_m is None else None,
+        "state_x": state if state_x is None else None,
+        # KDA's summary claims work from a counter; GDN's is one-shot. The prologue zeroes
+        # all counters in one contiguous buffer before their respective kernels launch.
+        "scheduler_all": counters(2 * (1 + summary_scheduler + backward)),
+        **(scratch or {}),
+    }
+    if backward:
+        specs.update(state_g=state, state_dx_end=state)
+    buffers = dict(zip(specs, carve(device, *specs.values()), strict=True))
+    piece_table = buffers.pop("piece_table").zero_()
 
     def words(offset: int, count: int) -> torch.Tensor:
         return piece_table[offset // 4 : offset // 4 + count]
 
-    def state(dim: int = dim_v) -> torch.Tensor:
-        return torch.empty(piece_slots, heads_out, dim, dim_k, dtype=torch.float32, device=device)
-
-    buffers = {
-        "cu_pieces": words(table.cu_pieces, piece_slots + 1),
-        "main_rows": words(table.main_rows, num_seqs + 1),
-        "summary_rows": words(table.summary_rows, num_seqs + 1),
-        "main_count": words(table.main_count, 1),
-        "summary_count": words(table.summary_count, 1),
-        "work_items": work_item_table(piece_slots * heads_out, device),
-        "work_items_summary": work_item_table(table.item_rows, device),
-        "state_h": None if backward and state_x is not None else state(),
-        "state_m": state(dim_k) if state_m is None else state_m,
-        "state_x": state() if state_x is None else state_x,
-    }
-    # KDA's summary claims work from a counter; GDN's is one-shot. The prologue zeroes
-    # all counters in one contiguous buffer before their respective kernels launch.
-    schedulers = int32(2 * (1 + summary_scheduler + backward), device)
-    buffers["scheduler_all"] = schedulers
+    buffers.update(
+        cu_pieces=words(table.cu_pieces, piece_slots + 1),
+        main_rows=words(table.main_rows, num_seqs + 1),
+        summary_rows=words(table.summary_rows, num_seqs + 1),
+        main_count=words(table.main_count, 1),
+        summary_count=words(table.summary_count, 1),
+    )
+    if state_m is not None:
+        buffers["state_m"] = state_m
+    if state_x is not None:
+        buffers["state_x"] = state_x
+    schedulers = buffers["scheduler_all"]
     if summary_scheduler:
         buffers["scheduler_summary"] = schedulers[2:4]
     if backward:
-        buffers.update(
-            state_g=state(),
-            state_dx_end=state(),
-            scheduler_bwd=schedulers[:2],
-            scheduler_series=schedulers[-2:],
-        )
+        buffers.update(scheduler_bwd=schedulers[:2], scheduler_series=schedulers[-2:])
     else:
         buffers["scheduler_prefill"] = schedulers[:2]
     return buffers

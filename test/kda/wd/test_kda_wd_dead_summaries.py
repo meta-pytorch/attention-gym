@@ -54,8 +54,8 @@ def test_skipped_summaries_are_never_read(mode, with_final, monkeypatch):
     saved_buffers = []
     allocate = kda.chain_buffers
 
-    def poison(*args, backward, **saved):
-        buffers = allocate(*args, backward=backward, **saved)
+    def poison(*args, backward, scratch=None, **saved):
+        buffers = allocate(*args, backward=backward, scratch=scratch, **saved)
         if backward:
             saved_buffers.append(set(saved))
             for name in ("state_h", "state_m", "state_x", "state_g", "state_dx_end"):

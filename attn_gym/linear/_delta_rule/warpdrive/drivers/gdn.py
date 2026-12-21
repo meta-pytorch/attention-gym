@@ -4,7 +4,7 @@
 
 Ported from cudnn-frontend's GDN engine plans: the forward runs ``uncut`` (one work item
 per sequence and value head), the d_v split, or the exact piece ``chain`` when few tiles leave
-SMs idle. Workspace regions are ordinary Torch allocations.
+SMs idle. A call carves its workspace regions out of one allocation (``plan.carve``).
 """
 
 from __future__ import annotations
@@ -30,14 +30,16 @@ from ..piece_chain import chain_rows_per_cta
 from .plan import BackwardPlan as _BackwardPlan
 from .plan import (
     ChainCost,
+    Spec,
+    carve,
     chain_buffers,
-    int32,
+    counters,
     saved_rows,
     saved_rows_bound,
     saved_state_views,
     split_scratch,
     tma_slots,
-    work_item_table,
+    work_table,
 )
 from .plan import ForwardPlan as _ForwardPlan
 
@@ -70,13 +72,6 @@ CHAIN_COST_BWD = {
 #     --case=packed_8x{1024,3072,4096,8192}_h16
 #     --case packed_skewed_h16 --case packed_30k_plus7_h16
 LENGTH_AWARE_MIN_MEAN_TOKENS = None
-
-
-def _work_count(device) -> torch.Tensor:
-    """The uncut/split work-item count cell the prologue fills.
-
-    Test hook: tests monkeypatch this to keep the cell and read the compacted item count."""
-    return int32(1, device)
 
 
 class ForwardPlan(_ForwardPlan):
@@ -176,7 +171,7 @@ def gdn_forward(
             final_state = initial_state.clone(memory_format=torch.contiguous_format)
         else:
             final_state = torch.zeros(shape, dtype=torch.float32, device=device)
-    slots = tma_slots(tensors=4, b_t=B_T, keys=heads_out * plan.tiles_per_head, device=device)
+    slots = tma_slots(tensors=4, b_t=B_T, keys=heads_out * plan.tiles_per_head)
     if plan.chain:
         piece_slots = plan.chain.slots
         saved = {}
@@ -193,9 +188,10 @@ def gdn_forward(
             device,
             backward=False,
             summary_scheduler=False,
+            scratch={"slots": slots, **_tinv_buffers(tokens, piece_slots, heads_out, q.dtype)},
             **saved,
         )
-        chain.update(_tinv_buffers(tokens, piece_slots, heads_out, q.dtype, device))
+        slots = chain.pop("slots")
         # The builders cache compiled launches by their static configuration; everything
         # shape-dependent is recomputed per call.
         launch = build_chain_forward(
@@ -244,12 +240,12 @@ def gdn_forward(
 
     n_tiles = num_seqs * heads_out * plan.tiles_per_head
     ideal, rows, item_scratch, chunk_scratch = split_scratch(
-        split, tokens, num_seqs, heads_out, plan.num_sm, n_tiles, B_T, device
+        split, tokens, num_seqs, heads_out, plan.num_sm, n_tiles, B_T
     )
     state_out = initial_state if paged else final_state
-    work_items = work_item_table(rows, device)
-    work_count = _work_count(device)
-    scheduler = int32(2, device)
+    slots, work_items, work_count, scheduler, item_scratch, chunk_scratch = carve(
+        device, slots, work_table(rows), counters(1), counters(2), item_scratch, chunk_scratch
+    )
     compiled, facts = build_warmup_forward(
         q=q,
         k=k,
@@ -298,13 +294,13 @@ def gdn_forward(
     return o, final_state
 
 
-def _tinv_buffers(tokens: int, num_pieces: int, heads_out: int, dtype, device) -> dict:
+def _tinv_buffers(tokens: int, num_pieces: int, heads_out: int, dtype) -> dict[str, Spec]:
     """Chunk-inverse (T^-1) scratch shared by the chain and the backward stages."""
     rows = chunk_series_rows(tokens, num_pieces, B_T)
     return {
-        "tinv": torch.empty(rows, heads_out, B_T, B_T, dtype=dtype, device=device),
-        "tinv_rows": torch.empty(rows, 4, dtype=torch.int32, device=device),
-        "tinv_row_count": int32(1, device),
+        "tinv": ((rows, heads_out, B_T, B_T), dtype),
+        "tinv_rows": ((rows, 4), torch.int32),
+        "tinv_row_count": counters(1),
     }
 
 
@@ -381,7 +377,7 @@ def gdn_backward(
         plan = replace(plan, chain=None)
     num_pieces = plan.chain.slots if plan.chain else num_seqs
 
-    def empty(*shape, dtype=torch.int32):
+    def empty(*shape, dtype):
         return torch.empty(shape, dtype=dtype, device=device)
 
     dq_ho = empty(tokens, heads_out, dim_k, dtype=q.dtype)
@@ -397,9 +393,9 @@ def gdn_backward(
             if d_final_state is None
             else d_final_state.clone(memory_format=torch.contiguous_format)
         )
-    checkpoints = empty(max(chunk_series_rows(tokens, num_pieces, B_T), 1), heads_out, dim_v, dim_k, dtype=q.dtype)
-    slots = tma_slots(tensors=7, b_t=B_T, keys=heads_out, device=device)
-    tinv = _tinv_buffers(tokens, num_pieces, heads_out, q.dtype, device)
+    checkpoints = (max(chunk_series_rows(tokens, num_pieces, B_T), 1), heads_out, dim_v, dim_k), q.dtype
+    slots = tma_slots(tensors=7, b_t=B_T, keys=heads_out)
+    tinv = _tinv_buffers(tokens, num_pieces, heads_out, q.dtype)
 
     if plan.chain:
         saved = {}
@@ -415,9 +411,10 @@ def gdn_backward(
             device,
             backward=True,
             summary_scheduler=False,
+            scratch={"checkpoints": checkpoints, "slots": slots, **tinv},
             **saved,
         )
-        chain.update(tinv)
+        checkpoints, slots = chain.pop("checkpoints"), chain.pop("slots")
         # The forward's states already carry the seed.
         seed = None if saved else initial_state
         launch = build_chain_backward(
@@ -478,12 +475,14 @@ def gdn_backward(
             scale=scale,
         )
     else:
-        schedulers = empty(4)
         ideal, rows, item_scratch, chunk_scratch = split_scratch(
-            split, tokens, num_seqs, heads_out, plan.num_sm, num_seqs * heads_out, B_T, device
+            split, tokens, num_seqs, heads_out, plan.num_sm, num_seqs * heads_out, B_T
         )
-        work_items = work_item_table(rows, device)
-        work_count = _work_count(device)
+        specs = (checkpoints, slots, counters(4), work_table(rows), counters(1), item_scratch, chunk_scratch)
+        checkpoints, slots, schedulers, work_items, work_count, item_scratch, chunk_scratch, *tinv_views = carve(
+            device, *specs, *tinv.values()
+        )
+        tinv = dict(zip(tinv, tinv_views, strict=True))
         scheduler_recompute = schedulers[:2]
         compiled, facts = build_warmup_backward(
             **tinv,

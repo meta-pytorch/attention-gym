@@ -4,7 +4,8 @@
 
 The BT16 plans mirror cudnn-frontend's KDA engine: uncut, value-dimension split (with shared
 prep), exact piece chain, or opt-in approximate forgetting-horizon split. Builders
-cache compiled launches by static config; shape-dependent scratch is rebuilt per call.
+cache compiled launches by static config; a call carves its shape-dependent scratch out of one
+allocation (``plan.carve``).
 """
 
 from __future__ import annotations
@@ -31,14 +32,15 @@ from .plan import BackwardPlan as _BackwardPlan
 from .plan import (
     ChainCost,
     PieceTable,
+    carve,
     chain_buffers,
-    int32,
+    counters,
     saved_rows,
     saved_rows_bound,
     saved_state_views,
     split_scratch,
     tma_slots,
-    work_item_table,
+    work_table,
 )
 from .plan import ForwardPlan as _ForwardPlan
 
@@ -58,13 +60,6 @@ PREP_TILE_FRACTION = 0.475
 #   python benchmarks/chunk_delta.py --op kda --case=packed_8x{1024,3072,4096}_h16
 #     --case packed_skewed_h16 --case packed_30k_plus7_h16
 LENGTH_AWARE_MIN_MEAN_TOKENS = 3072
-
-
-def _work_count(device) -> torch.Tensor:
-    """The uncut/split work-item count cell the prologue fills.
-
-    Test hook: tests monkeypatch this to keep the cell and read the compacted item count."""
-    return int32(1, device)
 
 
 class ForwardPlan(_ForwardPlan):
@@ -177,7 +172,7 @@ def kda_forward(
         else:
             # Compacted empty sequences emit no work: seed their final state here.
             final_state = initial_state.clone()
-    slots = tma_slots(tensors=5, b_t=B_T, keys=gate.shape[1] * plan.tiles_per_head, device=device)
+    slots = tma_slots(tensors=5, b_t=B_T, keys=gate.shape[1] * plan.tiles_per_head)
     if entry_states is not None and (paged or split or batch_invariant or not exact_recompute):
         raise ValueError("only an exact-recompute, unsplit, unpaged forward stores entry states")
     backward = None
@@ -188,7 +183,10 @@ def kda_forward(
         saved = saved_state_views(entry_states, plan, backward, heads_out, dim_v, dim_k, device, entries=True)
     if plan.chain:
         piece_slots = plan.chain.slots
-        chain = chain_buffers(num_seqs, piece_slots, heads_out, dim_v, dim_k, device, backward=False, **saved)
+        chain = chain_buffers(
+            num_seqs, piece_slots, heads_out, dim_v, dim_k, device, backward=False, scratch={"slots": slots}, **saved
+        )
+        slots = chain.pop("slots")
         launch = build_chain_forward(
             q=q,
             k=k,
@@ -249,28 +247,35 @@ def kda_forward(
     )
     n_tiles = num_seqs * heads_out * plan.tiles_per_head
     ideal, rows, item_scratch, chunk_scratch = split_scratch(
-        split, tokens, num_seqs, heads_out, plan.num_sm, n_tiles, B_T, device
+        split, tokens, num_seqs, heads_out, plan.num_sm, n_tiles, B_T
     )
     # Entry states of the backward's shared-wave pieces, num_seqs * pieces slots.
     entry_states = saved.get("state_x")
     pieces = backward.chain.slots // max(1, num_seqs) if saved else 0
     state_out = initial_state if paged else final_state
-    work_items = work_item_table(rows, device)
-    work_count = _work_count(device)
-    scheduler = int32(2, device)
-    prep_k_decay = prep_q_decay = prep_t = prep_a = prep_diag = prep_rows = prep_row_count = None
+    # Named, since the K/Q decay and T buffers share one spec and a positional swap would pass
+    # every shape and dtype check.
+    prep_specs = dict.fromkeys(
+        ("prep_k_decay", "prep_q_decay", "prep_t", "prep_a", "prep_diag", "prep_rows", "prep_row_count")
+    )
     if prep:
-        # Share the decay/factor prep across the two value tiles.
+        # Share the decay/factor prep across the two value tiles: K/Q decay, T, A, diag, rows.
         prep_chunks = chunk_series_rows(tokens, num_seqs, B_T)
-        prep_shape = (prep_chunks, heads_out, B_T, dim_k)
-        prep_k_decay = torch.empty(prep_shape, dtype=q.dtype, device=device)
-        prep_q_decay = torch.empty_like(prep_k_decay)
-        prep_t = torch.empty_like(prep_k_decay)
+        operand = (prep_chunks, heads_out, B_T, dim_k), q.dtype
         a_words = a_record_words(operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes))
-        prep_a = torch.empty(prep_chunks, heads_out, a_words, dtype=torch.int32, device=device)
-        prep_diag = torch.empty(prep_chunks, heads_out, dim_k, dtype=torch.float32, device=device)
-        prep_rows = torch.empty(prep_chunks, 4, dtype=torch.int32, device=device)
-        prep_row_count = int32(1, device)
+        prep_specs.update(
+            prep_k_decay=operand,
+            prep_q_decay=operand,
+            prep_t=operand,
+            prep_a=((prep_chunks, heads_out, a_words), torch.int32),
+            prep_diag=((prep_chunks, heads_out, dim_k), torch.float32),
+            prep_rows=((prep_chunks, 4), torch.int32),
+            prep_row_count=counters(1),
+        )
+    slots, work_items, work_count, scheduler, item_scratch, chunk_scratch, *prep_views = carve(
+        device, slots, work_table(rows), counters(1), counters(2), item_scratch, chunk_scratch, *prep_specs.values()
+    )
+    prep_buffers = dict(zip(prep_specs, prep_views, strict=True))
     compiled, facts = build_warmup_forward(
         q=q,
         k=k,
@@ -290,13 +295,7 @@ def kda_forward(
         chunk_scratch=chunk_scratch,
         scheduler=scheduler,
         tma_slots=slots,
-        prep_k_decay=prep_k_decay,
-        prep_q_decay=prep_q_decay,
-        prep_t=prep_t,
-        prep_a=prep_a,
-        prep_diag=prep_diag,
-        prep_rows=prep_rows,
-        prep_row_count=prep_row_count,
+        **prep_buffers,
         entry_states=entry_states,
         split=split,
         tiles_per_head=plan.tiles_per_head,
@@ -327,13 +326,13 @@ def kda_forward(
         scheduler,
         slots,
         scale,
-        prep_k_decay,
-        prep_q_decay,
-        prep_t,
-        prep_a,
-        prep_diag,
-        prep_rows,
-        prep_row_count,
+        prep_buffers["prep_k_decay"],
+        prep_buffers["prep_q_decay"],
+        prep_buffers["prep_t"],
+        prep_buffers["prep_a"],
+        prep_buffers["prep_diag"],
+        prep_buffers["prep_rows"],
+        prep_buffers["prep_row_count"],
         state_indices,
         has_initial_state,
         state_checkpoints,
@@ -436,12 +435,11 @@ def kda_backward(
         forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
         saved = saved_state_views(entry_states, forward, plan, heads_out, dim_v, dim_k, device, entries=True)
 
-    def empty(*shape, dtype=torch.int32):
-        return torch.empty(shape, dtype=dtype, device=device)
-
     # Per output head; grouped inputs are summed into their own head count at the end.
     dq, dk, dv = (
-        torch.empty_like(t) if t.shape[1] == heads_out else empty(tokens, heads_out, t.shape[-1], dtype=t.dtype)
+        torch.empty_like(t)
+        if t.shape[1] == heads_out
+        else torch.empty(tokens, heads_out, t.shape[-1], dtype=t.dtype, device=device)
         for t in (q, k, v)
     )
     dgate, dbeta = torch.empty_like(gate), torch.empty_like(beta)
@@ -454,8 +452,8 @@ def kda_backward(
             else d_final_state.clone(memory_format=torch.contiguous_format)
         )
     # Chunk c of sequence (or chain piece) b checkpoints at row cu[b] // B_T + b + c.
-    checkpoints = empty(checkpoint_rows(tokens, num_pieces), heads_out, dim_v, dim_k, dtype=q.dtype)
-    slots = tma_slots(tensors=9, b_t=B_T, keys=heads_out, device=device)
+    checkpoints = (checkpoint_rows(tokens, num_pieces), heads_out, dim_v, dim_k), q.dtype
+    slots = tma_slots(tensors=9, b_t=B_T, keys=heads_out)
     if plan.chain:
         chain = chain_buffers(
             num_seqs,
@@ -465,8 +463,10 @@ def kda_backward(
             dim_k,
             device,
             backward=True,
+            scratch={"checkpoints": checkpoints, "slots": slots},
             **saved,
         )
+        checkpoints, slots = chain.pop("checkpoints"), chain.pop("slots")
         # The forward's states already carry the seed: keep it out of the key.
         seed = None if saved else initial_state
         launch = build_chain_backward(
@@ -521,12 +521,12 @@ def kda_backward(
             scale=scale,
         )
     else:
-        schedulers = empty(4)
         ideal, rows, item_scratch, chunk_scratch = split_scratch(
-            split, tokens, num_seqs, heads_out, plan.num_sm, num_seqs * heads_out, B_T, device
+            split, tokens, num_seqs, heads_out, plan.num_sm, num_seqs * heads_out, B_T
         )
-        work_items = work_item_table(rows, device)
-        work_count = _work_count(device)
+        checkpoints, slots, schedulers, work_items, work_count, item_scratch, chunk_scratch = carve(
+            device, checkpoints, slots, counters(4), work_table(rows), counters(1), item_scratch, chunk_scratch
+        )
         scheduler_recompute = schedulers[0:2]
         scheduler_bwd = schedulers[2:4]
         compiled, facts = build_warmup_backward(
