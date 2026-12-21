@@ -122,6 +122,7 @@ def validate_kda_inputs(
     op_name: str,
     gate_name: str,
     allow_grouped_heads: bool = False,
+    warpdrive_operator: bool = False,
 ) -> None:
     """Validate the shared KDA operation contract before normalizing inputs.
 
@@ -130,7 +131,8 @@ def validate_kda_inputs(
     equal head counts. This is the multi-value attention (MVA) pattern of "Transformers
     are SSMs" (arXiv:2405.21060, section 7.2): only q/k are shared across a group, while
     the gate and beta drive each value head's state update and keep one entry per value
-    head.
+    head. With ``warpdrive_operator`` (``validate_delta_rule_inputs``), the operator checks the
+    shapes; the dtypes that ``cast_to_kernel_dtypes`` hides are checked here.
     """
     validate_delta_rule_inputs(
         q,
@@ -144,6 +146,7 @@ def validate_kda_inputs(
         gate_name=gate_name,
         vector_gate=True,
         allow_grouped_heads=allow_grouped_heads,
+        warpdrive_operator=warpdrive_operator,
     )
     data_tensors = (q, k, v, gate, beta) + (() if initial_state is None else (initial_state,))
     if any(tensor.dtype not in SUPPORTED_INPUT_DTYPES for tensor in data_tensors):

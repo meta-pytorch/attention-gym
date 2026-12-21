@@ -16,14 +16,13 @@ import torch
 from torch import Tensor
 
 from attn_gym._backends.cute import normalize_tma_tensor
-from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.operand_layout import (
+    check_packed_forward,
     normalize_cu_seqlens,
     normalize_saved_states,
     normalize_scalar_rows,
-    require_rank4,
 )
-from attn_gym.linear._delta_rule.paged_call import validate_paged_operator_call
+from attn_gym.linear._delta_rule.paged_call import check_paged_operator_call, validate_paged_operator_call
 
 # All results are compact whatever the operand strides: the launchers allocate them so, and
 # reproducing a caller's gapped token rows (V unbound from a fused QKV projection) would cost
@@ -108,14 +107,17 @@ def _packed_fwd_cuda(
     output_final_state: bool,
     entry_rows: int,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Run the fixed-arity forward launcher; its prologue kernel checks the packed boundaries."""
-    require_rank4(q=q, value=value)
+    """Check the operands, then run the fixed-arity forward launcher; its prologue kernel checks
+    the packed boundaries."""
+    check_packed_forward(
+        "GDN", q, k, value, gate, beta, initial_state, cu_seqlens, scale, split, batch_invariant, output_final_state
+    )
+    validate_warpdrive_available(q)
     q, k, value = (normalize_tma_tensor(tensor) for tensor in (q, k, value))
     if initial_state is not None:
         initial_state = normalize_tma_tensor(initial_state)
     gate, beta = (normalize_scalar_rows(tensor) for tensor in (gate, beta))
     cu_seqlens = normalize_cu_seqlens(cu_seqlens)
-    validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
     entry_states = q.new_empty(_state_shape(q, value, entry_rows), dtype=torch.float32)
     output, final_state = _forward_backend().run_forward(
         q,
@@ -156,6 +158,8 @@ def _packed_fwd_paged_cuda(
 ) -> None:
     """Advance selected pool slots in place and store into ``out``; neither is ever copied. The
     caller's operands are validated before any is normalized into a copy."""
+    check_packed_forward("GDN", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False)
+    validate_warpdrive_available(q)
     paged_state, out = validate_paged_operator_call(
         q,
         k,
@@ -174,7 +178,6 @@ def _packed_fwd_paged_cuda(
     q, k, value = (normalize_tma_tensor(tensor) for tensor in (q, k, value))
     gate, beta = (normalize_scalar_rows(tensor) for tensor in (gate, beta))
     cu_seqlens = normalize_cu_seqlens(cu_seqlens)
-    validate_packed_offsets(cu_seqlens, q.device, require_cuda=True)
     _forward_backend().run_forward(
         q,
         k,
@@ -291,6 +294,9 @@ def _packed_fwd_fake(
     output_final_state: bool,
     entry_rows: int,
 ) -> tuple[Tensor, Tensor, Tensor]:
+    check_packed_forward(
+        "GDN", q, k, value, gate, beta, initial_state, cu_seqlens, scale, split, batch_invariant, output_final_state
+    )
     final_shape = _state_shape(q, value, cu_seqlens.shape[0] - 1) if output_final_state else (0,)
     final_state = q.new_empty(final_shape, dtype=torch.float32)
     entry_states = q.new_empty(_state_shape(q, value, entry_rows), dtype=torch.float32)
@@ -316,7 +322,19 @@ def _packed_fwd_paged_fake(
     checkpoint_slots: Tensor | None = None,
 ) -> None:
     """The pool, checkpoint and output mutations are declared in the schema."""
-    return
+    check_packed_forward("GDN", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False)
+    check_paged_operator_call(
+        q,
+        value,
+        state_cache,
+        state_indices,
+        has_initial_state,
+        cu_seqlens,
+        out,
+        checkpoint_states,
+        checkpoint_positions,
+        checkpoint_slots,
+    )
 
 
 def _compact_gradients(q: Tensor, k: Tensor, value: Tensor, gate: Tensor, beta: Tensor) -> tuple[Tensor, ...]:

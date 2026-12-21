@@ -19,6 +19,7 @@ from torch._higher_order_ops.effects import _EffectType
 
 from attn_gym.linear._delta_rule.paged_state import (
     PagedState,
+    overlaps_any,
     validate_paged_output_alignment,
     validate_paged_output_storage,
 )
@@ -86,14 +87,27 @@ def validate_paged_chunk_call(
     replay_state: ReplayState | None,
     out: torch.Tensor | None,
     scalar_gate: bool = False,
+    warpdrive_operator: bool = False,
 ) -> ReplayState | None:
     """Validate the state, checkpoints, replay state and caller-owned ``out`` of a paged chunk call
     (operands already validated) and return the replay state as a ``ReplayState``.
-    ``scalar_gate=True`` selects GDN's replay gate layout."""
-    validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
-    paged_state = validate_paged_state(
-        q, v, state_cache, cu_seqlens, state_indices, has_initial_state, state_checkpoints
-    )
+    ``scalar_gate=True`` selects GDN's replay gate layout. With ``warpdrive_operator`` (no replay),
+    the registered warpdrive paged operator checks the state and checkpoints itself
+    (``validate_paged_operator_call``), so only ``out``'s relation to the call is checked here."""
+    if warpdrive_operator:
+        # The operator receives the checkpoints flattened, so their container is checked here.
+        if state_checkpoints is not None and (
+            not isinstance(state_checkpoints, StateCheckpoints) or state_checkpoints.state_pool is None
+        ):
+            raise TypeError("state_checkpoints must be a StateCheckpoints instance of tensors")
+        paged_state = (
+            None if out is None else PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
+        )
+    else:
+        validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
+        paged_state = validate_paged_state(
+            q, v, state_cache, cu_seqlens, state_indices, has_initial_state, state_checkpoints
+        )
     if replay_state is not None:
         replay_state = ReplayState(*replay_state)
         validate_replay_state(replay_state, q, v, state_cache.shape[0], scalar_gate=scalar_gate)
@@ -102,6 +116,28 @@ def validate_paged_chunk_call(
         operands = [q, k, v, gate, beta, cu_seqlens, *paged_state.operands, *(replay_state or ())]
         _validate_paged_output_op(rows, operands)
     return replay_state
+
+
+def check_paged_operator_call(
+    q: torch.Tensor,
+    value: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor,
+    out: torch.Tensor,
+    checkpoint_states: torch.Tensor | None,
+    checkpoint_positions: torch.Tensor | None,
+    checkpoint_slots: torch.Tensor | None,
+) -> tuple[PagedState, torch.Tensor]:
+    """Check a raw paged forward operator's pool, routes, checkpoints and ``out`` layout from their
+    metadata (operands already checked), so the fakes run it too. Returns the paged state and
+    ``out``'s ``[tokens, H, V]`` rows once the kernels can store into them."""
+    checkpoints = state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots)
+    validate_state_checkpoints(checkpoints, q, value, cu_seqlens)
+    rows = paged_output_rows(out, value, q.dtype)
+    paged_state = validate_paged_state(q, value, state_cache, cu_seqlens, state_indices, has_initial_state, checkpoints)
+    return paged_state, rows
 
 
 def validate_paged_operator_call(
@@ -120,23 +156,30 @@ def validate_paged_operator_call(
     checkpoint_slots: torch.Tensor | None,
 ) -> tuple[PagedState, torch.Tensor]:
     """Validate a raw paged forward operator's real operands before any is normalized into a copy:
-    direct callers bypass ``validate_paged_chunk_call``. Returns the paged state and ``out``'s
-    ``[tokens, H, V]`` rows once the kernels can store into them; their aliasing is the caller's."""
-    checkpoints = state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots)
-    validate_state_checkpoints(checkpoints, q, value, cu_seqlens)
-    rows = paged_output_rows(out, value, q.dtype)
-    validate_paged_output_alignment(rows)
-    paged_state = validate_paged_state(
+    ``check_paged_operator_call``, then the alignment of ``out`` and the pool's aliasing, which read
+    data pointers. Returns the paged state and ``out``'s ``[tokens, H, V]`` rows; their aliasing is
+    the caller's."""
+    paged_state, rows = check_paged_operator_call(
         q,
         value,
         state_cache,
-        cu_seqlens,
         state_indices,
         has_initial_state,
-        checkpoints,
-        read_only_inputs=(q, k, value, gate, beta, cu_seqlens),
+        cu_seqlens,
+        out,
+        checkpoint_states,
+        checkpoint_positions,
+        checkpoint_slots,
     )
+    validate_paged_output_alignment(rows)
+    if overlaps_any(state_cache, (q, k, value, gate, beta, cu_seqlens, *paged_state.routing)):
+        raise ValueError("the paged state pool must not alias read-only inputs")
     return paged_state, rows
 
 
-__all__ = ["paged_output_rows", "validate_paged_chunk_call", "validate_paged_operator_call"]
+__all__ = [
+    "check_paged_operator_call",
+    "paged_output_rows",
+    "validate_paged_chunk_call",
+    "validate_paged_operator_call",
+]

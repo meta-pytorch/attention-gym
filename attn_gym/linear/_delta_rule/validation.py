@@ -15,7 +15,6 @@ from attn_gym._cu_seqlens import validate_cu_seqlens, validate_packed_offsets
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.paged_state import (
     PagedState,
-    overlaps_any,
     validate_has_initial_state,
     validate_state_indices,
     validate_state_pool,
@@ -41,13 +40,30 @@ def validate_delta_rule_inputs(
     gate_name: str,
     vector_gate: bool,
     allow_grouped_heads: bool,
+    warpdrive_operator: bool = False,
 ) -> None:
-    """Validate structural invariants shared by scalar- and vector-gated delta rules."""
+    """Validate structural invariants shared by scalar- and vector-gated delta rules.
+
+    With ``warpdrive_operator``, the call reaches a registered warpdrive forward operator, which
+    checks the packed operands itself (``check_packed_forward``). Only what the implementation reads
+    before it is checked here: nonempty operands of the right ranks, and that a dense batch's
+    operands share q's ``[B, T]``, which packing them into one row would hide.
+    """
     if q.ndim != 4:
         raise ValueError(f"q must have shape [B, T, H, K], got {tuple(q.shape)}")
     batch, tokens, key_heads, key_dim = q.shape
     if batch == 0 or tokens == 0 or key_heads == 0 or key_dim == 0:
         raise ValueError(f"q must have nonempty dimensions, got {tuple(q.shape)}")
+    if warpdrive_operator:
+        ranks = {"k": (k, 4), "v": (v, 4), gate_name: (gate, 4 if vector_gate else 3), "beta": (beta, 3)}
+        for name, (tensor, rank) in ranks.items():
+            if tensor.ndim != rank or 0 in tensor.shape or (cu_seqlens is None and tensor.shape[:2] != (batch, tokens)):
+                raise ValueError(
+                    f"{name} must have shape [{batch}, {tokens}, ...] of rank {rank}, got {tuple(tensor.shape)}"
+                )
+        if initial_state is not None and initial_state.ndim != 4:
+            raise ValueError(f"initial_state must have shape [N, H, V, K], got {tuple(initial_state.shape)}")
+        return
     if k.shape != q.shape:
         raise ValueError(f"k must have shape {tuple(q.shape)}, got {tuple(k.shape)}")
     if v.ndim != 4 or v.shape[:2] != (batch, tokens) or v.shape[-1] < 1:
@@ -261,12 +277,9 @@ def validate_paged_state(
     state_indices: torch.Tensor,
     has_initial_state: torch.Tensor | None = None,
     checkpoints: StateCheckpoints | None = None,
-    *,
-    read_only_inputs: tuple[torch.Tensor, ...] = (),
 ) -> PagedState:
     """Validate the shared mutable ``[slots, H, V, K]`` pool, its routes and mask, and return them
-    with ``checkpoints`` (validated by the caller) as a ``PagedState``. A caller holding real tensors
-    passes ``read_only_inputs``, which the pool must not alias: the alias check reads data pointers.
+    with ``checkpoints`` (validated by the caller) as a ``PagedState``.
 
     The pool carries one state per value head, so grouped-head callers size ``H`` from ``v``.
     """
@@ -275,10 +288,7 @@ def validate_paged_state(
     validate_state_pool(state_cache, heads=v.shape[2], value_dim=v.shape[-1], key_dim=q.shape[3], device=device)
     validate_state_indices(state_indices, num_sequences, device)
     validate_has_initial_state(has_initial_state, num_sequences, device)
-    state = PagedState(state_cache, state_indices, has_initial_state, checkpoints)
-    if read_only_inputs and overlaps_any(state_cache, read_only_inputs + state.routing):
-        raise ValueError("the paged state pool must not alias read-only inputs")
-    return state
+    return PagedState(state_cache, state_indices, has_initial_state, checkpoints)
 
 
 def replay_pack_capacity(tokens: int, sequences: int) -> int:

@@ -601,7 +601,7 @@ def test_public_gdn_warpdrive_cuda_graph_replay() -> None:
 @pytest.mark.parametrize("option", ["split_backward", "split_forward"])
 def test_gdn_wd_split_schedules_reject_stateful_calls(option: str) -> None:
     q, k, value, gate, beta, state, cu_seqlens = make_gdn_test_inputs((65,), seed=331)
-    with pytest.raises(ValueError, match=f"{option} currently requires a no-state call"):
+    with pytest.raises(ValueError, match="split.*requires a no-state call"):
         public_chunk_gdn(
             q,
             k,

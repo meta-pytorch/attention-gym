@@ -243,8 +243,9 @@ def test_chunk_rejects_grouped_heads():
     q, k, v, gate, beta, _ = _inputs(batch=2, tokens=64, heads=2)
     grouped_v = v.repeat_interleave(2, dim=2).contiguous()
     grouped_beta = beta.repeat_interleave(2, dim=2).contiguous()
+    # The warpdrive forward operator owns its own head check (test_wd_forward_check.py).
     with pytest.raises(ValueError, match="v heads must match q heads"):
-        chunk_kda(q, k, grouped_v, gate, grouped_beta)
+        chunk_kda(q, k, grouped_v, gate, grouped_beta, kernel_options={"backend": "fused"})
 
 
 def test_recurrent_grouped_heads_registration():
