@@ -53,7 +53,8 @@ class StateCheckpoints(NamedTuple):
 
 
 class SpecDecodeCheckpoints(NamedTuple):
-    """Select speculative decode in ``recurrent_gdn_decode`` and name its checkpoint slots.
+    """Select speculative decode in ``recurrent_gdn_decode`` or ``causal_conv1d_decode`` and
+    name its checkpoint slots.
 
     ``packed_qkv`` holds ``N`` ragged verify rows (a token and its drafts) packed by the int32
     ``[N + 1]`` offsets ``cu_seqlens``. Row ``i`` starts from the state in
@@ -68,6 +69,22 @@ class SpecDecodeCheckpoints(NamedTuple):
     as ``checkpoint_slots``::
 
         state_indices = state_table.gather(1, (num_accepted_tokens - 1).long()[:, None])[:, 0]
+
+    The short convolution's checkpoints are ``[W - 1, C]`` slots of the same pool layout. Its
+    histories after consecutive tokens share ``W - 2`` rows, so ``causal_conv1d_decode`` also
+    takes a sliding view of a vLLM-style ``[num_blocks, L, C]`` buffer (``L = W - 1 + k``,
+    contiguous) whose slots are one row apart, and writes one row per checkpoint after the first
+    when consecutive tokens' slots are consecutive. Rows of block ``b`` are slots
+    ``b * L .. b * L + L - W + 1``; with ``block = state_table[:, 0]`` and null block zero, build
+    both index tensors once per step, before the layer loop::
+
+        conv_state = conv_buffer.as_strided((num_blocks * L - (W - 2), W - 1, C), (C, C, 1))
+        live = (block > 0)[:, None]
+        state_indices = torch.where(live[:, 0], block * L + num_accepted_tokens - 1, 0)
+        steps = torch.arange(k + 1, device=block.device, dtype=torch.int32)
+        checkpoint_slots = torch.where(live, block[:, None] * L + steps, 0)
+
+    Sequences' blocks must be distinct, so no two rows touch the same pool rows.
     """
 
     cu_seqlens: torch.Tensor

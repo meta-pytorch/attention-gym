@@ -7,6 +7,7 @@ sequence independently in FP64 from its explicit history.
 
 import contextlib
 import functools
+import importlib.util
 import sys
 from itertools import pairwise
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ from attn_gym.linear.short_conv import (
     paged_causal_conv1d,
 )
 from attn_gym.linear.short_conv import ops as short_conv_ops
-from attn_gym.linear.types import Impl
+from attn_gym.linear.types import Impl, SpecDecodeCheckpoints
 from attn_gym.testing import assert_bitwise
 from attn_gym.testing.kda import assert_low_precision_accuracy, cumulative_sequence_offsets
 
@@ -381,6 +382,182 @@ def test_decode_null_fresh_and_implicit_rows(width, activation, dtype):
     )
     _assert_close(output, expected, dtype, "implicit-slot output")
     torch.testing.assert_close(state.cpu(), expected_state, rtol=0, atol=0)
+
+
+def _spec_decode_inputs(dtype, width, num_drafts, device=DEVICE):
+    """Ragged verify rows over a padded pool and a strided slot table with every edge row.
+
+    Row 2 has a null read slot, row 3 a null checkpoint slot for its second token, row 5 two
+    tokens more than its table holds, row 6 checkpoints its first token to its read slot, and the
+    last row is empty. One padding token precedes the rows and two follow them; slot padding must
+    stay untouched.
+    """
+    generator = torch.Generator().manual_seed(width * 10 + num_drafts)
+    sequences, channels, table_width = 8, 20, num_drafts + 1
+    slots = sequences * (table_width + 1) + 3
+    lengths = torch.randint(1, table_width + 1, (sequences,), generator=generator)
+    lengths[0], lengths[3], lengths[5], lengths[-1] = table_width, table_width, table_width + 2, 0
+    cu_seqlens = torch.ones(sequences + 1, dtype=torch.int32)
+    cu_seqlens[1:] += lengths.cumsum(0).int()
+    table = torch.zeros(sequences, table_width + 2, dtype=torch.int32)
+    ids = torch.randperm(slots - 1, generator=generator)[: sequences * (table_width + 1)] + 1
+    table[:, : table_width + 1] = ids.view(sequences, table_width + 1).int()
+    table[2, 0], table[3, 2], table[6, 1] = 0, 0, table[6, 0]
+    x = torch.randn(int(cu_seqlens[-1]) + 2, channels, generator=generator, dtype=dtype)
+    weight = torch.randn(channels, width, generator=generator, dtype=dtype)
+    storage = torch.randn(slots, (width - 1) * channels + 3, generator=generator, dtype=dtype)
+    x, weight, storage, table, cu_seqlens = (tensor.to(device) for tensor in (x, weight, storage, table, cu_seqlens))
+    state = storage[:, : (width - 1) * channels].view(slots, width - 1, channels)
+    return x, weight, storage, state, table[:, 0], SpecDecodeCheckpoints(cu_seqlens, table[:, 1 : table_width + 1])
+
+
+def _spec_decode_reference(x, weight, state, state_indices, spec_decode, activation):
+    """Per-row FP64 outputs and checkpoints, every history read before any write; null read
+    slots output zeros and save nothing, and tokens past the table save nothing."""
+    width = weight.shape[1]
+    output = torch.zeros(x.shape, dtype=torch.float64)
+    expected_state = state.clone()
+    bounds, table = spec_decode.cu_seqlens.tolist(), spec_decode.checkpoint_slots.tolist()
+    for row, slot in enumerate(state_indices.tolist()):
+        start, end = bounds[row], bounds[row + 1]
+        if slot <= 0 or start == end:
+            continue
+        window = torch.cat((state[slot], x[start:end]))
+        output[start:end] = _convolve(window.double(), weight.double(), activation)
+        for step, checkpoint in enumerate(table[row][: end - start]):
+            if checkpoint > 0:
+                expected_state[checkpoint] = window[step + 1 : step + width]
+    return output, expected_state
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("activation", [None, "silu"])
+@pytest.mark.parametrize(("width", "num_drafts"), [(2, 1), (4, 3)])
+def test_spec_decode_saves_each_token_checkpoint(width, num_drafts, activation, dtype):
+    x, weight, storage, state, slots, spec_decode = _spec_decode_inputs(dtype, width, num_drafts)
+    expected, expected_state = _spec_decode_reference(
+        x.cpu(),
+        weight.cpu(),
+        state.cpu(),
+        slots.cpu(),
+        SpecDecodeCheckpoints(*(t.cpu() for t in spec_decode)),
+        activation,
+    )
+    expected_storage = storage.cpu().clone()
+    expected_storage[:, : state[0].numel()].view_as(expected_state).copy_(expected_state)
+    output = causal_conv1d_decode(
+        x, weight, state, activation=activation, state_indices=slots, spec_decode=spec_decode, impl="reference"
+    )
+    assert output.dtype == dtype and output.shape == x.shape
+    zero_rows = (expected == 0).all(-1)
+    assert zero_rows.any() and not output.cpu()[zero_rows].any()
+    _assert_close(output, expected.to(dtype), dtype, "output", low=expected)
+    torch.testing.assert_close(storage.cpu(), expected_storage, rtol=0, atol=0)
+
+
+def _sliding_view(buffer, width):
+    """View a ``[num_blocks, L, C]`` buffer as ``[W - 1, C]`` slots one row apart."""
+    blocks, rows, channels = buffer.shape
+    return buffer.as_strided((blocks * rows - (width - 2), width - 1, channels), (channels, channels, 1))
+
+
+def test_spec_decode_sliding_view_steps_equal_one_convolution_over_accepted_tokens():
+    """Chained verify steps over a sliding view of a vLLM-style buffer reproduce one convolution
+    over the accepted stream, including after rows shorter than ``num_drafts + 1`` leave stale rows
+    at the end of the block, and checkpoint over the read slot."""
+    torch.manual_seed(3)
+    width, num_drafts, channels = 4, 3, 16
+    rows = width - 1 + num_drafts
+    weight = torch.randn(channels, width, device=DEVICE)
+    buffer = torch.zeros(2, rows, channels, device=DEVICE)
+    checkpoint_slots = rows + torch.arange(num_drafts + 1, device=DEVICE, dtype=torch.int32)[None]
+    cu_seqlens = torch.zeros(2, device=DEVICE, dtype=torch.int32)
+    state_indices = torch.tensor([rows + width - 2], device=DEVICE, dtype=torch.int32)
+    stream, outputs = [], []
+    for length, keep in ((4, 2), (2, 2), (1, 1), (3, 3), (4, 1), (2, 2), (4, 4), (3, 2)):
+        x = torch.randn(length, channels, device=DEVICE)
+        cu_seqlens[1] = length
+        output = causal_conv1d_decode(
+            x,
+            weight,
+            _sliding_view(buffer, width),
+            activation="silu",
+            state_indices=state_indices,
+            spec_decode=SpecDecodeCheckpoints(cu_seqlens, checkpoint_slots),
+            impl="reference",
+        )
+        stream.append(x[:keep])
+        outputs.append(output[:keep])
+        state_indices.fill_(rows + keep - 1)
+    dense = causal_conv1d(torch.cat(stream)[None], weight, activation="silu", impl="reference")[0]
+    torch.testing.assert_close(torch.cat(outputs), dense, rtol=1e-5, atol=1e-5)
+
+
+@requires_gpu
+@pytest.mark.skipif(importlib.util.find_spec("cutlass") is None, reason="needs CuTeDSL")
+@pytest.mark.parametrize("sliding", [False, True])
+def test_spec_decode_reference_matches_cutedsl(sliding):
+    """Both implementations write the pool bitwise alike; outputs agree to FP32 rounding."""
+    x, weight, base, state, slots, spec_decode = _spec_decode_inputs(torch.float32, 4, 3)
+    if sliding:
+        # Each row's checkpoints start in a fresh block at a gap of L = 6 rows: consecutive slots
+        # overlap, and a block's last checkpoint ends at the block's last row.
+        rows, sequences = 6, slots.shape[0]
+        base = torch.randn(sequences + 1, rows, x.shape[1], device=x.device)
+        state = _sliding_view(base, 4)
+        blocks = torch.arange(1, sequences + 1, device=x.device, dtype=torch.int32)
+        slots = torch.where(slots > 0, blocks * rows + 1, 0)
+        steps = torch.arange(4, device=x.device, dtype=torch.int32)
+        spec_decode = SpecDecodeCheckpoints(spec_decode.cu_seqlens, blocks[:, None] * rows + steps)
+    reference_base = base.clone()
+    reference_state = reference_base.as_strided(state.shape, state.stride(), state.storage_offset())
+    kwargs = {"activation": None, "state_indices": slots, "spec_decode": spec_decode}
+    expected = causal_conv1d_decode(x, weight, reference_state, impl="reference", **kwargs)
+    actual = causal_conv1d_decode(x, weight, state, kernel_options={"backend": "warpdrive"}, **kwargs)
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+    assert_bitwise((base,), (reference_base,), "state")
+
+
+def test_spec_decode_rejects_unsupported_modes():
+    x, weight, _, state, slots, spec_decode = _spec_decode_inputs(torch.float32, 4, 3)
+    with pytest.raises(ValueError, match="has_initial_state"):
+        causal_conv1d_decode(
+            x,
+            weight,
+            state,
+            state_indices=slots,
+            has_initial_state=torch.ones_like(slots, dtype=torch.bool),
+            spec_decode=spec_decode,
+            impl="reference",
+        )
+    with pytest.raises(ValueError, match="state_indices"):
+        causal_conv1d_decode(x, weight, state, spec_decode=spec_decode, impl="reference")
+    with pytest.raises(ValueError, match="batch_invariant"):
+        causal_conv1d_decode(
+            x,
+            weight,
+            state,
+            state_indices=slots,
+            spec_decode=spec_decode,
+            impl="reference",
+            kernel_options={"batch_invariant": True},
+        )
+    with pytest.raises(ValueError, match="state must have shape"):
+        causal_conv1d_decode(x, weight, state[:, :2], state_indices=slots, spec_decode=spec_decode, impl="reference")
+    with pytest.raises(ValueError, match="checkpoint_slots must be int32"):
+        flat = SpecDecodeCheckpoints(spec_decode.cu_seqlens, spec_decode.checkpoint_slots[:, 0])
+        causal_conv1d_decode(x, weight, state, state_indices=slots, spec_decode=flat, impl="reference")
+
+
+@requires_gpu
+def test_spec_decode_has_no_triton_kernel(monkeypatch):
+    x, weight, _, state, slots, spec_decode = _spec_decode_inputs(torch.float32, 4, 3)
+    kwargs = {"state_indices": slots, "spec_decode": spec_decode}
+    with pytest.raises(ValueError, match="no Triton kernel"):
+        causal_conv1d_decode(x, weight, state, kernel_options={"backend": "fused"}, **kwargs)
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    with pytest.raises(ValueError, match="no Triton kernel"):
+        causal_conv1d_decode(x, weight, state, **kwargs)
 
 
 @requires_gpu

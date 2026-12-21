@@ -40,6 +40,11 @@ torch.library.define(
     " *, str? activation=None, Tensor? has_initial_state=None) -> Tensor",
 )
 torch.library.define(
+    "attn_gym::_cute_short_conv_spec_decode",
+    "(Tensor x, Tensor weight, Tensor(a!) state, Tensor state_indices, Tensor cu_seqlens,"
+    " Tensor checkpoint_slots, int[3]? schedule=None, *, str? activation=None) -> Tensor",
+)
+torch.library.define(
     "attn_gym::_cute_short_conv_paged_fwd",
     "(Tensor x, Tensor weight, Tensor(a!) state, Tensor state_indices,"
     " Tensor? has_initial_state, Tensor? cu_seqlens, *, str? activation=None) -> Tensor",
@@ -173,6 +178,7 @@ def _bump_state_after(op: torch._ops.OpOverload):
 for _name in (
     "_cute_short_conv_decode",
     "_cute_short_conv_paged_fwd",
+    "_cute_short_conv_spec_decode",
     "_triton_short_conv_decode",
     "_triton_short_conv_paged_fwd",
 ):
@@ -185,6 +191,7 @@ short_conv_backward_op = torch.ops.attn_gym._cute_short_conv_bwd.default
 short_conv_backward_with_state_grad_op = torch.ops.attn_gym._cute_short_conv_bwd_with_state_grad.default
 short_conv_decode_op = torch.ops.attn_gym._cute_short_conv_decode.default
 short_conv_paged_forward_op = torch.ops.attn_gym._cute_short_conv_paged_fwd.default
+short_conv_spec_decode_op = torch.ops.attn_gym._cute_short_conv_spec_decode.default
 triton_short_conv_forward_op = torch.ops.attn_gym._triton_short_conv_fwd.default
 triton_short_conv_backward_op = torch.ops.attn_gym._triton_short_conv_bwd.default
 triton_short_conv_backward_with_state_grad_op = torch.ops.attn_gym._triton_short_conv_bwd_with_state_grad.default
@@ -228,6 +235,7 @@ __all__ = [
     "short_conv_decode_op",
     "short_conv_forward_op",
     "short_conv_paged_forward_op",
+    "short_conv_spec_decode_op",
     "triton_short_conv_backward_op",
     "triton_short_conv_backward_with_state_grad_op",
     "triton_short_conv_decode_op",

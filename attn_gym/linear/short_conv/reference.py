@@ -206,4 +206,59 @@ def causal_conv1d_decode(
     return output[:, 0]
 
 
-__all__ = ["causal_conv1d", "causal_conv1d_decode", "final_conv_state", "paged_causal_conv1d"]
+def causal_conv1d_spec_decode(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    checkpoint_slots: torch.Tensor,
+    *,
+    activation: str | None,
+) -> torch.Tensor:
+    """Convolve ragged verify rows and save each token's history; see ``causal_conv1d_decode``."""
+    tokens, channels = x.shape
+    width, table_width = weight.shape[1], checkpoint_slots.shape[1]
+    sequence, offset, before_end = _packed_positions(cu_seqlens, tokens)
+    live = state_indices > 0
+    # Every history is read before anything is written, as in the kernel.
+    history = state[torch.where(live, state_indices, 0).long()]
+    # Tokens before cu_seqlens[0] have negative offsets; clamping keeps their history reads in
+    # range, and ``owned`` zeroes their outputs.
+    owned = before_end & (offset >= 0) & live[sequence]
+    positions = sequence, offset.clamp(min=0), owned
+    output = _convolve(x[None], weight, cu_seqlens, history, positions)[0]
+    output = torch.where(owned[:, None], _activation(activation)(output), 0.0).to(x.dtype)
+
+    # Column t of ``stream`` holds the row's input t after its W - 1 history rows, so the
+    # history after token t is ``stream[:, t + 1 : t + W]``.
+    begin, length = cu_seqlens[:-1].long(), cu_seqlens.diff().long()
+    steps = torch.arange(table_width, device=x.device)
+    stream = torch.cat((history, x[(begin[:, None] + steps).clamp(0, tokens - 1)]), dim=1)
+    # Write through a flat view of the pool in token order, so where the slots of an overlapping
+    # pool share rows the later checkpoint wins, as in the kernel. Skipped writes land on one
+    # scratch element past the pool.
+    span = 1 + sum((size - 1) * stride for size, stride in zip(state.shape, state.stride(), strict=True))
+    flat = state.as_strided((span,), (1,))
+    pool = torch.cat((flat, flat.new_zeros(1)))
+    slot_stride, row_stride, channel_stride = state.stride()
+    element = (
+        torch.arange(width - 1, device=x.device)[:, None] * row_stride
+        + torch.arange(channels, device=x.device) * channel_stride
+    )
+    for step in range(table_width):
+        slot = checkpoint_slots[:, step].long()
+        written = (live & (step < length) & (slot > 0))[:, None, None]
+        target = torch.where(written, slot[:, None, None] * slot_stride + element, span)
+        pool.index_put_((target.flatten(),), stream[:, step + 1 : step + width].flatten())
+    flat.copy_(pool[:span])
+    return output
+
+
+__all__ = [
+    "causal_conv1d",
+    "causal_conv1d_decode",
+    "causal_conv1d_spec_decode",
+    "final_conv_state",
+    "paged_causal_conv1d",
+]
