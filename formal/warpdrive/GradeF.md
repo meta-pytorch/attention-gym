@@ -56,8 +56,9 @@ and every final execution meets the FP32 output relation.
 ## Negative controls
 
 [Controls](Warpdrive/GradeF/Controls.lean) proves successful decoding **and** failure
-under the same S and contract, at n = 3 with elected lane 0. The three edits each
-remove one instruction from the original bytes before decoding.
+under the same S at n = 3. The PTX mutations use `interiorContract` and elected lane 0.
+The V5 control instead changes only the requested element: the actual sample is a NaN,
+its neighbor is zero, and `0xffc00001` is a possible output only for the former.
 
 | Theorem | Bytes | Reachable violation |
 | --- | --- | --- |
@@ -65,8 +66,10 @@ remove one instruction from the original bytes before decoding.
 | `noFence` | delete `fence.proxy.async.shared::cta` | ¬ RaceFree: same conflict without the reader fence |
 | `noGuard` | delete the first-lap skip branch | ¬ Defined: parity 1 on fresh EMPTY |
 | `noFlip` | delete producer phase XOR | ¬ Defined: parity 1 on first reuse before EMPTY completes |
+| `wrongElement` | original bytes, request element 1092 | ¬ Correct: the load samples 1093 |
 
-Run `timeout 180s lake build` here. The five `#print axioms` checks report only `propext, Classical.choice, Quot.sound`.
+Run `timeout 180s lake build` here. The `#print axioms` checks for `verified` and the controls
+report only `propext, Classical.choice, Quot.sound`.
 The [independent spec review](SpecReview.md) below records the pre-fix statement.
 
 ## Review record
