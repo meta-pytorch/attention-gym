@@ -48,10 +48,10 @@ private theorem no_forward (h : Evidence v a tr) {acq : Node}
   simp [tick, hw, ← hs, ht, show ¬ readLane.val < 32 by decide, cp, ld, full, consRank, prodRank] at lt
   omega
 
-theorem misordered {v : Variant} {a : Args} {tr : Trace} (h : Evidence v a tr)
+theorem misordered (inputBase : Nat) {v : Variant} {a : Args} {tr : Trace} (h : Evidence v a tr)
     (hv : v = .late ∨ v = .noFence) (hn : a.n = 3) (hf : ∀ x, Named v a x → retired tr x) :
     ∃ (i j : Nat) (e f : Event) (c : Cell), tr[i]? = some e ∧ tr[j]? = some f ∧ i ≠ j ∧
-      reads e c ∧ writes f c ∧ ¬ Exempt e.node f.node ∧ ¬ Ordered tr i j e.node f.node ∧
+      reads inputBase e c ∧ writes f c ∧ ¬ Exempt e.node f.node ∧ ¬ Ordered tr i j e.node f.node ∧
       ¬ Ordered tr j i f.node e.node := by
   have hl := h.at_time (hf _ (.ld 0 (by omega)))
   have hc := h.at_time (hf _ (.cp 2 (some 1093) (by omega)))

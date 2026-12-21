@@ -13,21 +13,21 @@ inductive Overlap (a : Args) : Node → Node → Prop where
       Overlap a (cp a t (some k)) (cp a u (some k))
 
 /-- Index by whether a write is required. Barrier atomics include unsuccessful polls. -/
-private inductive Access (a : Args) : Bool → Node → Cell → Prop where
-  | fi {i : Thread} {j} : i.val < 2 → span (full a i.val) 8 j → Access a true (GradeF.fi a i) (.shared j)
-  | ei {i : Thread} {j} : i.val < 2 → span (empty a i.val) 8 j → Access a true (GradeF.ei a i) (.shared j)
+private inductive Access (a : Args) (inputBase : Nat) : Bool → Node → Cell → Prop where
+  | fi {i : Thread} {j} : i.val < 2 → span (full a i.val) 8 j → Access a inputBase true (GradeF.fi a i) (.shared j)
+  | ei {i : Thread} {j} : i.val < 2 → span (empty a i.val) 8 j → Access a inputBase true (GradeF.ei a i) (.shared j)
   | atom {w x s j} : atomic x → s < 4 → barrierAddr x.op = some (a.base + 8*s) →
-      span (a.base + 8*s) 8 j → Access a w x (.shared j)
+      span (a.base + 8*s) 8 j → Access a inputBase w x (.shared j)
   | beat {t j} {k : Fin 4096} : t < a.n → span (dest a t + 2*k.val) 2 j →
-      Access a true (cp a t (some k)) (.shared j)
-  | load {t j} : t < a.n → span (dest a t + 2186) 2 j → Access a false (ld a t) (.shared j)
-  | store {t j} : t < a.n → span (a.out + 4*t) 4 j → Access a true (st a t) (.global j)
-  | input {x j} : span inputBase (8192*a.n) j → Access a false x (.global j)
+      Access a inputBase true (cp a t (some k)) (.shared j)
+  | load {t j} : t < a.n → span (dest a t + 2186) 2 j → Access a inputBase false (ld a t) (.shared j)
+  | store {t j} : t < a.n → span (a.out + 4*t) 4 j → Access a inputBase true (st a t) (.global j)
+  | input {x j} : span inputBase (8192*a.n) j → Access a inputBase false x (.global j)
 
-variable {a : Args} {tr : Trace} {l : Launch} {i j : Nat} {e f : Event} {c : Cell} {x y : Node}
+variable {inputBase : Nat} {a : Args} {tr : Trace} {l : Launch} {i j : Nat} {e f : Event} {c : Cell} {x y : Node}
 
 private theorem atomAccess {w : Bool} (hn : Named .good a x) (hx : atomic x) (hc : word x c) :
-    Access a w x c := by
+    Access a inputBase w x c := by
   obtain ⟨b,j,hb,rfl,hs⟩ := hc
   suffices ∃ s, s < 4 ∧ b = a.base + 8*s by
     obtain ⟨s,hs',rfl⟩ := this
@@ -36,7 +36,7 @@ private theorem atomAccess {w : Bool} (hn : Named .good a x) (hx : atomic x) (hc
   all_goals exact ⟨(b - a.base)/8, by omega, by omega⟩
 
 private theorem access (h : Evidence .good a tr) (he : tr[i]? = some e) (w : Bool)
-    (hc : if w then writes e c else reads e c) : Access a w e.node c := by
+    (hc : if w then writes e c else reads inputBase e c) : Access a inputBase w e.node c := by
   cases w
   · rcases hc with ⟨hx,hc⟩ | ⟨addr,j,hop,rfl,hs⟩ | ⟨dst,b,u,y,k,j,hop,_,rfl,hs⟩
     · exact atomAccess (h.attempt he (by intro eq; simp [atomic,eq] at hx)).1.name hx hc
@@ -71,17 +71,17 @@ theorem confined {a : Args} {tr : Trace} {l : Launch} {i : Nat} {e : Event} {c :
     (he : tr[i]? = some e) (hw : writes e c) : MayWrite l c := by
   obtain ⟨_,_,_,_⟩ := hd
   obtain ⟨_,hn,hb,ho,_⟩ := ha
-  have hw' := access h he true hw
+  have hw' := access (inputBase := l.input) h he true hw
   generalize e.node = x at hw'
   cases hw' <;> simp only [MayWrite, span, empty, full, dest] at * <;> constructor <;> omega
 
 private theorem conflict {w : Bool} (hd : Domain l) (ha : Conforms l a)
-    (hne : x ≠ y) (hx : Access a true x c) (hy : Access a w y c) :
+    (hne : x ≠ y) (hx : Access a l.input true x c) (hy : Access a l.input w y c) :
     Exempt x y ∨ Overlap a x y ∨ Overlap a y x := by
-  have disj : a.out + 4*a.n ≤ inputBase ∨ inputBase + 8192*a.n ≤ a.out := by
-    obtain ⟨_,_,_,_,_,hi,disj⟩ := hd
+  have disj : a.out + 4*a.n ≤ l.input ∨ l.input + 8192*a.n ≤ a.out := by
+    obtain ⟨_,_,_,_,_,_,_,disj⟩ := hd
     obtain ⟨_,hn,_,ho,_⟩ := ha
-    rwa [hi,hn,ho] at disj
+    rwa [hn,ho] at disj
   cases hx <;> cases hy <;> simp only [span, empty, full, dest] at * <;> try omega
   case fi.fi => exact (hne (congrArg (fi a) (Fin.ext (by omega)))).elim
   case ei.ei => exact (hne (congrArg (ei a) (Fin.ext (by omega)))).elim
@@ -102,7 +102,7 @@ private theorem conflict {w : Bool} (hd : Domain l) (ha : Conforms l a)
 theorem classify {a : Args} {tr : Trace} {l : Launch} {i j : Nat} {e f : Event} {c : Cell}
     (h : Evidence .good a tr) (hd : Domain l) (ha : Conforms l a)
     (he : tr[i]? = some e) (hf : tr[j]? = some f) (hne : i ≠ j)
-    (hx : writes e c) (hy : reads f c ∨ writes f c) :
+    (hx : writes e c) (hy : reads l.input f c ∨ writes f c) :
     Exempt e.node f.node ∨ Overlap a e.node f.node ∨ Overlap a f.node e.node := by
   have nw : ¬ ∃ b p, e.node.op = .wait b p := by
     rintro ⟨b,p,eq⟩
@@ -112,7 +112,7 @@ theorem classify {a : Args} {tr : Trace} {l : Launch} {i j : Nat} {e f : Event} 
     have ti := (h.done he nw).2.2
     rw [eq] at ti nw
     exact hne (ti.symm.trans (h.done hf nw).2.2)
-  have hw := access h he true hx
+  have hw := access (inputBase := l.input) h he true hx
   rcases hy with hr | hw'
   · exact conflict hd ha ne hw (access h hf false hr)
   · exact conflict hd ha ne hw (access h hf true hw')

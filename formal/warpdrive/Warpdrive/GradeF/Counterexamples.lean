@@ -20,13 +20,19 @@ theorem race (hm : Matches (run k) v a₃) (hv : v = .late ∨ v = .noFence) :
     have hn := live_names.mpr hx
     rw [← hb.2,live_erase] at hn
     exact hf x (hg.symm ▸ hn.1)
-  obtain ⟨i,j,e,f,c,hi,hj,ne,r,w,nx,no,nr⟩ := misordered h hv rfl fin
+  obtain ⟨i,j,e,f,c,hi,hj,ne,r,w,nx,no,nr⟩ := misordered exampleLaunch.input h hv rfl fin
   intro safe
-  have conflict : Conflict (S := semantics parser run) s.tr i j := by
+  have conflict : Conflict (S := semantics parser run) (located exampleLaunch s.tr) i j := by
     obtain ⟨bi,rfl⟩ := List.getElem?_eq_some_iff.mp hi
     obtain ⟨bj,rfl⟩ := List.getElem?_eq_some_iff.mp hj
+    rw [located_conflict]
     exact ⟨bi,bj,ne,c,.inl r,.inr w,.inr w⟩
-  rcases safe _ _ _ accepted (follows 0 hp) i j conflict with ex|o|o
+  have safe' := safe _ _ _ accepted (follows 0 hp) i j conflict
+  change exempt ((located exampleLaunch s.tr).map Located.event) i j ∨
+    orders ((located exampleLaunch s.tr).map Located.event) i j ∨
+    orders ((located exampleLaunch s.tr).map Located.event) j i at safe'
+  rw [unlocate] at safe'
+  rcases safe' with ex|o|o
   · obtain ⟨e',f',x,y,p⟩ := ex; rw [hi] at x; rw [hj] at y
     cases x; cases y; exact nx p
   · obtain ⟨e',f',x,y,p⟩ := o; rw [hi] at x; rw [hj] at y
@@ -39,7 +45,7 @@ its reuse wait while *no* consumer has arrived. Both bad operands are 1. -/
 def freshPoll : Node := ⟨0,.wait 16 1,0,none⟩
 
 theorem fresh (hm : Matches (run k) v a₃) (hv : v = .noGuard ∨ v = .noFlip) :
-    ∃ s, Reach (semantics parser run) k exampleLaunch s s.tr ∧
+    ∃ s, Reach (semantics parser run) k exampleLaunch s (located exampleLaunch s.tr) ∧
       Init (retired s.tr) 16 32 ∧ ¬ Complete (retired s.tr) 16 0 ∧
       Step s (.timeout freshPoll) {s with tr := s.tr ++ [.timeout freshPoll]} := by
   have hb := matches_bound hm
@@ -65,7 +71,7 @@ theorem undefined (hm : Matches (run k) v a₃) (hv : v = .noGuard ∨ v = .noFl
     ¬ Defined k (contract parser run) := by
   obtain ⟨s,hr,_,_,st⟩ := fresh (parser := parser) hm hv
   intro ok
-  refine ok _ _ _ accepted (.step hr st) ?_
+  refine ok _ _ _ accepted (Reach.step (S := semantics parser run) (e := Located.mk s.launch.input (.timeout freshPoll)) hr ⟨rfl,st⟩) ?_
   intro legal
   have h := legal.1 s.tr.length (.timeout freshPoll) (by simp)
   exact (by decide : (1 : Nat) ≠ 0) h.2.1

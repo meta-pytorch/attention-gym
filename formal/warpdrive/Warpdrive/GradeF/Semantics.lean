@@ -15,6 +15,17 @@ def Legal (s : State) := (∀ i e, s.tr[i]? = some e → Valid s.launch (past s.
 def start (run : Script) (l : Launch) (winner : Fin 32) : State :=
   ⟨l, machine (stamp (run (l.args winner))), []⟩
 
+/-- Bind the physical source base to engine reads. Order depends on the
+instruction/beat and its position, not on the value of this launch parameter. -/
+structure Located where
+  input : Nat
+  event : Event
+
+def located (l : Launch) (tr : Trace) := tr.map (Located.mk l.input)
+
+@[simp] theorem unlocate (l : Launch) (tr : Trace) :
+    (located l tr).map Located.event = tr := by simp [located,Function.comp_def]
+
 open Warpdrive.Verified
 
 def semantics {P : Type} (parser : String → Option P) (run : P → Script) : Semantics where
@@ -22,19 +33,19 @@ def semantics {P : Type} (parser : String → Option P) (run : P → Script) : S
   Program := P
   Launch := GradeF.Launch
   State := GradeF.State
-  Event := GradeF.Event
+  Event := Located
   Cell := GradeF.Cell
   Observation := GradeF.Observation
   decode := parser
   init k l s := ∃ winner, s = start (run k) l winner
-  step := Step
-  reads := reads
-  writes := writes
-  orders := orders
-  exempt := exempt
+  step s e t := e.input = s.launch.input ∧ Step s e.event t
+  reads e := reads e.input e.event
+  writes e := writes e.event
+  orders tr := orders (tr.map Located.event)
+  exempt tr := exempt (tr.map Located.event)
   undefined s := ¬ Legal s
   final := Final
-  fair := Fair
+  fair s e := Fair s (fun n => (e n).event)
   observe := observe
 
 def contract {P : Type} (parser : String → Option P) (run : P → Script) : Contract (semantics parser run) :=
