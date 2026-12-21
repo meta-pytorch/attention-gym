@@ -34,7 +34,7 @@ OPTION_SPECS = {
     "tuning": lambda: (TUNING_OPTION_SPEC, TuningOptions),
     "batch_invariant": lambda: (BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions),
     "l2norm": lambda: (linear_types.L2NORM_OPTION_SPEC, linear_types.L2NormKernelOptions),
-    "chunk_gdn": lambda: (linear_types.SPLIT_OPTION_SPEC, linear_types.SplitOptions),
+    "chunk_gdn": lambda: (linear_types.GDN_KERNEL_OPTION_SPEC, linear_types.GDNKernelOptions),
     "chunk_kda": lambda: (linear_types.KERNEL_OPTION_SPEC, linear_types.KernelOptions),
     "recurrent": lambda: (
         linear_types.RECURRENT_OPTION_SPEC,
@@ -141,7 +141,7 @@ REFERENCE_OPTIONS = {
     "chunk_gdn": (
         linear.chunk_gdn,
         delta_rule_inputs,
-        {"autotune": False, "backend": "warpdrive"},
+        {"autotune": False, "backend": "warpdrive", "device_plan": True},
     ),
     "recurrent_gdn": (
         linear.recurrent_gdn,

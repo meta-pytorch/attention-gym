@@ -35,6 +35,7 @@ def run_forward_on_current_device(
     output_final_state: bool,
     split: bool = False,
     batch_invariant: bool = False,
+    device_plan: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -44,7 +45,8 @@ def run_forward_on_current_device(
     A ``PagedState`` is advanced in place and produces no separate final state. ``split``
     enables the approximate forgetting-horizon work table (see ``work_tables.py``)
     and is available only without recurrent state. ``batch_invariant`` instead scans whole
-    sequences; value tiles may split without changing a sequence's bits. ``entry_states``
+    sequences; value tiles may split without changing a sequence's bits. ``device_plan`` lets a
+    CUDA-graph capture choose the plan from the replayed lengths. ``entry_states``
     receives the piece states a chain backward reads (``gdn_forward``). ``out`` holds optional
     validated ``[T, H, V]`` output rows (``paged_output_rows``).
     """
@@ -65,6 +67,7 @@ def run_forward_on_current_device(
         has_initial_state=None if paged_state is None else paged_state.byte_mask,
         state_checkpoints=None if paged_state is None else paged_state.checkpoints,
         batch_invariant=batch_invariant,
+        device_plan=device_plan,
         entry_states=entry_states,
         out=out,
     )
@@ -84,6 +87,7 @@ def run_forward(
     output_final_state: bool,
     split: bool = False,
     batch_invariant: bool = False,
+    device_plan: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -101,6 +105,7 @@ def run_forward(
             output_final_state=output_final_state,
             split=split,
             batch_invariant=batch_invariant,
+            device_plan=device_plan,
             entry_states=entry_states,
             out=out,
         )

@@ -58,6 +58,7 @@ def check_packed_forward(
     split: bool,
     batch_invariant: bool,
     output_final_state: bool,
+    device_plan: bool = False,
 ) -> None:
     """Check a packed ``[1, T, H, D]`` forward operator call, in the operators' argument order, before
     any operand is normalized.
@@ -69,6 +70,8 @@ def check_packed_forward(
         raise ValueError("the split forward schedule requires a no-state call")
     if split and batch_invariant:
         raise ValueError("batch_invariant excludes the split schedules")
+    if device_plan and (split or batch_invariant):
+        raise ValueError("device_plan excludes batch_invariant and the split forward")
     vector_gate = family == "KDA"
     head_dims = (128,) if vector_gate else HEAD_DIMS
     if q.ndim != 4 or q.shape[0] != 1 or q.shape[-1] not in head_dims:

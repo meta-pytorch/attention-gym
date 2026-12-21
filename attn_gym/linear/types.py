@@ -134,7 +134,7 @@ class BackendOptions(TuningOptions, total=False):
 
 
 class SplitOptions(BackendOptions, total=False):
-    """Plan options of chunk KDA and chunk GDN (``chunk_gdn``'s ``KernelOptions``).
+    """Plan options of chunk KDA and chunk GDN.
 
     The split schedules default to ``False`` and require explicit ``backend="warpdrive"``. The approximate
     forgetting-horizon split schedules reject calls with recurrent state; they help only when
@@ -155,6 +155,25 @@ class SplitOptions(BackendOptions, total=False):
     kernels without autotuning. Both backends scan summaries without splitting. This can be
     slower for a few long sequences. Do not combine this option with split schedules.
     See "Batch invariance" in ``docs/linear.md``."""
+
+
+class GDNKernelOptions(SplitOptions, total=False):
+    """warpdrive plan options of ``chunk_gdn`` and ``paged_chunk_gdn``
+    (``attn_gym.linear.gdn.KernelOptions``)."""
+
+    device_plan: bool
+    """Under CUDA-graph capture, allow each replay to choose its forward schedule on the GPU
+    from ``cu_seqlens`` rather than locking in one plan from the static shape at capture time.
+    When a graph replays variable-length batches, uneven sequence lengths can split long
+    sequences across SMs while balanced lengths scan each sequence whole.
+
+    Default ``False``. Capture-only: eager calls accept and ignore it, and shapes where one
+    schedule always wins still capture a single plan. Forward outputs, final states,
+    checkpoints, and updated cache slots match the chosen schedule bit for bit, so they may
+    round differently from ``device_plan=False``; backward is unaffected. Captures that branch
+    on device allocate scratch for both schedules. Requires explicit ``"backend": "warpdrive"``
+    and excludes ``batch_invariant`` and ``split_forward``. See "Device plan choice" in
+    ``docs/linear.md``."""
 
 
 IntraChunkDtypes = Literal["tf32+bf16", "tf32", "bf16"]
@@ -223,6 +242,7 @@ SPLIT_OPTION_SPEC: KernelOptionSpec = {
     "split_forward": (bool, False),
     **BATCH_INVARIANT_OPTION_SPEC,
 }
+GDN_KERNEL_OPTION_SPEC: KernelOptionSpec = {**SPLIT_OPTION_SPEC, "device_plan": (bool, False)}
 KERNEL_OPTION_SPEC: KernelOptionSpec = {
     **SPLIT_OPTION_SPEC,
     "schedule": (("auto", "static", "persistent"), "auto"),
@@ -257,6 +277,7 @@ def resolve_gate_transform(kind: GateTransform | str) -> GateTransform:
 
 __all__ = [
     "BackendOptions",
+    "GDNKernelOptions",
     "GateTransform",
     "Impl",
     "KernelOptions",

@@ -320,6 +320,20 @@ def test_device_plan_table_follows_the_rule(dim):
     assert picked == {False, True}
 
 
+@pytest.mark.parametrize("checked", [False, True])
+def test_device_plan_table_ptx(tmp_path, checked):
+    """Both builds use the driver setter and remain analyzable across that call."""
+    from attn_gym.warpdrive.ptx_check import capture_ptx, check_bulk_copies, check_tcgen05_sync, read_ptx
+
+    with capture_ptx(tmp_path) as out:
+        wt().compile_work_table.__wrapped__(False, 64, num_sms(), True, False, 0, False, checked, plan_rule(128))
+    (path,) = out.glob("*.ptx")
+    ptx = read_ptx(path)
+    assert "cudaGraphSetConditional" in ptx
+    assert not check_tcgen05_sync(ptx)
+    assert not check_bulk_copies(ptx)
+
+
 def test_checked_device_plan_table_agrees():
     """The index-checked build decides and builds as the unchecked one: one sequence, a chain
     pick that only the cross-warp reduction sees, and both choices."""

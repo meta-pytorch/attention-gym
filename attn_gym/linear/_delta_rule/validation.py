@@ -116,8 +116,10 @@ def resolve_chunk_kernel_options(
 ) -> dict[str, Any]:
     """Resolve chunk options using ``SPLIT_OPTION_SPEC`` or an extension of it.
 
-    Only split schedules require explicit warpdrive. Batch invariance pins Triton tiles
-    and excludes split schedules, whose work tables follow the stream's shape.
+    Split schedules and ``device_plan`` (GDN only) require explicit warpdrive. Batch invariance
+    pins Triton tiles and excludes split schedules, whose work tables follow the stream's shape.
+    ``device_plan`` excludes ``batch_invariant``, since its pick depends on the neighbors' lengths,
+    and ``split_forward``, which replaces the plans it picks between.
 
     A staged backward inherits its saved forward's backend when the caller omits the backend
     or requests ``"auto"``. An explicit backend must match the saved one. The tape also
@@ -136,13 +138,16 @@ def resolve_chunk_kernel_options(
                 "kernel_options['batch_invariant']=True does not match the saved tape, whose forward ran without it"
             )
         options["batch_invariant"] = invariant
-    for name in ("split_backward", "split_forward"):
+    for name in ("split_backward", "split_forward", "device_plan"):
         if options.get(name) and options["backend"] != "warpdrive":
             raise ValueError(f"{name} requires kernel_options['backend']='warpdrive'")
     if options["batch_invariant"]:
         if options["split_backward"] or options["split_forward"]:
             raise ValueError("batch_invariant excludes the split schedules")
         options["autotune"] = False
+    for name in ("batch_invariant", "split_forward"):
+        if options.get("device_plan") and options[name]:
+            raise ValueError(f"device_plan excludes {name}")
     return options
 
 
