@@ -271,7 +271,10 @@ class FlashAttentionBackward(WarpSpecialized):
         if pair:
             # ds hands over sdS/sdSx; dp hands TMEM dS to dK. Disable the derived commit fence:
             # make_ds fences SMEM stores before the exchange, and compute waits for S loads.
-            self.ds = Ring(1, Warps, Umma, buffer={"dS": ds_buf, "dSx": dsx_buf}, commit_fence=())
+            # Compute signals xchg locally. Only the two relay warps arrive on the leader's ds.
+            self.ds = Ring(
+                1, Warps, Umma, buffer={"dS": ds_buf, "dSx": dsx_buf}, commit_fence=(), override={"full_counts": 2}
+            )
         else:
             # dS is handed over both in TMEM (tcgen05.st over dP) and in SMEM (sdS): both fences.
             self.ds = Ring(1, Warps, Umma, buffer=ds_buf, commit_fence=("tmem_store", "smem_async"))
@@ -281,8 +284,8 @@ class FlashAttentionBackward(WarpSpecialized):
         self.dkv = Slots(2, Umma, Warps, release_fence="tmem_load")  # slot 0: dV, slot 1: dK
         if pair:
             # No managed channel lets one CTA fill its peer's stage. Peer compute thread 0
-            # arms this raw barrier with the copy byte count; the relay warp waits on it.
-            self.xchg = Barriers(1, counts=1)
+            # arms xchg with the copy byte count. Each local compute warp also arrives once.
+            self.xchg = Barriers(1, counts=1 + 8)
         # Syncs inside a role: the 8 compute warps (P over S, dS over dP), the 4 reduce warps
         # (the dQ staging buffer), and each compute warpgroup's dK/dV epilogue tile.
         self.compute_sync = NamedBarrier(threads=256)
@@ -568,7 +571,7 @@ class FlashAttentionBackward(WarpSpecialized):
                         # dQ_{m-1} overwrites the tail of S_m: dS_{m-1} is handed over once S_m
                         # is read.
                         cute.arch.fence_view_async_tmem_load()
-                        self.signal_ds(ds)
+                        self.signal_ds()
                 self.store_p(c, params, rS, lh, sh, tmem, n_block, m, key_oob)
                 dpsum, dp, ds, dsh = self.make_ds(c, rS, dpsum, dp, ds, tmem)
                 if cutlass.const_expr(pair):
@@ -578,7 +581,7 @@ class FlashAttentionBackward(WarpSpecialized):
                 else:
                     dsh.commit()  # layer fences the dS tcgen05.st and sdS stores for the dQ MMA
             if cutlass.const_expr(pair):
-                self.signal_ds(ds)  # the last tile's dS: no S_{m+1} to read first
+                self.signal_ds()  # the last tile's dS: no S_{m+1} to read first
             dkv = self.epilogue(params, dkv, tmem, c.tidx, n_block, head, batch)
             work.advance()
         return lse, dpsum, s, dp, ds, dkv, work
@@ -754,19 +757,21 @@ class FlashAttentionBackward(WarpSpecialized):
 
     # The pair's dS handoff (see FlashAttentionBackward2Cta).
 
-    def signal_ds(self, ds):
-        """Signal a ds commit closed with ``signal=False``.
+    def signal_ds(self):
+        """Signal a ds commit closed with ``signal=False`` through the local relay.
 
-        Match ``Warps`` counting: finish every lane, then arrive once per warp on rank 0's
-        full barrier. Rank 0 is the only target because the kernel runs on one CTA pair.
+        Each compute warp releases to xchg. The relay acquires all eight releases and the
+        copy completion before publishing this CTA's sdS to the leader (PTX §8.9.4–5).
         make_ds fenced sdS, and the caller completed its S loads, but the MMA role's dQ
         overwrites the tail of S: PTX orders this role's tcgen05.ld of S before that write
         only with ``tcgen05.fence::before_thread_sync`` ahead of the arrival (ISA 9.7.18.6.3).
+        Execution ordering composes through the relay's xchg wait and ds signal to the MMA
+        role's ``after_thread_sync``; the relay issues no tcgen05 operation of its own.
         """
         tcgen05_before_thread_sync()
         cute.arch.sync_warp()
         with cute.arch.elect_one():
-            cute.arch.mbarrier_arrive(ds.full_barrier(0), peer_cta_rank_in_cluster=Int32(0))
+            cute.arch.mbarrier_arrive(self.barrier_ptr("xchg"))
 
     @cute.jit
     def send_ds(self, c, dsh):
@@ -1119,7 +1124,7 @@ class FlashAttentionBackward2Cta(FlashAttentionBackward):
         warps 4-11  compute  P and dS; the exchange copy; the dK/dV epilogue
         warp 12     mma      the five pair MMAs (leader only)
         warp 13     load     K, V, Kt once; Q, Qt, dO + dOt, LSE, dPsum per Q tile
-        warp 14     relay    xchg barrier (the peer's dS half landed) -> ds
+        warp 14     relay    xchg (peer copy complete and local compute done) -> ds
 
     Channels (n Q tiles per item; every one with an MMA side is pair-scoped: TMA loads of both
     CTAs complete on the leader's barrier, which arms both CTAs' bytes, UMMA commits multicast
@@ -1132,7 +1137,8 @@ class FlashAttentionBackward2Cta(FlashAttentionBackward):
         load --lse, dpsum (bulk copy, 1 stage)--> compute   n each, CTA-local
         mma --s (UMMA)--> compute                       n; empty = "P_t stored over S_t"
         mma --dp (UMMA)--> compute                      n; empty = "dS_t stored over dP_t"
-        compute + relay --ds--> mma                     n; full = "dS_t in both CTAs' sdS
+        compute + peer copy --xchg--> relay             n; local compute and peer copy done
+        relay --ds--> mma                               n; full = "dS_t in both CTAs' sdS
                                                         and S_{t+1} read"; empty = dQ_t done
         mma --dq (UMMA)--> reduce                       n; empty = dQ_t read out of TMEM
         mma --dkv[0] dV, dkv[1] dK (UMMA)--> compute    1 each
@@ -1143,8 +1149,8 @@ class FlashAttentionBackward2Cta(FlashAttentionBackward):
 
     TMEM: S [0,128), dV [128,256), dP [256,384), dK [384,512). P aliases S [0,64),
     dS aliases dP [256,320), and this CTA's 64-column dQ aliases S [64,128).
-    dQ_t follows S_{t+1}, so compute signals ds only after reading S_{t+1}. The handle
-    closes in tile t; ``signal_ds`` supplies the raw arrival in the next iteration.
+    dQ_t follows S_{t+1}, so compute closes the handle in tile t but waits until it reads
+    S_{t+1} to signal the local xchg via ``signal_ds``. Only the relays signal ds.
 
     SMEM: Q, Qt, dO, dOt (16 KiB each), K, Kt, V, dS (32 KiB each), sdSx (16 KiB), four 4 KiB
     dQ staging buffers, LSE/dPsum rows; the dK/dV epilogue tiles go over K and V, which the
@@ -1338,7 +1344,8 @@ class FlashAttentionBackward2Cta(FlashAttentionBackward):
     def relay(self, params: BwdParams, *, ds: Producer, work: WorkCursor):
         """Relay the local xchg completion to the leader's ds barrier.
 
-        The peer's copy completes on this CTA's xchg, which the leader cannot wait on.
+        Waiting for the local compute warps as well as the peer copy lets this warp alone
+        release to the leader. The next ds.acquire waits for dQ, so xchg cannot lap us.
         """
         xchg = self.barrier_ptr("xchg")
         phase = Int32(0)
@@ -1347,7 +1354,7 @@ class FlashAttentionBackward2Cta(FlashAttentionBackward):
             m_lo, m_hi = self.m_block_range(params, n_block)
             for _ in cutlass.range(m_hi - m_lo, unroll=1):
                 with ds.produce():
-                    cute.arch.mbarrier_wait(xchg, phase)  # the peer's half of dS_t landed
+                    cute.arch.mbarrier_wait(xchg, phase)
                 phase = phase ^ 1
             work.advance()
         return ds, work

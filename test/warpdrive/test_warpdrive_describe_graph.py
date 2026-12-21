@@ -247,7 +247,7 @@ def test_parallel_channels_share_an_edge_only_when_alike():
     labels = [lab for _, lab in g.links(g.node("load"), g.node("mma"))]
     assert [lab[0] for lab in labels] == ["k, kt, v, do · Ring(1) each", "q, qt · Ring(1) each"]
     assert labels[0][-1] == "k: buffer K · kt: buffer Kt · v: buffer V · do: buffer dO, dOt"
-    ds = g.node("ds · Ring(1)")  # the dS exchange: compute and relay both join it
+    ds = g.node("ds · Ring(1)")  # compute holds the stage; only the relays signal ds
     assert {g.nodes[s][0] for s, _, _, d in g.edges if d == ds} == {"compute", "relay"}
     assert "smem dKepi overlaps K (k)" in g.nodes[g.node("storage aliases")]
 

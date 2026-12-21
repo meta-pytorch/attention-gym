@@ -300,9 +300,8 @@ compute (CTA r): dS^T for its 128 keys x 128 queries
    own query half  -> own sdS, key block r
    peer's half     -> sdSx --cp.async.bulk.shared::cluster--> peer's sdS, key block r
                                      completes on peer's xchg barrier (armed by thread 0)
-relay (CTA r):   wait xchg ----------------------------------------\
-compute (both):  sdS written and S_{t+1} read --------------------- ds full (leader, 18 arrivals)
-                                                                    -> leader issues dQ_t
+compute (CTA r): sdS written and S_{t+1} read -> local xchg (8 warps + peer copy)
+relay (CTA r):   wait xchg -> ds full (leader, 2 relay arrivals) -> leader issues dQ_t
 ```
 
 Thirteen channels (those with an MMA side pair-scoped), one raw barrier, and TMEM S / dV / dP /
@@ -326,7 +325,11 @@ Design points worth reusing:
   `bulk_commit_group`/`bulk_wait_group`, as in the persistent GEMM epilogue.
 - The pair's dS exchange is raw: compute thread 0 arms the peer's `xchg` mbarrier
   (`mbarrier.arrive.expect_tx` on the peer) and issues `cp.async.bulk.shared::cluster`; the relay
-  waits with a hand-kept phase. The ds channel orders sdS/sdSx and barrier reuse.
+  waits with a hand-kept phase. The eight local compute warps also arrive on `xchg` after
+  reading S. Only the relay publishes this CTA's sdS to the leader, so `ds` overrides its
+  full count to two. The relay's acquire of the local releases carries the stores through
+  its own release (PTX ISA 9.5 §8.9.5). The next `ds.acquire()` waits for dQ before reusing
+  sdS, sdSx or `xchg`.
 - See [alias checks](guarantees.md#aliases) when reading reports for peeled iterations and
   pair storage.
 
