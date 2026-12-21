@@ -36,9 +36,12 @@ def cutedsl_targets_rubin() -> bool:
 def runs_sm100_kernels(capability: tuple[int, int] | None) -> bool:
     """Return whether a CUDA capability runs the SM100-family kernels.
 
-    Rubin qualifies only when the installed CuTeDSL can target it; otherwise it keeps the
-    portable paths.
+    ROCm builds always return False so AMD architectures (e.g. ``gfx1030``, which reports
+    capability ``(10, 3)``) never collide with NVIDIA SM100-family targets. Rubin qualifies
+    only when the installed CuTeDSL can target it; otherwise it keeps the portable paths.
     """
+    if torch.version.hip is not None:
+        return False
     if capability == _RUBIN:
         return cutedsl_targets_rubin()
     return capability in _SM100_FAMILY

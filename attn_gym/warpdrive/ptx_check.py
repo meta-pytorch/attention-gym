@@ -978,10 +978,11 @@ def _copy_drains(instrs, labels, directives, teardown):
     """Look for a thread path from `tcgen05.cp` to teardown that can bypass every witnessed
     commit. A later MMA, fence, unrelated wait, or wait::ld/st is not a completion witness.
 
-    A commit is a candidate when the issuer subsequently spin-waits on its barrier or another
-    participant can wait on its ring before teardown. This is a diagnostic, not proof of a
-    matched epoch: peer path feasibility, dynamic slots, parity and indirect handoffs are not
-    proved. The check does not depend on a copy atom, scale layout or loop trip count.
+    A commit in the copy's CTA group is a candidate when the issuer subsequently spin-waits
+    on its barrier or another participant can wait on its ring before teardown. This is a
+    diagnostic, not proof of a matched epoch: peer path feasibility, dynamic slots, parity
+    and indirect handoffs are not proved. The check does not depend on a copy atom, scale
+    layout or loop trip count.
     """
     ends = {i for i, ins in enumerate(instrs) if _BARRIER_SYNC.match(ins.opcode) and _first_int(ins) == teardown}
     if not ends:
@@ -990,18 +991,14 @@ def _copy_drains(instrs, labels, directives, teardown):
         instrs,
         {i: ins.operands[1] for i, ins in enumerate(instrs) if _blocking_wait(instrs, labels, i)},
     )
-    commits = _barrier_addresses(
-        instrs,
-        {
-            i: ins.operands[0]
-            for i, ins in enumerate(instrs)
-            if ins.opcode
-            in (
-                "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64",
-                "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64",
-            )
-        },
-    )
+    # A wait on the right barrier cannot make a commit track the wrong CTA group.
+    commits_by_group = {}
+    for group in ("cta_group::1", "cta_group::2"):
+        commit = f"tcgen05.commit.{group}.mbarrier::arrive::one"
+        forms = (f"{commit}.b64", f"{commit}.shared::cluster.b64")
+        commits_by_group[group] = _barrier_addresses(
+            instrs, {i: ins.operands[0] for i, ins in enumerate(instrs) if ins.opcode in forms}
+        )
     publications = _publication_waits(instrs, labels, waits)
     copies = {i for i, ins in enumerate(instrs) if ins.opcode.startswith("tcgen05.cp.")}
     # Exclude a uniquely attributed origin *before* findings at a common sink are merged.
@@ -1052,7 +1049,7 @@ def _copy_drains(instrs, labels, directives, teardown):
                 leader,
                 start=origin + 1,
                 known=known,
-                commits=commits,
+                commits=commits_by_group.get(instrs[origin].opcode.split(".")[2], {}),
                 waits=waits,
                 peer_waits=peers,
             )
