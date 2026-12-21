@@ -26,6 +26,13 @@ from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd_1cta import (
     compile_sparse_mla_fwd_1cta,
     sparse_mla_fwd_1cta,
 )
+from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd_gather4 import (
+    GATHER4_AVAILABLE,
+    SparseMlaFwdGather4Kernel,
+    compile_sparse_mla_fwd_gather4,
+    sparse_mla_fwd_gather4,
+    supports_gather4_mla_fwd,
+)
 from attn_gym.testing.compile_cache import forbid_canonical_keys
 from attn_gym.testing.kda import assert_relative_rms_within, cumulative_sequence_offsets
 from attn_gym.warpdrive.cache.target import detect_cuda_compile_target
@@ -52,7 +59,7 @@ def _indices(sq: int, sk: int, top_k: int) -> torch.Tensor:
     return idx
 
 
-def _assert_doc(q, kv, idx, qr, kr, sink, causal, scale, result):
+def _assert_doc(q, kv, idx, qr, kr, sink, causal, scale, result, *, bwd_stats=None):
     """Check one document against FP64 softmax over gathered keys plus a zero-valued sink."""
     out, lse, p, row_max, o_lo = result
     s, h = q.shape[:2]
@@ -79,6 +86,11 @@ def _assert_doc(q, kv, idx, qr, kr, sink, causal, scale, result):
     ref_lse = logits.logsumexp(-1)
     torch.testing.assert_close(lse.double(), ref_lse, atol=2e-6, rtol=1e-6)
     log_norm = ref_lse.masked_fill(ref_lse.isneginf(), 0)
+    if bwd_stats is not None:
+        raw_max = scores.amax(-1)
+        torch.testing.assert_close(bwd_stats[0].double(), raw_max, atol=0, rtol=0)
+        inv_sum = (raw_max * scale - log_norm).exp()
+        torch.testing.assert_close(bwd_stats[1].double(), inv_sum, atol=0, rtol=2e-6)
     probs = (scores * scale - log_norm[..., None]).exp()
     ref = probs @ values
     # PV rounds P to BF16 before the FP32 reduction, then rounds O once. Bound both errors
@@ -125,7 +137,7 @@ def _build_varlen_case(qlens, klens, h: int, top_k: int, rope: bool):
     return q[0], kv[0], idx, (qr[0] if rope else None), (kr[0] if rope else None), cu_q, cu_k
 
 
-def _assert_varlen_docs(qlens, klens, q, kv, idx, qr, kr, sink, causal, scale, outputs):
+def _assert_varlen_docs(qlens, klens, q, kv, idx, qr, kr, sink, causal, scale, outputs, *, bwd_stats=None):
     oq = ok = 0
     for sq, sk in zip(qlens, klens, strict=True):
         qs, ks = slice(oq, oq + sq), slice(ok, ok + sk)
@@ -140,6 +152,7 @@ def _assert_varlen_docs(qlens, klens, q, kv, idx, qr, kr, sink, causal, scale, o
                 causal,
                 scale,
                 [t[qs] if t is not None else None for t in outputs],
+                bwd_stats=[t[qs] for t in bwd_stats] if bwd_stats is not None else None,
             )
         oq += sq
         ok += sk
@@ -162,9 +175,11 @@ def _assert_checked_op(op, *, expected_tma, allowed_aliases, allowed_fences, ali
         (1, False, 128, False, None, True),
         (24, True, 256, True, BF16, False),
         (64, False, 384, False, torch.float32, False),
+        (65, False, 384, True, torch.float32, False),
         (65, True, 512, True, None, True),
         (96, False, 2048, True, torch.float32, True),
         (128, True, 2048, False, BF16, True),
+        (128, True, 128, False, None, False),
     ],
 )
 def test_batched(h, rope, top_k, causal, sink_dtype, tape, checked, monkeypatch):
@@ -222,6 +237,21 @@ def test_batched(h, rope, top_k, causal, sink_dtype, tape, checked, monkeypatch)
                 | ({("k", "commit_fence")} if rope else set()),
                 alias_ok=("verified", "unverified", "no hazard found"),
             )
+        elif tape and GATHER4_AVAILABLE:
+            op = SparseMlaFwdGather4Kernel.get_or_build(
+                h, rope, causal, False, tape, tape, dtype, store_bwd_stats=False, delayed_rescale=False, checked=True
+            )
+            checks = op.checks()
+            assert checks.liveness == "unverified", op.describe()  # CTA pairs are not modeled.
+            expected = {"qv": "verified", "kv": "opted out"}
+            if rope:
+                expected["qr"] = "verified"
+            assert {name: c.tma for name, c in checks.channels.items() if c.tma} == expected, checks
+            aliases = {("Vt", "V"): "unverified"}
+            if op.tma_output:
+                aliases[("O_write", "Qv")] = "unverified"
+            assert checks.aliases == aliases
+            assert checks.fences == {("s", "release_fence"): "covered", ("o", "release_fence"): "covered"}
         else:
             use_ldred = _supports_ldred_rowmax(detect_cuda_compile_target(q.device.index))
             op = SparseMlaFwdKernel.get_or_build(
@@ -405,7 +435,7 @@ def test_recomputed_probabilities_save_only_output_residual():
 
 
 @pytest.mark.parametrize(
-    "mode,expect_1cta",
+    "mode,expect_dual_gemm",
     [
         ("residual", False),
         ("stats_only", False),
@@ -414,19 +444,29 @@ def test_recomputed_probabilities_save_only_output_residual():
         ("saved_p", True),
     ],
 )
-def test_dispatch_and_cross_half_cancellation(mode, expect_1cta, monkeypatch):
-    """Recompute-P training routes to 2-CTA for sequential 512-wide cancellation; saved-P routes to 1-CTA."""
-    dispatched_1cta = []
+@pytest.mark.parametrize("h,channels", [(1, (0, 64, 128)), (65, (0, 256, 320))])
+def test_dispatch_and_cross_half_cancellation(mode, expect_dual_gemm, h, channels, monkeypatch):
+    """Recompute-P training routes to sequential 2-CTA for cancellation; saved-P routes to 1-CTA/gather4."""
+    from attn_gym.sparse.gather_attn.impl import warpdrive_mla_fwd_gather4
+
+    dispatched = []
     orig_1cta = warpdrive_mla_fwd_1cta.sparse_mla_fwd_1cta
+    orig_g4 = warpdrive_mla_fwd_gather4.sparse_mla_fwd_gather4
     monkeypatch.setattr(
         warpdrive_mla_fwd_1cta,
         "sparse_mla_fwd_1cta",
-        lambda *a, **kw: (dispatched_1cta.append(True), orig_1cta(*a, **kw))[1],
+        lambda *a, **kw: (dispatched.append("1cta"), orig_1cta(*a, **kw))[1],
     )
-    q = torch.zeros((1, 1, 1, 512), device="cuda", dtype=BF16)
+    monkeypatch.setattr(
+        warpdrive_mla_fwd_gather4,
+        "sparse_mla_fwd_gather4",
+        lambda *a, **kw: (dispatched.append("gather4"), orig_g4(*a, **kw))[1],
+    )
+    q = torch.zeros((1, 1, h, 512), device="cuda", dtype=BF16)
     kv = torch.zeros((1, 2, 1, 512), device="cuda", dtype=BF16)
-    q[..., 0], q[..., 64], q[..., 128] = 32768, 32768, 1
-    kv[:, 0, :, 0], kv[:, 0, :, 64], kv[:, 0, :, 128] = 32768, -32768, 1
+    a, b, c = channels
+    q[..., a], q[..., b], q[..., c] = 32768, 32768, 1
+    kv[:, 0, :, a], kv[:, 0, :, b], kv[:, 0, :, c] = 32768, -32768, 1
     idx = torch.full((1, 1, 128), -1, device="cuda", dtype=torch.int32)
     idx[..., 0], idx[..., 1] = 0, 1
     stats = {}
@@ -443,17 +483,55 @@ def test_dispatch_and_cross_half_cancellation(mode, expect_1cta, monkeypatch):
     else:
         fwd_kwargs["bwd_recompute_p"] = False
     out, lse, _, _, _ = sparse_mla_fwd(q, kv, idx, **fwd_kwargs, **stats)
-    assert bool(dispatched_1cta) is expect_1cta
-    if not expect_1cta:
+    expected_path = (["1cta"] if h <= 64 else (["gather4"] if GATHER4_AVAILABLE else [])) if expect_dual_gemm else []
+    assert dispatched == expected_path
+    if not expect_dual_gemm:
         values = kv[0, :, 0].double()
-        scores = values @ q.flatten().double()
+        scores = values @ q[0, 0, -1].double()
         probs = scores.softmax(0)
-        torch.testing.assert_close(lse.squeeze().double(), scores.logsumexp(0), atol=2e-6, rtol=1e-6)
-        torch.testing.assert_close(out.flatten(), (probs @ values).to(BF16), atol=0, rtol=0)
+        torch.testing.assert_close(lse.double(), scores.logsumexp(0).expand_as(lse), atol=2e-6, rtol=1e-6)
+        torch.testing.assert_close(out, (probs @ values).to(BF16).expand_as(out), atol=0, rtol=0)
         if stats:
-            torch.testing.assert_close(stats["bwd_max"].squeeze().double(), scores.max(), atol=0, rtol=0)
+            torch.testing.assert_close(stats["bwd_max"].double(), scores.max().expand_as(lse), atol=0, rtol=0)
             expected_inv = 1.0 / (scores - scores.max()).exp().sum()
-            torch.testing.assert_close(stats["bwd_inv_sum"].squeeze().double(), expected_inv, atol=2e-6, rtol=1e-6)
+            torch.testing.assert_close(stats["bwd_inv_sum"].double(), expected_inv.expand_as(lse), atol=2e-6, rtol=1e-6)
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+@pytest.mark.parametrize("packed", [False, True])
+def test_gather4_requires_int32_coordinates(packed):
+    prefix = () if packed else (1,)
+    idx = torch.empty((*prefix, 1, 128), dtype=torch.int32, device="cuda")
+    kv = torch.empty((*prefix, 2**31, 1, 512), dtype=BF16, device="meta")
+    assert not supports_gather4_mla_fwd(kv, None, idx, varlen=packed)
+    kv = kv[..., :-1, :, :]
+    assert supports_gather4_mla_fwd(kv, None, idx, varlen=packed)
+    assert not supports_gather4_mla_fwd(kv, None, idx.long(), varlen=packed)
+    assert not supports_gather4_mla_fwd(kv, None, idx[..., ::2], varlen=packed)
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+@pytest.mark.parametrize("layout", ["latent_pitch", "rope_pitch", "index_offset", "index_pitch"])
+def test_gather4_falls_back_to_sequential_pair(layout):
+    b, sq, sk, h = 2, 3, 17, 65
+    q, qr = _operands(b, sq, h, True)
+    kv, kr = _operands(b, sk, 1, True)
+    idx = torch.stack([_indices(sq, sk, 128) for _ in range(b)])
+    assert supports_gather4_mla_fwd(kv, kr, idx, varlen=False)
+    if layout == "latent_pitch":
+        kv = _operands(b, sk + 1, 1, False)[0][:, :sk]
+    elif layout == "rope_pitch":
+        kr = _operands(b, sk + 1, 1, True)[1][:, :sk]
+    elif layout == "index_offset":
+        idx = idx.new_empty(idx.numel() + 1)[1:].view_as(idx).copy_(idx)
+    else:
+        idx = idx.new_empty((b, sq, 129))[..., :128].copy_(idx)
+    assert not supports_gather4_mla_fwd(kv, kr, idx, varlen=False)
+    compile_sparse_mla_fwd.cache_clear()
+    result = sparse_mla_fwd(q, kv, idx, q_rope=qr, k_rope=kr, bwd_recompute_p=False)
+    assert compile_sparse_mla_fwd.cache_info().currsize == 1
+    for i in range(b):
+        _assert_doc(q[i], kv[i], idx[i], qr[i], kr[i], None, False, 576**-0.5, [t[i] for t in result])
 
 
 @pytest.mark.parametrize("launcher", [sparse_mla_fwd_1cta, _sparse_mla_fwd_2cta], ids=["1cta", "2cta"])
@@ -576,7 +654,9 @@ def test_gaussian_training_tape_matches_fa4():
     )
     if len(expected) < 5 or expected[4] is None:
         pytest.skip("installed FA4 lacks the sparse MLA output residual")
-    out, lse, p, row_max, o_lo = sparse_mla_fwd(
+    # FA4 and the sequential pair use the same dot-product association. The
+    # gather4 pair rounds each 256-feature partial separately before summing.
+    out, lse, p, row_max, o_lo = _sparse_mla_fwd_2cta(
         q, kv, idx, q_rope=qr, k_rope=kr, causal=True, attention_sink=sink, return_p=True
     )
     ref_out, ref_lse, ref_p, ref_max, ref_lo = expected
@@ -588,9 +668,19 @@ def test_gaussian_training_tape_matches_fa4():
     torch.testing.assert_close(out.float() + o_lo.float(), ref_out.float() + ref_lo.float(), atol=2e-4, rtol=1e-5)
 
 
-@pytest.mark.parametrize("h,compile_fn", [(24, compile_sparse_mla_fwd_1cta), (65, compile_sparse_mla_fwd)])
+@pytest.mark.parametrize(
+    "h,save,compile_fn",
+    [
+        (24, False, compile_sparse_mla_fwd_1cta),
+        (65, False, compile_sparse_mla_fwd),
+        (65, False, compile_sparse_mla_fwd_gather4),
+        (65, True, compile_sparse_mla_fwd_gather4),
+    ],
+)
 @pytest.mark.parametrize("packed", [False, True])
-def test_one_compile_across_dynamic_shapes_and_pipeline_phases(h, compile_fn, packed, monkeypatch):
+def test_one_compile_across_dynamic_shapes_and_pipeline_phases(h, save, compile_fn, packed, monkeypatch):
+    if compile_fn is compile_sparse_mla_fwd_gather4 and not GATHER4_AVAILABLE:
+        pytest.skip("gather4 requires CuTeDSL 4.8+")
     compile_fn.cache_clear()
     # 272 query tokens force persistent workers across tiles with odd block counts.
     shapes = [(1, 1, 1, 128), (3, 16, 17, 256), (16, 17, 16, 384), (2, 7, 33, 512)]
@@ -610,10 +700,22 @@ def test_one_compile_across_dynamic_shapes_and_pipeline_phases(h, compile_fn, pa
         if packed:
             q, kv, idx, expected = [t.flatten(0, 1) for t in (q, kv, idx, expected)]
             cu_q, cu_k = [torch.arange(b + 1, dtype=torch.int32, device="cuda") * s for s in (sq, sk)]
-        out, lse, p, row_max, o_lo = sparse_mla_fwd(q, kv, idx, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k)
+        out, lse, p, row_max, o_lo = sparse_mla_fwd(
+            q,
+            kv,
+            idx,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            bwd_recompute_p=not save,
+            rescale_threshold=0.0 if compile_fn is compile_sparse_mla_fwd else 6.0,
+        )
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
         torch.testing.assert_close(lse, torch.zeros_like(lse), atol=0, rtol=0)
-        assert p is None and row_max is None and o_lo is None
+        if save:
+            assert (p[..., -1] == 1).all() and not p[..., :-1].count_nonzero()
+            assert not row_max.count_nonzero() and not o_lo.count_nonzero()
+        else:
+            assert p is None and row_max is None and o_lo is None
     info = compile_fn.cache_info()
     assert info.currsize == 1 and info.hits + info.misses == len(shapes), info
 
@@ -659,6 +761,37 @@ def test_inference_large_value_channel_does_not_overflow():
     torch.testing.assert_close(out_inf[0, 0, 0, 1], expected_ch1, atol=0, rtol=0)
     torch.testing.assert_close(out_inf, out_trn, atol=0, rtol=0)
     torch.testing.assert_close(lse_inf, lse_trn, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+def test_large_finite_threshold_initializes_first_nonempty_block():
+    q = torch.full((1, 1, 65, 512), 10.0, device="cuda", dtype=BF16)
+    kv = torch.ones((1, 1, 1, 512), device="cuda", dtype=BF16)
+    idx = torch.full((1, 1, 128), -1, device="cuda", dtype=torch.int32)
+    idx[..., 0] = 0
+    out, lse, *_ = sparse_mla_fwd(q, kv, idx, rescale_threshold=1e40)
+    torch.testing.assert_close(out, torch.ones_like(out), atol=0, rtol=0)
+    torch.testing.assert_close(lse, torch.full_like(lse, 5120 * 512**-0.5))
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+def test_delayed_accumulator_correction_nonzero_both_halves():
+    """Nonzero seed in both V halves + mixed warp rises (>T and <=T) across persistent waves."""
+    sq, sk, h, top_k = 160, 256, 96, 256
+    q = torch.zeros((1, sq, h, 512), device="cuda", dtype=BF16)
+    q[:, :, 0, 0] = 8.0
+    q[:, :, 1, 0] = 3.0
+    q[:, :, 2:65, 0] = 1.0
+    q[:, :, 65, 0] = 7.0
+    q[:, :, 66:, 0] = 2.0
+    kv = torch.zeros((1, sk, 1, 512), device="cuda", dtype=BF16)
+    kv[0, 0, 0, 10], kv[0, 0, 0, 300] = 1.5, -2.25
+    kv[0, 1, 0, 0], kv[0, 1, 0, 10], kv[0, 1, 0, 300] = 1.0, -3.0, 4.5
+    idx = torch.full((1, sq, top_k), -1, device="cuda", dtype=torch.int32)
+    idx[:, :, 255], idx[:, :, 0] = 0, 1
+    scale = math.log(2.0)
+    out, lse, *_ = sparse_mla_fwd(q, kv, idx, softmax_scale=scale, rescale_threshold=6.0)
+    _assert_doc(q[0], kv[0], idx[0], None, None, None, False, scale, (out[0], lse[0], None, None, None))
 
 
 def test_no_grad_with_learnable_sink_skips_o_lo():
@@ -736,6 +869,47 @@ def test_ldred_rowmax_matches_software_and_emits_hw_load(tmp_path):
     )
 
 
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+@pytest.mark.parametrize("tape", [False, True])
+def test_causal_gather4_negative_suffix_replay(tape):
+    """A changed tail must not drop isolated live keys or leave stale P/maxima on replay."""
+    q, _ = _operands(1, 8, 65, False)
+    kv, _ = _operands(1, 32, 1, False)
+    idx = torch.zeros(1, 8, 2304, dtype=torch.int32, device="cuda")
+    kwargs = {"causal": True, "return_p": tape, "bwd_recompute_p": not tape}
+    sparse_mla_fwd_gather4(q, kv, idx, **kwargs)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = sparse_mla_fwd_gather4(q, kv, idx, **kwargs)
+    graph.replay()
+    idx.fill_(-1)
+    idx[:, :, ::17] = torch.iinfo(torch.int32).min
+    for row, last in enumerate((0, 63, 127, 128, 1023, 1024, 2303)):
+        idx[0, row, last] = row
+    graph.replay()
+    tensors = [x[0] if x is not None else None for x in result]
+    _assert_doc(q[0], kv[0], idx[0], None, None, None, True, 512**-0.5, tensors)
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+def test_causal_tma_output_multiwave_previous_item_handoff():
+    """Multiwave causal Dr=0 inference exercises repeated previous-item 5D TMA O handoffs."""
+    b, sq, sk, h, top_k = 2, 157, 160, 65, 384
+    q, _ = _operands(b, sq, h, False)
+    kv, _ = _operands(b, sk, 1, False)
+    idx = torch.full((b, sq, top_k), -1, dtype=torch.int32, device="cuda")
+    for bi in range(b):
+        for ti in range(sq):
+            live = ((ti * 73 + bi * 31) % top_k) + 1
+            if ti % 19 == 0:
+                continue
+            idx[bi, ti, :live] = (torch.arange(live, device="cuda", dtype=torch.int32) + ti + bi) % sk
+    out, lse, *_ = sparse_mla_fwd(q, kv, idx, causal=True, rescale_threshold=6.0)
+    for bi in range(b):
+        _assert_doc(q[bi], kv[bi], idx[bi], None, None, None, True, 512**-0.5, (out[bi], lse[bi], None, None, None))
+
+
 def test_cuda_graph_capture_and_replay():
     """Launch path is capture-safe and replays cleanly when input buffers are mutated in place."""
     q, qr = _operands(1, 4, 24, True)
@@ -763,13 +937,23 @@ def test_cuda_graph_capture_and_replay():
         (24, False, 256, True, True, BF16, False, True),
         (64, True, 512, True, False, torch.float32, True, True),
         (64, True, 384, True, True, None, True, True),
+        (65, False, 128, False, False, BF16, True, True),
+        (65, True, 640, True, True, torch.float32, True, True),
+        (96, True, 640, True, False, torch.float32, True, True),
+        (128, False, 640, True, True, None, True, True),
+        (65, False, 128, False, False, BF16, False, False),
+        (65, True, 640, True, True, torch.float32, False, False),
+        (96, False, 2048, False, True, BF16, False, False),
+        (128, True, 2048, False, False, None, False, False),
     ],
 )
-def test_1cta_parity_vs_2cta_and_fp64(h, rope, top_k, causal, varlen, sink_dtype, store_p, save_o_lo):
-    """1-CTA kernel matches both the 2-CTA kernel and the FP64 oracle across H <= 64 configurations."""
+def test_single_gather_parity_vs_2cta_and_fp64(h, rope, top_k, causal, varlen, sink_dtype, store_p, save_o_lo):
+    """Check both dual GEMMs against the sequential pair and FP64, including clipped P boxes."""
     torch.manual_seed(100 + h + int(rope) * 7 + int(varlen) * 13 + int(store_p) * 19)
     scale = (576 if rope else 512) ** -0.5
     sink = torch.linspace(-10, 10, h, device="cuda").to(sink_dtype) if sink_dtype else None
+    if sink is not None and h > 64 and not store_p:
+        sink[0], sink[-1] = -torch.inf, torch.inf
     if varlen:
         qlens, klens = [0, 3, 1, 5, 0], [4, 7, 0, 11, 2]
         q_in, kv_in, idx, qr_in, kr_in, cu_q, cu_k = _build_varlen_case(qlens, klens, h, top_k, rope)
@@ -791,14 +975,26 @@ def test_1cta_parity_vs_2cta_and_fp64(h, rope, top_k, causal, varlen, sink_dtype
         "attention_sink": sink,
         "cu_seqlens_q": cu_q,
         "cu_seqlens_k": cu_k,
-        "return_p": store_p,
+        "bwd_recompute_p": not store_p,
         "save_o_lo": save_o_lo,
     }
-    out1 = sparse_mla_fwd_1cta(q_in, kv_in, idx, **kwargs)
-    out2 = _sparse_mla_fwd_2cta(q_in, kv_in, idx, **kwargs)
+    stats = None
+    if h <= 64:
+        out1 = sparse_mla_fwd_1cta(q_in, kv_in, idx, **kwargs)
+        out2 = _sparse_mla_fwd_2cta(q_in, kv_in, idx, **kwargs)
+    elif not store_p:
+        out1 = sparse_mla_fwd(q_in, kv_in, idx, **kwargs, rescale_threshold=6.0, checked=True)
+        out2 = sparse_mla_fwd(q_in, kv_in, idx, **kwargs, rescale_threshold=0.0)
+    else:
+        stats = [q_in.new_empty(q_in.shape[:-1], dtype=torch.float32) for _ in range(2)]
+        ref_stats = [torch.empty_like(t) for t in stats]
+        out1 = sparse_mla_fwd(q_in, kv_in, idx, **kwargs, bwd_max=stats[0], bwd_inv_sum=stats[1], checked=True)
+        out2 = _sparse_mla_fwd_2cta(q_in, kv_in, idx, **kwargs, bwd_max=ref_stats[0], bwd_inv_sum=ref_stats[1])
+        torch.testing.assert_close(stats[0], ref_stats[0], atol=0, rtol=0)
+        torch.testing.assert_close(stats[1], ref_stats[1], atol=0, rtol=2e-6)
 
     torch.testing.assert_close(out1[1], out2[1], atol=2e-6, rtol=1e-6)
-    assert_relative_rms_within(out1[0], out2[0], "1cta_vs_2cta.out", max_eps=2.0, source_dtype=BF16)
+    assert_relative_rms_within(out1[0], out2[0], "single_gather_vs_2cta.out", max_eps=2.0, source_dtype=BF16)
     if store_p:
         torch.testing.assert_close(out1[3], out2[3], atol=0, rtol=0)
         torch.testing.assert_close(out1[2], out2[2], atol=0, rtol=0)
@@ -808,7 +1004,7 @@ def test_1cta_parity_vs_2cta_and_fp64(h, rope, top_k, causal, varlen, sink_dtype
         )
 
     if varlen:
-        _assert_varlen_docs(qlens, klens, q_in, kv_in, idx, qr_in, kr_in, sink, causal, scale, out1)
+        _assert_varlen_docs(qlens, klens, q_in, kv_in, idx, qr_in, kr_in, sink, causal, scale, out1, bwd_stats=stats)
     else:
         for i in range(b):
             _assert_doc(
@@ -821,13 +1017,13 @@ def test_1cta_parity_vs_2cta_and_fp64(h, rope, top_k, causal, varlen, sink_dtype
                 causal,
                 scale,
                 [t[i] if t is not None else None for t in out1],
+                bwd_stats=[t[i] for t in stats] if stats else None,
             )
 
 
-def test_1cta_int64_indices_and_multiwave_gaussian_parity():
-    """1-CTA handles int64 indices (without 32-bit wraparound) and matches 2-CTA across persistent waves."""
+def test_1cta_int64_indices():
+    """Int64 indices with +/- 2**32 OOB sentinels must be treated as invalid, not wrapped."""
     torch.manual_seed(42)
-    # 1. int64 indices with +/- 2**32 OOB sentinels must be treated as invalid, not wrapped.
     b, sq, sk, h, top_k = 2, 4, 67, 24, 256
     q, qr = _operands(b, sq, h, True)
     kv, kr = _operands(b, sk, 1, True)
@@ -835,13 +1031,18 @@ def test_1cta_int64_indices_and_multiwave_gaussian_parity():
     idx64[:, :, 3::37] = (1 << 32) + 0
     idx64[:, :, 5::41] = -(1 << 32)
     out64 = sparse_mla_fwd_1cta(q, kv, idx64, q_rope=qr, k_rope=kr, causal=True, return_p=True, checked=True)
-    # Replace 64-bit OOB sentinels with -1 for the int32 reference check.
     idx32 = torch.where((idx64 >= 0) & (idx64 < sk), idx64, -1).to(torch.int32)
     for i in range(b):
         _assert_doc(q[i], kv[i], idx32[i], qr[i], kr[i], None, True, 576**-0.5, [t[i] for t in out64])
 
-    # 2. Multi-wave Gaussian parity vs 2-CTA (Sq=300 forces persistent CLC waves on GB300).
-    sq_w, sk_w, h_w, k_w = 300, 1024, 64, 512
+
+@pytest.mark.parametrize("h_w,launch", [(64, sparse_mla_fwd_1cta), (96, sparse_mla_fwd_gather4)])
+def test_single_gather_multiwave_gaussian_parity(h_w, launch):
+    """Sq=300 forces persistent CLC waves on GB300, with and without the 128-key tape."""
+    if h_w > 64 and not GATHER4_AVAILABLE:
+        pytest.skip("gather4 requires CuTeDSL 4.8+")
+    torch.manual_seed(42)
+    sq_w, sk_w, k_w = 300, 1024, 512
     qv = torch.randn((1, sq_w, h_w, 512), dtype=BF16, device="cuda")
     v = torch.randn((1, sk_w, 1, 512), dtype=BF16, device="cuda")
     q_r = torch.randn((1, sq_w, h_w, 64), dtype=BF16, device="cuda")
@@ -849,7 +1050,7 @@ def test_1cta_int64_indices_and_multiwave_gaussian_parity():
     idx_w = torch.randint(0, sk_w, (1, sq_w, k_w), dtype=torch.int32, device="cuda")
     sink_w = torch.randn((h_w,), dtype=torch.float32, device="cuda")
     for store_p in (False, True):
-        o1, lse1, p1, rm1, olo1 = sparse_mla_fwd_1cta(
+        o1, lse1, p1, rm1, olo1 = launch(
             qv, v, idx_w, q_rope=q_r, k_rope=k_r, causal=True, attention_sink=sink_w, return_p=store_p, save_o_lo=True
         )
         o2, lse2, p2, rm2, olo2 = _sparse_mla_fwd_2cta(
@@ -891,25 +1092,55 @@ def _ptxas_blackwell() -> Path:
 
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_103a", "sm_107a"])
 @pytest.mark.parametrize(
-    "args,idx_dtype",
+    "args,options",
     [
-        pytest.param((64, False, False, False, False, False, None), cutlass.Int32, id="no_rope"),
-        pytest.param((64, True, True, True, True, True, cutlass.BFloat16), cutlass.Int64, id="rope_saved_p_varlen_i64"),
+        pytest.param((64, False, False, False, False, False, None), {"index_dtype": cutlass.Int32}, id="no_rope"),
+        pytest.param(
+            (64, True, True, True, True, True, cutlass.BFloat16),
+            {"index_dtype": cutlass.Int64, "store_bwd_stats": True},
+            id="rope_saved_p_varlen_i64",
+        ),
+        pytest.param((128, False, False, False, True, True, None), {}, id="gather4_dense"),
+        pytest.param((128, False, False, False, False, False, None), {"delayed_rescale": True}, id="gather4_delayed"),
+        pytest.param(
+            (65, False, True, True, False, False, cutlass.Float32),
+            {"delayed_rescale": True},
+            id="gather4_delayed_tma_out_causal_varlen",
+        ),
+        pytest.param(
+            (65, True, True, True, False, False, cutlass.Float32),
+            {"delayed_rescale": True},
+            id="gather4_delayed_partial_varlen",
+        ),
+        pytest.param((96, True, True, False, True, True, None), {}, id="gather4_partial_dense_rope"),
+        pytest.param(
+            (65, True, True, True, True, True, cutlass.Float32), {"store_bwd_stats": True}, id="gather4_partial_varlen"
+        ),
     ],
 )
-def test_1cta_ptx_sync_bulk_and_zero_spills(tmp_path, arch, args, idx_dtype):
+def test_ptx_sync_bulk_and_zero_spills(tmp_path, arch, args, options):
     from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
     from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
     from attn_gym.warpdrive.ptx_check import capture_ptx, check_bulk_copies, check_tcgen05_sync, read_ptx
 
     if arch == "sm_107a" and not cutedsl_targets_rubin():
         pytest.skip("sm_107a requires CuTeDSL 4.8+")
-    op = SparseMlaFwd1CtaKernel.get_or_build(*args, index_dtype=idx_dtype, store_bwd_stats=bool(args[4]))
+    gather4 = args[0] > 64
+    if gather4 and not GATHER4_AVAILABLE:
+        pytest.skip("gather4 requires CuTeDSL 4.8+")
+    kernel = SparseMlaFwdGather4Kernel if gather4 else SparseMlaFwd1CtaKernel
+    compile_fn = compile_sparse_mla_fwd_gather4 if gather4 else compile_sparse_mla_fwd_1cta
+    op = kernel.get_or_build(*args, **options)
     with compile_target_scope(CompileTarget("cuda", configured_arch=arch)), capture_ptx(tmp_path) as out:
-        compile_sparse_mla_fwd_1cta.__wrapped__(op)
+        compile_fn.__wrapped__(op)
     ptx_file = next(out.glob("*.ptx"))
     ptx = read_ptx(ptx_file)
     assert f".target {arch}" in ptx
+    if gather4:
+        assert ptx.count(".tile::gather4.") == 2 * (20 if op.has_rope else 16)
+        assert "tcgen05.cp.cta_group::2.128x256b" in ptx
+        assert ("cp.async.bulk.tensor.4d.global.shared::cta" in ptx) == op.store_p
+        assert ("cp.async.bulk.tensor.5d.global.shared::cta" in ptx) == op.tma_output
     assert check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) == []
     assert check_bulk_copies(ptx) == []
     ptxas = _ptxas_blackwell()
