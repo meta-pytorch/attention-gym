@@ -1,6 +1,9 @@
 """Which CUDA capabilities run the SM100-family (tcgen05) kernels."""
 
+from types import SimpleNamespace
+
 import pytest
+import torch
 
 from attn_gym._backends import arch
 
@@ -51,3 +54,46 @@ def test_rubin_keeps_portable_paths_without_cutedsl(monkeypatch):
 
     monkeypatch.setattr(arch, "version", missing)
     assert not arch.runs_sm100_kernels((10, 7))
+
+
+@pytest.fixture
+def two_gpus(monkeypatch):
+    """CUDA 0 is SM100 and CUDA 1 is SM90; the current device starts at 0."""
+    capabilities = {0: (10, 0), 1: (9, 0)}
+    current = [0]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+
+    def index(device):
+        if isinstance(device, torch.device):
+            device = device.index
+        return current[0] if device is None else device
+
+    def properties(device):
+        major, minor = capabilities[index(device)]
+        return SimpleNamespace(major=major, minor=minor)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capabilities[index(device)])
+    arch.get_device_properties.cache_clear()
+    arch.device_runs_sm100_kernels.cache_clear()
+    yield current
+    arch.get_device_properties.cache_clear()
+    arch.device_runs_sm100_kernels.cache_clear()
+
+
+def test_cuda_runs_sm100_kernels_answers_per_device_and_follows_the_current_one(two_gpus):
+    assert arch.cuda_runs_sm100_kernels(torch.device("cuda", 0))
+    assert not arch.cuda_runs_sm100_kernels(torch.device("cuda", 1))
+    # An unindexed device names whichever device is current, so its answer is never cached.
+    assert arch.cuda_runs_sm100_kernels(torch.device("cuda"))
+    two_gpus[0] = 1
+    assert not arch.cuda_runs_sm100_kernels(torch.device("cuda"))
+    assert not arch.cuda_runs_sm100_kernels()
+    assert arch.cuda_runs_sm100_kernels(torch.device("cuda", 0))
+
+
+def test_cuda_runs_sm100_kernels_is_false_without_cuda(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    assert not arch.cuda_runs_sm100_kernels(torch.device("cuda", 0))
