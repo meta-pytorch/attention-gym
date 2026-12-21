@@ -2,14 +2,12 @@
 
 from typing import Literal, TypedDict
 
-import torch
 from torch import Tensor
 
-from attn_gym._cu_seqlens import validate_paged_metadata
 from attn_gym.types import Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
 
 from .ops import _paged_indexer_op
-from .validation import unpack_block_scales, validate_precision
+from .validation import check_paged_indexer, unpack_block_scales
 
 
 class PagedIndexerKernelOptions(TypedDict, total=False):
@@ -129,41 +127,29 @@ def paged_lightning_indexer(
     for name, value in (("topk", topk), ("compress_ratio", compress_ratio)):
         if not isinstance(value, int) or isinstance(value, bool):
             raise TypeError(f"{name} must be a Python int.")
-    if topk < 0 or compress_ratio < 1:
-        raise ValueError("topk must be nonnegative and compress_ratio must be positive.")
-    if query.ndim != 3 or min(query.shape[1:]) <= 0:
-        raise ValueError("query must have shape [tokens, heads > 0, head_dim > 0].")
-    tokens, heads, dim = query.shape
-    if key_cache.ndim != 3 or key_cache.shape[1] < 1 or key_cache.shape[2] != dim:
-        raise ValueError("key_cache must have shape [pages, candidate_page_size > 0, head_dim].")
-    if weights.shape != (tokens, heads):
-        raise ValueError("weights must have shape [tokens, heads].")
+    if query_positions is not None and not isinstance(query_positions, Tensor):
+        raise TypeError("query_positions must be a torch.Tensor.")
     q_scale, k_scale = unpack_block_scales(scales)
-    validate_precision(query, key_cache, weights, q_scale, k_scale, paged=True)
-    device = query.device
-    validate_paged_metadata(
+    backend = options["backend"] or "auto"
+    # The reference honors the math, not the kernel options.
+    batch_invariant = options["batch_invariant"] and selected_impl == Impl.FUSED
+    args = (
+        query,
+        key_cache,
+        weights,
+        block_table,
         cu_seqlens_q,
         seqused_k,
-        ("block_table", block_table),
-        device=device,
-        reference_name="query",
+        topk,
+        compress_ratio,
+        query_positions,
+        backend,
+        q_scale,
+        k_scale,
     )
-    if key_cache.device != device:
-        raise ValueError("key_cache must be on query.device.")
-    if weights.device != device:
-        raise ValueError("weights must be on query.device.")
-    if query_positions is not None:
-        if not isinstance(query_positions, Tensor):
-            raise TypeError("query_positions must be a torch.Tensor.")
-        if query_positions.shape != (tokens,):
-            raise ValueError("query_positions must have shape [tokens].")
-        if query_positions.dtype != torch.int32:
-            raise TypeError("query_positions must have dtype int32.")
-        if not query_positions.is_contiguous():
-            raise ValueError("query_positions must be contiguous.")
-        if query_positions.device != device:
-            raise ValueError("query_positions must be on query.device.")
     if selected_impl == Impl.REFERENCE:
+        # The fused operator runs this check itself.
+        check_paged_indexer(*args, batch_invariant=False)
         from .impl.paged_reference import launch
 
         return launch(
@@ -180,18 +166,4 @@ def paged_lightning_indexer(
         )
     if not query.is_cuda:
         raise ValueError("the fused paged_lightning_indexer requires CUDA tensors.")
-    return _paged_indexer_op(
-        query,
-        key_cache,
-        weights,
-        block_table,
-        cu_seqlens_q,
-        seqused_k,
-        topk,
-        compress_ratio,
-        query_positions,
-        options["backend"] or "auto",
-        q_scale,
-        k_scale,
-        batch_invariant=options["batch_invariant"],
-    )
+    return _paged_indexer_op(*args, batch_invariant=batch_invariant)

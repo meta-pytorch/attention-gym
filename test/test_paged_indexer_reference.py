@@ -124,6 +124,10 @@ def test_metadata_layout_and_operand_types():
     args[4] = torch.stack((cu, cu), dim=1)[:, 0]
     with pytest.raises(ValueError, match="cu_seqlens_q must be contiguous"):
         paged_lightning_indexer(*args, topk=3, impl="reference")
+    args[4] = cu
+    positions = torch.zeros(args[0].shape[0], dtype=torch.int64)
+    with pytest.raises(TypeError, match="query_positions must have dtype int32"):
+        paged_lightning_indexer(*args, topk=3, query_positions=positions, impl="reference")
 
 
 @pytest.mark.parametrize("operand,name", [(1, "key_cache"), (2, "weights")])

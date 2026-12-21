@@ -82,3 +82,24 @@ def test_compress_ratio_validation(kwargs, candidates, error, message):
     w = torch.randn(1, 10, 2)
     with pytest.raises(error, match=message):
         lightning_indexer(q, k, w, 1, impl="reference", **kwargs)
+
+
+@pytest.mark.parametrize(
+    "k_shape,w_shape,message",
+    [((2, 10, 8), (1, 10, 2), "k must have shape"), ((1, 10, 8), (1, 10, 3), "weights must have shape")],
+    ids=["k_batch", "weights_heads"],
+)
+def test_operand_shapes_must_agree(k_shape, w_shape, message):
+    with pytest.raises(ValueError, match=message):
+        lightning_indexer(torch.randn(1, 10, 2, 8), torch.randn(k_shape), torch.randn(w_shape), 1, impl="reference")
+
+
+@pytest.mark.parametrize("name", ["cu_seqlens", "cu_seqlens_k"])
+@pytest.mark.parametrize("impl", ["reference", "fused"])
+def test_non_tensor_offsets_are_named(name, impl):
+    """The fused operator's schema would reject a non-tensor offset without naming it."""
+    q, k, weights = torch.zeros(1, 4, 2, 16), torch.zeros(1, 4, 16), torch.ones(1, 4, 2)
+    offsets = {key: torch.tensor([0, 4], dtype=torch.int32) for key in ("cu_seqlens", "cu_seqlens_k")}
+    offsets[name] = [0, 4]
+    with pytest.raises(TypeError, match=f"{name} must be a torch.Tensor"):
+        lightning_indexer(q, k, weights, 2, **offsets, impl=impl)
