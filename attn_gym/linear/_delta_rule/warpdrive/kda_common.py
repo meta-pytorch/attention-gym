@@ -628,6 +628,9 @@ class OperandDtypes(NamedTuple):
     decay_dtype: str  # "tf32" or the io dtype
     solve_dtype: str  # "tf32" or the io dtype
 
+    def __cute_runtime_key__(self) -> tuple[str, str]:
+        return tuple(self)
+
 
 # ``intra_chunk_dtypes`` value -> its operand dtypes under bf16 io.
 INTRA_CHUNK_DTYPES = {

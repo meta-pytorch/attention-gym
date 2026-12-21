@@ -657,12 +657,11 @@ class WarpSpecialized(metaclass=_KernelType):
         concurrent launches of a broadcast schedule on different streams need instances of
         their own (``Kernel(...)``).
         """
-        key = (
-            cls,
-            fast_key((args, tuple(sorted(kwargs.items())))) if kwargs else fast_key(args),
-        )
-        if key[1] is None:
-            key = (cls, canonical_key((args, kwargs)))
+        # Positional and keyword arguments keep separate slots, so neither can pose as the other.
+        key = (cls, fast_key(args), fast_key(tuple(sorted(kwargs.items()))) if kwargs else ())
+        if key[1] is None or key[2] is None:
+            # Canonical tuples compare 1 == True and 0.0 == -0.0; their pickles do not.
+            key = (cls, pickle.dumps(canonical_key((args, kwargs)), protocol=pickle.HIGHEST_PROTOCOL))
         kernel = _BUILT.get(key)
         if kernel is None:
             kernel = _BUILT.setdefault(key, cls(*args, **kwargs))
@@ -1217,7 +1216,7 @@ class WarpSpecialized(metaclass=_KernelType):
             tuple((m, module_source_digest(m)) for m in sorted(modules)),
         )
 
-    def __cute_runtime_key__(self) -> tuple:
+    def __cute_runtime_key__(self) -> bytes:
         """This kernel's in-process lookup key: ``__cute_cache_key__`` without the parts a class
         fixes for the whole process. The collected role placement is a pure function of the
         constructor call and the class, and the module sources cannot change under a running
@@ -1227,7 +1226,8 @@ class WarpSpecialized(metaclass=_KernelType):
         key = vars(self).get("_ws_runtime_key")
         if key is None:
             init, *settings = self._call_key(self._streams())
-            key = (init, canonical_key(tuple(settings)))  # the constructor key is canonical
+            # The constructor key is canonical already; pickling keeps 1 and True apart.
+            key = pickle.dumps((init, canonical_key(tuple(settings))), protocol=pickle.HIGHEST_PROTOCOL)
             self._ws_runtime_key = key
         return key
 

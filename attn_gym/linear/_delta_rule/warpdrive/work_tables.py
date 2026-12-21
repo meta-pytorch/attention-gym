@@ -211,6 +211,9 @@ class SplitStatic(NamedTuple):
     warmup_cap: int
     num_sms: int
 
+    def __cute_runtime_key__(self) -> tuple[int, ...]:
+        return tuple(self)
+
 
 class SplitTableFacts(NamedTuple):
     """Everything :func:`launch_split_table` is compiled with (``static``) and fed per call (the

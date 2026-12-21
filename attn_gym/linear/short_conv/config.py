@@ -19,3 +19,6 @@ class ShortConvConfig:
 
     def as_tuple(self) -> tuple[int, int, int]:
         return self.threads, self.channels_per_thread, self.times_per_block
+
+    def __cute_runtime_key__(self) -> tuple[int, int, int]:
+        return self.as_tuple()

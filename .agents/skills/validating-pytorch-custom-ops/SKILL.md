@@ -19,6 +19,8 @@ Use this workflow whenever adding a backend under `attn_gym/linear/<variant>/imp
    contiguous, so a stride-copying fake still passes.
 4. Validate numerics and `fullgraph=True` compile on every supported architecture; Hopper and
    Blackwell often dispatch backends that allocate differently.
+5. For a CuTeDSL kernel launched every step, follow the fast warm launch checklist in
+   `docs/warpdrive/cache.md` so warm launches never canonicalize their compile arguments.
 
 ## Choose the least opaque integration
 
