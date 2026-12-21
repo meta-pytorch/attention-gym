@@ -344,7 +344,7 @@ def can_use_warpdrive_score(
 
     tokens, heads, dim = query.shape
     return (
-        (heads == 4 or (heads in (8, 12, 16) and tokens >= 16))
+        (heads == 4 or (0 < heads <= 64 and heads % 4 == 0 and tokens >= 16))
         and dim == 128
         and key_cache.shape[1] == 64
         # Below this grid size, the Triton register dot avoids TMEM/pipeline setup.
@@ -363,10 +363,11 @@ def compact_mxfp8_layout(
     seqused_k: torch.Tensor,
     query_positions: torch.Tensor | None,
 ) -> bool:
-    """Compact H4/D128/P64 payload ABI of the native block-scaled scorer."""
+    """Compact H in 4..64 (multiple of 4), D128, P64 payload ABI of the native block-scaled scorer."""
     _, heads, dim = query.shape
     return (
-        heads == 4
+        0 < heads <= 64
+        and heads % 4 == 0
         and dim == 128
         and key_cache.shape[1] == 64
         # TVM-FFI checks even the stride of a singleton dimension. is_contiguous()
@@ -412,9 +413,12 @@ def launch(
         if backend != "cute" or not runs_sm100_kernels(capability):
             raise ValueError(f"fused paged MXFP8 scoring requires the CuTe backend on {SM100_KERNELS_REQUIREMENT}.")
         if not compact_mxfp8_layout(query, key_cache, weights, block_table, seqused_k, query_positions):
-            raise ValueError("fused paged MXFP8 requires compact H4/D128 inputs, aligned Q/K, and 64-candidate pages.")
+            raise ValueError(
+                "fused paged MXFP8 requires compact H in 4..64 (multiple of 4), D=128 inputs, "
+                "aligned Q/K, and 64-candidate pages."
+            )
         if (
-            q_scale.stride() != (16, 4, 1)
+            q_scale.stride() != (query.shape[1] * 4, 4, 1)
             or k_scale.stride() != (256, 4, 1)
             or (q_scale.data_ptr() | k_scale.data_ptr()) % 4
         ):
