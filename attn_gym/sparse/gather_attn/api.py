@@ -18,6 +18,7 @@ from attn_gym.types import (
     validate_kernel_options,
 )
 
+from .._routing_spec import RoutingSpec, routing_spec
 from .._warpdrive_routing import general_unsupported_reason, is_mla_cute_shape
 from .impl import gather_attn as fused_gather_attn
 from .impl.routing import (
@@ -123,7 +124,7 @@ def _validate_inputs(
     sparse_v: Tensor | None = None,
     *,
     allow_empty_work: bool = False,
-) -> None:
+) -> RoutingSpec:
     """Validate tensor metadata without reading values or skipping compiled callers."""
     if type(sliding_window_size) is not int:
         raise TypeError(f"sliding_window_size must be a Python int, got {type(sliding_window_size).__name__}.")
@@ -131,7 +132,6 @@ def _validate_inputs(
     tensors = {
         "query": query,
         "sparse_kv": sparse_kv,
-        "kv_indices": kv_indices,
     }
 
     if local_kv is not None:
@@ -209,10 +209,7 @@ def _validate_inputs(
     if local_v is not None and local_v.shape[-1] != sparse_v.shape[-1]:
         raise ValueError("local_v and sparse_v must have the same value width.")
 
-    if kv_indices.ndim != 3 or kv_indices.shape[0] != batch or kv_indices.shape[1] != sequence_length:
-        raise ValueError(
-            f"kv_indices must have shape [batch, sequence_length, num_topk], got {list(kv_indices.shape)}."
-        )
+    routes = routing_spec(query, kv_heads, kv_indices)
     if kv_indices.dtype not in (torch.int32, torch.int64):
         raise TypeError(f"kv_indices must be an integer tensor (int32 or int64), got {kv_indices.dtype}.")
     if kv_indices.device != query.device:
@@ -232,6 +229,7 @@ def _validate_inputs(
             raise ValueError(f"attention_sink must have shape [{heads}], got {list(attention_sink.shape)}.")
 
     validate_cu_seqlens_pair(cu_seqlens, cu_seqlens_k, batch=batch, device=query.device)
+    return routes
 
 
 def _select_backend(
@@ -312,7 +310,7 @@ def gather_attn(
 ) -> Tensor | tuple[Tensor, GatherAttnAux]:
     """Attend to selected sparse KV and a causal local window with one softmax.
 
-    For query position t, let M_t be the multiset union of local positions
+    For each head at query position t, let M_t be the multiset union of local positions
     max(document_start, t - sliding_window_size + 1) <= j <= t and valid sparse
     selections. Every sparse slot contributes separately, including duplicates;
     local and sparse occurrences are not deduplicated. For each occurrence i::
@@ -362,9 +360,11 @@ def gather_attn(
             backend-specific dtype, shape, and layout limits.
 
         kv_indices: int32 or int64 selections on query.device, shaped
-            (batch_size, sequence_length, num_topk), shared across heads. Without
-            packed offsets these index the batch's sparse_kv pool. With packed
-            offsets they are zero-based within the query's document: local index j
+            [B, T, K] shared across heads or [B, Hkv, T, K] with one list per KV
+            head and its query group. The latter requires impl="reference" when
+            Hkv > 1; Hkv = 1 is equivalent to shared routing. Without packed offsets,
+            these index the batch's sparse_kv pool. With packed offsets they are
+            zero-based within the query's document: local index j
             selects sparse_kv at cu_seqlens_k[document] + j. Negative or out-of-pool
             indices are ignored. Repeated indices retain their multiplicity. The
             slot count may be zero or exceed the pool length; -1 pads unused slots.
@@ -472,7 +472,7 @@ def gather_attn(
     sparse_latent, sparse_rope = _split_input(sparse_kv, "sparse_kv")
     if (sparse_rope is not None) != paired:
         raise ValueError("sparse_kv must use the same bare/paired form as query.")
-    _validate_inputs(
+    routes = _validate_inputs(
         query_latent,
         local_latent,
         sparse_latent,
@@ -484,6 +484,7 @@ def gather_attn(
         local_v,
         sparse_v,
     )
+    kv_indices = routes.indices
     kv_heads = sparse_latent.shape[1]
     share_kv = kv_heads == 1
     if paired:
@@ -537,6 +538,7 @@ def gather_attn(
             sparse_v=sparse_v,
         )
     else:
+        routes.require_shared()
         if query_latent.device.type != "cuda":
             raise ValueError("fused gather_attn requires CUDA tensors; use impl='reference'")
         backend = options["backend"]

@@ -560,7 +560,7 @@ def paged_sparse_decode(
         return out, lse
 
     num_programs = num_rows * kv_heads
-    topk = indices.shape[1]
+    topk = indices.shape[-1]
     sparse_entries = topk * index_block_size
     block_n, num_warps, num_stages, k_rows = _tile_config(head_dim, head_dim_v, num_programs, sparse_entries, block_m)
     smem_per_cta = query.element_size() * (block_m * head_dim + block_n * (head_dim + head_dim_v))

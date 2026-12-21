@@ -524,7 +524,7 @@ def paged_forward(
         return out, lse
     capacity = table.shape[1] * key.shape[1]
     window_capacity = window_table.shape[1] * window_key.shape[1]
-    expanded_width = indices.shape[1] * index_block_size
+    expanded_width = indices.shape[-1] * index_block_size
     # Repeated blocks count separately in the int32 per-query count, even for a small cache.
     if expanded_width >= 2**31:
         raise ValueError("batch-invariant paged decode: topk * index_block_size must fit in int32.")
@@ -543,7 +543,7 @@ def paged_forward(
         rows,
         counts,
         metadata,
-        indices.shape[1],
+        indices.shape[-1],
         used.numel(),
         capacity,
         window_capacity,

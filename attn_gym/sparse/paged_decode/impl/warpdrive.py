@@ -217,7 +217,7 @@ class PagedSparseDecodeKernel(SwapABSparseFwdBase):
         sparse_limit = Int32(0)
         max_block = Int32(0)
         if position >= 0:
-            width = Int32(params.indices.shape[1])
+            width = Int32(params.indices.shape[-1])
             if cutlass.const_expr(self.has_topk_length):
                 width = cutlass.min(cutlass.max(params.topk_length[row], Int32(0)), width)
             num_sparse = width * params.index_block
@@ -839,7 +839,7 @@ def paged_sparse_decode_warpdrive(
     window_cap = wtable.shape[1] * wkey.shape[1]
     window_size = min(window_size, window_cap, INT32_LIMIT)
     max_window = window_size + (index_block_size - 1 if shared_window else 0)
-    num_blocks = max(1, -(-(indices.shape[1] * index_block_size) // TILE_M) + -(-max_window // TILE_M))
+    num_blocks = max(1, -(-(indices.shape[-1] * index_block_size) // TILE_M) + -(-max_window // TILE_M))
     if num_splits is None:
         programs = rows * key.shape[2] * -(-group // tile_hq_for(group))
         resident = (

@@ -439,7 +439,7 @@ def _selection_bitmap(
     window_size: int,
 ) -> Tensor:
     """Return ``[rows, 1 + num_words]`` int32 start words and bitmaps, written for tile rows."""
-    num_rows, topk = indices.shape
+    num_rows, topk = indices.shape[0], indices.shape[-1]
     # TODO: Revisit a trusted-indexer flag only if skipping this check matters in end-to-end
     # serving.
     bitmap = torch.empty(num_rows, 1 + num_words, dtype=torch.int32, device=indices.device)
@@ -496,7 +496,7 @@ def launch(
     group = num_heads // kv_heads
     query_rows = _BLOCK_M // group
     page_size = key_cache.shape[1]
-    tile_limit = tile_position_limit(indices.shape[1], index_block_size)
+    tile_limit = tile_position_limit(indices.shape[-1], index_block_size)
     # Tile rows sit below tile_limit and read entries below the capacity, so their bitmaps
     # cover the blocks below both; rows with more blocks before their window use per-row
     # programs.

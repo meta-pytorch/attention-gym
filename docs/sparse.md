@@ -316,6 +316,11 @@ Each key pool supplies its own values by default. The local window and sparse se
 softmax. Packed selections are document-local; invalid indices are ignored and duplicates retain
 their multiplicity. The caller is responsible for sparse causality.
 
+Pass `kv_indices` as `[B, T, K]` for one list per token, or `[B, Hkv, T, K]` for one
+list per KV head and token. Query head `h` reads the list and both pools at KV head
+`h // (H // Hkv)`. With more than one KV head, the explicit head axis currently requires
+`impl="reference"`. For MQA, `[B, 1, T, K]` is equivalent to the shared form on both implementations.
+
 Inputs can be either:
 
 - a **Tensor**, used directly for the query or KV operand; or
@@ -324,11 +329,11 @@ Inputs can be either:
 
 The second component is already rotated by the model. It adds a score term, not a value term.
 
-For query position `t`, let `M_t` be the **multiset union** of:
+For each head at query position `t`, let `M_t` be the **multiset union** of:
 
 - local positions `max(document_start, t - sliding_window_size + 1) <= j <= t`, including
   the current position; and
-- valid sparse selections from every slot of `kv_indices[..., t, :]`.
+- valid sparse selections from every slot of that head’s list.
 
 Each occurrence `i` supplies a key and a value `v_i` from its own pool. Duplicate sparse slots,
 and local/sparse occurrences referring to the same tensor row, contribute separately:
@@ -548,6 +553,16 @@ translates sequence-local block ids into physical pages and slots, without alloc
 expanded entry list or physical-address list per step. See the
 [API reference below](#attn_gym.sparse.paged_decode.paged_sparse_decode) for the full key-set,
 query-position, shared/separate window, and attention-sink contracts.
+
+For `N` packed query rows, `indices` is either `[N, K]` (shared) or `[N, Hkv, K]` (one block
+list per KV head). As in gather attention, the explicit axis requires `impl="reference"`
+when `Hkv > 1`. The page tables and sequence lengths are still per sequence. Each query
+head uses the same KV head for its sparse list, translated cache entries and window.
+
+`topk_length` is contiguous int32 on the query device, shaped `[N]` for all routes or
+`[N, Hkv]` for explicit per-KV-head lists. Clamp each length to `[0, K]` (default `K`)
+**before** filtering invalid IDs or expanding blocks. Padding consumes slots and repeated
+blocks contribute repeatedly. Shared lists accept only the shared budget.
 
 ```python
 from attn_gym.sparse import PagedKV, paged_sparse_decode

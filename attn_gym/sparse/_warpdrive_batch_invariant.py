@@ -892,7 +892,7 @@ def paged_forward(
     wcapacity = wtable.shape[1] * wkey.shape[1]
     if capacity > INT32_LIMIT or wcapacity > INT32_LIMIT:
         raise ValueError("backend='cute' batch_invariant paged_sparse_decode needs block-table capacities < 2**31.")
-    expanded_width = indices.shape[1] * index_block_size
+    expanded_width = indices.shape[-1] * index_block_size
     if expanded_width > INT32_LIMIT:
         raise ValueError("batch-invariant paged decode: topk * index_block_size must fit in int32.")
     with initialized_cuda_device(query):
@@ -907,7 +907,7 @@ def paged_forward(
             rows_idx,
             counts,
             meta,
-            indices.shape[1],
+            indices.shape[-1],
             used.numel(),
             capacity,
             wcapacity,

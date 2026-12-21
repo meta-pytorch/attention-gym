@@ -12,6 +12,7 @@ import torch
 from torch import Tensor
 
 from attn_gym._backends.autotune import should_autotune
+from attn_gym.sparse._routing_spec import routing_spec
 from attn_gym.sparse._warpdrive_routing import (
     bi_unsupported_reason,
     general_unsupported_reason,
@@ -132,6 +133,8 @@ def _gather_attn_fwd_cuda(
     batch_invariant: bool = False,
     rescale_threshold: float = 6.0,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
+    if kv_indices.ndim != 3:
+        kv_indices = routing_spec(query, sparse_kv.shape[1], kv_indices).require_shared()
     with torch.cuda.device(query.device):
         if backend not in ("cute", "triton"):
             raise ValueError(f"gather-attention operators require a concrete backend, got {backend!r}")
@@ -301,6 +304,8 @@ def _gather_attn_bwd_cuda(
             "Fused gather_attn backward does not support batch_invariant=True. "
             "Disable batch_invariant in the forward call to compute gradients."
         )
+    if kv_indices.ndim != 3:
+        kv_indices = routing_spec(query, sparse_kv.shape[1], kv_indices).require_shared()
     with torch.cuda.device(query.device):
         if sliding_window_size == 0 and kv_indices.shape[-1] == 0:
             return tuple(
@@ -464,6 +469,8 @@ def _gather_attn_fwd_fake(
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     if backend not in ("cute", "triton"):
         raise ValueError(f"gather-attention operators require a concrete backend, got {backend!r}")
+    if kv_indices.ndim != 3:
+        routing_spec(query, sparse_kv.shape[1], kv_indices).require_shared()
     batch, heads, tokens, head_dim = query.shape
     head_dim_v = head_dim if sparse_v is None else sparse_v.shape[-1]
     sparse_tokens = sparse_kv.shape[2]
@@ -495,7 +502,7 @@ def _gather_attn_fwd_fake(
         elif backend == "triton" and uses_grouped_schedule(heads, sparse_kv.shape[1], sparse_v is not None):
             state = [None, None]
         elif backend == "triton":
-            topk = kv_indices.shape[2]
+            topk = kv_indices.shape[-1]
             state = (
                 [
                     kv_indices.new_empty((batch, tokens * topk), dtype=torch.int32),
@@ -505,7 +512,7 @@ def _gather_attn_fwd_fake(
                 else [None, None]
             )
         else:
-            width = max((sliding_window_size + kv_indices.shape[2] + 127) // 128 * 128, 128)
+            width = max((sliding_window_size + kv_indices.shape[-1] + 127) // 128 * 128, 128)
             prefix = (batch, tokens) if cu_seqlens is None else (tokens,)
             residual = query.new_empty((batch, tokens, heads, head_dim))
             if cu_seqlens is None:
@@ -580,6 +587,8 @@ def _gather_attn_bwd_fake(
     autotune: bool,
     batch_invariant: bool = False,
 ) -> tuple[Tensor | None, ...]:
+    if kv_indices.ndim != 3:
+        routing_spec(query, sparse_kv.shape[1], kv_indices).require_shared()
     empty_pool = local_kv is None and sparse_kv.shape[2] == 0
     empty_keys = sliding_window_size == 0 and kv_indices.shape[-1] == 0
     rope_for_route = None if _empty_rope(query_rope) else query_rope

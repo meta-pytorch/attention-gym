@@ -12,6 +12,7 @@ import importlib
 import torch
 from torch import Tensor
 
+from .._routing_spec import routing_spec
 from .._warpdrive_routing import bi_unsupported_reason
 from .impl import routing
 
@@ -79,6 +80,10 @@ def _decode_cuda(
     batch_invariant: bool = False,
     backend: str | None = None,
 ) -> tuple[Tensor, Tensor | None]:
+    if indices.ndim != 2:
+        routes = routing_spec(query, key.shape[2], indices, topk_length)
+        routes.require_shared()
+        indices, topk_length = routes.indices, routes.topk_length
     kv = key, value, table
     # An explicitly supplied window is a distinct source even when its tensors alias KV.
     shared_window = window_key is None
@@ -136,7 +141,21 @@ torch.library.impl(
 
 
 @torch.library.register_fake("attn_gym::paged_sparse_decode")
-def _decode_fake(query, key_cache, value_cache, *args, batch_invariant=False, backend=None) -> torch.Tensor:
+def _decode_fake(
+    query,
+    key_cache,
+    value_cache,
+    block_table,
+    indices,
+    cu_q,
+    used,
+    topk_length,
+    *args,
+    batch_invariant=False,
+    backend=None,
+) -> torch.Tensor:
+    if indices.ndim != 2:
+        routing_spec(query, key_cache.shape[2], indices, topk_length).require_shared()
     return query.new_empty(*query.shape[:2], value_cache.shape[-1])
 
 

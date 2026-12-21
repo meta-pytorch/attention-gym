@@ -15,6 +15,7 @@ from attn_gym.types import (
     validate_kernel_options,
 )
 
+from .._routing_spec import RoutingSpec, routing_spec
 from .impl import reference
 from .ops import decode_op, decode_with_lse_op
 
@@ -129,7 +130,7 @@ def _validate_inputs(
     attention_sink: Tensor | None,
     index_block_size: int,
     window_size: int,
-) -> None:
+) -> RoutingSpec:
     """Validate metadata only: reading tensor contents would synchronize CUDA execution."""
     if type(index_block_size) is not int or index_block_size < 1:
         raise ValueError(f"index_block_size must be a positive Python int, got {index_block_size!r}.")
@@ -159,16 +160,10 @@ def _validate_inputs(
         ):
             raise ValueError("window_kv must have the same KV heads and value head_dim as kv.")
 
-    if indices.ndim != 2 or indices.shape[0] != query.shape[0]:
-        raise ValueError(f"indices must have shape [{query.shape[0]}, topk], got {list(indices.shape)}.")
-    if topk_length is not None and topk_length.shape != (query.shape[0],):
-        raise ValueError(f"topk_length must have shape [{query.shape[0]}], got {list(topk_length.shape)}.")
-    for name, tensor in (("indices", indices), ("topk_length", topk_length)):
-        if tensor is None:
-            continue
-        if tensor.dtype != torch.int32:
-            raise TypeError(f"{name} must be int32, got {tensor.dtype}.")
-        _check_operand(name, tensor, device)
+    routes = routing_spec(query, kv.key_cache.shape[2], indices, topk_length)
+    if indices.dtype != torch.int32:
+        raise TypeError(f"indices must be int32, got {indices.dtype}.")
+    _check_operand("indices", indices, device)
 
     if attention_sink is not None:
         if attention_sink.shape != (query.shape[1],):
@@ -176,6 +171,7 @@ def _validate_inputs(
         if attention_sink.dtype not in (query.dtype, torch.float32):
             raise TypeError(f"attention_sink must use the query dtype or float32, got {attention_sink.dtype}.")
         _check_operand("attention_sink", attention_sink, device)
+    return routes
 
 
 @overload
@@ -239,7 +235,7 @@ def paged_sparse_decode(
 
     Each query row attends to two key sets in one softmax:
 
-    - **Sparse set:** each block id ``b`` in ``indices[t, :topk_length[t]]`` selects the
+    - **Sparse set:** each block id ``b`` in the selected prefix selects the
       ``index_block_size`` consecutive logical entries starting at ``b * index_block_size``
       in ``kv``. Negative block ids are padding. Repeated selections retain their multiplicity.
     - **Window set:** positions ``window_start`` through ``p`` (inclusive) of the window
@@ -269,14 +265,17 @@ def paged_sparse_decode(
         query: Queries ``[tokens, heads, head_dim]``. Each KV head serves a consecutive group
             of ``heads // kv_heads`` query heads; ``heads`` must be divisible by ``kv_heads``.
         kv: Paged source that ``indices`` address. See :class:`PagedKV`.
-        indices: int32 ``[tokens, topk]`` sequence-local block ids with a contiguous last
-            dimension.
+        indices: int32 sequence-local block IDs with a contiguous last dimension,
+            [N, K] shared across heads or [N, Hkv, K] with one list per KV head and
+            its query group. The latter requires impl="reference" when Hkv > 1;
+            Hkv = 1 is equivalent to shared routing.
         cu_seqlens_q: Contiguous int32 ``[num_sequences + 1]`` packed query offsets.
         seqused_k: Contiguous int32 ``[num_sequences]`` key count per sequence within the
             window source, including the current queries; it determines their positions.
-        topk_length: Optional contiguous int32 ``[tokens]`` prefix lengths, clamped to
-            ``[0, topk]``. Only this prefix of each row is read, so short rows can skip trailing
-            padding. Defaults to all ``topk`` columns.
+        topk_length: Optional contiguous int32 on query.device shaped like indices
+            without K, or [N] shared across routes. Clamp to [0, K] and read only this
+            prefix of slots before filtering IDs or expanding blocks. Holes consume
+            slots and duplicates count separately. Defaults to K.
         index_block_size: Number of consecutive logical entries selected by one block id.
         window_size: Requested number of trailing positions in the window set, before
             shared-source alignment. Zero disables the window except for the incomplete block
@@ -298,7 +297,7 @@ def paged_sparse_decode(
             SM100-family GPUs supports BF16 64-aligned ``head_dim <= 576`` and
             ``head_dim_v <= min(head_dim, 512)`` (auto-selected where Triton cannot run, such as
             ``head_dim=576/head_dim_v=512``) with block-table capacities < 2**31. The expanded
-            selection width (``indices.shape[1] * index_block_size``) must fit in int32 for
+            selection width (``indices.shape[-1] * index_block_size``) must fit in int32 for
             nonempty launches.
             Defaults to False. The guarantee assumes one GPU model and software stack.
             ``{"backend": "cute" | "triton"}`` selects the fused backend. Reference validates
@@ -312,7 +311,7 @@ def paged_sparse_decode(
     """
     selected_impl = resolve_impl(impl)
     options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="paged_sparse_decode")
-    _validate_inputs(
+    routes = _validate_inputs(
         query,
         kv,
         indices,
@@ -324,6 +323,7 @@ def paged_sparse_decode(
         index_block_size,
         window_size,
     )
+    indices, topk_length = routes.indices, routes.topk_length
     if scale is None:
         scale = query.shape[-1] ** -0.5
     if not scale > 0:
@@ -346,6 +346,7 @@ def paged_sparse_decode(
                 scale=scale,
             )
         else:
+            routes.require_shared()
             if not query.is_cuda:
                 raise ValueError("The fused paged_sparse_decode requires CUDA tensors.")
             args = (

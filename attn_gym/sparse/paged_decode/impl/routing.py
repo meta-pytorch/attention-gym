@@ -82,7 +82,7 @@ def warpdrive_unsupported_reason(
     for source in sources:
         if source[2].shape[1] * source[0].shape[1] + index_block_size > INT32_LIMIT:
             return "needs block-table capacities below 2**31 entries"
-    if indices.shape[1] * index_block_size + TILE_M > INT32_LIMIT:
+    if indices.shape[-1] * index_block_size + TILE_M > INT32_LIMIT:
         return "needs the expanded selection width to fit int32"
     return None
 
@@ -120,14 +120,14 @@ def auto_selects_warpdrive(
     if triton_unsupported_reason(query, value, key.shape[2]) is not None:
         return True
     head_dim, head_dim_v, rows = query.shape[-1], value.shape[-1], query.shape[0]
-    selected = indices.shape[1] * index_block_size
+    selected = indices.shape[-1] * index_block_size
     keys = selected + window_size
     if head_dim == 512:
         return rows > 1 and keys >= MIN_D512_KEYS and rows * keys >= MIN_D512_WORK
     if head_dim == head_dim_v == 128 and selected >= MIN_D128_TILE_ENTRIES:
         triton_tiles = importlib.import_module(".triton_tiles", __package__)
 
-        return triton_tiles.supported(query, value, table, shared_window, indices.shape[1], index_block_size)
+        return triton_tiles.supported(query, value, table, shared_window, indices.shape[-1], index_block_size)
     return False
 
 

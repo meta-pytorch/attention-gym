@@ -749,15 +749,15 @@ def _validate_general_inputs(
     local_v: Tensor | None,
     sparse_v: Tensor | None,
     scale: float | None,
-) -> float:
-    """Validate general gather backward operands, widths, RoPE pairing, and return the effective scale."""
+) -> tuple[float, Tensor]:
+    """Validate backward operands and return the effective scale and canonical index rows."""
     # Host-only validation: keep the dispatch layer out of the static compile-key scan.
     validate_inputs = importlib.import_module("..api", __package__)._validate_inputs
 
     for feature in (query, sparse_kv, local_kv, sparse_v, local_v, query_rope, sparse_rope, local_rope):
         if feature is not None and feature.dtype != torch.bfloat16:
             raise ValueError(f"native general gather_attn requires bfloat16 Q/K/V/RoPE, got {feature.dtype}")
-    validate_inputs(
+    routes = validate_inputs(
         query,
         local_kv,
         sparse_kv,
@@ -784,7 +784,7 @@ def _validate_general_inputs(
         raise ValueError("paired attention inputs require an explicit model scale")
     if scale is not None and not scale > 0:
         raise ValueError("scale must be greater than 0")
-    return d**-0.5 if scale is None else scale
+    return (d**-0.5 if scale is None else scale), routes.require_shared()
 
 
 def sparse_general_bwd(
@@ -822,7 +822,7 @@ def sparse_general_bwd(
     If both values are their keys (or omitted), the key gradients include the value contribution and
     the value gradient slots are ``None``. Distinct tensor views still get separate gradients.
     """
-    scale = _validate_general_inputs(
+    scale, kv_indices = _validate_general_inputs(
         query,
         local_kv,
         sparse_kv,
