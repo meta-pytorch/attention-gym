@@ -20,7 +20,7 @@ theorem finiteLive (b : Book) : ∃ xs : List Node, ∀ x, Live b x → x ∈ xs
 @[simp] theorem live_erase {b : Book} {x : Node} : Live (erase b) x ↔ Live b x ∧ x.vis := by
   simp [Live, erase, Node.vis, Node.issue, and_assoc, and_left_comm, and_comm]
 
-private theorem before_iff_sublist {b : Book} {x y : Node} :
+theorem before_iff_sublist {b : Book} {x y : Node} :
     Before b y x ↔ ∃ i, [y, x].Sublist (b i) := by
   constructor
   · rintro ⟨i, pre, mid, post, h⟩

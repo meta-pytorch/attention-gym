@@ -31,6 +31,17 @@ private theorem maximal {α : Type} (P : α → Prop) (d : α → Node → Prop)
       · exact False.elim (h ⟨b, hb, hab, hby⟩)
       · exact hm b hb hab y hy hby
 
+/-- Exhaust all possible retirements, even on a graph where some waits never pass. -/
+theorem quiescent (s : State) (finite : ∃ xs : List Node, ∀ x, s.graph.live x → x ∈ xs) :
+    ∃ t, Path s t ∧ ∀ x, ¬ t.graph.enabled (retired t.tr) x := by
+  obtain ⟨xs, cover⟩ := finite
+  let P := fun t => Path s t ∧ t.graph = s.graph
+  obtain ⟨t, ⟨hp, hg⟩, max⟩ := maximal P (fun t => retired t.tr) ⟨s,.refl,rfl⟩ xs
+  refine ⟨t,hp,?_⟩
+  intro x en
+  exact en.1.2.1 (max _ ⟨.step hp (.fire en), hg⟩ (fun _ h => List.mem_append_left _ h)
+    x (cover x (hg ▸ en.1.1)) (by simp [retired]))
+
 /-- Candidates can be path endpoints or times on a run. If each least-rank missing
 node can eventually retire without losing earlier retirements, some candidate is full. -/
 private theorem saturate {α : Type} (P : α → Prop) (d : α → Node → Prop)
