@@ -16,8 +16,10 @@ from attn_gym._cu_seqlens import validate_cu_seqlens_pair
 from . import cute
 from .routing import query_map_offset_dtype, require_grouped_schedule, uses_grouped_schedule
 
+# Inductor's on-disk cache keys a graph by operator name, not by what the fake returns, so changing
+# an output's dtype or layout needs a new name. v2 returns CuTe's LSE as a token-major view.
 torch.library.define(
-    "attn_gym::_gather_attn_fwd",
+    "attn_gym::_gather_attn_fwd_v2",
     "(Tensor query, Tensor sparse_kv, Tensor? local_kv, Tensor kv_indices, "
     "Tensor? attention_sink, Tensor? cu_seqlens, Tensor? cu_seqlens_k, "
     "int sliding_window_size, bool share_kv, float scale, bool needs_backward, "
@@ -547,7 +549,7 @@ def _gather_attn_bwd_cuda(
         )
 
 
-torch.library.impl("attn_gym::_gather_attn_fwd", "CUDA", _gather_attn_fwd_cuda)
+torch.library.impl("attn_gym::_gather_attn_fwd_v2", "CUDA", _gather_attn_fwd_cuda)
 torch.library.impl("attn_gym::_gather_attn_bwd", "CUDA", _gather_attn_bwd_cuda)
 
 
@@ -636,7 +638,7 @@ def _gather_attn_fwd_metadata(
     return output, _lse_buffer(query, backend), state
 
 
-@torch.library.register_fake("attn_gym::_gather_attn_fwd")
+@torch.library.register_fake("attn_gym::_gather_attn_fwd_v2")
 def _gather_attn_fwd_fake(*args, **kwargs) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     _check_forward_operands(*args, **kwargs)
     return _gather_attn_fwd_metadata(*args, **kwargs)
@@ -682,5 +684,5 @@ def _gather_attn_bwd_fake(
     )
 
 
-_gather_attn_fwd_op = torch.ops.attn_gym._gather_attn_fwd.default
+_gather_attn_fwd_op = torch.ops.attn_gym._gather_attn_fwd_v2.default
 _gather_attn_bwd_op = torch.ops.attn_gym._gather_attn_bwd.default

@@ -105,8 +105,9 @@ with this skill.
   bounds, grids, or offsets stays runtime.
 - Check `n_regs`/`n_spills` of every candidate config (compiled-kernel metadata) before
   restructuring a slow kernel; spills, not FLOPs, explained the slow Mamba2 chunk backward.
-- After changing a fake's dtype or layout without a schema change, use a fresh
-  `TORCHINDUCTOR_CACHE_DIR`; a stale FX graph raises "expected dtype ... but got ...".
+- After changing a fake's output dtype or layout, rename the operator (`_v2`): Inductor's on-disk
+  cache does not key on fakes, so a warm cache replays the old graph and raises
+  "expected dtype ... but got ..." or a stride mismatch.
 - Warm tuning caches skip tuning and its reset hooks; test tuned paths with the
   `isolated_winners` fixture in `test/conftest.py`, and pinned paths (`{"autotune": False}` and
   deterministic mode) with `no_benchmarking`.
