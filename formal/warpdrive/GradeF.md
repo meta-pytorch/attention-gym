@@ -1,6 +1,7 @@
 # InteriorSample: one Grade-F artifact
 
-**Statement review:** changes required at 67d4f648, addressed, re-review pending.
+**Statement review:** accepted at ccf642b9 for [`reuse-second.ptx` alone; one isolated 64-thread
+CTA; the payload-independent PTX 9.4 profile fragment `S`; grade F]. See [Re-review](#re-review).
 
 [Warpdrive.GradeF.verified](Warpdrive/GradeF/Proof.lean) proves the six
 [Verified](Verified.md) clauses for the sole entry of
@@ -74,6 +75,57 @@ report only `propext, Classical.choice, Quot.sound`.
 The [independent spec review](SpecReview.md) below records the pre-fix statement.
 
 ## Review record
+
+### Re-review
+
+- **Verdict:** accepted for [`reuse-second.ptx` alone; one isolated 64-thread CTA; the
+  payload-independent PTX 9.4 profile fragment `S`; grade F].
+- **Revision:** `ccf642b9`, reviewed 2026-12-21 by an independent agent, not the proof author,
+  following [SpecReview.md](SpecReview.md). Statement files last changed at `c3a24197` (Memory,
+  Contract), `0bc521e0` (Decode, Interpreter, Spec), `dfd02da4` (Semantics), `a6780e08` (Action,
+  Machine, Code, Stamp, Barrier) and `03e19832` (Verified.lean); fixtures at `b5ce4358`. All are
+  ancestors of this commit. Lean 4.19.0: `lake build` is green here and from an empty build
+  directory on `git archive ccf642b9`. `verified`, the six controls and `noArriveRun` use
+  `propext`, `Classical.choice`, `Quot.sound`; `decodedNoArrive` uses `propext`. No `sorry`,
+  `native_decide` or added axiom. No device run.
+- **Item 1, NaN bits: resolved.** `Memory.cvt` is now a relation: any FP32 NaN for a BF16 NaN,
+  the shifted bits otherwise. `Reference` no longer calls it. `Contract.Widen` restates the
+  classification and the widening (`x ++ 0#16`), and `cvt_iff` in the proof module Correct joins
+  the two. The quotation is in §9.7.10.24 of the archived PTX 9.4 and 9.5. The same section says
+  “By default, subnormal numbers are supported” for sm_20+, and Decode accepts only the unmodified
+  `cvt.f32.bf16`. Reviewer scratch, not in the tree:
+  - By IEEE field, `isF32NaN v` iff the exponent is `0xff` and the fraction is nonzero. For a
+    NaN `x`, `Widen x v` iff `v` is such a NaN. Otherwise `Widen x v` iff `v` has the sign,
+    exponent and fraction of `x` followed by 16 zero fraction bits.
+  - For a constant tile `x`, `verified` gives a reachable final state whose first output word
+    can hold `v` iff `Widen x v`. For `0x7fc1` and `0xff81` that includes `0xffc00001`, `0x7f800001`
+    and `0x7fffffff`, and excludes ±inf and zero. For `0x8000`, `0x0001`, `0x807f`, `0x7f80` and
+    `0xff80` the only outputs are `0x80000000`, `0x00010000`, `0x807f0000`, `0x7f800000` and
+    `0xff800000`.
+- **Item 2, statement revision: resolved.** The claim no longer cites `2b41c8ab`; the revision is
+  the one recorded here. “Instructions (T1)” now says `S.State` has no register or memory bank
+  and lists the profile constants `S` hardcodes.
+- **New controls:**
+  - `wrongElement` changes only 1093 to 1092 in the contract, with the same `Domain`, `MayWrite`
+    and `Widen`. At n = 3 with sample `0x7fc1` and zeros elsewhere, `0xffc00001` is observable
+    at the first output and the mutated contract forbids it. V5 can fail, on a noncanonical NaN.
+  - `noArrive`: the evaluated `noArriveBytes` differ from the fixture by line 139 alone, and
+    `scripts` shows each lane's script at `exampleLaunch` is the original minus its arrivals.
+    `noArriveRun` is an `InfiniteRun` from `S.init` at an accepted launch: a finite prefix retires
+    every enabled occurrence, then one eligible wait fails its poll forever. Nothing is enabled
+    in the suffix, so the run is weakly fair. `Fair` is satisfiable and the second V4 clause
+    can fail.
+- **Not blocking:**
+  - `Widen` and `cvt` share `isF32NaN` from Memory, so the reference does not check that
+    predicate. The field-wise scratch above does. Restating it in Contract would close this.
+  - V3 still has no control; the store bound in `Valid` shadows it.
+  - Nothing proves the `noArrive` run avoids undefined states. By inspection its polls stay
+    inside `Window`.
+  - The sentence above this record, “records the pre-fix statement”, now describes the original
+    review only. Of its other recommendations, only the `Exempt` remark is still open.
+- **Excluded:** as under Boundary. NaN samples are in scope.
+
+### Original review (pre-fix statement, recorded at 67d4f648)
 
 - **Verdict:** changes required. Two blocking items; nothing else found blocks acceptance for
   [`reuse-second.ptx` alone; one isolated 64-thread CTA; the payload-independent PTX 9.4
