@@ -327,7 +327,7 @@ def test_operator_checks_its_operands(case, fake):
     "case,match",
     [
         ("value-width", "equal key/value widths"),
-        ("batch-invariant-cute", "requires backend='triton'"),
+        ("batch-invariant-cute", "needs bfloat16 inputs"),
     ],
 )
 def test_public_rejects_inputs_no_fused_backend_runs(inputs, case, match):
