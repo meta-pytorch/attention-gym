@@ -27,8 +27,10 @@ NIGHTLY_CACHE_DATE = datetime.now(UTC).date().isoformat()
 CACHE_VOLUME = modal.Volume.from_name("attention-gym-compile-cache", create_if_missing=True)
 CACHE_VOLUME_PATH = Path("/compile-cache-volume")
 COMPILE_CACHE_PATH = Path("/tmp/compile-cache")
-# Every cache is content-keyed, so pruning costs only recompiles. Keep entries last read or
-# written within this window; older ones belong to earlier nightlies or source revisions.
+# Pruning costs only recompiles. Keep entries last read or written within this window; older ones
+# belong to earlier nightlies or source revisions. Inductor does not key its entries on a custom
+# operator's output layouts, so a run that reuses them also catches a layout changed under the
+# same operator name, which would break a user's warm cache on upgrade.
 CACHE_MAX_AGE_SECONDS = 24 * 60 * 60
 # The first run after the daily nightly rebuild recompiles every kernel; compilation is
 # CPU-bound per pytest worker, so give each worker its own core. Keep the timeout well above a
