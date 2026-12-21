@@ -400,6 +400,18 @@ def gate_offset(row, channel, layout=None):
 
 
 @cute.jit
+def decay_state_row(vals, first: int, s_ex, layout=None) -> list:
+    """This lane's 32x32b row ``vals`` of state columns ``first`` on, times the chunk's last-row
+    decay exp2(g_last) from the gate exchange ``s_ex``, read four columns per vector load."""
+    scaled = []
+    for grp in cutlass.range_constexpr(len(vals) // 4):
+        f = ld_shared_f32(s_ex + gate_offset(B_T - 1, first + grp * 4, layout), 4)
+        for t in cutlass.range_constexpr(2):
+            scaled += fmul2(vals[grp * 4 + 2 * t], vals[grp * 4 + 2 * t + 1], f[2 * t], f[2 * t + 1])
+    return scaled
+
+
+@cute.jit
 def segment_gate_offset(row, channel, segment):
     """Address within a known segment; bprop reuses its per-channel segment here."""
     base = segment * (B_T * 32) + row * 32

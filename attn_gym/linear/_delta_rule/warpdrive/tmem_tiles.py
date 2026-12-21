@@ -53,24 +53,41 @@ def tmem_instruction(columns: int, rows: int, dtype) -> tuple[str, int]:
     return shape, regs // TMEM_REGS[shape]
 
 
-@cute.jit
-def load_tmem(src: cute.Tensor) -> list:
-    """Load the warp tile ``src`` in one instruction; returns this lane's registers.
+def tile_blocks(tile: cute.Tensor, columns) -> tuple[int, str, int, int]:
+    """``tile`` moved one instruction per ``columns`` columns (default: all of them): the block
+    width, the instruction shape and repetition, and the block count."""
+    width = tile.shape[0] if columns is None else columns
+    assert tile.shape[0] % width == 0, (tile.shape, columns)
+    shape, num = tmem_instruction(width, tile.shape[1], tile.element_type)
+    return width, shape, num, tile.shape[0] // width
 
-    Reading them needs no wait; complete the load before a signal lets another thread
-    overwrite ``src`` (see ``ptx.tmem_ld``).
+
+@cute.jit
+def load_tmem(src: cute.Tensor, columns: cutlass.Constexpr = None) -> list:
+    """Load the warp tile ``src``, one instruction per ``columns`` columns (default: all of them).
+
+    Returns this lane's registers, block by block. Reading them needs no wait; complete the load
+    before a signal lets another thread overwrite ``src`` (see ``ptx.tmem_ld``).
     """
-    shape, num = tmem_instruction(*src.shape, src.element_type)
-    return tmem_ld(shape, num, src.iterator.toint(), src.element_type)
+    width, shape, num, blocks = tile_blocks(src, columns)
+    vals = []
+    for block in cutlass.range_constexpr(blocks):
+        tile = cute.local_tile(src, (width, src.shape[1]), (block, 0))
+        vals += tmem_ld(shape, num, tile.iterator.toint(), src.element_type)
+    return vals
 
 
 @cute.jit
-def store_tmem(dst: cute.Tensor, vals: list):
-    """Store this lane's registers ``vals`` to the warp tile ``dst`` in one instruction.
-    Complete it with ``fence_view_async_tmem_store`` before a reader is signalled."""
-    shape, num = tmem_instruction(*dst.shape, dst.element_type)
-    assert len(vals) == TMEM_REGS[shape] * num, (len(vals), dst.shape, shape)
-    tmem_st(shape, dst.iterator.toint(), vals)
+def store_tmem(dst: cute.Tensor, vals: list, columns: cutlass.Constexpr = None):
+    """Store this lane's registers ``vals`` to the warp tile ``dst``, one instruction per
+    ``columns`` columns (default: all of them). Complete the stores with
+    ``fence_view_async_tmem_store`` before a reader is signalled."""
+    width, shape, num, blocks = tile_blocks(dst, columns)
+    per = TMEM_REGS[shape] * num
+    assert len(vals) == per * blocks, (len(vals), dst.shape, shape)
+    for block in cutlass.range_constexpr(blocks):
+        tile = cute.local_tile(dst, (width, dst.shape[1]), (block, 0))
+        tmem_st(shape, tile.iterator.toint(), vals[block * per : (block + 1) * per])
 
 
 @cute.jit
@@ -78,3 +95,24 @@ def pack_operand(vals: list, dtype: cutlass.Constexpr) -> list:
     """FP32 registers packed two per word, each even element in the low half (the 16-bit MMA operand)."""
     assert len(vals) % 2 == 0, len(vals)
     return [fp32_to_fp16(vals[2 * i], vals[2 * i + 1], dtype=dtype) for i in range(len(vals) // 2)]
+
+
+@cute.jit
+def store_operand(
+    operand: cute.Tensor, vals: list, dtype: cutlass.Constexpr, columns: cutlass.Constexpr = None
+) -> list:
+    """Store FP32 registers as a 16-bit MMA operand, two values per word: the restaged copy of a
+    state tile, in half its columns.
+
+    Each block of ``columns`` state columns (default: all of them) packs and stores its own
+    words, so each instruction follows the values it carries. Returns the packed words.
+    """
+    width, _, _, blocks = tile_blocks(operand, None if columns is None else columns // 2)
+    assert len(vals) % blocks == 0, (len(vals), blocks)
+    per = len(vals) // blocks
+    packed = []
+    for block in cutlass.range_constexpr(blocks):
+        words = pack_operand(vals[block * per : (block + 1) * per], dtype)
+        store_tmem(cute.local_tile(operand, (width, operand.shape[1]), (block, 0)), words)
+        packed += words
+    return packed

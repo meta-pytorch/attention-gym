@@ -120,7 +120,7 @@ def kda_seed_tiles(tmem, warp, d_k: cutlass.Constexpr[int]):
 
 
 @cute.jit
-def store_sin(dst: cute.Tensor, vals: cute.Tensor | list[Float32], dtype: cutlass.Constexpr):
+def store_sin(dst: cute.Tensor, vals: cute.Tensor, dtype: cutlass.Constexpr):
     """Store ``sin``, the input-precision state operand, with each even element in the low half of its word."""
     st, operand, coords = seed_store(dst, dst.shape)
     packed = cute.make_rmem_tensor(coords.shape, Int32)

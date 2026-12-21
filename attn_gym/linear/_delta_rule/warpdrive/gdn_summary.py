@@ -95,6 +95,7 @@ from .ptx import (
     ldmatrix,
     opaque_f32_zero,
     opaque_i32_zero,
+    scale_pairs,
     st_global_v4_f32,
     sub_f16x2,
     swizzle_xor_128b,
@@ -102,6 +103,7 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import make_ragged_tmas
+from .tmem_tiles import load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts, smem_desc
 from .work_item import SummaryRows, chunk_rows
 
@@ -367,7 +369,8 @@ class GdnSummary(WarpSpecialized):
             row_valid = (t % 32) < 16
         lane_base = (32 * (t // 32)) << 16
         name = "h" if is_h else "m"
-        state_col = lane_base + tmem.ptr("state_" + name).toint()
+        state = tmem_tile(tmem, "state_" + name, t // 32, self.d_k)
+        operand = tmem_tile(tmem, "in_" + name, t // 32, self.d_k // 2, Int32)
         in_col = lane_base + tmem.ptr("in_" + name).toint()
         acc_col = lane_base + tmem.ptr("acc_" + name).toint()
         state_out = params.state_h if is_h else params.state_m
@@ -392,7 +395,7 @@ class GdnSummary(WarpSpecialized):
                         tmem.access("state_" + name, write=True)
                         for i in cutlass.range_constexpr(n_ld):
                             words = [one if state_row == i * 32 + c else Float32(0.0) for c in range(32)]
-                            tmem_st("32x32b", state_col + i * 32, words)
+                            store_tmem(cute.local_tile(state, (32, 32), (i, 0)), words)
                         cute.arch.fence_view_async_tmem_store()
                 for local in cutlass.range(n_local):
                     if cutlass.const_expr(is_h):
@@ -410,30 +413,17 @@ class GdnSummary(WarpSpecialized):
                     # and drops the stale columns.
                     with trip.consume():
                         tmem.access("state_" + name, read=True)
-                        state_vecs = [tmem_ld("32x32b", 32, state_col + i * 32) for i in range(n_ld)]
+                        vals = load_tmem(state, 32)
                         cute.arch.fence_view_async_tmem_load()
                         if valid_state:
                             tmem.access("in_" + name, write=True)
-                            for i in cutlass.range_constexpr(n_ld):
-                                pack = [
-                                    fp32_to_fp16(state_vecs[i][2 * j], state_vecs[i][2 * j + 1], dtype=io)
-                                    for j in range(16)
-                                ]
-                                tmem_st("32x32b", in_col + i * 16, pack)
+                            store_operand(operand, vals, io, 32)
                     if valid_state:
                         # The next state update reads this rescale after a later release.
                         tmem.access("state_" + name, write=True)
                         for i in cutlass.range_constexpr(n_ld):
-                            scaled = []
-                            for j in cutlass.range_constexpr(16):
-                                s0, s1 = fmul2(
-                                    state_vecs[i][2 * j],
-                                    state_vecs[i][2 * j + 1],
-                                    cumprod_total,
-                                    cumprod_total,
-                                )
-                                scaled += [s0, s1]
-                            tmem_st("32x32b", state_col + i * 32, scaled)
+                            scaled = scale_pairs(vals[32 * i : 32 * (i + 1)], cumprod_total)
+                            store_tmem(cute.local_tile(state, (32, 32), (i, 0)), scaled)
                         cute.arch.fence_view_async_tmem_store()
 
                     # ---- per-row gate factors ---------------------------------------------
@@ -523,7 +513,7 @@ class GdnSummary(WarpSpecialized):
                     if chunk_end == num_chunks:
                         row_addr = (state_out.iterator + state_out.layout((piece, head, state_row, 0))).toint()
                         for i in cutlass.range_constexpr(n_ld):
-                            vals = tmem_ld("32x32b", 32, state_col + i * 32)
+                            vals = load_tmem(cute.local_tile(state, (32, 32), (i, 0)))
                             cute.arch.fence_view_async_tmem_load()
                             if row_valid:
                                 for g in cutlass.range_constexpr(8):
