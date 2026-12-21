@@ -460,7 +460,7 @@ def test_no_grad_with_learnable_sink_skips_o_lo():
 def test_ldred_rowmax_matches_software_and_emits_hw_load(tmp_path):
     """SM103 hardware LdRed row-max matches SM100 software max across full, partial-negative, and empty masks."""
     from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope, detect_compile_target
-    from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
+    from attn_gym.warpdrive.ptx_check import capture_ptx, check_cluster_arrivals, read_ptx
 
     # Compile-time PTX check for both SM100 (software max) and SM103 (tcgen05.ld.red).
     for arch, ldred, expected_count in [("sm_100a", False, 0), ("sm_103a", True, 2)]:
@@ -471,6 +471,9 @@ def test_ldred_rowmax_matches_software_and_emits_hw_load(tmp_path):
             compile_sparse_mla_fwd.__wrapped__(op)
         ptx = read_ptx(next(out.glob("*.ptx")))
         assert ptx.count("tcgen05.ld.red") == expected_count
+        # S EMPTY frees TMEM for QK, not the previous iteration's SMEM stats.
+        findings = check_cluster_arrivals(ptx, count_only_offsets={op.barrier_offset("s", "empty")})
+        assert not findings, "\n".join(f.describe() for f in findings)
 
     op_bad = SparseMlaFwdKernel.get_or_build(64, False, False, False, False, False, None, use_ldred_rowmax=True)
     with (

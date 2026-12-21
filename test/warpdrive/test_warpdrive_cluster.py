@@ -318,7 +318,7 @@ def test_pair_mma_needs_operands_in_both_ctas(cluster, producer):
 
 
 @pytest.mark.parametrize("producer", [Threads, Warps])
-@pytest.mark.parametrize("remote_scope", [None, "cta", "cluster"])
+@pytest.mark.parametrize("remote_scope", [None, "cta", "cluster", "cluster_smem"])
 def test_pair_mma_orders_generic_operand_writes(producer, remote_scope):
     plan = SmemPlan()
     ch = Ring(2, producer, Umma, buffer=plan.buffer("operand", cutlass.Int32), remote_scope=remote_scope)
@@ -326,8 +326,8 @@ def test_pair_mma_orders_generic_operand_writes(producer, remote_scope):
     op.describe()
     assert op.ch.scope.full_targets[1] == (0,)
     assert op.ch.commit_fence == ("smem_async",)
-    assert op.ch.derived_remote_scope == "cluster"
-    assert op.ch.remote_scope == (remote_scope or "cluster")
+    assert op.ch.derived_remote_scope == "cluster_smem"
+    assert op.ch.remote_scope == (remote_scope or "cluster_smem")
 
 
 @pytest.mark.parametrize("reader", ["all", "leader"])
@@ -542,16 +542,24 @@ def compile_toy(op):
     return compile_tvm_ffi(op, out, cutlass.Int32(1), name=op.get_name())
 
 
-def test_buffered_pair_mma_emits_cluster_handoff(tmp_path):
-    """Overriding the proxy fence must not drop the peer release or acquire."""
+def test_restricted_scope_requires_thread_to_mma_publication():
+    with pytest.raises(ValueError, match="Threads/Warps -> Umma"):
+        Ring(1, Threads, Threads, remote_scope="cluster_smem")
+
+
+@pytest.mark.parametrize("producer", [Threads, Warps])
+def test_buffered_pair_mma_emits_cluster_handoff(tmp_path, producer):
+    """Overriding the proxy fence must not drop either CTA's release or the acquire."""
     from kernel_ptx import compile_ptx
+
+    from attn_gym.warpdrive.ptx_check import check_cluster_arrivals
 
     class BufferedPair(ClusterToy):
         def __init__(self):
             super().__init__(PAIR)
             self.smem_plan = SmemPlan()
             operand = self.smem_plan.buffer("operand", cutlass.Int32)
-            self.ch = Slots(2, Threads, Umma, buffer=operand, commit_fence=())
+            self.ch = Slots(2, producer, Umma, buffer=operand, commit_fence=())
 
         @cute.kernel
         def kernel(self, out: cute.Tensor, n: cutlass.Int32):
@@ -559,8 +567,23 @@ def test_buffered_pair_mma_emits_cluster_handoff(tmp_path):
             self.run_roles(SimpleNamespace(out=out, n=n))
 
     ptx = compile_ptx(tmp_path, compile_toy, BufferedPair())
-    assert "mbarrier.arrive.release.cluster.shared::cluster" in ptx
-    assert "mbarrier.try_wait.parity.acquire.cluster.shared::cta" in ptx
+    # SMEM operands take the restricted handoff: no GPU-scope membar or L1 invalidation.
+    assert "mbarrier.arrive.release.cluster.shared::cluster" not in ptx and ".acquire.cluster." not in ptx
+    assert "mbarrier.arrive.relaxed.cluster.shared::cluster" in ptx
+    # The leader uses the same mapped arrival, not a weaker local RMW on the same phase.
+    assert not re.search(r"mbarrier\.arrive(?:\.(?:release|relaxed)\.cta)?\.shared(?:::cta)?\.b64", ptx)
+    # Only the two FULL slots need restricted waits. EMPTY, including the producer
+    # tail, observes tcgen05.commit locally like the other MMA completion barriers.
+    restricted = re.findall(r"mbarrier\.try_wait\.parity\.relaxed\.cluster\.shared::cta\.b64\s+%p\d+,\s*\[(.*?)\]", ptx)
+    assert len(set(restricted)) == 2
+    assert not check_cluster_arrivals(ptx)
+    for fence, op in (
+        ("fence.release.sync_restrict::shared::cta.cluster;", "mbarrier.arrive"),
+        ("fence.acquire.sync_restrict::shared::cluster.cluster;", "mbarrier.try_wait"),
+    ):
+        assert fence in ptx
+        (finding,) = check_cluster_arrivals(ptx.replace(fence, "", 1))
+        assert finding.rule == "cluster-fence" and finding.text.startswith(op)
 
 
 def test_toy_scopes():

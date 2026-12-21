@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from types import SimpleNamespace
+from typing import Literal
 
 import cutlass
 from cutlass import Int32, Uint32, cute, pipeline
@@ -1399,6 +1400,17 @@ class WarpSpecialized(metaclass=_KernelType):
             off += b.n
         return plan, off
 
+    def barrier_offset(self, name: str, side: Literal["full", "empty"]) -> int:
+        """Byte offset of a channel's first FULL or EMPTY mbarrier from the barrier array base."""
+        self._collect()
+        if side not in ("full", "empty"):
+            raise ValueError(f"expected 'full' or 'empty', got {side!r}")
+        if name not in self._ws_chans or self._ws_chans[name].named:
+            raise ValueError(f"no mbarrier channel named {name!r}")
+        plan, _ = self._barrier_plan()
+        start = next(off for owner, off, _ in plan if owner == name)
+        return 8 * (start if side == "full" else start + self._ws_chans[name].n)
+
     @property
     def named_barrier_ids(self) -> dict:
         """``{channel: ([full id per slot], [empty id per slot])}`` of the named-barrier
@@ -1956,8 +1968,8 @@ class WarpSpecialized(metaclass=_KernelType):
             if cutlass.const_expr(self.cluster.pair):
                 bar = self._ws_tmem_dealloc_bar
                 peer = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) ^ 1
-                mbarrier_arrive(bar, peer, scope=nvvm.MemScopeKind.CLUSTER)
-                mbarrier_wait(bar, 0, scope=nvvm.MemScopeKind.CLUSTER)
+                mbarrier_arrive(bar, peer, scope="cluster")
+                mbarrier_wait(bar, 0, scope="cluster")
             tcgen05_after_thread_sync()
             cute.arch.dealloc_tmem(ptr, self.tmem_plan.alloc_cols, is_two_cta=self.cluster.pair)
 

@@ -107,7 +107,7 @@ def test_import_selects_only_available_api(monkeypatch, installed: str):
     spec.loader.exec_module(selected)
     assert selected.Arch is arch
     assert selected.FastDivmodDivisor is divisor
-    assert (selected.mbarrier_arrive is arrive) == (Version(installed) >= Version("4.7"))
+    assert (selected._mbarrier_arrive is arrive) == (Version(installed) >= Version("4.7"))
     assert (selected.store_async_dsmem is store) == modern
     assert selected.NATIVE_MULTI_ADVANCE == modern
     assert selected.COMPILE_OPTIONS == ((("divmod", "legacy"),) if divmod_flip else ())

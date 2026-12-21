@@ -337,7 +337,10 @@ What the layer supplies, checks and leaves to you:
     `st.async` refills, multicast `Tma -> Threads/Warps`, and any channel with
     `remote_scope="cluster"`) uses paired cluster-scope remote releases
     (`mbarrier.arrive.release.cluster.shared::cluster`) and cluster-scope acquire waits
-    (`mbarrier.try_wait.parity.acquire.cluster.shared::cta`). Cross-CTA channels that keep
+    (`mbarrier.try_wait.parity.acquire.cluster.shared::cta`). Buffered `Threads/Warps -> Umma`
+    uses [SMEM-restricted cluster ordering](clusters.md#memory-scope) on FULL by default; it
+    publishes only each writer CTA's own SMEM, not global memory. Its commit-only EMPTY side
+    waits at CTA scope under the MMA reuse assumption. Cross-CTA channels that keep
     `remote_scope="cta"` (e.g. `Umma`/count-only handoffs) do not establish cross-CTA generic
     memory ordering and assume no generic read/write ordering is needed across CTAs.
     `entry_sync=True` emits `barrier.cluster.arrive.relaxed` + `wait`, which pairs with

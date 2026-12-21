@@ -41,6 +41,7 @@ from attn_gym.warpdrive.protocol import fence_skip, teardown_skip
 from attn_gym.warpdrive.ptx_check import (
     UNCHECKED_COPY_DRAIN_FILE,
     check_bulk_copies,
+    check_cluster_arrivals,
     check_tcgen05_sync,
 )
 
@@ -65,6 +66,119 @@ AFTER = "\ttcgen05.fence::after_thread_sync;"
 BEFORE = "\ttcgen05.fence::before_thread_sync;"
 MMA = "\t{ .reg .pred p; setp.ne.b32 p, %r6, 0; tcgen05.mma.cta_group::1.kind::f16 [%r1], %rd2, %rd3, %r4, p; }"
 COMMIT = "\ttcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r1];"
+
+
+@pytest.mark.parametrize("scope", ["", ".release.cta", ".relaxed.cta"])
+@pytest.mark.parametrize("order", ["acquire", "relaxed"])
+def test_cluster_arrivals_match_peer_barriers_by_offset(scope, order):
+    ptx = _entry(f"""
+        add.s32 %r2, %r1, 160;
+        mapa.shared::cluster.u32 %r3, %r2, 0;
+        mbarrier.arrive{scope}.shared::cluster.b64 _, [%r3], 1;
+        mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%r3], 1;
+        mbarrier.arrive.expect_tx.shared::cluster.b64 _, [%r3], 16;
+        mbarrier.arrive.shared.b64 %rd1, [%r2];
+        add.s32 %r4, %r1, 168;
+        mapa.shared::cluster.u32 %r5, %r4, 0;
+        mbarrier.arrive.shared::cluster.b64 _, [%r5], 1;
+        add.s32 %r6, %r1, 160;
+        mbarrier.try_wait.parity.{order}.cluster.shared::cta.b64 %p1, [%r6], 0;
+        fence.acquire.sync_restrict::shared::cluster.cluster;
+    """)
+    findings = check_cluster_arrivals(ptx)
+    # Only a full cluster acquire permits the local CTA arrival, full release and transaction arm.
+    assert len(findings) == (4 if order == "relaxed" else 1)
+    assert all(f.rule == "cluster-arrive" and "[%r6]" in f.origin_text for f in findings)
+    assert "[%r3]" in findings[0].text
+
+
+RESTRICTED_RELEASE = "fence.release.sync_restrict::shared::cta.cluster;"
+REMOTE = "mbarrier.arrive.shared::cluster.b64 _, [%r2], 1;"
+RELAXED = "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%r2], 1;"
+
+
+@pytest.mark.parametrize(
+    "setup, arrival",
+    [
+        ("mapa.u64 %rd2, %rd1, 0;", "mbarrier.arrive.b64 _, [%rd2];"),
+        ("", "mbarrier.arrive.release.cta.shared::cluster.multicast::cluster::32b.b64 _, [%rd1], 3;"),
+    ],
+)
+def test_cluster_arrivals_recognize_remote_addressing(setup, arrival):
+    wait = "mbarrier.try_wait.parity.acquire.cluster.b64 %p1, [%rd1], 0;"
+    (finding,) = check_cluster_arrivals(_entry(setup + arrival + wait))
+    assert finding.rule == "cluster-arrive"
+
+
+@pytest.mark.parametrize(
+    "arrival",
+    [
+        REMOTE.replace("arrive.", "arrive.release.cluster."),
+        RESTRICTED_RELEASE + RELAXED,
+        RESTRICTED_RELEASE + RELAXED.replace("shared::cluster", "shared::cta"),
+    ],
+)
+def test_cluster_arrival_needs_cluster_wait(arrival):
+    (finding,) = check_cluster_arrivals(_entry(arrival + "mbarrier.try_wait.parity.shared.b64 %p1, [%r2], 0;"))
+    assert finding.rule == "cluster-arrive"
+
+
+@pytest.mark.parametrize("boundary", ["@%p1 bra done;", "st.shared.b32 [%r1], 0;", "bar.sync 0;", "target:"])
+def test_restricted_release_cannot_cross_boundary(boundary):
+    setup = "shl.b32 %r3, %r4, 3; selp.b32 %r5, %r3, 0, %p2;"
+    assert not check_cluster_arrivals(_entry(RESTRICTED_RELEASE + setup + RELAXED))
+    branch = "@%p1 bra target;" if boundary == "target:" else ""
+    ptx = _entry(branch + RESTRICTED_RELEASE + boundary + "\n" + setup + RELAXED + "done:\n")
+    assert "cluster-fence" in {f.rule for f in check_cluster_arrivals(ptx)}
+
+
+@pytest.mark.parametrize("between", ["", "bar.warp.sync -1;", "@%p1 membar.cta;", "@%p1 bra skip; membar.cta; skip:\n"])
+def test_remote_arrival_needs_lane_fence_on_every_path(between):
+    ptx = _entry("st.shared.b32 [%r1], 1;" + between + REMOTE)
+    (finding,) = check_cluster_arrivals(ptx)
+    assert finding.rule == "cluster-store" and finding.origin_text.startswith("st.shared")
+
+
+@pytest.mark.parametrize(
+    "fence",
+    [
+        "membar.cta;",
+        "fence.proxy.async.shared::cta;",
+        "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;",
+        "fence.acq_rel.cta;",
+    ],
+)
+def test_lane_fence_orders_remote_arrival(fence):
+    store = "st.shared.b32 [%r1], 1;"
+    assert not check_cluster_arrivals(_entry(store + fence + REMOTE))
+    assert not check_cluster_arrivals(_entry(store + REMOTE.replace("arrive.", "arrive.release.cluster.")))
+
+
+def test_remote_arrival_on_another_lane_does_not_publish_this_lanes_store():
+    ptx = _entry(f"setp.eq.u32 %p1, %tid.x, 0; @%p1 st.shared.b32 [%r1], 1; @!%p1 {REMOTE}")
+    assert not check_cluster_arrivals(ptx.replace(")\n{", ") .reqntid 32\n{"))
+
+
+def test_cluster_scheduler_store_does_not_reach_a_different_warps_arrival():
+    # Like MLA, the scheduler is selected by both warp and CTA rank, the relay by warp alone.
+    ptx = _entry(f"""
+        setp.ge.u32 %p1, %tid.x, 32;
+        setp.ne.u32 %p2, %cluster_ctarank, 0;
+        or.pred %p3, %p1, %p2;
+        @%p3 bra skip;
+        st.shared.b32 [%r1], 1;
+        skip:
+        @%p1 {REMOTE}
+    """).replace(")\n{", ") .reqntid 64\n{")
+    assert not check_cluster_arrivals(ptx)
+    (finding,) = check_cluster_arrivals(ptx.replace("@%p1 ", "@!%p1 "))
+    assert finding.rule == "cluster-store"
+
+
+def test_count_only_exemption_does_not_publish_to_other_barriers():
+    ptx = _entry("st.shared.b32 [%r1], 1;" + REMOTE.replace("%r2", "%r2+8") + REMOTE)
+    (finding,) = check_cluster_arrivals(ptx, count_only_offsets={8})
+    assert finding.rule == "cluster-store" and "[%r2]" in finding.text
 
 
 def _rules(*lines: str, **kwargs) -> list[str]:
