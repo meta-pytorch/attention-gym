@@ -147,6 +147,7 @@ from .kda_common import (
     raw_beta_wait,
     solve_mma,
     solve_mma_desc,
+    solve_tile,
     solve_tile_bytes,
     solve_tile_desc,
     solve_type,
@@ -168,10 +169,9 @@ from .ptx import (
     ld_global_v,
     st_shared_v4,
     swizzle_xor_128b,
-    tmem_ld,
 )
 from .ragged import make_ragged_tmas
-from .tmem_tiles import load_tmem, store_operand, store_tmem, tmem_tile
+from .tmem_tiles import lane_half, load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
 CG0_WARPS = [range(4), range(4, 8)]  # two round-robin compute-group-0 instances
@@ -776,8 +776,6 @@ class KdaRecompute(WarpSpecialized):
         ov_col = ((lane // 8) & 1) * 8
         value_dim, row_valid = self._state_row(lane, warp)
         value_base = warp * (32 if self.d_v == 128 else 16)
-        lane_base = tmem.base.toint() + ((32 * (warp % 4)) << 16)  # warp-uniform: this subpartition
-        cols = {name: tmem.cols(name) for name in ("state", "sin", "ks", "u", "yin", "uin")}
         ov_lo = box128(ov_row, value_base + ov_col)
         ov_hi = box128(ov_row, value_base + 16 + ov_col)
         tiles = {
@@ -785,8 +783,10 @@ class KdaRecompute(WarpSpecialized):
             "sin": tmem_tile(tmem, "sin", warp % 4, self.d_k // 2, Int32),
             "u": tmem_tile(tmem, "u", warp % 4, B_T),
             "uin": tmem_tile(tmem, "uin", warp % 4, B_T // 2, Int32),
+            "ks": tmem_tile(tmem, "ks", warp % 4, B_T),
+            "yin": solve_tile(tmem, "yin", warp % 4, self.solve_type),
         }
-        geo = (lane, lane_base, cols, ov_lo, ov_hi, value_dim, row_valid, tiles)
+        geo = (lane, ov_lo, ov_hi, value_dim, row_valid, tiles)
         # Completed waits on the KS and U accumulators and on the right-half state updates.
         n_ks = Int32(0)
         n_u = Int32(0)
@@ -866,7 +866,7 @@ class KdaRecompute(WarpSpecialized):
     ):
         """An item's first chunk: the seed of both state halves (or zeros) and the chunk-0
         checkpoint row, Y (carrying the seeded state), U."""
-        lane, lane_base, cols, ov_lo, ov_hi, _vd, _rv, _t = geo
+        lane, ov_lo, ov_hi, _vd, _rv, tiles = geo
         io = self.io_dtype
         # Without an initial state no seed loads TMEM before the next fenced wait.
         skip = None if self.use_initial_state else "after"
@@ -899,11 +899,11 @@ class KdaRecompute(WarpSpecialized):
             with self.trace_region("ks.wait"):
                 spin_wait(tstate + KS, n_ks & 1)
             n_ks += 1
-            ks_lo = tmem_ld("16x256b", 2, lane_base + cols["ks"])
+            ks_lo = load_tmem(lane_half(tiles["ks"], 0))
             for r in cutlass.range_constexpr(4):
                 y_lo[2 * r], y_lo[2 * r + 1] = beta_residual(v_lo[r], *betas[r], ks_lo[2 * r], ks_lo[2 * r + 1], io)
             if cutlass.const_expr(self.d_v == 128):
-                ks_hi = tmem_ld("16x256b", 2, lane_base + (16 << 16) + cols["ks"])
+                ks_hi = load_tmem(lane_half(tiles["ks"], 1))
                 for r in cutlass.range_constexpr(4):
                     y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(v_hi[r], *betas[r], ks_hi[2 * r], ks_hi[2 * r + 1], io)
         else:
@@ -911,9 +911,9 @@ class KdaRecompute(WarpSpecialized):
                 y_lo[2 * r], y_lo[2 * r + 1] = beta_residual(v_lo[r], *betas[r], None, None, io)
                 if cutlass.const_expr(self.d_v == 128):
                     y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(v_hi[r], *betas[r], None, None, io)
-        stage_y(lane_base + cols["yin"], y_lo, y_hi, self.d_v == 128, self.solve_type, tstate + YIN)
+        stage_y(tiles["yin"], y_lo, y_hi, self.d_v == 128, self.solve_type, tstate + YIN)
         raw_beta_release(raw, beta, stage)
-        n_u = self.stage_u(tstate, n_u, geo)
+        n_u = self.stage_u(tstate, n_u, tiles)
         eh.release(signal=False)  # signal-only channel (see __init__)
         return exchange, ckpt, n_ks, n_u
 
@@ -923,7 +923,7 @@ class KdaRecompute(WarpSpecialized):
         as it is stored), fp32 state decayed by the first chunk's exp2(g_last), and with
         ``with_row`` (the item writes chunk 0) the chunk-0 checkpoint row from the operand
         words."""
-        _l, _lb, _c, _lo, _hi, value_dim, row_valid, tiles = geo
+        _l, _lo, _hi, value_dim, row_valid, tiles = geo
         io = self.io_dtype
         if cutlass.const_expr(not self.entry_states):
             src = params.state_in[batch, head, value_dim, None]
@@ -963,7 +963,7 @@ class KdaRecompute(WarpSpecialized):
     @cute.jit
     def zero_row(self, params, ckpt, geo):
         """Chunk 0's checkpoint row with no initial state: zeros."""
-        _l, _lb, _c, _lo, _hi, value_dim, row_valid, _t = geo
+        _l, _lo, _hi, value_dim, row_valid, _tiles = geo
         ch = ckpt.acquire(skip_fence="after", reason=AFTER_FENCE_COVERED)
         ch.access(write=True, by="threads")
         zero = Int32(0)
@@ -985,9 +985,8 @@ class KdaRecompute(WarpSpecialized):
         return ckpt
 
     @cute.jit
-    def stage_u(self, tstate, n_u, geo):
+    def stage_u(self, tstate, n_u, tiles):
         """Wait for U = T Y and publish its io copy as the state update's operand."""
-        _l, _lb, _c, _lo, _hi, _vd, _rv, tiles = geo
         with self.trace_region("u.wait"):
             spin_wait(tstate + U, n_u & 1)
         stage_u16(tiles["u"], tiles["uin"], self.io_dtype, tstate + UIN)
@@ -1012,7 +1011,7 @@ class KdaRecompute(WarpSpecialized):
         seqlen,
     ):
         """A chunk after the first: right state half (operand, decay, checkpoint), Y, U."""
-        lane, lane_base, cols, ov_lo, ov_hi, value_dim, row_valid, tiles = geo
+        lane, ov_lo, ov_hi, value_dim, row_valid, tiles = geo
         io = self.io_dtype
         d_k = self.d_k
         half_blocks = d_k // 32
@@ -1049,10 +1048,10 @@ class KdaRecompute(WarpSpecialized):
         with self.trace_region("ks.wait"):
             spin_wait(tstate + KS, n_ks & 1)
         n_ks += 1
-        ks_lo = tmem_ld("16x256b", 2, lane_base + cols["ks"])
+        ks_lo = load_tmem(lane_half(tiles["ks"], 0))
         ks_hi = [Float32(0.0)] * 8
         if cutlass.const_expr(self.d_v == 128):
-            ks_hi = tmem_ld("16x256b", 2, lane_base + (16 << 16) + cols["ks"])
+            ks_hi = load_tmem(lane_half(tiles["ks"], 1))
         s_beta = params.s_beta + stage * (B_T * 4)
         y_lo = []
         y_hi = [Float32(0.0)] * 8
@@ -1063,9 +1062,9 @@ class KdaRecompute(WarpSpecialized):
             y_lo += beta_residual(v_lo[r], b0, b1, ks_lo[2 * r], ks_lo[2 * r + 1], io)
             if cutlass.const_expr(self.d_v == 128):
                 y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(v_hi[r], b0, b1, ks_hi[2 * r], ks_hi[2 * r + 1], io)
-        stage_y(lane_base + cols["yin"], y_lo, y_hi, self.d_v == 128, self.solve_type, tstate + YIN)
+        stage_y(tiles["yin"], y_lo, y_hi, self.d_v == 128, self.solve_type, tstate + YIN)
         raw_beta_release(raw, beta, stage)
-        n_u = self.stage_u(tstate, n_u, geo)
+        n_u = self.stage_u(tstate, n_u, tiles)
         eh.release(signal=False)  # signal-only channel (see __init__)
         return exchange, ckpt, n_ks, n_u, n_upd
 
