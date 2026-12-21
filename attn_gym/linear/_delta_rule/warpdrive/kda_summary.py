@@ -171,6 +171,7 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import make_ragged_tmas
+from .tmem_tiles import tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
 RAW_STAGES = 8
@@ -769,7 +770,11 @@ class KdaSummary(WarpSpecialized):
                 cols[chain, region] = lane_base + tmem.cols(f"{region}_{name}")
         ov_lo = box128(ov_row, value_base + ov_col)
         ov_hi = box128(ov_row, value_base + 16 + ov_col)
-        geo = (lane, cols, ov_lo, ov_hi, value_dim, row_valid_h, key_dim, row_valid_m)
+        tiles = {}
+        for chain, name in self.chain_names():
+            tiles[chain, "u"] = tmem_tile(tmem, f"u_{name}", warp % 4, B_T)
+            tiles[chain, "uin"] = tmem_tile(tmem, f"uin_{name}", warp % 4, B_T // 2, Int32)
+        geo = (lane, cols, ov_lo, ov_hi, value_dim, row_valid_h, key_dim, row_valid_m, tiles)
         # Completed waits on the KS accumulators, the U accumulators (both chains per epoch)
         # and the right-half state updates (both chains per epoch).
         n_ks_h = Int32(0)
@@ -844,7 +849,7 @@ class KdaSummary(WarpSpecialized):
         seqlen,
     ):
         """An item's first chunk: M's identity seed, Y (only M can carry a state), U."""
-        lane, cols, ov_lo, ov_hi, _vd, _rvh, _kd, _rvm = geo
+        lane, cols, ov_lo, ov_hi, _vd, _rvh, _kd, _rvm, _t = geo
         io = self.io_dtype
         eh = exchange.wait()
         s_ex = params.s_g + eh.index * (self.d_k * B_T * 4)
@@ -885,7 +890,7 @@ class KdaSummary(WarpSpecialized):
     def seed_identity(self, geo, tstate, s_ex):
         """M's identity seed -> fp16 state operand (left half, then right, each published as
         soon as it is stored) and fp32 state decayed by the first chunk's exp2(g_last)."""
-        _l, cols, _lo, _hi, _vd, _rvh, key_dim, _rvm = geo
+        _l, cols, _lo, _hi, _vd, _rvh, key_dim, _rvm, _t = geo
         io = self.io_dtype
         zero = opaque_f32_zero()
         one = zero + Float32(1.0)
@@ -928,7 +933,7 @@ class KdaSummary(WarpSpecialized):
     def residual_with_state(self, geo, chain: cutlass.Constexpr, v_lo, v_hi, betas):
         """fp32 ``beta (V - KS)`` fragments (``16x256b`` layout) of ``chain`` from its KS
         accumulator (after its ``KS`` wait)."""
-        _l, cols, _lo, _hi, _vd, _rvh, _kd, _rvm = geo
+        _l, cols, _lo, _hi, _vd, _rvh, _kd, _rvm, _t = geo
         io = self.io_dtype
         two = self.d_v == 128 if chain == H else self.d_k == 128
         y_lo = []
@@ -945,18 +950,18 @@ class KdaSummary(WarpSpecialized):
     @cute.jit
     def stage_u(self, tstate, n_u, geo):
         """Wait for U_X = T Y_X and publish its io copy as the next MMA operand, H then M."""
-        _l, cols, _lo, _hi, _vd, _rvh, _kd, _rvm = geo
+        _l, _c, _lo, _hi, _vd, _rvh, _kd, _rvm, tiles = geo
         for chain in cutlass.range_constexpr(self.first_chain, M + 1, CHAIN):
             with self.trace_region("u.wait"):
                 spin_wait(tstate + chain + U, n_u & 1)
-            stage_u16(cols[chain, "u"], cols[chain, "uin"], self.io_dtype, tstate + chain + UIN)
+            stage_u16(tiles[chain, "u"], tiles[chain, "uin"], self.io_dtype, tstate + chain + UIN)
         return n_u + 1
 
     @cute.jit
     def right_half(self, params, tstate, n_upd, geo, chain: cutlass.Constexpr, exchange, eh):
         """``chain``'s right key half after the previous update: fp16 operand, then the fp32
         decay by exp2(g_last). Takes the exchange stage on the first chain."""
-        _l, cols, _lo, _hi, _vd, _rvh, _kd, _rvm = geo
+        _l, cols, _lo, _hi, _vd, _rvh, _kd, _rvm, _t = geo
         io = self.io_dtype
         half_blocks = self.d_k // 32
         with self.trace_region("sacc_r.wait"):
@@ -1011,7 +1016,7 @@ class KdaSummary(WarpSpecialized):
         seqlen,
     ):
         """A chunk after the first: right state halves of H and M, Y, U."""
-        lane, cols, ov_lo, ov_hi, _vd, _rvh, _kd, _rvm = geo
+        lane, cols, ov_lo, ov_hi, _vd, _rvh, _kd, _rvm, _t = geo
         stage = raw_beta_wait(raw, beta, n_raw, RAW_STAGES)
         eh = None
         for chain in cutlass.range_constexpr(self.first_chain, M + 1, CHAIN):
@@ -1041,7 +1046,7 @@ class KdaSummary(WarpSpecialized):
     def store_states(self, params, geo, piece, head, write_end, seqlen):
         """TMEM H and M -> ``state_h`` / ``state_m`` when the item ends its piece; an empty
         piece writes H = 0 and M = I."""
-        _l, cols, _lo, _hi, value_dim, row_valid_h, key_dim, row_valid_m = geo
+        _l, cols, _lo, _hi, value_dim, row_valid_h, key_dim, row_valid_m, _t = geo
         d_k = self.d_k
         outs = ((M, params.state_m, key_dim, row_valid_m),)
         if cutlass.const_expr(not self.transition_only):

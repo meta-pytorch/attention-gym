@@ -70,7 +70,7 @@ def item_checkpoint_row(
 def store_checkpoint(
     checkpoint,
     boundary,
-    taddr,
+    state,
     row_valid,
     first: cutlass.Constexpr[int],
     width: cutlass.Constexpr[int],
@@ -82,4 +82,4 @@ def store_checkpoint(
     if cutlass.const_expr(checkpoint is not None):
         position, dst = checkpoint
         if position == boundary:
-            store_tmem_state(dst, taddr, row_valid, first, width, dst.element_type.width // 8)
+            store_tmem_state(dst, state, row_valid, first, width, dst.element_type.width // 8)

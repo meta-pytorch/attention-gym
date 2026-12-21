@@ -27,18 +27,14 @@ from cutlass.cute.nvgpu import tcgen05
 
 from .kda_common import load_state, warp_arrive
 from .ptx import fmul2, fp32_to_fp16, ld_global_v, ld_shared_f32, opaque_f32_zero
+from .tmem_tiles import tmem_instruction, tmem_tile
+
+STORE_OPS = {"32x32b": tcgen05.St32x32bOp, "16x128b": tcgen05.St16x128bOp, "16x256b": tcgen05.St16x256bOp}
 
 
 def coalesces_seed(dtype, align: int) -> bool:
     """Use paired loads across adjacent lanes for FP32 rows aligned to at least 16 bytes."""
     return align >= 16 and dtype is Float32
-
-
-@cute.jit
-def warp_state(ptr, warp, columns: cutlass.Constexpr[int]):
-    """This warp's (column, row) slice of a TMEM region, in 32-bit words."""
-    state = cute.make_tensor(ptr, cute.make_layout((columns, 128), stride=(1, 1 << 16)))
-    return cute.local_tile(state, (columns, 32), (0, warp))
 
 
 @cute.jit
@@ -52,19 +48,11 @@ def seed_store(
 
     Tile the atom over its own 32 threads, not across four warps as ``make_tmem_copy``
     would. The 16-row stores can then target just rows 0-15 for a 64-wide value tile.
+    The atom is the instruction ``tmem_tiles.store_tmem`` would issue for the tile.
     """
-    columns, rows = shape
     dtype = dst.element_type
-    if cutlass.const_expr(rows == 32):
-        op = tcgen05.St32x32bOp(tcgen05.Repetition(columns))
-    else:
-        assert cutlass.const_expr(rows == 16)
-        if cutlass.const_expr(dtype is Int32):
-            op = tcgen05.St16x128bOp(tcgen05.Repetition(columns // 4))
-        else:
-            assert cutlass.const_expr(dtype is Float32)
-            op = tcgen05.St16x256bOp(tcgen05.Repetition(columns // 8))
-    atom = cute.make_copy_atom(op, dtype)
+    name, num = tmem_instruction(*shape, dtype)
+    atom = cute.make_copy_atom(STORE_OPS[name](tcgen05.Repetition(num)), dtype)
     st = cute.make_tiled_copy(atom, atom.layout_dst_tv, shape).get_slice(cute.arch.lane_idx())
     coords = st.partition_S(cute.make_identity_tensor(dst.shape))
     return st, st.partition_D(dst), coords
@@ -126,8 +114,8 @@ def clear_state(state: cute.Tensor):
 @cute.jit
 def kda_seed_tiles(tmem, warp, d_k: cutlass.Constexpr[int]):
     """The FP32 accumulator and the input-precision MMA operand (two values per word)."""
-    state = warp_state(tmem.ptr("state"), warp, d_k)
-    sin = warp_state(cute.recast_ptr(tmem.ptr("sin"), dtype=Int32), warp, d_k // 2)
+    state = tmem_tile(tmem, "state", warp, d_k)
+    sin = tmem_tile(tmem, "sin", warp, d_k // 2, Int32)
     return state, sin
 
 

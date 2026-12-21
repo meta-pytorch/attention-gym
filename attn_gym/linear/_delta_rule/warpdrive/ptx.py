@@ -134,7 +134,7 @@ def stmatrix(addr, words, trans: cutlass.Constexpr[bool] = False):
 
 
 # 32-bit registers per thread of one x1 tcgen05.ld/st of each shape.
-_TMEM_REGS = {"32x32b": 1, "16x64b": 1, "16x128b": 2, "16x256b": 4}
+TMEM_REGS = {"32x32b": 1, "16x64b": 1, "16x128b": 2, "16x256b": 4}
 
 
 @cute.jit
@@ -149,7 +149,7 @@ def tmem_ld(shape: cutlass.Constexpr[str], num: cutlass.Constexpr[int], taddr, d
 
     For ``16x256b``, value ``k`` of each x1 block is row ``lane // 4 + 8 * ((k // 2) % 2)``,
     column ``2 * (lane % 4) + k % 2 + 8 * block`` (the mma.sync accumulator fragment)."""
-    n = _TMEM_REGS[shape] * num
+    n = TMEM_REGS[shape] * num
     regs = ", ".join(f"${i}" for i in range(n))
     out = inline_ptx(
         f"tcgen05.ld.sync.aligned.{shape}.x{num}.b32 {{{regs}}}, [${n}];",
@@ -164,7 +164,7 @@ def tmem_st(shape: cutlass.Constexpr[str], taddr, values):
     """``tcgen05.st.sync.aligned.{shape}.x{num}.b32`` of 32-bit ``values`` (num from their count).
     Complete with ``cute.arch.fence_view_async_tmem_store()`` before a reader is signalled."""
     n = len(values)
-    num = n // _TMEM_REGS[shape]
+    num = n // TMEM_REGS[shape]
     regs = ", ".join(f"${i + 1}" for i in range(n))
     inline_ptx(
         f"tcgen05.st.sync.aligned.{shape}.x{num}.b32 [$0], {{{regs}}};",
