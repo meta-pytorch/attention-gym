@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, overload
 
@@ -36,7 +37,7 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
     """Fused ``gather_attn`` backend options, validated and then ignored by ``Impl.REFERENCE``.
 
     ``autotune`` applies to the Triton kernels, whose candidates differ in floating-point
-    order. CuTe has one schedule and ignores it.
+    order. CuTe selects a schedule without tuning.
     """
 
     backend: Literal["cute", "triton"]
@@ -52,6 +53,26 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
     ``False`` there, including when Triton is the automatic choice. Without autograd nothing is
     saved on either backend."""
 
+    rescale_threshold: float
+    """Maximum rise in log2 units before eligible CuTe inference rescales its accumulator.
+    Changes rounding. Accepts finite nonnegative float64-range numbers
+    (``0.0 <= T <= sys.float_info.max``).
+
+    Omit to default to 6.0 (FlashMLA) on eligible CuTe MLA inference (``1 <= H <= 64`` on
+    1-CTA, and ``65 <= H <= 128`` on gather4 with CuTeDSL 4.8+ and eligible layouts)
+    and 0.0 elsewhere. Pass 0.0 on CuTe for exact per-block rescaling (and the sequential
+    two-CTA QK reduction for ``65 <= H <= 128``). Triton rejects any explicit value (including
+    when chosen automatically or under ``batch_invariant=True``), and CuTe rejects explicit
+    positive values when autograd records the call or when ``65 <= H <= 128`` gather4 delayed
+    rescaling is ineligible (older CuTeDSL or unsupported layout). ``Impl.REFERENCE`` validates
+    and ignores the option.
+
+    In a GB300 prototype sweep, 6.0 matched FA4's 8.0 throughput while giving four times
+    the BF16 headroom. In a power-of-two sweep with m equal same-sign payloads at integer
+    rise T, the finite limit was BF16max / (m * 2**T) (first overflowing powers of two at
+    T=6: 2**122 for one payload and 2**112 for 1024).
+    """
+
     batch_invariant: bool
     """Use fixed Triton forward arithmetic, independent of batching and packing.
     Defaults to False. Preserves output/LSE bits for the same ordered keys, sink and scale
@@ -63,6 +84,7 @@ KERNEL_OPTION_SPEC: KernelOptionSpec = {
     **TUNING_OPTION_SPEC,
     "backend": (("cute", "triton"), None),
     "bwd_recompute_p": (bool, True),
+    "rescale_threshold": (float, None),
     "batch_invariant": (bool, False),
 }
 
@@ -335,6 +357,13 @@ def gather_attn(
     """
     selected_impl = resolve_impl(impl)
     options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="gather_attn")
+    # Only user values need checking. Converting the spec's default here makes
+    # Dynamo lift an unused symbolic float even for Triton and training graphs.
+    if kernel_options is not None and "rescale_threshold" in kernel_options:
+        threshold = options["rescale_threshold"]
+        if not 0.0 <= threshold <= sys.float_info.max:
+            raise ValueError("kernel_options['rescale_threshold'] must be finite and non-negative")
+        options["rescale_threshold"] = float(threshold)
 
     query_latent, query_rope = _split_input(query, "query")
     paired = query_rope is not None
@@ -440,6 +469,7 @@ def gather_attn(
             local_rope=local_rope,
             backend=backend,
             bwd_recompute_p=options["bwd_recompute_p"],
+            rescale_threshold=options["rescale_threshold"],
             autotune=options["autotune"],
             batch_invariant=options["batch_invariant"],
             local_v=local_v,

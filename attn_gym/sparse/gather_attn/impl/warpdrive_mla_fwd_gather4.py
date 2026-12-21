@@ -104,7 +104,6 @@ class MlaGather4Params(Mla1CtaParams):
     qr_layout: cute.Layout | None
     p_atom: cute.CopyAtom | None
     p_view: cute.Tensor | None
-    rescale_threshold: Float32
     o_atom: cute.CopyAtom | None
     o_view: cute.Tensor | None
 
@@ -408,6 +407,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             scale,
             s_layout,
             o_layout,
+            rescale_threshold,
             v_atom,
             k_atom,
             qv_atom,
@@ -416,7 +416,6 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             qr_ts,
             p_atom,
             p_view,
-            rescale_threshold,
             o_atom,
             o_view,
         )
