@@ -1220,12 +1220,18 @@ def sparse_mla_fwd(
     save_o_lo: bool | None = None,
     bwd_max: torch.Tensor | None = None,
     bwd_inv_sum: torch.Tensor | None = None,
+    rescale_threshold: float = 0.0,
     checked: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Return ``(O, LSE, P, row_max, O_lo)`` for shared-KV sparse MLA.
 
-    Uses the 1-CTA kernel for ``1 <= H <= 64`` except in recompute-P training.
-    Recompute-P training and ``65 <= H <= 128`` use the 2-CTA kernel.
+    Uses one CTA for ``1 <= H <= 64`` except in recompute-P training. For
+    ``65 <= H <= 128``, saved-P training and delayed-rescale inference with
+    aligned index rows and uniform KV pitch use a gather4 CTA pair. Set
+    ``rescale_threshold=0.0`` for exact per-block rescaling in inference.
+    Both exact inference and recompute-P training use the sequential pair.
+    Both single-gather kernels sum two partial dot products, which can round
+    differently from the sequential reduction used by recompute-P backward.
 
     Q is BF16 ``(B,Sq,H,512)``, KV is ``(B,Sk,1,512)``, and indices are int32
     ``(B,Sq,K)`` (K a positive multiple of 128). With paired cumulative lengths,
@@ -1242,35 +1248,27 @@ def sparse_mla_fwd(
     normalizer for lossless backward softmax reconstruction under extreme logits.
     This is a forward launcher; it does not register an autograd formula.
     """
-    rank = 3 if cu_seqlens_q is not None else 4
-    # The 1-CTA dual GEMM sums alternating 64-feature slabs independently before adding.
-    # For cancellation parity with recompute-P backward, use the same sequential 512-wide reduction.
+    varlen = cu_seqlens_q is not None
+    h = q_latent.shape[-2] if q_latent.ndim == (3 if varlen else 4) else 0
     save = return_p or not bwd_recompute_p
     recompute_training = bwd_recompute_p and (
         bwd_max is not None or _saves_o_lo(save_o_lo, save, (q_latent, kv_latent, q_rope, k_rope), attention_sink)
     )
-    if q_latent.ndim == rank and 1 <= q_latent.shape[-2] <= 64 and not recompute_training:
+    if save or recompute_training:
+        rescale_threshold = 0.0
+    launch = _sparse_mla_fwd_2cta
+    launch_options = {}
+    if 1 <= h <= 64 and not recompute_training:
         from .warpdrive_mla_fwd_1cta import sparse_mla_fwd_1cta
 
-        return sparse_mla_fwd_1cta(
-            q_latent,
-            kv_latent,
-            kv_indices,
-            q_rope=q_rope,
-            k_rope=k_rope,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            attention_sink=attention_sink,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            return_p=return_p,
-            bwd_recompute_p=bwd_recompute_p,
-            save_o_lo=save_o_lo,
-            bwd_max=bwd_max,
-            bwd_inv_sum=bwd_inv_sum,
-            checked=checked,
-        )
-    return _sparse_mla_fwd_2cta(
+        launch = sparse_mla_fwd_1cta
+    elif 65 <= h <= 128 and (not bwd_recompute_p or rescale_threshold > 0.0):
+        from .warpdrive_mla_fwd_gather4 import sparse_mla_fwd_gather4, supports_gather4_mla_fwd
+
+        if supports_gather4_mla_fwd(kv_latent, k_rope, kv_indices, varlen=varlen):
+            launch = sparse_mla_fwd_gather4
+            launch_options["rescale_threshold"] = rescale_threshold
+    return launch(
         q_latent,
         kv_latent,
         kv_indices,
@@ -1287,4 +1285,5 @@ def sparse_mla_fwd(
         bwd_max=bwd_max,
         bwd_inv_sum=bwd_inv_sum,
         checked=checked,
+        **launch_options,
     )
