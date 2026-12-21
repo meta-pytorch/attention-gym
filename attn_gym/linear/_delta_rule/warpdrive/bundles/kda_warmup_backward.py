@@ -272,14 +272,7 @@ def build_warmup_backward(
     dbeta,
     dstate0,
     dstate_in,
-    work_items,
-    work_count,
-    item_scratch,
     chunk_scratch,
-    scheduler_all,
-    scheduler_recompute,
-    scheduler_bwd,
-    tma_slots,
     split,
     n_tiles,
     ideal_chunks,
@@ -299,6 +292,9 @@ def build_warmup_backward(
         facts = work_tables.split_table_facts(
             gate, cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=b_t
         )
+    # Every tensor the launch addresses except the int32 offsets, routes, counters, prep rows and
+    # work tables: their fakes are compact with a static unit stride, and they hold a few entries
+    # per sequence or chunk, or a work table that ``drivers.plan.work_table`` bounds.
     tensors = (
         q,
         k,
@@ -309,20 +305,13 @@ def build_warmup_backward(
         dv,
         gate,
         beta,
-        cu_seqlens,
         checkpoints,
         state_in,
         dgate,
         dbeta,
         dstate0,
         dstate_in,
-        work_items,
-        work_count,
-        item_scratch,
         chunk_scratch,
-        scheduler_all,
-        scheduler_recompute,
-        scheduler_bwd,
     )
     compiled = _compile_warmup_backward.by_args(
         None if facts is None else facts.static,

@@ -379,12 +379,7 @@ def build_warmup_forward(
     state_in,
     state_out,
     checkpoints,
-    work_items,
-    work_count,
-    item_scratch,
     chunk_scratch,
-    scheduler,
-    tma_slots,
     split,
     n_tiles,
     ideal_chunks,
@@ -397,8 +392,6 @@ def build_warmup_forward(
     prep_t=None,
     prep_a=None,
     prep_diag=None,
-    prep_rows=None,
-    prep_row_count=None,
     state_indices=None,
     has_initial_state=None,
     intra_chunk_dtypes,
@@ -423,6 +416,9 @@ def build_warmup_forward(
         facts = work_tables.split_table_facts(
             gate, cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=b_t
         )
+    # Every tensor the launch addresses except the int32 offsets, routes, counters, prep rows and
+    # work tables: their fakes are compact with a static unit stride, and they hold a few entries
+    # per sequence or chunk, or a work table that ``drivers.plan.work_table`` bounds.
     tensors = (
         q,
         k,
@@ -430,23 +426,15 @@ def build_warmup_forward(
         gate,
         beta,
         o,
-        cu_seqlens,
         state_in,
         state_out,
-        work_items,
-        work_count,
-        item_scratch,
         chunk_scratch,
-        scheduler,
         prep_k_decay,
         prep_q_decay,
         prep_t,
         prep_a,
         prep_diag,
-        prep_rows,
-        prep_row_count,
-        state_indices,
-        has_initial_state,
+        entry_states,
     )
     if state_indices is not None:
         if state_in is None or state_in is not state_out:

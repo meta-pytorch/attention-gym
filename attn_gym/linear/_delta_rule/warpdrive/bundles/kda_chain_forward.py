@@ -404,7 +404,6 @@ def build_chain_forward(
     state_x,
     seed,
     final_state,
-    tma_slots,
     piece_slots,
     span_budget,
     heads_out,
@@ -458,6 +457,9 @@ def build_chain_forward(
         chain_rows=chain_rows,
         num_sm=num_sm,
     )
+    # Every tensor the launch addresses except the int32 offsets, routes, counters, prep rows and
+    # work tables: their fakes are compact with a static unit stride, and they hold a few entries
+    # per sequence or chunk, or a work table that ``drivers.plan.work_table`` bounds.
     tensors = (
         q,
         k,
@@ -465,17 +467,6 @@ def build_chain_forward(
         gate,
         beta,
         o,
-        cu_seqlens,
-        cu_pieces,
-        main_rows,
-        summary_rows,
-        main_count,
-        summary_count,
-        work_items,
-        work_items_summary,
-        scheduler_all,
-        scheduler_summary,
-        scheduler_prefill,
         state_h,
         state_m,
         state_x,
