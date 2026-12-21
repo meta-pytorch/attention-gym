@@ -22,60 +22,16 @@ from cutlass import Int32, Int64, cute
 from cutlass._mlir.dialects import llvm, nvvm
 
 from attn_gym.warpdrive.compat import inline_ptx, target_arch
+from attn_gym.warpdrive.primitives.tcgen05_desc import (
+    SWIZZLE_32B,
+    SWIZZLE_128B,
+    SWIZZLE_128B_BASE32B,
+    SWIZZLE_NONE,
+    instr_desc,
+    smem_desc,
+)
 
 from .ptx import elect_sync
-
-# tcgen05 shared-memory descriptor swizzle modes (bits [61, 64)).
-SWIZZLE_NONE = 0
-SWIZZLE_128B = 2
-SWIZZLE_32B = 6
-# 128-byte swizzle with 32-byte atomicity (Swizzle<2,5,2>: 4 rows x 128 B atoms), the layout
-# MN-major ``.kind::tf32`` operands require.
-SWIZZLE_128B_BASE32B = 1
-
-# ``Float32`` stands for a tf32 operand of ``.kind::tf32``.
-_INPUT_FORMAT = {cutlass.Float16: 0, cutlass.BFloat16: 1, cutlass.Float32: 2}
-_OUTPUT_FORMAT = {cutlass.Float16: 0, cutlass.Float32: 1}
-
-
-def instr_desc(
-    c_dtype,
-    a_dtype,
-    b_dtype,
-    *,
-    m: int,
-    n: int,
-    a_mn_major: bool = False,
-    b_mn_major=False,
-    b_negate: bool = False,
-) -> int:
-    """``.kind::f16`` (or, for ``Float32`` operands, ``.kind::tf32``) instruction descriptor:
-    dense, no saturation, B optionally negated.
-
-    Bits: [4, 6) D format, [7, 10) A format, [10, 13) B format, 14 negate B, 15/16 A/B
-    MN-major, [17, 23) N >> 3, [24, 29) M >> 4 (PTX ISA, "Instruction descriptor")."""
-    if m % 16 or n % 8 or not (64 <= m <= 256) or not (8 <= n <= 256):
-        raise ValueError(f"unsupported tcgen05 tile M={m}, N={n}")
-    return (
-        _OUTPUT_FORMAT[c_dtype] << 4
-        | _INPUT_FORMAT[a_dtype] << 7
-        | _INPUT_FORMAT[b_dtype] << 10
-        | int(b_negate) << 14
-        | int(a_mn_major) << 15
-        | int(b_mn_major) << 16
-        | (n >> 3) << 17
-        | (m >> 4) << 24
-    )
-
-
-@cute.jit
-def smem_desc(addr, leading_byte_offset: cutlass.Constexpr[int], stride_byte_offset, swizzle):
-    """Shared-memory matrix descriptor (version 1) for 32-bit shared address ``addr``.
-
-    Bits: [0, 14) address >> 4, [16, 30) leading byte offset >> 4, [32, 46) stride byte offset
-    >> 4, [46, 49) version 1, [61, 64) swizzle (PTX ISA, "Shared memory descriptor")."""
-    static = (leading_byte_offset >> 4) << 16 | (stride_byte_offset >> 4) << 32 | 1 << 46 | swizzle << 61
-    return Int64(static) | Int64((Int32(addr) >> 4) & 0x3FFF)
 
 
 @cute.jit
@@ -423,3 +379,27 @@ def mma_ts_tf32_op(idesc: cutlass.Constexpr[int], tmem_a, desc_b, tmem_d, accumu
                 Int32(idesc).ir_value(),
                 cutlass.Boolean(acc).ir_value(),
             )
+
+
+__all__ = [
+    "SWIZZLE_32B",
+    "SWIZZLE_128B",
+    "SWIZZLE_128B_BASE32B",
+    "SWIZZLE_NONE",
+    "MmaDesc",
+    "compact_bprop",
+    "desc_opaque",
+    "instr_desc",
+    "m64_lanes",
+    "mma_ss",
+    "mma_ss_op",
+    "mma_ss_tf32_op",
+    "mma_tmem_access",
+    "mma_tmem_view",
+    "mma_ts",
+    "mma_ts_all_op",
+    "mma_ts_op",
+    "mma_ts_step",
+    "mma_ts_tf32_op",
+    "smem_desc",
+]
