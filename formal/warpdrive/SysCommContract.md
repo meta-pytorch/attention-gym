@@ -1,6 +1,6 @@
 # The SysComm contract: two GPUs, one directed ring
 
-**[Grade M](Verified.md), model only. Review: not independently reviewed.**
+**[Grade M](Verified.md), model only. Review: accepted (two-GPU stride-one model, one §8.5 program, non-aliased mappings).**
 [Statement](Warpdrive/SysComm/Spec.lean) · [Proof](Warpdrive/SysComm/Proof.lean) ·
 [Controls](Warpdrive/SysComm/Controls.lean) · [Proposed lowering](SysCommDesign.md).
 
@@ -16,7 +16,7 @@ and a delivery property, not `VerifiedArtifact`.
 
 ## Model and premises
 
-- The [design](SysCommDesign.md) supplies the protocol, not an existing kernel. Two
+- The [design](SysCommDesign.md) supplies the protocol, not an existing kernel; `.sys` covers threads in one PTX §8.5 program with non-aliased mappings (see [virtual-address aliasing](SysCommDesign.md#lowering--ptx-isa-95) for PyTorch `symm_mem`). Two
   aggregate ends issue and retire in stride-one order from empty. `issue` acquires FREE;
   per-slot writes and publication can interleave arbitrarily across slots. `readX` acquires
   READY; `readY` includes successful load completion; `release` records both samples and
