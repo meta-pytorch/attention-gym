@@ -4,8 +4,8 @@
 
 The plans and scratch buffers are pure functions of one call's shapes and device. The plan
 schemes are memoized on the full shape (and SM count); a call's scratch buffers are views of one
-allocation (``carve``). The compiled launches are cached by the kernel builders on their static
-configuration.
+allocation (``scratch.carve``). The compiled launches are cached by the kernel builders on their
+static configuration.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from ..piece_chain import (
     min_piece_slots,
     piece_table_layout,
 )
+from ..scratch import Spec, carve
 from ..work_tables import (
     WORK_ITEM_FIELDS,
     chunk_scratch_rows,
@@ -258,52 +259,6 @@ def _summary_span(tokens: int, num_seqs: int, heads: int, num_sm: int, b_t: int,
         if split < best_cost:
             best, best_cost = span, split
     return best
-
-
-# A scratch buffer's ``(shape, dtype)``; ``carve`` makes the buffers of one call.
-Spec = tuple[tuple[int, ...], torch.dtype]
-# Byte alignment of every carved view; the TMA descriptor slots and KDA's prep operands assume 128.
-SCRATCH_ALIGN = 128
-
-
-def carve(device, *specs: Spec | None) -> tuple[torch.Tensor | None, ...]:
-    """One uninitialized, compact, ``SCRATCH_ALIGN``-aligned view per spec (None for None), all
-    of one allocation. The sizes come from host shapes, never from device contents, so a
-    CUDA-graph capture replays the same buffer."""
-    nbytes, layout = _scratch_layout(specs)
-    buffer = torch.empty(nbytes, dtype=torch.uint8, device=device)
-    typed = {}
-    views = []
-    for part in layout:
-        if part is None:
-            views.append(None)
-            continue
-        dtype, shape, strides, offset = part
-        if dtype not in typed:
-            typed[dtype] = buffer.view(dtype)
-        views.append(typed[dtype].as_strided(shape, strides, offset))
-    return tuple(views)
-
-
-@functools.lru_cache(maxsize=256)
-def _scratch_layout(specs: tuple[Spec | None, ...]) -> tuple[int, tuple]:
-    """``carve``'s allocation size in bytes and ``(dtype, shape, strides, element offset)`` per
-    spec, with the strides ``torch.empty`` gives. Memoized for the calls that repeat a shape,
-    such as fixed-batch decode steps: a hit costs about 0.2 us and a miss 3-7 us."""
-    layout, end = [], 0
-    for spec in specs:
-        if spec is None:
-            layout.append(None)
-            continue
-        shape, dtype = spec
-        start = -(-end // SCRATCH_ALIGN) * SCRATCH_ALIGN
-        strides, step = [], 1
-        for size in reversed(shape):
-            strides.append(step)
-            step *= max(size, 1)
-        layout.append((dtype, shape, tuple(reversed(strides)), start // dtype.itemsize))
-        end = start + math.prod(shape) * dtype.itemsize
-    return -(-end // SCRATCH_ALIGN) * SCRATCH_ALIGN, tuple(layout)
 
 
 def kernel_operands(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -585,11 +540,9 @@ def split_scratch(
 
 
 def tma_slots(*, tensors: int, b_t: int, keys: int) -> Spec:
-    """One TMA descriptor slot buffer shared by the kernels of a forward or backward call. They
-    run one after another, or beside a kernel that claims no item and so writes no slot (NOTE
-    [Device plan forward] in ``drivers.forward``); each uses at most ``tensors`` ragged tensors and
-    ``keys`` item keys (ordering contract: ``ragged_tma.segment_descriptors``). Every slot is
-    written before use."""
+    """One TMA descriptor slot buffer shared by the kernels of a launch, which run one after
+    another; each uses at most ``tensors`` ragged tensors and ``keys`` item keys (ordering
+    contract: ``ragged_tma.segment_descriptors``). Every slot is written before use."""
     return (max(tma_slot_rows(tensors, b_t, keys), 1), DESCRIPTOR_WORDS), torch.int64
 
 

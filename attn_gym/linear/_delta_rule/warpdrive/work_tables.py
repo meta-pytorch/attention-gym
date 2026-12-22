@@ -1883,8 +1883,7 @@ class WorkTable(TablePrologue):
     (:func:`choose_device_plan`), sets the CUDA-graph conditional ``cond_handle`` to the choice
     (1: chain; handle 0: no capture), and on a chain leaves the table empty (no items, scheduler
     zeroed). The deciding block also owns KDA's prep rows instead of block 1: only it knows
-    whether to emit them or zero their count. Neither uncut kernel can then claim a descriptor
-    slot while the chain uses it."""
+    whether to emit them or zero their count."""
 
     NAME = "wd_work_table"
 

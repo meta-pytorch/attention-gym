@@ -28,7 +28,8 @@ scan and walk, warmup only), the work-table prologue and the prefill, issued fro
 the Python side crosses into the DSL once per call. A device plan launches its work table on its
 own (``work_tables.build_work_table``) and this bundle with the prefill alone. All three are warpdrive kernels
 (``work_tables`` and ``gdn_prefill``); they address every sequence through
-``ragged_tma`` descriptors, so the launch needs only the small early-end slot buffer."""
+``ragged_tma`` descriptors, so the launch needs only the small early-end slot buffer. It views its
+scratch buffers in one allocation (``scratch_specs``)."""
 
 from functools import partial
 
@@ -38,21 +39,28 @@ from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
-from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
 from .. import gdn_prefill, work_tables
 from ..common import GDN_B_T as B_T
 from ..contract import floating_tensor_dtype, get_dtype, paged_state_align
 from ..kda_common import state_align_suffix
+from ..scratch import cute_views, warmup_specs
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
 from .tvm_ffi import (
     make_counter_signature,
     make_dynamic_signature_tensor,
     paged_pool_signature,
-    work_items_signature,
+    scratch_signature,
 )
 
 OPT_LEVEL = 2
+
+
+def scratch_specs(tokens, num_seqs, heads_out, item_rows, tiles_per_head: int, split: bool):
+    """The launch's scratch (``scratch.warmup_specs``): the driver allocates it, the launch views it."""
+    return warmup_specs(
+        tokens, num_seqs, heads_out, item_rows, b_t=B_T, tiles_per_head=tiles_per_head, slot_tensors=4, split=split
+    )
 
 
 @cute.jit
@@ -61,6 +69,7 @@ def warmup_forward_host(
     work_table: cutlass.Constexpr[bool],
     prefill_cfg: cutlass.Constexpr,
     tiles_per_head: cutlass.Constexpr[int],
+    use_int64_offsets: cutlass.Constexpr[bool],
     n_heads_out: cutlass.Int32,
     n_tiles: cutlass.Int32,
     ideal_chunks: cutlass.Int32,
@@ -81,18 +90,24 @@ def warmup_forward_host(
     state_out: cute.Tensor | None,
     seed_indices: cute.Tensor | None,
     has_initial_state: cute.Tensor | None,
-    work_items: cute.Tensor,
-    work_count: cute.Tensor,
-    item_scratch: cute.Tensor | None,
-    chunk_scratch: cute.Tensor | None,
-    scheduler: cute.Tensor,
-    tma_slots: cute.Tensor,
+    scratch: cute.Tensor,
+    item_rows: cutlass.Int64,
     checkpoints: CheckpointTensors | None,
     stream: cuda.CUstream,
 ) -> None:
     """``split`` is the split table's :class:`~work_tables.SplitStatic` (None: the uncut
     table); the eight scalars after it are its runtime values (zeros when uncut). Without
-    ``work_table`` the prefill reads a table an earlier launch built."""
+    ``work_table`` the prefill reads a table an earlier launch built. ``scratch`` holds the
+    ``scratch_specs`` buffers."""
+    specs = scratch_specs(
+        cutlass.Int64(gate.shape[0]),
+        cutlass.Int64(cu_seqlens.shape[0]) - 1,
+        cutlass.Int64(gate.shape[1]),
+        item_rows,
+        tiles_per_head,
+        split is not None,
+    )
+    views = cute_views(scratch, specs, use_int64_offsets)
     if cutlass.const_expr(split is not None):
         work_tables.launch_split_table(
             split,
@@ -106,9 +121,9 @@ def warmup_forward_host(
             n_walk_ctas,
             gate,
             cu_seqlens,
-            chunk_scratch,
-            item_scratch,
-            work_count,
+            views["chunk_scratch"],
+            views["item_scratch"],
+            views["work_count"],
             stream,
         )
     if cutlass.const_expr(work_table):
@@ -117,10 +132,10 @@ def warmup_forward_host(
             cutlass.Int32(gate.shape[1]) * cutlass.Int32(tiles_per_head),
             cutlass.Int32(gate.shape[0]),
             cu_seqlens,
-            item_scratch,
-            work_count,
-            work_items,
-            scheduler,
+            views["item_scratch"],
+            views["work_count"],
+            views["work_items"],
+            views["scheduler"],
             stream,
             state_indices=seed_indices if cutlass.const_expr(has_initial_state is not None) else None,
             has_initial_state=has_initial_state,
@@ -138,10 +153,10 @@ def warmup_forward_host(
         seed_indices,
         has_initial_state,
         None,
-        work_items,
-        work_count,
-        scheduler,
-        tma_slots,
+        views["work_items"],
+        views["work_count"],
+        views["scheduler"],
+        views["tma_slots"],
         scale,
         cutlass.Int32(prefill_sms),
         stream,
@@ -228,6 +243,7 @@ def _compile_warmup_forward(
         work_table,
         prefill_cfg,
         tiles_per_head,
+        use_int64_offsets,
         *(cutlass.Int32(0) for _ in range(4)),
         cutlass.Float32(0),
         *(cutlass.Int32(0) for _ in range(3)),
@@ -241,12 +257,8 @@ def _compile_warmup_forward(
         state() if store_final_state else None,
         make_counter_signature(extent()) if has_seed_indices else None,
         make_fake_compact_tensor(cutlass.Uint8, (extent(),), assumed_align=1) if has_initial_state else None,
-        work_items_signature(extent()),
-        make_counter_signature(extent()),  # work_count
-        work_items_signature(extent()) if split is not None else None,
-        tensor(cutlass.Float32, 2, assumed_align=4) if split is not None else None,
-        make_counter_signature(extent()),  # scheduler
-        make_fake_tma_slots(extent()),
+        scratch_signature(),
+        cutlass.Int64(0),  # item_rows
         make_checkpoint_signature(checkpoint_dtype, use_int64_offsets),
         name=name,
         opt_level=OPT_LEVEL,
@@ -266,7 +278,7 @@ def build_warmup_forward(
     state_out,
     seed_indices,
     checkpoints,
-    chunk_scratch,
+    int64_scratch,
     split,
     n_tiles,
     ideal_chunks,
@@ -282,7 +294,8 @@ def build_warmup_forward(
     the launch is compiled (and persisted) once per static configuration, so every shape-dependent
     value is a launch argument. ``facts`` is the split table's
     :class:`~work_tables.SplitTableFacts`, None for the uncut table. Without ``work_table`` the
-    launch runs the uncut prefill alone over a table built beforehand."""
+    launch runs the uncut prefill alone over a table built beforehand. ``int64_scratch`` marks scratch
+    past the int32 ABI."""
     if b_t != B_T:
         raise ValueError(f"the GDN forward runs b_t={B_T} chunks, got {b_t}")
     facts = None
@@ -294,7 +307,7 @@ def build_warmup_forward(
     state_dtype = get_dtype(state_src.dtype) if state_src is not None else cutlass.Float32
     # Every tensor the launch addresses; bounded int32 routing arrays and counters excepted.
     pool = None if checkpoints is None else checkpoints.state_pool
-    use_int64_offsets = requires_int64_abi(q, k, v, gate, beta, o, state_in, state_out, pool, chunk_scratch)
+    use_int64_offsets = int64_scratch or requires_int64_abi(q, k, v, gate, beta, o, state_in, state_out, pool)
     compiled = _compile_warmup_forward.by_args(
         get_dtype(q.dtype),
         state_dtype,
@@ -317,52 +330,3 @@ def build_warmup_forward(
         commit_boundary,
     )
     return compiled, facts
-
-
-def run_warmup_forward(
-    compiled,
-    facts,
-    q,
-    k,
-    v,
-    gate,
-    beta,
-    o,
-    cu_seqlens,
-    state_in,
-    state_out,
-    seed_indices,
-    has_initial_state,
-    work_items,
-    work_count,
-    item_scratch,
-    chunk_scratch,
-    scheduler,
-    tma_slots,
-    checkpoints,
-    *,
-    scale,
-) -> None:
-    """Replay the warmup or uncut forward in one call on the current stream."""
-    compiled(
-        *(facts.scalars() if facts is not None else (0, 0, 0, 0, 0.0, 0, 0, 0)),
-        float(scale),
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        o,
-        cu_seqlens,
-        state_in,
-        state_out,
-        seed_indices,
-        has_initial_state,
-        work_items,
-        work_count,
-        item_scratch if facts is not None else None,
-        chunk_scratch if facts is not None else None,
-        scheduler,
-        tma_slots,
-        checkpoints,
-    )

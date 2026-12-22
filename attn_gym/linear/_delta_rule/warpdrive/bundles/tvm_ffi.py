@@ -11,6 +11,7 @@ from cutlass import cute
 from attn_gym.warpdrive.cache import make_fake_compact_tensor, make_fake_strided_tensor
 
 from ..common import WORK_ITEM_FIELDS
+from ..scratch import SCRATCH_ALIGN
 
 
 def paged_pool_signature(dtype: Any, extent: Callable, align: int):
@@ -41,6 +42,11 @@ def make_dynamic_signature_tensor(
 
 def work_items_signature(rows: Any):
     return make_fake_compact_tensor(cutlass.Int32, (rows, WORK_ITEM_FIELDS))
+
+
+def scratch_signature():
+    """The byte allocation a launch views as its scratch buffers (``scratch.cute_views``)."""
+    return make_fake_compact_tensor(cutlass.Uint8, (cute.sym_int64(),), assumed_align=SCRATCH_ALIGN)
 
 
 def make_counter_signature(entries: Any = 1):
