@@ -1,11 +1,17 @@
-"""Offline builds only. One CTA per rank; warp 0 stages tiles while warp 1 communicates."""
+"""Offline PTX checks and a two-GPU exchange: warp 0 computes while warp 1 communicates."""
 
 import shutil
 import subprocess
+import time
+from collections.abc import Callable
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 pytest.importorskip("cutlass.cute")
 
@@ -14,7 +20,7 @@ from cuda.bindings import driver as cuda
 from cutlass import cute
 from kernel_ptx import compile_ptx
 
-from attn_gym._backends.arch import cutedsl_targets_rubin
+from attn_gym._backends.arch import cuda_runs_sm100_kernels, cutedsl_targets_rubin
 from attn_gym.warpdrive import (
     Barriers,
     Consumer,
@@ -29,19 +35,18 @@ from attn_gym.warpdrive import (
     ptx_check,
     role,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, get_compile_target, jit_cache, make_fake_compact_tensor
 
 
 class _Exchange(WarpSpecialized):
     """Send one tile per step and receive the peer's tile on a second directed link."""
 
-    def __init__(self, payload, aliased, arch="sm_100a", misuse=None):
+    def __init__(self, link: SysRing, arch="sm_100a", misuse=None):
         self.arch = arch
         self.misuse = misuse
-        depth = 2 if aliased else 1
-        self.link = SysRing(depth, 128, payload=payload, aliased=aliased, timeout_ns=600_000_000_000 if aliased else 0)
+        self.link = link
         self.smem_plan = SmemPlan()
-        fence = ("smem_async",) if payload == "bulk" else ()
+        fence = ("smem_async",) if link.payload == "bulk" else ()
         self.src = Ring(2, Threads, Threads, buffer=self.smem_plan.buffer("src", cutlass.Int32), commit_fence=fence)
         self.dst = Ring(2, Threads, Threads, buffer=self.smem_plan.buffer("dst", cutlass.Int32), release_fence=fence)
         self.done = Barriers(1, counts=1)
@@ -53,10 +58,10 @@ class _Exchange(WarpSpecialized):
         for i in cutlass.range(ctx.n + 1, unroll=1):
             if i < ctx.n:
                 with src.produce() as h:
-                    h.data[me.tid] = i * 32 + me.tid
+                    h.data[me.tid] = ctx.data[i * 32 + me.tid] * 3 + 7
             if i > 0:
                 with dst.consume() as r:
-                    ctx.out[(i - 1) * 32 + me.tid] = r.data[me.tid] + 1
+                    ctx.data[(i - 1) * 32 + me.tid] = r.data[me.tid] + 1
         return src, dst
 
     @role(warps=1)
@@ -80,18 +85,18 @@ class _Exchange(WarpSpecialized):
         return src, dst
 
     @cute.kernel
-    def kernel(self, send, free, peer_ready, recv, ready, peer_free, out, n: cutlass.Int32):
+    def kernel(self, send, free, peer_ready, recv, ready, peer_free, data, n: cutlass.Int32):
         layout = cute.make_layout((32, 2))
         self.begin_roles(layouts={"src": layout, "dst": layout})
         self.run_roles(
             SimpleNamespace(
-                send=send, free=free, peer_ready=peer_ready, recv=recv, ready=ready, peer_free=peer_free, out=out, n=n
+                send=send, free=free, peer_ready=peer_ready, recv=recv, ready=ready, peer_free=peer_free, data=data, n=n
             )
         )
 
     @cute.jit
-    def __call__(self, send, free, peer_ready, recv, ready, peer_free, out, n: cutlass.Int32, stream: cuda.CUstream):
-        self.kernel(send, free, peer_ready, recv, ready, peer_free, out, n).launch(
+    def __call__(self, send, free, peer_ready, recv, ready, peer_free, data, n: cutlass.Int32, stream: cuda.CUstream):
+        self.kernel(send, free, peer_ready, recv, ready, peer_free, data, n).launch(
             **self.launch_config(grid=(1, 1, 1)), stream=stream
         )
 
@@ -110,8 +115,8 @@ def _compile_exchange(op):
             make_fake_compact_tensor(cutlass.Int64, (depth,), assumed_align=8),
         )
 
-    out = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(),), assumed_align=4)
-    return compile_tvm_ffi(op, *link(), *link(), out, cutlass.Int32(1), gpu_arch=op.arch, name="sys_exchange")
+    data = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(),), assumed_align=4)
+    return compile_tvm_ffi(op, *link(), *link(), data, cutlass.Int32(1), gpu_arch=op.arch, name="sys_exchange")
 
 
 @pytest.mark.parametrize("payload", ["bulk", "generic"])
@@ -121,7 +126,10 @@ def test_exchange(tmp_path, payload, aliased, arch):
     if arch == "sm_107a" and not cutedsl_targets_rubin():
         pytest.skip("SM107 requires CuTeDSL 4.8+")
     # Raw tensor ABI only: PyTorch rendezvous cannot guarantee identical virtual addresses.
-    ptx = compile_ptx(tmp_path, _compile_exchange, _Exchange(payload, aliased, arch))
+    link = SysRing(
+        2 if aliased else 1, 128, payload=payload, aliased=aliased, timeout_ns=600_000_000_000 if aliased else 0
+    )
+    ptx = compile_ptx(tmp_path, _compile_exchange, _Exchange(link, arch))
     assert f".target {arch}" in ptx
     if ptxas := shutil.which("ptxas"):
         args = ["--gpu-name", arch, next(tmp_path.glob("*.ptx")), "-o", tmp_path / "toy.cubin"]
@@ -186,7 +194,7 @@ def test_exchange(tmp_path, payload, aliased, arch):
 )
 def test_rejects_invalid_exchange(misuse, error, message):
     with pytest.raises(error, match=message):
-        _compile_exchange.__wrapped__(_Exchange("bulk", True, misuse=misuse))
+        _compile_exchange.__wrapped__(_Exchange(SysRing(2, 128, payload="bulk"), misuse=misuse))
 
 
 @pytest.fixture
@@ -252,3 +260,138 @@ def test_configuration(monkeypatch):
         SysRing(1, 4, payload="bulk")
     with pytest.raises(ValueError, match="timeout_ns"):
         SysRing(1, 16, timeout_ns=-1)
+
+
+_LinkViews = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+def _watchdog(rank: int, store: "dist.Store", launch: Callable[[], None]) -> None:
+    # Prove this exact kernel completes when both ranks participate, then skip the second READY.
+    launch()
+    torch.cuda.synchronize()
+    dist.barrier()
+    if rank == 0:
+        store.wait(["done"], timedelta(seconds=10))  # keep the mapping alive
+        return
+    start = time.monotonic()
+    try:
+        launch()
+        torch.cuda.synchronize()
+    except torch.AcceleratorError as exc:
+        elapsed = time.monotonic() - start
+        # PTX trap reports cudaErrorLaunchFailure (719) on GB200.
+        assert "cudaErrorLaunchFailure" in str(exc) or "cudaErrorIllegalInstruction" in str(exc)
+        assert 0.09 <= elapsed < 5
+        print(f"SysRing watchdog after {elapsed:.3f} s: {str(exc).splitlines()[0]}", flush=True)
+        raise RuntimeError("SysRing watchdog trapped") from exc
+    finally:
+        store.set("done", "1")
+    raise AssertionError("wait returned without a peer signal")
+
+
+def _check_exchange(
+    rank: int, link: SysRing, tx: _LinkViews, rx: _LinkViews, n: int, replays: int, gen: torch.Generator
+) -> None:
+    data = torch.empty(32 * n, dtype=torch.int32, device="cuda")
+    kernel = _compile_exchange(_Exchange(link, get_compile_target().gpu_arch))
+    graph = torch.cuda.CUDAGraph()
+    for step in range(replays + 1):
+        # Both ranks generate the same two rows on CPU even on unlike GPUs. Send one
+        # and check the peer's transformed row without a reference collective.
+        inputs = torch.randint(-(1 << 29), 1 << 29, (2, 32 * n), generator=gen, dtype=data.dtype).to(data.device)
+        data.copy_(inputs[rank])
+        if step == 0:
+            kernel(*tx, *rx, data, n)
+        else:
+            if step == 1:
+                with torch.cuda.graph(graph):
+                    kernel(*tx, *rx, data, n)
+            graph.replay()
+        case = f"{link=} {n=} {step=} {rank=}"
+        torch.testing.assert_close(
+            data, inputs[1 - rank] * 3 + 8, rtol=0, atol=0, msg=lambda msg, case=case: f"{case}: {msg}"
+        )
+        assert tx[1][-1].item() == rx[1][-1].item() == (step + 1) * n, case
+    graph.reset()
+    dist.barrier()  # both kernels must finish before either rank resets its pad
+
+
+def _exchange_worker(rank: int, store_path: str, watchdog: bool) -> None:
+    import torch.distributed._symmetric_memory as symm_mem
+
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    store = dist.FileStore(store_path, 2)
+    # A trap poisons the CUDA context. Keep NCCL's watchdog and GPU teardown out of that subprocess.
+    if watchdog:
+        dist.init_process_group("gloo", store=store, rank=rank, world_size=2)
+    else:
+        dist.init_process_group("nccl", store=store, rank=rank, world_size=2, device_id=device)
+    try:
+        # Handle i is the private stream from rank i. Retain both allocations across rebindings.
+        buffers = [symm_mem.empty(4 * 32, dtype=torch.int32, device=device) for _ in range(2)]
+        handles = [symm_mem.rendezvous(buf, dist.group.WORLD.group_name) for buf in buffers]
+        peer = 1 - rank
+
+        def bind(link: SysRing) -> tuple[_LinkViews, _LinkViews]:
+            tx = link.bind(handles[rank], peer, sender=True, reset_pad=True)
+            rx = link.bind(handles[peer], peer, sender=False, reset_pad=True)
+            for pad in (tx[1], rx[1]):
+                assert pad.tolist() == [0] * (link.depth + 1)
+            dist.barrier()
+            return tx, rx
+
+        if watchdog:
+            link = SysRing(1, 128, timeout_ns=100_000_000)
+            kernel = _compile_exchange(_Exchange(link, get_compile_target().gpu_arch))
+            tx, rx = bind(link)
+            data = torch.zeros(32, dtype=torch.int32, device=device)
+            # Load the module on both devices before starting the short deadline.
+            kernel(*tx, *rx, data, 0)
+            torch.cuda.synchronize()
+            dist.barrier()
+            _watchdog(rank, store, lambda: kernel(*tx, *rx, data, 1))
+            return
+
+        gen = torch.Generator().manual_seed(123)
+        for payload in ("generic", "bulk"):
+            for depth in (1, 2, 4):
+                link = SysRing(depth, 128, payload=payload, timeout_ns=5_000_000_000)
+                # Odd trips move the starting slot between replays. Then reset the same
+                # nonzero pads and stress every slot for 10,000 wraps in a single launch.
+                _check_exchange(rank, link, *bind(link), 257, 3, gen)
+                _check_exchange(rank, link, *bind(link), 10_000 * depth, 0, gen)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.xdist_group("two-gpu")
+@pytest.mark.parametrize("watchdog", [False, True], ids=["wraps-and-replay", "watchdog"])
+def test_peer_exchange(tmp_path: Path, watchdog: bool) -> None:
+    if torch.cuda.device_count() < 2 or not dist.is_available() or not dist.is_nccl_available():
+        pytest.skip("requires two CUDA devices and NCCL")
+    if watchdog and not dist.is_gloo_available():
+        pytest.skip("requires Gloo to isolate the CUDA trap")
+    symm_mem = pytest.importorskip("torch.distributed._symmetric_memory")
+    for i in range(2):
+        if not cuda_runs_sm100_kernels(i) or not torch.cuda.can_device_access_peer(i, 1 - i):
+            pytest.skip("requires two SM100-family GPUs with bidirectional peer access")
+        if symm_mem.get_backend(torch.device("cuda", i)) is None:
+            pytest.skip("no CUDA symmetric memory backend")
+    context = mp.spawn(_exchange_worker, args=(str(tmp_path / "store"), watchdog), nprocs=2, join=False)
+    deadline = time.monotonic() + 60
+    try:
+        while not context.join(timeout=max(0, deadline - time.monotonic())):
+            assert time.monotonic() < deadline, "SysRing workers did not finish"
+    except mp.ProcessRaisedException as exc:
+        if not watchdog:
+            raise
+        assert exc.error_index == 1 and context.processes[1].exitcode != 0
+        assert "RuntimeError: SysRing watchdog trapped" in str(exc), str(exc)
+    else:
+        assert not watchdog, "expected the waiting rank to trap"
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.kill()
+                process.join()
