@@ -1,7 +1,8 @@
 # Fence inference for managed channels
 
 **Result.** [`FencePolicy.lean`](Warpdrive/FencePolicy.lean) transcribes the SMEM fence
-selection of [`fences.py`](../../attn_gym/warpdrive/fences.py) and proves, for the checked
+selection of [`fences.py`](../../attn_gym/warpdrive/fences.py) (the rule table itself is in
+[`FenceRules.lean`](Warpdrive/FenceRules.lean)) and proves, for the checked
 `Ring(2, Tma(8192), Threads)`, that the derived fences are the ones the existing
 [`Ptx94`](Warpdrive/Ptx94.lean) interpretation needs: none to publish a fill to a reader, and
 the reading lane's `fence.proxy.async` to order a read before a later refill of the same
