@@ -812,15 +812,6 @@ def prune_shared_forward_configs(configs, args):
     return [config for config in configs if config.kwargs["BLOCK_N"] == key_rows]
 
 
-_shared_forward_arguments_key = tuning_key("query_ptr", "H", "D", "ROPE_DIM", "TOPK", "WINDOW", "HAS_CU_SEQLENS")
-
-
-def shared_forward_key(args):
-    """Include the device's key tile because it determines pruning."""
-    _, key_rows = shared_forward_tiles(args["query_ptr"], args["ROPE_DIM"])
-    return (*_shared_forward_arguments_key(args), key_rows)
-
-
 _FWD_SHARED = TritonTuner(
     _gather_attn_fwd_shared,
     [
@@ -828,7 +819,8 @@ _FWD_SHARED = TritonTuner(
         for block_n in (64, 128, 256, 32, 16)
         for num_warps in (4, 8)
     ],
-    key=shared_forward_key,
+    # These and the device, which the tuner adds, also determine the key tile that prune reads.
+    key=tuning_key("query_ptr", "H", "D", "ROPE_DIM", "TOPK", "WINDOW", "HAS_CU_SEQLENS"),
     prune=prune_shared_forward_configs,
 )
 _FWD_TMA = TritonTuner(

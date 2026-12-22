@@ -96,9 +96,11 @@ class TritonTuner:
         # Devices differ in resource limits, so one's usable candidate may not fit another.
         key = (triton.runtime.driver.active.get_current_device(), self._key(args))
         remembered = self._pinned_candidates.get(key)
-        candidates = self.configs(grid, args) if remembered is None else [remembered]
+        if remembered is not None:
+            self.launch(self.jit_function, remembered, grid, args)
+            return
         error: Exception = ValueError("a pinned launch requires at least one candidate")
-        for candidate in candidates:
+        for candidate in self.configs(grid, args):
             try:
                 self.launch(self.compile(), candidate, grid, args)
             except self.benchmark_errors as candidate_error:

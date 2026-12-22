@@ -55,6 +55,18 @@ P = ParamSpec("P")
 T = TypeVar("T")
 Hit = TypeVar("Hit")
 
+# This process's id, kept current across forks: every cached launch reads it.
+_pid = os.getpid()
+
+
+def _refresh_pid() -> None:
+    global _pid
+    _pid = os.getpid()
+
+
+if hasattr(os, "register_at_fork"):  # not on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_refresh_pid)
+
 _compile_lock = threading.Lock()
 _compile_lock_pid = os.getpid()
 _runtime_library_handles: list[Any] = []
@@ -399,7 +411,7 @@ def jit_cache(
     static_cache: dict[Any, T] = {}
     key_locks: dict[str, threading.Lock] = {}
     state_lock = threading.RLock()
-    cache_pid = os.getpid()
+    cache_pid = _pid
     hits = 0
     misses = 0
     # Tags this function's entries in argument memos; replaced on cache_clear or fork.
@@ -410,8 +422,7 @@ def jit_cache(
 
     def reset_after_fork() -> None:
         nonlocal cache_pid, hits, misses, state_lock
-        current_pid = os.getpid()
-        if current_pid == cache_pid:
+        if _pid == cache_pid:
             return
         state_lock = threading.RLock()
         retire_memos()
@@ -421,7 +432,7 @@ def jit_cache(
         key_locks.clear()
         hits = 0
         misses = 0
-        cache_pid = current_pid
+        cache_pid = _pid
 
     def remember(
         key: str,
@@ -539,7 +550,8 @@ def jit_cache(
         if owner_id not in memo_owners:
 
             def forget(ref: weakref.ref) -> None:
-                # Before the first child lookup, the lock may still be held by a parent thread.
+                # Before the first child lookup, the lock may still be held by a parent thread. Ask the
+                # OS: a fork can drop owners before its hooks refresh _pid.
                 if os.getpid() != cache_pid:
                     return
                 with state_lock:

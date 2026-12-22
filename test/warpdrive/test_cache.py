@@ -938,6 +938,76 @@ def test_processes_compile_each_key_once_then_the_parent_reloads(isolated_cache)
     assert compile_kernel.cache_info() == cute_cache.CacheInfo(hits=2, misses=0, currsize=2)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="fork is required")
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded.*:DeprecationWarning")
+def test_a_forked_child_starts_with_an_empty_memory_cache(isolated_cache):
+    """The child reloads from disk instead of launching what its parent built."""
+
+    @cute_cache.jit_cache
+    def compile_kernel(variant: str) -> FakeCompiled:
+        return FakeCompiled(variant)
+
+    parent_kernel = compile_kernel("0")
+
+    def child() -> None:
+        assert compile_kernel("0") is not parent_kernel
+        assert compile_kernel.cache_info() == cute_cache.CacheInfo(hits=1, misses=0, currsize=1)
+
+    process = multiprocessing.get_context("fork").Process(target=child)
+    process.start()
+    wait_for_processes([process])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fork is required")
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded.*:DeprecationWarning")
+def test_a_fork_that_drops_a_threads_kernel_does_not_wait_for_that_threads_lock():
+    """A fork drops the other threads' ``threading.local`` values before it runs Python's fork hooks,
+    while the cache lock may still look held by one of those threads."""
+    holding, release, local = threading.Event(), threading.Event(), threading.local()
+
+    class BlockingMemo(dict):
+        block = False
+
+        def get(self, *args):  # the cache reads the memo under its lock
+            if self.block:
+                holding.set()
+                release.wait(30)
+            return super().get(*args)
+
+    class Kernel:
+        def __init__(self):
+            self.__cute_memo__ = BlockingMemo()
+
+        def __cute_cache_key__(self):
+            return ()
+
+    @cute_cache.jit_cache(persistent=False)
+    def compile_kernel(kernel: Kernel, variant: int) -> FakeCompiled:
+        return FakeCompiled(str(variant))
+
+    def hold_the_lock() -> None:
+        local.kernel = Kernel()  # the one the fork drops
+        compile_kernel(local.kernel, 0)
+        blocking = Kernel()
+        blocking.__cute_memo__.block = True
+        compile_kernel(blocking, 0)
+
+    thread = threading.Thread(target=hold_the_lock)
+    thread.start()
+    process = multiprocessing.get_context("fork").Process(target=int)
+    try:
+        assert holding.wait(10)
+        process.start()
+        process.join(10)
+        assert process.exitcode == 0, "the child is waiting for a lock that no thread will release"
+    finally:
+        release.set()
+        thread.join()
+        if process.is_alive():
+            process.kill()
+            process.join()
+
+
 # A synthetic package: ``pkg.entry.compile_kernel`` reaches every module except the three excluded
 # below, through each import form the source key must follow.
 SYNTHETIC_PACKAGE = {
