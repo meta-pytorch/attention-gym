@@ -137,12 +137,10 @@ from .ptx import (
     st_shared_v4,
     sub_f16x2,
     swizzle_xor_128b,
-    tmem_ld,
-    tmem_st,
 )
 from .ragged import make_ragged_tmas
 from .raw_signals import RawSignals
-from .tmem_tiles import load_tmem, store_operand, store_tmem, tmem_tile
+from .tmem_tiles import lane_half, load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_step, smem_desc
 from .work_item import WorkItem
 
@@ -568,11 +566,10 @@ class GdnRecompute(WarpSpecialized):
     ):
         io, d_v = self.io_dtype, self.d_v
         tid, lane = me.tid, me.lane
-        lane_base = 32 * (me.tmem_row // 32)
-        ks_col = tmem.ptr("ks").toint()
-        u_col = tmem.ptr("u").toint()
-        y_col = tmem.ptr("y").toint()
-        du_col = tmem.ptr("du").toint()
+        # Each 16-row half of these 64-token tiles is one ld/st fragment.
+        warp = me.warp
+        ks_tile, u_tile = (tmem_tile(tmem, n, warp, B_T) for n in ("ks", "u"))
+        y_tile, du_tile = (tmem_tile(tmem, n, warp, B_T // 2, Int32) for n in ("y", "du"))
         dv_halves = d_v // 64
         n_vals = 32
         # ldmatrix.trans coordinates of this thread's V fragment (token row, value column).
@@ -624,7 +621,7 @@ class GdnRecompute(WarpSpecialized):
                 tmem.access("ks", read=True)
                 acc = []
                 for half in cutlass.range_constexpr(dv_halves):
-                    acc += tmem_ld("16x256b", 8, ((lane_base + half * 16) << 16) + ks_col)
+                    acc += load_tmem(lane_half(ks_tile, half))
                 new = []
                 for half in cutlass.range_constexpr(dv_halves):
                     for j in cutlass.range_constexpr(16):
@@ -649,11 +646,7 @@ class GdnRecompute(WarpSpecialized):
                 words = masked
             tmem.access("y", write=True)
             for half in cutlass.range_constexpr(dv_halves):
-                tmem_st(
-                    "16x128b",
-                    ((lane_base + half * 16) << 16) + y_col,
-                    words[half * 16 : half * 16 + 16],
-                )
+                store_tmem(lane_half(y_tile, half), words[half * 16 : half * 16 + 16])
             cute.arch.fence_view_async_tmem_store()
             SIG.before_sync_and_arrive(sig, "y")
             # ---- decayed U -> the KV GEMM operand ------------------------------------
@@ -670,7 +663,7 @@ class GdnRecompute(WarpSpecialized):
             tmem.access("u", read=True)
             acc = []
             for half in cutlass.range_constexpr(dv_halves):
-                acc += tmem_ld("16x256b", 8, ((lane_base + half * 16) << 16) + u_col)
+                acc += load_tmem(lane_half(u_tile, half))
             tmem.access("du", write=True)
             for half in cutlass.range_constexpr(dv_halves):
                 pack = []
@@ -682,7 +675,7 @@ class GdnRecompute(WarpSpecialized):
                         decay[2 * j + 1],
                     )
                     pack.append(fp32_to_fp16(s0, s1, dtype=io))
-                tmem_st("16x128b", ((lane_base + half * 16) << 16) + du_col, pack)
+                store_tmem(lane_half(du_tile, half), pack)
             cute.arch.fence_view_async_tmem_store()
             SIG.before_sync_and_arrive(sig, "du")
             # The V release retains its proxy fence before the TMA ring refills this stage.

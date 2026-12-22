@@ -99,11 +99,9 @@ from .ptx import (
     st_global_v4_f32,
     sub_f16x2,
     swizzle_xor_128b,
-    tmem_ld,
-    tmem_st,
 )
 from .ragged import make_ragged_tmas
-from .tmem_tiles import load_tmem, store_operand, store_tmem, tmem_tile
+from .tmem_tiles import lane_half, load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts, smem_desc
 from .work_item import SummaryRows, chunk_rows
 
@@ -367,12 +365,11 @@ class GdnSummary(WarpSpecialized):
             v_segment = 0
             state_row = (t // 32) * 16 + t % 16
             row_valid = (t % 32) < 16
-        lane_base = (32 * (t // 32)) << 16
         name = "h" if is_h else "m"
         state = tmem_tile(tmem, "state_" + name, t // 32, self.d_k)
         operand = tmem_tile(tmem, "in_" + name, t // 32, self.d_k // 2, Int32)
-        in_col = lane_base + tmem.ptr("in_" + name).toint()
-        acc_col = lane_base + tmem.ptr("acc_" + name).toint()
+        acc = tmem_tile(tmem, "acc_" + name, t // 32, B_T)
+        y_in = cute.local_tile(operand, (B_T // 2, 32), (0, 0))  # Y and decayed U share the operand
         state_out = params.state_h if is_h else params.state_m
         v_base = params.sV.iterator.toint()
         n_vals = 32
@@ -464,7 +461,7 @@ class GdnSummary(WarpSpecialized):
                         if valid_state:
                             tmem.access("acc_" + name, read=True)
                             for half in cutlass.range_constexpr(row_halves):
-                                ks = tmem_ld("16x256b", 8, acc_col + ((half * 16) << 16))
+                                ks = load_tmem(lane_half(acc, half))
                                 cute.arch.fence_view_async_tmem_load()
                                 for j in cutlass.range_constexpr(16):
                                     s0, s1 = fmul2(
@@ -485,7 +482,7 @@ class GdnSummary(WarpSpecialized):
                                     keep = keep | cutlass.select_(tok + 1 < n_valid, Int32(-65536), Int32(0))
                                     v_frag[half][j] = v_frag[half][j] & keep
                         for half in cutlass.range_constexpr(row_halves):
-                            tmem_st("16x128b", in_col + ((half * 16) << 16), v_frag[half])
+                            store_tmem(lane_half(y_in, half), v_frag[half])
                     if cutlass.const_expr(is_h):
                         vh.release()
 
@@ -493,7 +490,7 @@ class GdnSummary(WarpSpecialized):
                     with trip.consume():
                         tmem.access("acc_" + name, read=True)
                         tmem.access("in_" + name, write=True)
-                        u_vecs = [tmem_ld("16x256b", 8, acc_col + ((half * 16) << 16)) for half in range(row_halves)]
+                        u_vecs = [load_tmem(lane_half(acc, half)) for half in range(row_halves)]
                         cute.arch.fence_view_async_tmem_load()
                         for half in cutlass.range_constexpr(row_halves):
                             pack = []
@@ -505,7 +502,7 @@ class GdnSummary(WarpSpecialized):
                                     decay_vals[2 * j + 1],
                                 )
                                 pack.append(fp32_to_fp16(u0, u1, dtype=io))
-                            tmem_st("16x128b", in_col + ((half * 16) << 16), pack)
+                            store_tmem(lane_half(y_in, half), pack)
 
                 # ---- final state: TMEM -> GMEM -----------------------------------------
                 with trip.consume():

@@ -37,9 +37,8 @@ from .ptx import (
     stmatrix,
     swizzle_xor_128b,
     tf32_round,
-    tmem_st,
 )
-from .tmem_tiles import load_tmem, pack_operand, store_tmem
+from .tmem_tiles import lane_half, load_tmem, pack_operand, store_tmem, tmem_tile
 from .umma import (
     SWIZZLE_32B,
     MmaDesc,
@@ -593,8 +592,10 @@ def beta_residual(v_word, beta0, beta1, ks0, ks1, dtype: cutlass.Constexpr):
 
 @cute.jit
 def stage_y(dst, y_lo, y_hi, two: cutlass.Constexpr[bool], dtype: cutlass.Constexpr, ready):
-    """Round the FP32 residual Y to the solve dtype and publish it to the MMA warp."""
-    store_solve_operand([(dst + h, y) for h, y in zip(row_halves(two), (y_lo, y_hi))], dtype)
+    """Round the FP32 residual Y to the solve dtype, store it to the warp's ``solve_tile`` ``dst``
+    (both 16-row halves when ``two``) and publish it to the MMA warp."""
+    for half, y in enumerate((y_lo, y_hi) if two else (y_lo,)):
+        store_solve_operand(lane_half(dst, half), y, dtype)
     cute.arch.fence_view_async_tmem_store()
     warp_arrive(ready)
 
@@ -690,21 +691,6 @@ def row_halves(two: bool) -> tuple[int, ...]:
     return (0, 16 << 16) if two else (0,)
 
 
-@cute.jit
-def pack_fragment(vals, dtype: cutlass.Constexpr):
-    """Pack eight FP32 values into four 32-bit words, two 16-bit operands per word."""
-    return [fp32_to_fp16(vals[2 * r], vals[2 * r + 1], dtype=dtype) for r in range(4)]
-
-
-@cute.jit
-def store_tf32_rows(rows):
-    """Store the fp32 fragments of ``rows`` (``(TMEM address, 16x256b x2 fragment)`` pairs),
-    rounded to tf32, as a ``.kind::tf32`` TMEM operand (one column per token). The caller
-    completes the stores (``tcgen05.wait::st``)."""
-    for addr, vals in rows:
-        tmem_st("16x256b", addr, [tf32_round(vals[i]) for i in range(8)])
-
-
 def tf32_k_major_tile():
     """Map (n, k) to a 32-bit word in the 16 x 16 TF32 B tile. Each unswizzled core matrix
     has eight rows of four words; ``tf32_k_major_desc`` describes that layout to the MMA."""
@@ -763,15 +749,22 @@ def solve_tile_bytes(dtype) -> int:
     return TF32_TILE_BYTES if dtype is Float32 else B_T * B_T * 2
 
 
+def solve_tile(tmem, name: str, warp, dtype):
+    """This warp's tile of a 16-token solve operand region: TF32 words, or 16-bit pairs."""
+    if dtype is Float32:
+        return tmem_tile(tmem, name, warp, B_T)
+    return tmem_tile(tmem, name, warp, B_T // 2, Int32)
+
+
 @cute.jit
-def store_solve_operand(rows, dtype: cutlass.Constexpr):
-    """Round each (TMEM address, FP32 fragment) pair to the solve dtype and store it as a TMEM
-    A operand. The caller waits for the stores before publishing the operand."""
+def store_solve_operand(dst, vals, dtype: cutlass.Constexpr):
+    """Round one FP32 16x256b x2 fragment to the solve dtype and store it to the 16-row operand
+    tile ``dst`` (``solve_tile``, one column per token). The caller waits for the store before
+    publishing the operand."""
     if cutlass.const_expr(dtype is Float32):
-        store_tf32_rows(rows)
+        store_tmem(dst, [tf32_round(vals[i]) for i in range(8)])
     else:
-        for addr, vals in rows:
-            tmem_st("16x128b", addr, pack_fragment(vals, dtype))
+        store_tmem(dst, pack_operand(vals, dtype))
 
 
 @cute.jit

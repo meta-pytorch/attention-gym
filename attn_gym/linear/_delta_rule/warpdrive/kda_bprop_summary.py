@@ -138,6 +138,7 @@ from .kda_common import (
     precision_suffix,
     solve_mma,
     solve_mma_desc,
+    solve_tile,
     solve_tile_desc,
     store_gate_prefix,
     store_solve_operand,
@@ -160,6 +161,7 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import make_ragged_tmas
+from .tmem_tiles import lane_half
 from .umma import (
     SWIZZLE_32B,
     SWIZZLE_128B,
@@ -808,7 +810,8 @@ class KdaBpropSummary(WarpSpecialized):
         frag_lanes = m64_lanes if self.d_v == 64 else None
         lane0 = (32 * (me.tmem_row // 32)) << 16
         hi = 16 << 16  # the upper 16 lanes of this warp's 32
-        cols = {name: lane0 + tmem.ptr(name).toint() for name in ("dstate", "dstate_in", "du", "dy", "nbdy", "du_in")}
+        cols = {name: lane0 + tmem.ptr(name).toint() for name in ("dstate", "dstate_in", "du", "dy", "nbdy")}
+        du_in = solve_tile(tmem, "du_in", warp, self.solve_t)
         beta_col = (lane % 4) * 2
         value_base = warp * (self.d_v // 4)
         ov_row = ((lane >> 4) << 3) + (lane & 7)
@@ -838,9 +841,9 @@ class KdaBpropSummary(WarpSpecialized):
                     with trip.consume() as th:
                         addr = params.s_do + ((base + r) & 1) * self.do_stage_bytes
                         tmem.access("du_in", write=True, lanes=frag_lanes)
-                        self.stage_dout(cols["du_in"], addr + 2 * ov_lo)
+                        self.stage_dout(lane_half(du_in, 0), addr + 2 * ov_lo)
                         if cutlass.const_expr(self.d_v == 128):
-                            self.stage_dout(cols["du_in"] + hi, addr + 2 * ov_hi)
+                            self.stage_dout(lane_half(du_in, 1), addr + 2 * ov_hi)
                 # Stage dU for the dY product.
                 th = trip.wait()
                 tmem.access("du", read=True, lanes=frag_lanes)
@@ -861,9 +864,9 @@ class KdaBpropSummary(WarpSpecialized):
                 cute.arch.fence_view_async_shared()
                 cute.arch.fence_view_async_tmem_load()
                 tmem.access("du_in", write=True, lanes=frag_lanes)
-                store_solve_operand(((cols["du_in"], du_lo),), self.solve_t)
+                store_solve_operand(lane_half(du_in, 0), du_lo, self.solve_t)
                 if cutlass.const_expr(self.d_v == 128):
-                    store_solve_operand(((cols["du_in"] + hi, du_hi),), self.solve_t)
+                    store_solve_operand(lane_half(du_in, 1), du_hi, self.solve_t)
                 th.release()
                 # ---- dY -> (-beta dY)16, the K term's A operand -----------------------------------
                 th = trip.wait()
@@ -904,11 +907,11 @@ class KdaBpropSummary(WarpSpecialized):
         return beta, dscale, trip, work
 
     @cute.jit
-    def stage_dout(self, col, addr):
+    def stage_dout(self, dst, addr):
         frag = []
         for word in ldmatrix(addr, 4, trans=True):
             frag += list(f16x2_to_f32(word, dtype=self.io_dtype))
-        store_solve_operand(((col, frag),), Float32)
+        store_solve_operand(dst, frag, Float32)
 
     @cute.jit
     def seed(self, params, dh, cols, seq, head, value_dim, seed):

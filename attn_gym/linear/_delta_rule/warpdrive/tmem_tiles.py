@@ -7,8 +7,8 @@
 
 A warp's tile of a TMEM region is (column, row): mode 0 walks 32-bit columns and mode 1 the
 warp's lanes (``tmem_tile``). A 32-row tile moves with 32x32b, a 16-row tile with 16x256b
-(FP32) or 16x128b (packed 16-bit operands). An M=64 MMA fragment fills rows 0-15;
-checkpoints, uncoalesced seeds and some restages still move all 32.
+(FP32) or 16x128b (packed 16-bit operands). An M=64 MMA fragment fills rows 0-15
+(``lane_half``); checkpoints, uncoalesced seeds and some restages still move all 32.
 Registers follow the instruction's order (``ptx.tmem_ld``).
 
 ``load_tmem`` and ``store_tmem`` lower through the inline-PTX wrappers. The seeds store
@@ -37,6 +37,13 @@ def tmem_tile(tmem, name: str, warp, columns: cutlass.Constexpr[int], dtype: cut
         ptr = cute.recast_ptr(ptr, dtype=dtype)
     region = cute.make_tensor(ptr, cute.make_layout((columns, 128), stride=(1, 1 << 16)))
     return cute.local_tile(region, (columns, 32), (0, warp))
+
+
+def lane_half(tile: cute.Tensor, half: int) -> cute.Tensor:
+    """Rows ``16 * half`` to ``16 * half + 15`` of a 32-row warp tile: one 16-row ld/st fragment.
+
+    An M=64 MMA writes only half 0; half 1 holds data only for M=128 (``umma.m64_lanes``)."""
+    return cute.local_tile(tile, (tile.shape[0], 16), (0, half))
 
 
 def tmem_instruction(columns: int, rows: int, dtype) -> tuple[str, int]:

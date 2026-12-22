@@ -158,12 +158,11 @@ from .ptx import (
     sub_f16x2,
     swizzle_xor_128b,
     tmem_ld,
-    tmem_st,
 )
 from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, item_checkpoint_row, store_checkpoint
 from .state_seed import clear_state, seed_gdn
-from .tmem_tiles import load_tmem, store_operand, store_tmem, tmem_tile
+from .tmem_tiles import lane_half, load_tmem, pack_operand, store_operand, store_tmem, tmem_tile
 from .work_item import WorkItem, chunk_rows
 
 BOX_ELEMS = B_T * BOX  # one 64-row x 128-byte swizzled TMA box of 16-bit values
@@ -1077,13 +1076,14 @@ class GdnPrefill(WarpSpecialized):
         ``(here, item, head_o, row)``: when ``here``, store the restaged state to the item's request."""
         dtype = self.io_dtype
         tid, lane = me.tid, me.lane
-        warp_lane = 32 * (me.tmem_row // 32)
-        tmem_warp = me.tmem_row // 32
+        # Warp-uniform, so the tile addresses stay in uniform registers: me.tmem_row // 32 cost
+        # 1.5-2% on paged 8x512 d_v 128 prefill.
+        tmem_warp = me.warp % 4
         state_tmem = tmem_tile(tmem, "state", tmem_warp, self.d_k)
-        qs_col = tmem.ptr("qs").toint()
-        cg1_col = tmem.ptr("cg1").toint()
-        inp0_col = tmem.ptr("slot0").toint()
-        inp1_col = tmem.ptr("slot1").toint()
+        # Each 16-row half of these 64-token tiles is one ld/st fragment.
+        qs_tile = tmem_tile(tmem, "qs", tmem_warp, B_T)
+        cg1_tile = tmem_tile(tmem, "cg1", tmem_warp, B_T)
+        slot0, slot1 = (tmem_tile(tmem, n, tmem_warp, B_T // 2, Int32) for n in ("slot0", "slot1"))
         dv_halves = self.d_v // 64
         v_o_row = tid % 8 + (tid // 16 % 2) * 8
         if cutlass.const_expr(self.d_v == 128):
@@ -1155,7 +1155,7 @@ class GdnPrefill(WarpSpecialized):
             kh = cg1.wait()  # KS
             tmem.access("cg1", read=True)
             for half in cutlass.range_constexpr(dv_halves):
-                ks = tmem_ld("16x256b", 8, ((warp_lane + half * 16) << 16) + cg1_col)
+                ks = load_tmem(lane_half(cg1_tile, half))
                 for j in cutlass.range_constexpr(16):
                     s0, s1 = fmul2(ks[2 * j], ks[2 * j + 1], cumprod_vals[2 * j], cumprod_vals[2 * j + 1])
                     v_frag[half][j] = sub_f16x2(v_frag[half][j], fp32_to_fp16(s0, s1, dtype=dtype), dtype=dtype)
@@ -1163,15 +1163,14 @@ class GdnPrefill(WarpSpecialized):
         # The U input of c - 1 was read by O(c - 1), done before KV(c - 1) (§7 item 5).
         tmem.access("slot0", write=True)
         for half in cutlass.range_constexpr(dv_halves):
-            tmem_st("16x128b", ((warp_lane + half * 16) << 16) + inp0_col, v_frag[half])
+            store_tmem(lane_half(slot0, half), v_frag[half])
         self.publish_tmem("slot0")
 
         # ---- QS *= exp2(g) * scale, in place ---------------------------------------------
         if cutlass.const_expr(valid_state):
             qh = qs.wait()
             tmem.access("qs", read=True, write=True)
-            q_addrs = [((warp_lane + half * 16) << 16) + qs_col for half in range(dv_halves)]
-            q_vecs = [tmem_ld("16x256b", 8, q_addrs[half]) for half in range(dv_halves)]
+            q_vecs = [load_tmem(lane_half(qs_tile, half)) for half in range(dv_halves)]
             for half in cutlass.range_constexpr(dv_halves):
                 scaled = []
                 for j in cutlass.range_constexpr(16):
@@ -1183,7 +1182,7 @@ class GdnPrefill(WarpSpecialized):
                     )
                     s0, s1 = fmul2(p0, p1, params.scale, params.scale)
                     scaled += [s0, s1]
-                tmem_st("16x256b", q_addrs[half], scaled)
+                store_tmem(lane_half(qs_tile, half), scaled)
             self.publish_tmem("qs_scaled")
             qh.release(signal=False)  # the O GEMM accumulates after qs_scaled
 
@@ -1191,31 +1190,25 @@ class GdnPrefill(WarpSpecialized):
         uh = cg1.wait()  # U
         tmem.access("cg1", read=True)
         vh.release()
-        u_vecs = [tmem_ld("16x256b", 8, ((warp_lane + half * 16) << 16) + cg1_col) for half in range(dv_halves)]
+        u_vecs = [load_tmem(lane_half(cg1_tile, half)) for half in range(dv_halves)]
         uh.release(signal=False)  # KS(c + 1) follows the next fp16 S (§7 item 4)
-        u_regs = [[u_vecs[h][k] for h in range(dv_halves)] for k in range(32)]
         tmem.access("slot0", write=True)  # Y was read: the U GEMM signalled cg1 (§7 item 5)
         for half in cutlass.range_constexpr(dv_halves):
-            pack = [fp32_to_fp16(u_regs[2 * j][half], u_regs[2 * j + 1][half], dtype=dtype) for j in range(16)]
-            tmem_st("16x128b", ((warp_lane + half * 16) << 16) + inp0_col, pack)
+            store_tmem(lane_half(slot0, half), pack_operand(u_vecs[half], dtype))
         self.publish_tmem("slot0")
         tmem.access("slot1", write=True)  # KV(c - 1) read it before signalling state (§7 6)
         for half in cutlass.range_constexpr(dv_halves):
+            u = u_vecs[half]
+            decayed = []
             for j in cutlass.range_constexpr(16):
-                u_regs[2 * j][half], u_regs[2 * j + 1][half] = fmul2(
-                    u_regs[2 * j][half],
-                    u_regs[2 * j + 1][half],
-                    decay_scale[2 * j],
-                    decay_scale[2 * j + 1],
-                )
-            pack = [fp32_to_fp16(u_regs[2 * j][half], u_regs[2 * j + 1][half], dtype=dtype) for j in range(16)]
-            tmem_st("16x128b", ((warp_lane + half * 16) << 16) + inp1_col, pack)
+                decayed += fmul2(u[2 * j], u[2 * j + 1], decay_scale[2 * j], decay_scale[2 * j + 1])
+            store_tmem(lane_half(slot1, half), pack_operand(decayed, dtype))
         self.publish_tmem("slot1")
 
         # ---- O: TMEM -> swizzled SMEM for the TMA store ------------------------------------
         oh = qs.wait()  # O
         tmem.access("qs", read=True)
-        o_regs = [tmem_ld("16x256b", 8, ((warp_lane + half * 16) << 16) + qs_col) for half in range(dv_halves)]
+        o_regs = [load_tmem(lane_half(qs_tile, half)) for half in range(dv_halves)]
         cute.arch.fence_view_async_tmem_load()
         oh.release(signal=False)  # QS(c + 1) follows the next fp16 S (§7 item 3)
         if cutlass.const_expr(self.paged_state):

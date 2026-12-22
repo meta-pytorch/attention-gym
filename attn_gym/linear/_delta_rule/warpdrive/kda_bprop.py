@@ -177,6 +177,7 @@ from .kda_common import (
     segment_gate_offset,
     solve_mma,
     solve_mma_desc,
+    solve_tile,
     store_solve_operand,
     store_tf32_k_major,
     sts_f32,
@@ -212,6 +213,7 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import make_ragged_tmas
+from .tmem_tiles import lane_half
 from .umma import (
     SWIZZLE_32B,
     SWIZZLE_128B,
@@ -1279,9 +1281,9 @@ class KdaBprop(WarpSpecialized):
         if cutlass.const_expr(self.tf32_solve):
             s_do = params.s_do + (n & 1) * (self.d_v * B_T * 2)
             self.sig_wait("do_full", self.barrier_ptr("do") + (n & 1), (n >> 1) & 1)
-            self.stage_solve_inputs(diff_lo, betas, s_do + 2 * ov_lo, lane_base, tmem)
+            self.stage_solve_inputs(diff_lo, betas, s_do + 2 * ov_lo, warp, 0, tmem)
             if cutlass.const_expr(wide):
-                self.stage_solve_inputs(diff_hi, betas, s_do + 2 * ov_hi, hi_lanes, tmem)
+                self.stage_solve_inputs(diff_hi, betas, s_do + 2 * ov_hi, warp, 1, tmem)
         else:
             tmem_st("16x128b", lane_base + tmem.cols("yin"), [y_lo[i] for i in range(4)])
             if cutlass.const_expr(wide):
@@ -1305,9 +1307,10 @@ class KdaBprop(WarpSpecialized):
             stage_scaled_do(s_do, params.s_dy, ov_hi, params.scale, io)
         cute.arch.fence_view_async_shared()
         solve_t = Float32 if cutlass.const_expr(self.tf32_solve) else io
-        store_solve_operand(((lane_base + tmem.cols("duin"), du_lo),), solve_t)
+        duin = solve_tile(tmem, "duin", warp & 3, solve_t)
+        store_solve_operand(lane_half(duin, 0), du_lo, solve_t)
         if cutlass.const_expr(wide):
-            store_solve_operand(((hi_lanes + tmem.cols("duin"), du_hi),), solve_t)
+            store_solve_operand(lane_half(duin, 1), du_hi, solve_t)
         cute.arch.fence_view_async_tmem_store()
         before_sync_and_arrive(tsig + DU_IN)
 
@@ -1478,7 +1481,8 @@ class KdaBprop(WarpSpecialized):
             stmatrix(params.s_u_lo + 2 * offset, lo, trans=True)
 
     @cute.jit
-    def stage_solve_inputs(self, diff, betas, s_do, tmem_row, tmem):
+    def stage_solve_inputs(self, diff, betas, s_do, warp, half: cutlass.Constexpr[int], tmem):
+        """Round Y and dO, one 16-row half of the warp's value rows, to TF32 solve operands."""
         y = []
         do = []
         packed_do = ldmatrix(s_do, 4, trans=True)
@@ -1486,7 +1490,8 @@ class KdaBprop(WarpSpecialized):
             j = 2 * (i // 2)
             y += list(fmul2(diff[2 * i], diff[2 * i + 1], betas[j], betas[j + 1]))
             do += list(f16x2_to_f32(packed_do[i], dtype=self.io_dtype))
-        store_solve_operand(((tmem_row + tmem.cols("yin"), y), (tmem_row + tmem.cols("duin"), do)), Float32)
+        store_solve_operand(lane_half(solve_tile(tmem, "yin", warp & 3, Float32), half), y, Float32)
+        store_solve_operand(lane_half(solve_tile(tmem, "duin", warp & 3, Float32), half), do, Float32)
 
     @cute.jit
     def store_dstate0(self, params, geo, tmem, tile, batch, head, n_chunks):
