@@ -1,6 +1,6 @@
 # The channel certificate: one theorem, instantiated by every compile
 
-**[Grade M](Verified.md), instantiated from each kernel's trace. Review: [changes required](#re-review) at `c4b17263`. Four of the first review's five items are closed; `HB` still orders more than this page says, with and without `asyncRelay`.**
+**[Grade M](Verified.md), instantiated from each kernel's trace. Review: [accepted](#final-sign-off) at `e28d4196` for the traced role-program channel model, with explicit `Policy` flags, a trusted emitter and the `Grant` binding open.**
 [Statement](Warpdrive/Cert/Spec.lean) · [Checker](Warpdrive/Cert/Check.lean) · [Proof](Warpdrive/Cert/Proof.lean) ·
 [Grant rule](Warpdrive/Cert/Grant.lean) · [Controls](Warpdrive/Cert/Controls.lean) ·
 [Emitter](../../attn_gym/warpdrive/certify.py) · [Tests](../../test/warpdrive/test_formal_cert.py)
@@ -220,7 +220,7 @@ PATH=$HOME/.elan/bin:$PATH pytest -n 6 test/warpdrive/test_formal_cert.py
 
 ## Changes since the review
 
-Each blocking item from the first review below, by number (re-reviewed; the `HB` narrowing fix is pending final sign-off).
+Each blocking item from the first review below, by number. All five are closed; see the [final sign-off](#final-sign-off).
 
 1. `Warps` seats: `Policy.electedLane`. Without it a `warps` close orders nothing, and the verdict names
    `elected_lane_sync`.
@@ -235,6 +235,29 @@ Each blocking item from the first review below, by number (re-reviewed; the `HB`
 Also: `test_contract_axioms` covers every control, and controls reach `retire`, both arms of a branch and a bulk wait.
 
 ## Review record
+
+### Final sign-off
+
+- **Verdict:** accepted for [traced role-program channel model; explicit `Policy` flags; trusted emitter; open
+  `Grant` binding; grade M].
+- **Revision:** `e28d4196`, one commit after the re-review's `3ce4b241`; Lean 4.19.0. It changes `Spec`, `Proof`
+  and `Controls`, not the checker or the emitter.
+- **Reviewer:** an independent agent, not the proof author, following [SpecReview.md](SpecReview.md).
+- **Closed:** the re-review's one blocking item. `Follows`, `HB.po` and `HB.trans` are the ones it required: an
+  asynchronous signal precedes nothing in its lane, and no path passes through an asynchronous effect, with or
+  without `asyncRelay`. The control `issuer_reuse` reaches the witness's race on `solo` under `Policy.all`.
+  Added to the statement of `3ce4b241`, the same control fails to build under `Policy.all` and under `{}`: the old
+  `HB` ordered the pair. The checker refuses `solo` under both.
+- **Checked:** `lake build` passes, also with every `Cert` module rebuilt from source. `certContract` and
+  `issuer_reuse` use only `propext`, `Classical.choice` and `Quot.sound`. No `sorry`, `native_decide`, `axiom`
+  or `implemented_by` under `Cert/`. `pytest -n 6 test/warpdrive/test_formal_cert.py`: 62 passed, 4 skipped, so
+  the emitted theorems still build and no verdict moved for the 15 kernels traced here.
+- **Not blocking:** the docstrings of `Follows` and `HB` in `Spec.lean` still describe `asyncRelay` as it was:
+  with the flag, a signal is also preceded by its lane's earlier synchronous steps, and still no path passes through
+  an effect. [Mutations](#mutations) does not list `issuer_reuse`. Still open from the first review: a conditional
+  theorem keeps its premises about roles in the module comment, and the FA4 rows skip without `flash_attn`.
+- **Not reproduced:** as in the re-review: the four FA4 rows, and so the totals of the coverage and mutation
+  tables; the 129-configuration sweep; `kda_prep`.
 
 ### Re-review
 
