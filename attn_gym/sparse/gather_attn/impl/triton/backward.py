@@ -23,6 +23,7 @@ from .primitives import (
     can_use_shared_kv_schedule,
     causal_window_mask,
     dense_tile_shape,
+    index_domains,
     load_bhsd,
     load_document_bounds,
     optional_strides,
@@ -71,6 +72,7 @@ def _gather_attn_bwd_dq(
     num_documents,
     LSE_STRIDES,
     H: tl.constexpr,
+    PER_KV_HEAD: tl.constexpr,
     S,
     D: tl.constexpr,
     SPARSE_SEQ_LEN,
@@ -104,6 +106,7 @@ def _gather_attn_bwd_dq(
         batch_head = batch_head.to(tl.int64)
     head = batch_head % H
     batch = batch_head // H
+    domain = batch_head if PER_KV_HEAD else batch
 
     offsets_m = query_block * BLOCK_M + tl.arange(0, BLOCK_M)
     offsets_d = tl.arange(0, BLOCK_D)
@@ -126,14 +129,18 @@ def _gather_attn_bwd_dq(
     candidate_start = 0
     candidate_end = SPARSE_SEQ_LEN
     if HAS_CU_SEQLENS:
-        query_start, _, candidate_start, candidate_end = load_document_bounds(
+        query_start, query_end, candidate_start, candidate_end = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_m, num_documents, S, USE_INT64_OFFSETS
         )
+        live_q = query_mask & (query_start < S)
+        tile_min_start = tl.min(tl.where(live_q, query_start, S), axis=0)
+        tile_max_start = tl.max(tl.where(live_q, query_start, 0), axis=0)
+        tile_max_end = tl.max(tl.where(live_q, query_end, 0), axis=0)
 
     for selected_slot in tl.range(0, tl.cast(TOPK, S.dtype)):
         selected_idx = tl.load(
             kv_indices_ptr
-            + batch * KV_INDICES_STRIDES[0]
+            + domain * KV_INDICES_STRIDES[0]
             + offsets_m * KV_INDICES_STRIDES[1]
             + selected_slot * KV_INDICES_STRIDES[2],
             mask=query_mask,
@@ -165,6 +172,8 @@ def _gather_attn_bwd_dq(
             local_start = first_key + key_tile.to(S.dtype) * BLOCK_N
             offsets_n = local_start + offsets_n_base
             key_mask = (offsets_n >= 0) & (offsets_n < S)
+            if HAS_CU_SEQLENS:
+                key_mask &= (offsets_n >= tile_min_start) & (offsets_n < tile_max_end)
             local_values = load_bhsd(
                 local_kv_ptr,
                 LOCAL_KV_STRIDES,
@@ -174,16 +183,31 @@ def _gather_attn_bwd_dq(
                 offsets_d,
                 key_mask[:, None] & dimension_mask[None, :],
             )
-            scores = tl.dot(query, tl.trans(local_values), input_precision="ieee") * SCALE
-            valid = causal_window_mask(offsets_m, offsets_n, query_mask, key_mask, WINDOW)
-            if HAS_CU_SEQLENS:
-                valid &= offsets_n[None, :] >= query_start[:, None]
-
-            probabilities = tl.exp(scores - lse[:, None])
-            probabilities = tl.where(valid, probabilities, 0.0)
-            grad_probabilities = tl.dot(grad_output, tl.trans(local_values), input_precision="ieee")
-            grad_scores = probabilities * (grad_probabilities - delta[:, None])
-            grad_query += _weighted_grad_dot(grad_scores, local_values, "ieee") * SCALE
+            if HAS_CU_SEQLENS and tile_min_start < tile_max_start:
+                cur_start = tile_min_start
+                while cur_start <= tile_max_start:
+                    in_doc = live_q & (query_start == cur_start)
+                    cur_end = tl.max(tl.where(in_doc, query_end, 0), axis=0)
+                    doc_k_mask = key_mask & (offsets_n >= cur_start) & (offsets_n < cur_end)
+                    doc_vals = tl.where(doc_k_mask[:, None], local_values, 0.0)
+                    doc_scores = tl.dot(query, tl.trans(doc_vals), input_precision="ieee") * SCALE
+                    doc_valid = causal_window_mask(offsets_m, offsets_n, in_doc, doc_k_mask, WINDOW)
+                    doc_probs = tl.where(doc_valid, tl.exp(doc_scores - lse[:, None]), 0.0)
+                    doc_gp = tl.dot(grad_output, tl.trans(doc_vals), input_precision="ieee")
+                    doc_gs = tl.where(doc_valid, doc_probs * (doc_gp - delta[:, None]), 0.0)
+                    grad_query = tl.where(
+                        in_doc[:, None], grad_query + _weighted_grad_dot(doc_gs, doc_vals, "ieee") * SCALE, grad_query
+                    )
+                    cur_start = tl.min(tl.where(live_q & (query_start > cur_start), query_start, S + 1), axis=0)
+            else:
+                scores = tl.dot(query, tl.trans(local_values), input_precision="ieee") * SCALE
+                valid = causal_window_mask(offsets_m, offsets_n, query_mask, key_mask, WINDOW)
+                if HAS_CU_SEQLENS:
+                    valid &= offsets_n[None, :] >= query_start[:, None]
+                probabilities = tl.where(valid, tl.exp(scores - lse[:, None]), 0.0)
+                grad_probabilities = tl.dot(grad_output, tl.trans(local_values), input_precision="ieee")
+                grad_scores = tl.where(valid, probabilities * (grad_probabilities - delta[:, None]), 0.0)
+                grad_query += _weighted_grad_dot(grad_scores, local_values, "ieee") * SCALE
 
     store_bhsd(
         grad_query_ptr,
@@ -199,6 +223,8 @@ def _gather_attn_bwd_dq(
     # Sink gradient
     sink = tl.load(attention_sink_ptr + head)
     sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
+    if HAS_CU_SEQLENS:
+        query_mask &= query_start < S
     sink_gradient = tl.where(query_mask, -sink_probability * delta, 0.0)
     # Output-owned per-block partials, reduced in a fixed order on the host, keep the
     # sink gradient deterministic; atomics across query blocks would not be.
@@ -322,6 +348,8 @@ def _gather_attn_bwd_dlocal_kv(
         )
         grad_rope = tl.zeros((BLOCK_N, ROPE_DIM), tl.float32)
 
+    # Zero-probability rows still participate in dK/dV dots: mask nonfinite Q/dO tails.
+    live_queries = tl.load(cu_seqlens_ptr + num_documents) if HAS_CU_SEQLENS else S
     if HAS_CU_SEQLENS:
         _, key_end, _, _ = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_n, num_documents, S, USE_INT64_OFFSETS
@@ -336,7 +364,7 @@ def _gather_attn_bwd_dlocal_kv(
     for query_tile in tl.range(0, NUM_QUERY_TILES):
         query_start = first_query + query_tile.to(S.dtype) * BLOCK_M
         offsets_m = query_start + offsets_m_base
-        query_mask = offsets_m < S
+        query_mask = offsets_m < live_queries
         matrix_mask = query_mask[:, None] & dimension_mask[None, :]
         query = load_bhsd(query_ptr, QUERY_STRIDES, batch, head, offsets_m, offsets_d, matrix_mask)
         scores = tl.dot(query, tl.trans(local_values), input_precision=DOT_PRECISION)
@@ -459,6 +487,8 @@ def _gather_attn_bwd_dlocal_kv_tma(
         (BLOCK_N, BLOCK_D),
     )
 
+    # Zero-probability rows still participate in dK/dV dots: mask nonfinite Q/dO tails.
+    live_queries = tl.load(cu_seqlens_ptr + num_documents) if HAS_CU_SEQLENS else S
     if HAS_CU_SEQLENS:
         _, key_end, _, _ = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_n, num_documents, S, USE_INT64_OFFSETS
@@ -471,7 +501,7 @@ def _gather_attn_bwd_dlocal_kv_tma(
     for query_tile in tl.range(0, NUM_QUERY_TILES):
         query_start = first_query + query_tile.to(S.dtype) * BLOCK_M
         offsets_m = query_start + offsets_m_base
-        query_mask = offsets_m < S
+        query_mask = offsets_m < live_queries
         # Tensor map coordinates are int32; element offsets into LSE use the selected width.
         desc_start = query_start.to(tl.int32)
         query = tl.reshape(
@@ -486,6 +516,9 @@ def _gather_attn_bwd_dlocal_kv_tma(
             grad_output_desc.load([batch, head, desc_start, 0]),
             (BLOCK_M, BLOCK_D),
         )
+        if HAS_CU_SEQLENS:
+            query = tl.where(query_mask[:, None], query, 0.0)
+            grad_output = tl.where(query_mask[:, None], grad_output, 0.0)
         lse = tl.load(
             lse_ptr + batch * LSE_STRIDES[0] + head * LSE_STRIDES[1] + offsets_m * LSE_STRIDES[2],
             mask=query_mask,
@@ -527,6 +560,7 @@ def _gather_attn_bwd_dsparse_kv(
     LSE_STRIDES,
     GRAD_SPARSE_KV_STRIDES,
     H: tl.constexpr,
+    PER_KV_HEAD: tl.constexpr,
     S,
     D: tl.constexpr,
     first_key,
@@ -597,18 +631,19 @@ def _gather_attn_bwd_dsparse_kv(
         )
         dot_rope = tl.where(dot_rows[None, :] == 0, sparse_rope[:, None], 0.0)
         grad_rope = tl.zeros((16, ROPE_DIM), tl.float32)
+    domain = batch_head if PER_KV_HEAD else batch
     entry_start = tl.load(
-        block_offsets_ptr + batch * BLOCK_OFFSETS_STRIDES[0] + sparse_index * BLOCK_OFFSETS_STRIDES[1]
+        block_offsets_ptr + domain * BLOCK_OFFSETS_STRIDES[0] + sparse_index * BLOCK_OFFSETS_STRIDES[1]
     ).to(S.dtype)
     entry_end = tl.load(
-        block_offsets_ptr + batch * BLOCK_OFFSETS_STRIDES[0] + (sparse_index + 1) * BLOCK_OFFSETS_STRIDES[1]
+        block_offsets_ptr + domain * BLOCK_OFFSETS_STRIDES[0] + (sparse_index + 1) * BLOCK_OFFSETS_STRIDES[1]
     ).to(S.dtype)
 
     for entry_tile in tl.range(entry_start, entry_end, BLOCK_M):
         entry_offsets = entry_tile + offsets_m_base
         entry_mask = entry_offsets < entry_end
         query_positions = tl.load(
-            selected_queries_ptr + batch * SELECTED_QUERIES_STRIDES[0] + entry_offsets * SELECTED_QUERIES_STRIDES[1],
+            selected_queries_ptr + domain * SELECTED_QUERIES_STRIDES[0] + entry_offsets * SELECTED_QUERIES_STRIDES[1],
             mask=entry_mask,
             other=0,
         )
@@ -752,11 +787,13 @@ def _build_index_query_map(
     cu_seqlens_k: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Invert raw query-major selections into global block-major query lists (CSR format)."""
-    batch, seq_len, topk = kv_indices.shape
+    per_kv_head = kv_indices.ndim == 4
+    kv_indices = index_domains(kv_indices)
+    domains, seq_len, topk = kv_indices.shape
     offset_dtype = query_map_offset_dtype(seq_len, topk)
     if seq_len == 0 or topk == 0:
-        selected_queries = torch.empty(batch, 0, device=kv_indices.device, dtype=torch.int32)
-        block_offsets = torch.zeros(batch, sparse_seq_len + 1, device=kv_indices.device, dtype=offset_dtype)
+        selected_queries = torch.empty(domains, 0, device=kv_indices.device, dtype=torch.int32)
+        block_offsets = torch.zeros(domains, sparse_seq_len + 1, device=kv_indices.device, dtype=offset_dtype)
         return selected_queries, block_offsets
 
     if cu_seqlens is not None:
@@ -767,9 +804,9 @@ def _build_index_query_map(
                 f"Packed gather reverse map supports topk <= {65535 * block_k} (CUDA grid Y limit), got {topk}."
             )
         # This workspace belongs only to the reverse map, not the attention inputs or tape.
-        sort_keys = kv_indices.new_empty((batch, seq_len * topk))
+        sort_keys = kv_indices.new_empty((domains, seq_len * topk))
         launch_addressed(
-            _index_query_map_keys[(seq_len, tiles, batch)],
+            _index_query_map_keys[(seq_len, tiles, domains)],
             kv_indices,
             sort_keys,
             cu_seqlens,
@@ -783,7 +820,7 @@ def _build_index_query_map(
         )
     else:
         sort_keys = kv_indices.flatten(1)
-    sorted_indices, sorted_entries = torch.sort(sort_keys, dim=-1)
+    sorted_indices, sorted_entries = torch.sort(sort_keys, dim=-1, stable=per_kv_head)
     selected_queries = torch.div(sorted_entries, topk, rounding_mode="floor").to(torch.int32)
     # searchsorted also needs the exclusive end of the sparse pool, even for int32 keys.
     block_ids = torch.arange(
@@ -791,7 +828,7 @@ def _build_index_query_map(
         device=kv_indices.device,
         dtype=sorted_indices.dtype if sparse_seq_len < 2**31 else torch.int64,
     )
-    block_ids = block_ids.unsqueeze(0).expand(batch, -1).contiguous()
+    block_ids = block_ids.unsqueeze(0).expand(domains, -1).contiguous()
     # Searching [0, sparse_seq_len] excludes negative and out-of-pool entries in either mode.
     block_offsets = torch.searchsorted(sorted_indices, block_ids).to(offset_dtype)
     return selected_queries.contiguous(), block_offsets.contiguous()
@@ -987,12 +1024,13 @@ def _launch_backward(
             device=query.device,
             dtype=torch.float32,
         )
+        indices = index_domains(kv_indices)
         launch_addressed(
             _gather_attn_bwd_dq[(triton.cdiv(seq_len, block_m), batch * heads)],
             query,
             sparse_kv,
             kernel_local_kv,
-            kv_indices,
+            indices,
             cu_seqlens,
             cu_seqlens_k,
             output,
@@ -1004,10 +1042,11 @@ def _launch_backward(
             QUERY_STRIDES=query.stride(),
             SPARSE_KV_STRIDES=sparse_kv.stride(),
             LOCAL_KV_STRIDES=optional_strides(kernel_local_kv),
-            KV_INDICES_STRIDES=kv_indices.stride(),
+            KV_INDICES_STRIDES=indices.stride(),
             num_documents=num_documents,
             LSE_STRIDES=lse.stride(),
             H=heads,
+            PER_KV_HEAD=kv_indices.ndim == 4,
             S=seq_len,
             D=head_dim,
             SPARSE_SEQ_LEN=sparse_seq_len,
@@ -1210,6 +1249,7 @@ def _launch_backward(
                 sparse_rope.new_empty((batch, heads, chunk_keys, rope_dim), dtype=torch.float32) if rope_dim else None
             )
             sparse_args = {
+                "PER_KV_HEAD": kv_indices.ndim == 4,
                 "query_rope_ptr": query_rope,
                 "sparse_rope_ptr": sparse_rope,
                 "grad_sparse_rope_ptr": grad_sparse_rope_partials,
@@ -1375,7 +1415,9 @@ def _launch_grouped_backward(
     block_h = 16 if head_dim > 128 else max(16, min(32, triton.next_power_of_2(group)))
     grad_query = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     grad_sink_partials = torch.empty((batch, heads, seq_len), dtype=torch.float32, device=query.device)
-    dense_shape = dense_tile_shape(heads, kv_heads, topk, sliding_window_size)
+    per_kv_head = kv_indices.ndim == 4
+    kv_indices = index_domains(kv_indices)
+    dense_shape = dense_tile_shape(heads, kv_heads, topk, sliding_window_size, per_kv_head)
     tile_queries, mask_words = dense_shape or (0, 0)
     # Recomputed rather than saved from the forward: about 2% of a QSA step against holding
     # the rows, bitmaps, and spans (hundreds of MB at 32k tokens) between passes.
@@ -1490,6 +1532,7 @@ def _launch_grouped_backward(
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         RESOLVED_INDICES=True,
+        PER_KV_HEAD=per_kv_head,
         tile_spans_ptr=tile_spans,
         DENSE_TILE_QUERIES=tile_queries,
         autotune=autotune,
@@ -1662,6 +1705,7 @@ def _launch_grouped_backward(
             BLOCK_D=block_d,
             tile_spans_ptr=tile_spans,
             DENSE_TILE_QUERIES=tile_queries,
+            PER_KV_HEAD=per_kv_head,
             autotune=autotune,
         )
         grad_sparse_kv = rounded(grad_sparse_kv_fp32)
@@ -1706,6 +1750,7 @@ def _launch_grouped_backward(
             SPARSE_KV_STRIDES=sparse_kv.stride(),
             SPARSE_V_STRIDES=sparse_values.stride(),
             LSE_STRIDES=lse.stride(),
+            PER_KV_HEAD=per_kv_head,
             PAIR_STRIDES=pair_queries.stride(),
             TILE_OFFSETS_STRIDES=tile_offsets.stride(),
             GRAD_SPARSE_KV_STRIDES=grad_sparse_kv.stride(),

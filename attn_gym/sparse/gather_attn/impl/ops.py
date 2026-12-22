@@ -17,7 +17,6 @@ from attn_gym.sparse._warpdrive_routing import (
     bi_unsupported_reason,
     general_unsupported_reason,
     is_mla_cute_shape,
-    per_kv_head_backend,
 )
 
 from .routing import query_map_offset_dtype, uses_grouped_schedule
@@ -50,10 +49,7 @@ def _canonical_indices(query: Tensor, sparse_kv: Tensor, kv_indices: Tensor, bac
         raise ValueError(f"gather-attention operators require a concrete backend, got {backend!r}")
     if kv_indices.ndim == 3:
         return kv_indices
-    routes = routing_spec(query, sparse_kv.shape[1], kv_indices)
-    if routes.num_routes > 1:
-        per_kv_head_backend(backend)
-    return routes.indices
+    return routing_spec(query, sparse_kv.shape[1], kv_indices).indices
 
 
 def _output_buffer(query: Tensor, backend: str, head_dim_v: int | None = None) -> Tensor:
@@ -509,11 +505,12 @@ def _gather_attn_fwd_fake(
         elif backend == "triton" and uses_grouped_schedule(heads, sparse_kv.shape[1], sparse_v is not None):
             state = [None, None]
         elif backend == "triton":
+            domains = batch * (kv_indices.shape[1] if kv_indices.ndim == 4 else 1)
             topk = kv_indices.shape[-1]
             state = (
                 [
-                    kv_indices.new_empty((batch, tokens * topk), dtype=torch.int32),
-                    kv_indices.new_empty((batch, sparse_tokens + 1), dtype=query_map_offset_dtype(tokens, topk)),
+                    kv_indices.new_empty((domains, tokens * topk), dtype=torch.int32),
+                    kv_indices.new_empty((domains, sparse_tokens + 1), dtype=query_map_offset_dtype(tokens, topk)),
                 ]
                 if query_rope is None
                 else [None, None]

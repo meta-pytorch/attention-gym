@@ -392,7 +392,7 @@ def supported(
     value_cache: Tensor,
     block_table: Tensor,
     shared_window: bool,
-    topk: int,
+    indices: Tensor,
     index_block_size: int,
 ) -> bool:
     """Whether to launch query tiles before the per-row programs, from static shapes only.
@@ -408,6 +408,10 @@ def supported(
     must fit in tensor memory on Blackwell. Tiles round attention weights to BF16 for the
     value dot, as tuned.
     """
+    # The selection bitmap stores one list per row, not one per KV head.
+    if indices.ndim != 2:
+        return False
+    topk = indices.shape[-1]
     num_rows, num_heads, head_dim = query.shape
     _, page_size, kv_heads, head_dim_v = value_cache.shape
     num_sequences, table_width = block_table.shape

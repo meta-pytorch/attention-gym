@@ -128,6 +128,7 @@ def _gather_attn_bwd_dq_shared(
     RESOLVED_INDICES: tl.constexpr,
     tile_spans_ptr=None,
     DENSE_TILE_QUERIES: tl.constexpr = 0,
+    PER_KV_HEAD: tl.constexpr = False,
 ):
     """Compute query gradients across the query heads that share one KV head.
 
@@ -164,10 +165,10 @@ def _gather_attn_bwd_dq_shared(
     sequence = tl.program_id(0).to(S.dtype)
     batch = tl.program_id(1)
     head_block = tl.program_id(2).to(S.dtype)
-    if in_dense_tile(tile_spans_ptr, batch, sequence, S, DENSE_TILE_QUERIES):
+    domain, kv_head, offsets_h, head_mask = head_block_heads(batch, head_block, H, KV_HEADS, BLOCK_H, PER_KV_HEAD)
+    if in_dense_tile(tile_spans_ptr, domain, sequence, S, DENSE_TILE_QUERIES):
         return
 
-    kv_head, offsets_h, head_mask = head_block_heads(head_block, H, KV_HEADS, BLOCK_H)
     offsets_d = tl.arange(0, BLOCK_D)
     dimension_mask = offsets_d < D
     matrix_mask = head_mask[:, None] & dimension_mask[None, :]
@@ -205,8 +206,8 @@ def _gather_attn_bwd_dq_shared(
 
     if TOPK and RESOLVED_INDICES:
         offsets_k = tl.arange(0, BLOCK_K)
-        selected_rows_ptr = kv_indices_ptr + ptr_offset((batch, sequence, 0), KV_INDICES_STRIDES)
-        selected_count = tl.load(selected_counts_ptr + batch * S + sequence).to(S.dtype)
+        selected_rows_ptr = kv_indices_ptr + ptr_offset((domain, sequence, 0), KV_INDICES_STRIDES)
+        selected_count = tl.load(selected_counts_ptr + domain * S + sequence).to(S.dtype)
         full_end = selected_count // BLOCK_K * BLOCK_K
         for selected_start in tl.range(0, full_end, BLOCK_K, num_stages=SPARSE_STAGES):
             grad_query = _resolved_dq_tile(
@@ -390,6 +391,8 @@ def _gather_attn_bwd_dq_shared(
     sink = tl.load(attention_sink_ptr + offsets_h, mask=head_mask, other=0.0)
     sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
     sink_gradient = -sink_probability * delta
+    if HAS_CU_SEQLENS:
+        sink_gradient = tl.where(query_start < S, sink_gradient, 0.0)
     tl.store(
         grad_sink_partials_ptr + ptr_offset((batch, offsets_h, sequence), GRAD_SINK_PARTIALS_STRIDES),
         sink_gradient,
@@ -452,6 +455,7 @@ def _gather_attn_bwd_dsparse_kv_shared_atomic(
     BLOCK_D: tl.constexpr,
     tile_spans_ptr=None,
     DENSE_TILE_QUERIES: tl.constexpr = 0,
+    PER_KV_HEAD: tl.constexpr = False,
 ):
     """Atomically scatter one query's sparse-KV gradient tile into its KV head's dKV.
 
@@ -489,17 +493,17 @@ def _gather_attn_bwd_dsparse_kv_shared_atomic(
     head_block = (tl.program_id(2) % num_head_blocks).to(S.dtype)
     if query_position >= S:
         return
-    if in_dense_tile(tile_spans_ptr, batch, query_position, S, DENSE_TILE_QUERIES):
+    domain, kv_head, offsets_h, head_mask = head_block_heads(batch, head_block, H, KV_HEADS, BLOCK_H, PER_KV_HEAD)
+    if in_dense_tile(tile_spans_ptr, domain, query_position, S, DENSE_TILE_QUERIES):
         return
 
-    kv_head, offsets_h, head_mask = head_block_heads(head_block, H, KV_HEADS, BLOCK_H)
     offsets_k = selected_block * BLOCK_K + tl.arange(0, BLOCK_K)
     offsets_d = tl.arange(0, BLOCK_D)
     selected_mask = offsets_k < TOPK
     dimension_mask = offsets_d < D
 
     selected_indices = tl.load(
-        kv_indices_ptr + ptr_offset((batch, query_position, offsets_k), KV_INDICES_STRIDES),
+        kv_indices_ptr + ptr_offset((domain, query_position, offsets_k), KV_INDICES_STRIDES),
         mask=selected_mask,
         other=-1,
     )

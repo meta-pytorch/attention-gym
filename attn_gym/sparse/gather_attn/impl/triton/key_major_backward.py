@@ -470,7 +470,7 @@ def build_tile_query_map(
     sparse_seq_len: int,
     tile: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build deterministic key-major pairs, avoiding a full-capacity sort for bounded pools."""
+    """Invert [B * R, T, K] independently per domain, using a prefix map for bounded pools."""
     assert tile <= 32 and tile & (tile - 1) == 0, tile
     topk = selected_rows.shape[-1]
     num_tiles = triton.cdiv(sparse_seq_len, tile)
@@ -504,6 +504,7 @@ def _gather_attn_bwd_dsparse_kv_grouped(
     GRAD_SPARSE_V_STRIDES,
     H: tl.constexpr,
     KV_HEADS: tl.constexpr,
+    PER_KV_HEAD: tl.constexpr,
     V_IS_K: tl.constexpr,
     S,
     D: tl.constexpr,
@@ -557,8 +558,9 @@ def _gather_attn_bwd_dsparse_kv_grouped(
     else:
         sparse_v = tl.load(sparse_v_ptr + ptr_offset(key_offsets, SPARSE_V_STRIDES), mask=key_mask, other=0.0)
 
-    pair_start = tl.load(tile_offsets_ptr + ptr_offset((batch, tile), TILE_OFFSETS_STRIDES))
-    pair_end = tl.load(tile_offsets_ptr + ptr_offset((batch, tile + 1), TILE_OFFSETS_STRIDES))
+    domain = batch * KV_HEADS + kv_head if PER_KV_HEAD else batch
+    pair_start = tl.load(tile_offsets_ptr + ptr_offset((domain, tile), TILE_OFFSETS_STRIDES))
+    pair_end = tl.load(tile_offsets_ptr + ptr_offset((domain, tile + 1), TILE_OFFSETS_STRIDES))
     if USE_INT64_OFFSETS:
         pair_start = pair_start.to(tl.int64)
         pair_end = pair_end.to(tl.int64)
@@ -571,7 +573,7 @@ def _gather_attn_bwd_dsparse_kv_grouped(
         row_mask = rows < row_end
         pair = rows // GROUP
         head = kv_head * GROUP + rows % GROUP
-        pair_offsets = ptr_offset((batch, pair), PAIR_STRIDES)
+        pair_offsets = ptr_offset((domain, pair), PAIR_STRIDES)
         query_position = tl.load(pair_queries_ptr + pair_offsets, mask=row_mask, other=0)
         key_bits = tl.load(pair_masks_ptr + pair_offsets, mask=row_mask, other=0)
         selected = ((key_bits[:, None] >> offsets_n[None, :]) & 1) != 0

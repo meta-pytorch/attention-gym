@@ -13,7 +13,7 @@ import torch
 from torch import Tensor
 
 from .._routing_spec import paged_bi_sizes, routing_spec
-from .._warpdrive_routing import bi_unsupported_reason, per_kv_head_backend
+from .._warpdrive_routing import bi_unsupported_reason
 from .impl import routing
 
 # Top-level packages whose absence means CuTeDSL is not installed (or not importable).
@@ -82,8 +82,6 @@ def _decode_cuda(
 ) -> tuple[Tensor, Tensor | None]:
     if indices.ndim != 2:
         routes = routing_spec(query, key.shape[2], indices, topk_length)
-        if routes.num_routes > 1:
-            backend = per_kv_head_backend(backend)
         indices, topk_length = routes.indices, routes.topk_length
     kv = key, value, table
     # An explicitly supplied window is a distinct source even when its tensors alias KV.
@@ -168,24 +166,28 @@ def _decode_fake(
     if indices.ndim != 2:
         routes = routing_spec(query, key_cache.shape[2], indices, topk_length)
         if routes.num_routes > 1:
-            per_kv_head_backend(backend)
             kv = key_cache, value_cache, block_table
             window_kv = None if window_key is None or not window_size else (window_key, window_value, window_table)
-            if batch_invariant:
-                reason = bi_unsupported_reason(query, query.shape[-1], value_cache.shape[-1], 0, key_cache.shape[2])
-                if reason is None and query.shape[0] and used.numel():
-                    paged_bi_sizes(indices, index_block_size, kv, window_kv or kv, allow_wide_entries=False)
-            else:
-                reason = routing.warpdrive_unsupported_reason(
-                    query,
-                    kv,
-                    indices,
-                    window_kv,
-                    index_block_size,
-                    check_pointer=False,
+            # With automatic dispatch, CuTe constraints apply only when Triton cannot run.
+            require_cute = backend == "cute"
+            if not require_cute:
+                reason = routing.triton_unsupported_reason(
+                    query, value_cache, key_cache.shape[2], register_tile=not batch_invariant
                 )
-            if reason is not None:
-                raise ValueError(f"backend='cute' paged_sparse_decode {reason}; use impl='reference'.")
+                if reason is not None and backend == "triton":
+                    raise ValueError(f"The fused paged_sparse_decode {reason}; use impl='reference'.")
+                require_cute = reason is not None
+            if require_cute:
+                if batch_invariant:
+                    reason = bi_unsupported_reason(query, query.shape[-1], value_cache.shape[-1], 0, key_cache.shape[2])
+                else:
+                    reason = routing.warpdrive_unsupported_reason(
+                        query, kv, indices, window_kv, index_block_size, check_pointer=False
+                    )
+                if reason is not None:
+                    raise ValueError(f"backend='cute' paged_sparse_decode {reason}; use impl='reference'.")
+            if batch_invariant and query.shape[0] and used.numel():
+                paged_bi_sizes(indices, index_block_size, kv, window_kv or kv, allow_wide_entries=not require_cute)
     return query.new_empty(*query.shape[:2], value_cache.shape[-1])
 
 

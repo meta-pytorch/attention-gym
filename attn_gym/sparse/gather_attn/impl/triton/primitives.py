@@ -174,12 +174,9 @@ def load_document_bounds(
     document = _document_ids(cu_seqlens_ptr, positions, num_documents, USE_INT64_OFFSETS)
     offset = document.to(tl.int64) if USE_INT64_OFFSETS else document
     # The right-sided search skips empty documents and returns N for tail/padded positions.
-    start = tl.load(cu_seqlens_ptr + offset)
-    end = tl.load(
-        cu_seqlens_ptr + offset + 1,
-        mask=document < num_documents,
-        other=sequence_length,
-    )
+    # Inactive capacity is not another local document: give it an empty window.
+    start = tl.where(document < num_documents, tl.load(cu_seqlens_ptr + offset), sequence_length)
+    end = tl.load(cu_seqlens_ptr + offset + 1, mask=document < num_documents, other=0)
     candidate_start = tl.load(cu_seqlens_k_ptr + offset)
     candidate_end = tl.load(cu_seqlens_k_ptr + tl.minimum(offset + 1, num_documents))
     return start, end, candidate_start, candidate_end
@@ -232,9 +229,10 @@ def online_softmax_update(accumulator, running_max, running_sum, logits, values,
     new_max = tl.maximum(running_max, tile_max)
     # An empty prefix with no sink has max=-inf. Keep that state for later tiles,
     # but avoid -inf - -inf while computing this tile's zero contribution.
-    safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-    alpha = tl.exp(running_max - safe_max)
-    probabilities = tl.exp(logits - safe_max[:, None])
+    posinf_max = new_max == float("inf")
+    safe_max = tl.where((new_max == -float("inf")) | posinf_max, 0.0, new_max)
+    alpha = tl.where(posinf_max, 0.0, tl.exp(running_max - safe_max))
+    probabilities = tl.where(posinf_max[:, None], 0.0, tl.exp(logits - safe_max[:, None]))
     accumulator *= alpha[:, None]
     if WIDE_FP16_PV and values.dtype == tl.float16:
         # A weight smaller than FP16's exponent range can still have a representable
@@ -242,7 +240,7 @@ def online_softmax_update(accumulator, running_max, running_sum, logits, values,
         accumulator += tl.dot(probabilities, values.to(tl.float32), input_precision="bf16x3")
     else:
         accumulator += tl.dot(probabilities.to(values.dtype), values, input_precision="tf32x3")
-    running_sum = running_sum * alpha + tl.sum(probabilities, axis=1)
+    running_sum = tl.where(posinf_max, 1.0, running_sum * alpha + tl.sum(probabilities, axis=1))
     return accumulator, new_max, running_sum
 
 
@@ -352,6 +350,15 @@ def _resolve_selected_rows(
         tl.store(spans_ptr + row * 2 + 1, tl.where(exact, hi, -2))
 
 
+def index_domains(kv_indices: torch.Tensor) -> torch.Tensor:
+    """View selections as [B * R, T, K] for Triton's row and inverse-map kernels.
+
+    Only metadata uses domain b * R + r. Packed document lookups still use t,
+    and physical Q/K/V tensors retain their batch and head axes.
+    """
+    return kv_indices.flatten(0, 1) if kv_indices.ndim == 4 else kv_indices
+
+
 def resolve_selected_rows(
     kv_indices: torch.Tensor,
     sparse_seq_len: int,
@@ -420,7 +427,9 @@ def resolve_selected_rows(
     return rows, counts, masks, spans
 
 
-def dense_tile_shape(heads: int, kv_heads: int, topk: int, sliding_window_size: int) -> tuple[int, int] | None:
+def dense_tile_shape(
+    heads: int, kv_heads: int, topk: int, sliding_window_size: int, per_kv_head: bool = False
+) -> tuple[int, int] | None:
     """Return ``(tile_queries, mask_words)`` for dense tiles, or None.
 
     A dense tile fills ``DENSE_TILE_ROWS`` tensor-core rows with (query, head) pairs of one KV
@@ -429,7 +438,8 @@ def dense_tile_shape(heads: int, kv_heads: int, topk: int, sliding_window_size: 
     express, so it keeps every query on the gather kernels.
     """
     group = heads // kv_heads
-    if sliding_window_size or topk == 0 or group > DENSE_TILE_ROWS:
+    # The dense planner has one bitmap and span per query, not per route.
+    if per_kv_head or sliding_window_size or topk == 0 or group > DENSE_TILE_ROWS:
         return None
     # Whole 128-bit (4-word) rows keep every BLOCK_N-key read inside its query's bitmap.
     mask_words = triton.cdiv(DENSE_SPAN_RATIO * topk, 128) * 4
@@ -451,8 +461,10 @@ def in_dense_tile(tile_spans_ptr, batch, query_position, S, DENSE_TILE_QUERIES: 
 
 
 @triton.jit
-def head_block_heads(head_block, H: tl.constexpr, KV_HEADS: tl.constexpr, BLOCK_H: tl.constexpr):
-    """``(kv_head, heads, head_mask)`` for one index of a head-block grid axis.
+def head_block_heads(
+    batch, head_block, H: tl.constexpr, KV_HEADS: tl.constexpr, BLOCK_H: tl.constexpr, PER_KV_HEAD: tl.constexpr
+):
+    """Resolve the selection domain, physical KV head and query heads of one head block.
 
     With KV_HEADS == 1 the blocks tile all H query heads, which read KV head 0. Otherwise they
     enumerate (KV head, block of its H // KV_HEADS query heads), so each block reads one KV
@@ -469,7 +481,8 @@ def head_block_heads(head_block, H: tl.constexpr, KV_HEADS: tl.constexpr, BLOCK_
         group_offsets = (head_block % blocks_per_group) * BLOCK_H + tl.arange(0, BLOCK_H)
         heads = kv_head * group + group_offsets
         head_mask = group_offsets < group
-    return kv_head, heads, head_mask
+    domain = batch.to(head_block.dtype) * KV_HEADS + kv_head if PER_KV_HEAD else batch
+    return domain, kv_head, heads, head_mask
 
 
 @triton.jit

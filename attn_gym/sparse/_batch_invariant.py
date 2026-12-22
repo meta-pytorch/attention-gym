@@ -5,7 +5,7 @@ selection followed by the local window, including a tile straddling the two sets
 Tile size depends only on the device, dtype and feature dimensions, never batching.
 Neither query packing nor cache pages change the arithmetic. Metadata
 only changes addresses; FP fusion is disabled for the same reason as the recurrent
-delta-rule scan. Backward remains the gather backend's existing implementation.
+delta-rule scan. Batch-invariant gather is forward-only.
 """
 
 import torch
@@ -183,6 +183,7 @@ def _attention(
     WINDOW: tl.constexpr,
     SCALE: tl.constexpr,
     PAGED: tl.constexpr,
+    ROUTED: tl.constexpr,
     HAS_CU: tl.constexpr,
     HAS_SINK: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
@@ -202,7 +203,9 @@ def _attention(
     strides_wk = offset_strides((wk_page, wk_slot, wk_head, wk_dim), USE_INT64_OFFSETS)
     strides_wv = offset_strides((wv_page, wv_slot, wv_head, wv_dim), USE_INT64_OFFSETS)
     row = batch * T + query
-    count = tl.load(Counts + row)
+    # Both producers compact into [query row, route, slot]; windows stay per query.
+    selection = row * HK + kv_head if ROUTED else row
+    count = tl.load(Counts + selection)
     if PAGED:
         table_strides = offset_strides((table_seq, table_page), USE_INT64_OFFSETS)
         wtable_strides = offset_strides((wtable_seq, wtable_page), USE_INT64_OFFSETS)
@@ -243,7 +246,7 @@ def _attention(
     for start in range(0, total, BN):
         column = start + tl.arange(0, BN)
         sparse = column < count
-        selected = tl.load(Indices + row * TOPK + column, sparse, 0)
+        selected = tl.load(Indices + selection * TOPK + column, sparse, 0)
         entry = tl.where(sparse, selected, window_start + column - count)
         entry = entry.to(offset_type)
         valid = column < total
@@ -391,6 +394,7 @@ def _launch(
             WINDOW=window,
             SCALE=scale,
             PAGED=table is not None,
+            ROUTED=counts.ndim == (3 if table is None else 2),
             HAS_CU=cu_seqlens is not None,
             HAS_SINK=sink is not None,
             int64_offsets=wide_counts,

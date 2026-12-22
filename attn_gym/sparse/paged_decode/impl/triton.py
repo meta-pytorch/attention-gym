@@ -118,6 +118,7 @@ def _attend_tile(
         "stride_table",
         "table_width",
         "stride_indices",
+        "stride_indices_route",
         "stride_wtable",
         "wtable_width",
     ]
@@ -154,6 +155,7 @@ def _paged_sparse_decode_kernel(
     stride_table,
     table_width,
     stride_indices,
+    stride_indices_route,
     stride_wk_page,
     stride_wk_token,
     stride_wk_head,
@@ -172,6 +174,7 @@ def _paged_sparse_decode_kernel(
     WINDOW: tl.constexpr,
     SHARED_WINDOW: tl.constexpr,
     HAS_TOPK_LENGTH: tl.constexpr,
+    ROUTED_LENGTH: tl.constexpr,
     HAS_SINK: tl.constexpr,
     RETURN_LSE: tl.constexpr,
     GROUP: tl.constexpr,
@@ -218,7 +221,11 @@ def _paged_sparse_decode_kernel(
         start -= start % INDEX_BLOCK
     window_end = tl.minimum(position + 1, wtable_width * WINDOW_PAGE_SIZE)
     num_window = tl.where(active, tl.maximum(window_end - start, 0), 0)
-    num_blocks = selection_budget(TopkLength + row, topk, has_row, HAS_TOPK_LENGTH)
+    # Lengths are contiguous [row] or [row, KV head], independently of index layout.
+    length_row = row.to(tl.int64) * tl.num_programs(1) + kv_head if ROUTED_LENGTH else row
+    num_blocks = selection_budget(TopkLength + length_row, topk, has_row, HAS_TOPK_LENGTH)
+    if stride_indices_route is not None:
+        Indices += kv_head.to(tl.int64) * stride_indices_route
     if USE_INT64_OFFSETS:
         num_blocks = num_blocks.to(tl.int64)
     num_sparse = tl.where(active, num_blocks * INDEX_BLOCK, 0)
@@ -436,11 +443,12 @@ def _merge_splits_kernel(
     if HAS_SINK:
         sink = tl.load(Sink + head).to(tl.float32) * 1.4426950408889634
         m = tl.maximum(m, sink)
-    m_safe = tl.where(m == float("-inf"), 0.0, m)
-    weights = tl.math.exp2(maxima - m_safe)
+    posinf = m == float("inf")
+    m_safe = tl.where((m == float("-inf")) | posinf, 0.0, m)
+    weights = tl.where(posinf, 0.0, tl.math.exp2(maxima - m_safe))
     denominator = tl.sum(weights * sums, axis=0)
     if HAS_SINK:
-        denominator += tl.math.exp2(sink - m_safe)
+        denominator = tl.where(posinf, 1.0, denominator + tl.math.exp2(sink - m_safe))
     partial = tl.load(
         PartialOut + partial_row[:, None] * HEAD_DIM_V + dims[None, :],
         mask=(splits < num_splits)[:, None],
@@ -454,7 +462,7 @@ def _merge_splits_kernel(
     )
     # All value tiles compute the same denominator; only tile zero may write the shared LSE.
     if RETURN_LSE and tl.program_id(2) == 0:
-        lse = natural_lse(m_safe, denominator)
+        lse = tl.where(posinf, float("inf"), natural_lse(m_safe, denominator))
         tl.store(Lse + row.to(tl.int64) * NUM_HEADS + head, lse)
 
 
@@ -589,7 +597,7 @@ def paged_sparse_decode(
     lse_arg = lse if lse is not None else out
     handled = None
     if num_splits == 1 and triton_tiles.supported(
-        query, value_cache, block_table, shared_window, topk, index_block_size
+        query, value_cache, block_table, shared_window, indices, index_block_size
     ):
         handled = triton_tiles.launch(
             query,
@@ -638,6 +646,7 @@ def paged_sparse_decode(
         block_table.stride(0),
         block_table.shape[1],
         indices.stride(0),
+        indices.stride(1) if indices.ndim == 3 else None,
         *window_key_cache.stride()[:3],
         *window_value_cache.stride()[:3],
         window_block_table.stride(0),
@@ -651,6 +660,7 @@ def paged_sparse_decode(
         WINDOW=window_size,
         SHARED_WINDOW=shared_window,
         HAS_TOPK_LENGTH=topk_length is not None,
+        ROUTED_LENGTH=topk_length is not None and topk_length.ndim == 2,
         HAS_SINK=attention_sink is not None,
         RETURN_LSE=return_lse,
         GROUP=group,

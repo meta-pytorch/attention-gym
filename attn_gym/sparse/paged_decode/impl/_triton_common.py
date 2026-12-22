@@ -24,8 +24,10 @@ def finish_attention(acc, m_i, l_i, sink_ptr, valid, HAS_SINK: tl.constexpr):
         sink = tl.load(sink_ptr, mask=valid, other=0.0).to(tl.float32)
         sink = sink * 1.4426950408889634
         m_new = tl.maximum(m_i, sink)
-        alpha = tl.math.exp2(m_i - m_new)
-        l_i = l_i * alpha + tl.math.exp2(sink - m_new)
+        posinf = sink == float("inf")
+        alpha = tl.where(posinf, 0.0, tl.math.exp2(m_i - m_new))
+        sink_w = tl.where(posinf, 1.0, tl.math.exp2(sink - m_new))
+        l_i = tl.where(posinf, 1.0, l_i * alpha + sink_w)
         acc = acc * alpha[:, None]
         m_i = m_new
     return tl.where(l_i[:, None] > 0, acc / l_i[:, None], 0.0), m_i, l_i

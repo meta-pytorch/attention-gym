@@ -19,7 +19,7 @@ from attn_gym.types import (
 )
 
 from .._routing_spec import RoutingSpec, routing_spec
-from .._warpdrive_routing import general_unsupported_reason, is_mla_cute_shape, per_kv_head_backend
+from .._warpdrive_routing import bi_unsupported_reason, general_unsupported_reason, is_mla_cute_shape
 from .impl import gather_attn as fused_gather_attn
 from .impl.routing import (
     grouped_schedule_violation,
@@ -48,8 +48,8 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
 
     backend: Literal["cute", "triton"]
     """Override the backend; omit it to prefer eligible CuTe calls, otherwise Triton.
-    Per-KV-head lists with more than one KV head require CuTe and never fall back to Triton.
-    Both backends support deterministic backward (bitwise-deterministic warpdrive reduction
+    Both backends support shared and per-KV-head selection lists and deterministic
+    backward (bitwise-deterministic warpdrive reduction
     for CuTe, output-owned reduction for Triton). Explicit requests are honored; execution
     failures are never retried on another backend."""
 
@@ -77,7 +77,7 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
     """Use fixed forward arithmetic, independent of batching and packing.
     Defaults to False. Preserves output/LSE bits for the same ordered keys, sink and scale
     on one GPU model/software stack (including bit-identical parity with ``paged_sparse_decode``
-    under the same backend). Supports both Triton (default for shared lists) and native warpdrive CuTe
+    under the same backend). Supports both Triton (default when supported) and native warpdrive CuTe
     (``backend="cute"`` on SM100-family GPUs for BF16 64-aligned head dims). The fixed forward
     never tunes. Fused backward raises because packing can change its reduction order."""
 
@@ -362,9 +362,9 @@ def gather_attn(
 
         kv_indices: int32 or int64 selections on query.device, shaped
             [B, T, K] shared across heads or [B, Hkv, T, K] with one list per KV
-            head and its query group. For Hkv > 1, fused per-head lists use the
-            CuTe backend; Hkv = 1 is equivalent to shared routing. Without packed offsets,
-            these index the batch's sparse_kv pool. With packed offsets they are
+            head and its query group. Hkv = 1 is equivalent to shared routing.
+            Without packed offsets, these index the batch's sparse_kv pool.
+            With packed offsets they are
             zero-based within the query's document: local index j
             selects sparse_kv at cu_seqlens_k[document] + j. Negative or out-of-pool
             indices are ignored. Repeated indices retain their multiplicity. The
@@ -430,7 +430,7 @@ def gather_attn(
             runs them as shared values; other aliases, such as views, count as separate
             values. With kv_heads == num_heads, separate values run one query head per
             grouped-schedule tile, slower than the shared-value MHA kernels. With
-            sliding_window_size=0, the grouped schedule reads every pool row in the
+            sliding_window_size=0 and shared lists, the grouped schedule may read every pool row in the
             selection span of a run of nearby queries, selected or not, so a NaN or Inf
             in an unselected row near selected ones can make those queries' outputs and
             gradients NaN. Keep unused pool capacity finite, for example zero-filled.
@@ -543,14 +543,11 @@ def gather_attn(
             raise ValueError("fused gather_attn requires CUDA tensors; use impl='reference'")
         backend = options["backend"]
         batch_invariant = options["batch_invariant"]
-        if routes.num_routes > 1:
-            backend = per_kv_head_backend(backend)
-        elif batch_invariant and backend is None:
+        if batch_invariant and backend is None and routes.num_routes == 1:
             backend = "triton"
         grouped = uses_grouped_schedule(query_latent.shape[1], kv_heads, sparse_v is not None)
         has_work = sliding_window_size != 0 or kv_indices.shape[-1] != 0
-        # Routed calls use warpdrive's op-level checks, never Triton's shared-list probes.
-        if has_work and routes.num_routes == 1:
+        if has_work:
             rope_dim = 0 if query_rope is None else query_rope.shape[-1]
             head_dim = query_latent.shape[-1]
             head_dim_v = head_dim if sparse_v is None else sparse_v.shape[-1]
@@ -578,6 +575,7 @@ def gather_attn(
                 is not None
             )
             triton_unsupported_head_count = query_latent.shape[1] > 65535
+            triton_unsupported_bi_width = batch_invariant and head_dim > 512
             # Bare shared-KV MQA at D in {192, 256} misses Triton's shared-KV schedule (D <= 128 or 512)
             # and falls back to per-head TMA (~43-86x slower on GB300).
             triton_fallback_bare_shared = (
@@ -590,11 +588,13 @@ def gather_attn(
                 or triton_unsupported_paired_shared
                 or triton_unsupported_grouped
                 or triton_unsupported_head_count
+                or triton_unsupported_bi_width
                 or triton_fallback_bare_shared
             ):
                 from .impl import cute as cute_backend
 
-                if general_unsupported_reason(
+                unsupported_reason = bi_unsupported_reason if batch_invariant else general_unsupported_reason
+                if unsupported_reason(
                     query_latent, head_dim, head_dim_v, rope_dim, kv_heads
                 ) is None and cute_backend._environment_supported(query_latent.device):
                     backend = "cute"

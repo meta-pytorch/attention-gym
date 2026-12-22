@@ -23,6 +23,7 @@ from .primitives import (
     dense_tile_shape,
     head_block_heads,
     in_dense_tile,
+    index_domains,
     load_bhsd,
     load_document_bounds,
     online_softmax_update,
@@ -56,6 +57,7 @@ def _gather_attn_fwd(
     num_documents,
     LSE_STRIDES,
     H: tl.constexpr,
+    PER_KV_HEAD: tl.constexpr,
     S,
     D: tl.constexpr,
     SPARSE_SEQ_LEN,
@@ -88,6 +90,7 @@ def _gather_attn_fwd(
     batch_head = tl.program_id(1)
     head = batch_head % H
     batch = batch_head // H
+    domain = batch_head if PER_KV_HEAD else batch
 
     offsets_m = query_block * BLOCK_M + tl.arange(0, BLOCK_M)
     offsets_d = tl.arange(0, BLOCK_D)
@@ -107,12 +110,18 @@ def _gather_attn_fwd(
     candidate_start = 0
     candidate_end = SPARSE_SEQ_LEN
     if HAS_CU_SEQLENS:
-        query_start, _, candidate_start, candidate_end = load_document_bounds(
+        query_start, query_end, candidate_start, candidate_end = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_m, num_documents, S, USE_INT64_OFFSETS
         )
+        live_q = query_mask & (query_start < S)
+        tile_min_start = tl.min(tl.where(live_q, query_start, S), axis=0)
+        tile_max_start = tl.max(tl.where(live_q, query_start, 0), axis=0)
+        tile_max_end = tl.max(tl.where(live_q, query_end, 0), axis=0)
 
     sink = tl.load(attention_sink_ptr + head).to(tl.float32)
     running_max = tl.full((BLOCK_M,), sink, tl.float32)
+    if HAS_CU_SEQLENS:
+        running_max = tl.where(query_start < S, running_max, -float("inf"))
     running_sum = tl.full((BLOCK_M,), 1.0, tl.float32)
     # FP64 values promote the weighted sum, and a runtime loop cannot change its type.
     accumulator = tl.zeros((BLOCK_M, BLOCK_D), tl.float64 if query.dtype == tl.float64 else tl.float32)
@@ -122,7 +131,7 @@ def _gather_attn_fwd(
     for selected_slot in tl.range(0, TOPK):
         selected_idx = tl.load(
             kv_indices_ptr
-            + batch * KV_INDICES_STRIDES[0]
+            + domain * KV_INDICES_STRIDES[0]
             + offsets_m * KV_INDICES_STRIDES[1]
             + selected_slot * KV_INDICES_STRIDES[2],
             mask=query_mask,
@@ -144,11 +153,12 @@ def _gather_attn_fwd(
         logit = tl.sum(query.to(tl.float32) * sparse_value.to(tl.float32), axis=1) * SCALE
         logit = tl.where(valid, logit, -float("inf"))
         new_max = tl.maximum(running_max, logit)
-        safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        alpha = tl.exp(running_max - safe_max)
-        probability = tl.exp(logit - safe_max)
+        posinf_max = new_max == float("inf")
+        safe_max = tl.where((new_max == -float("inf")) | posinf_max, 0.0, new_max)
+        alpha = tl.where(posinf_max, 0.0, tl.exp(running_max - safe_max))
+        probability = tl.where(posinf_max, 0.0, tl.exp(logit - safe_max))
         accumulator = accumulator * alpha[:, None] + probability[:, None] * sparse_value
-        running_sum = running_sum * alpha + probability
+        running_sum = tl.where(posinf_max, 1.0, running_sum * alpha + probability)
         running_max = new_max
 
     # The local window is processed in tensor-core-friendly tiles.
@@ -158,6 +168,8 @@ def _gather_attn_fwd(
         local_start = first_local_position + local_tile * BLOCK_N
         offsets_n = local_start + offsets_n_base
         local_mask = (offsets_n >= 0) & (offsets_n < S)
+        if HAS_CU_SEQLENS:
+            local_mask &= (offsets_n >= tile_min_start) & (offsets_n < tile_max_end)
         local_values = load_bhsd(
             local_kv_ptr,
             LOCAL_KV_STRIDES,
@@ -167,15 +179,33 @@ def _gather_attn_fwd(
             offsets_d,
             local_mask[:, None] & dimension_mask[None, :],
         )
-        logits = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
-        valid = causal_window_mask(offsets_m, offsets_n, query_mask, local_mask, WINDOW)
-        if HAS_CU_SEQLENS:
-            valid &= offsets_n[None, :] >= query_start[:, None]
-
-        logits = tl.where(valid, logits, -float("inf"))
-        accumulator, running_max, running_sum = online_softmax_update(
-            accumulator, running_max, running_sum, logits, local_values
-        )
+        if HAS_CU_SEQLENS and tile_min_start < tile_max_start:
+            # Tile straddles a document boundary: isolate each document so 0 * NaN never leaks across docs.
+            cur_start = tile_min_start
+            while cur_start <= tile_max_start:
+                in_doc = live_q & (query_start == cur_start)
+                cur_end = tl.max(tl.where(in_doc, query_end, 0), axis=0)
+                doc_k_mask = local_mask & (offsets_n >= cur_start) & (offsets_n < cur_end)
+                doc_vals = tl.where(doc_k_mask[:, None], local_values, 0.0)
+                doc_logits = tl.dot(query, tl.trans(doc_vals), input_precision="tf32x3") * SCALE
+                doc_valid = causal_window_mask(offsets_m, offsets_n, in_doc, doc_k_mask, WINDOW)
+                doc_logits = tl.where(doc_valid, doc_logits, -float("inf"))
+                new_acc, new_max, new_sum = online_softmax_update(
+                    accumulator, running_max, running_sum, doc_logits, doc_vals
+                )
+                accumulator = tl.where(in_doc[:, None], new_acc, accumulator)
+                running_max = tl.where(in_doc, new_max, running_max)
+                running_sum = tl.where(in_doc, new_sum, running_sum)
+                cur_start = tl.min(tl.where(live_q & (query_start > cur_start), query_start, S + 1), axis=0)
+        else:
+            logits = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
+            valid = causal_window_mask(offsets_m, offsets_n, query_mask, local_mask, WINDOW)
+            if HAS_CU_SEQLENS:
+                valid &= offsets_n[None, :] >= query_start[:, None]
+            logits = tl.where(valid, logits, -float("inf"))
+            accumulator, running_max, running_sum = online_softmax_update(
+                accumulator, running_max, running_sum, logits, local_values
+            )
 
     output = accumulator / tl.where(running_sum > 0, running_sum, 1.0)[:, None]
     store_bhsd(
@@ -294,6 +324,7 @@ def _gather_attn_fwd_shared(
     RESOLVED_INDICES: tl.constexpr,
     tile_spans_ptr=None,
     DENSE_TILE_QUERIES: tl.constexpr = 0,
+    PER_KV_HEAD: tl.constexpr = False,
 ):
     """Process one sequence position across the query heads that share one KV head.
 
@@ -335,10 +366,10 @@ def _gather_attn_fwd_shared(
         sequence = sequence.to(tl.int64)
     batch = tl.program_id(1)
     head_block = tl.program_id(2).to(S.dtype)
-    if in_dense_tile(tile_spans_ptr, batch, sequence, S, DENSE_TILE_QUERIES):
+    domain, kv_head, offsets_h, head_mask = head_block_heads(batch, head_block, H, KV_HEADS, BLOCK_H, PER_KV_HEAD)
+    if in_dense_tile(tile_spans_ptr, domain, sequence, S, DENSE_TILE_QUERIES):
         return
 
-    kv_head, offsets_h, head_mask = head_block_heads(head_block, H, KV_HEADS, BLOCK_H)
     offsets_d = tl.arange(0, BLOCK_D)
     dimension_mask = offsets_d < D
 
@@ -373,11 +404,12 @@ def _gather_attn_fwd_shared(
         query_start, _, candidate_start, candidate_end = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, sequence, num_documents, S, USE_INT64_OFFSETS
         )
+        running_max = tl.where(query_start < S, running_max, -float("inf"))
 
     if TOPK and RESOLVED_INDICES:
         offsets_k = tl.arange(0, BLOCK_K)
-        selected_rows_ptr = kv_indices_ptr + ptr_offset((batch, sequence, 0), KV_INDICES_STRIDES)
-        selected_count = tl.load(selected_counts_ptr + batch * S + sequence).to(S.dtype)
+        selected_rows_ptr = kv_indices_ptr + ptr_offset((domain, sequence, 0), KV_INDICES_STRIDES)
+        selected_count = tl.load(selected_counts_ptr + domain * S + sequence).to(S.dtype)
         full_end = selected_count // BLOCK_K * BLOCK_K
         for selected_start in tl.range(0, full_end, BLOCK_K, num_stages=SPARSE_STAGES):
             accumulator, running_max, running_sum = _resolved_sparse_tile(
@@ -677,6 +709,7 @@ def _gather_attn_fwd_tma(
     num_documents,
     LSE_STRIDES,
     H: tl.constexpr,
+    PER_KV_HEAD: tl.constexpr,
     S,
     D: tl.constexpr,
     SPARSE_SEQ_LEN,
@@ -703,6 +736,7 @@ def _gather_attn_fwd_tma(
     batch_head = tl.program_id(1)
     head = batch_head % H
     batch = batch_head // H
+    domain = batch_head if PER_KV_HEAD else batch
 
     offsets_m = query_block * BLOCK_M + tl.arange(0, BLOCK_M)
     offsets_d = tl.arange(0, BLOCK_D)
@@ -717,12 +751,18 @@ def _gather_attn_fwd_tma(
     candidate_start = 0
     candidate_end = SPARSE_SEQ_LEN
     if HAS_CU_SEQLENS:
-        query_start, _, candidate_start, candidate_end = load_document_bounds(
+        query_start, query_end, candidate_start, candidate_end = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_m, num_documents, S, USE_INT64_OFFSETS
         )
+        live_q = query_mask & (query_start < S)
+        tile_min_start = tl.min(tl.where(live_q, query_start, S), axis=0)
+        tile_max_start = tl.max(tl.where(live_q, query_start, 0), axis=0)
+        tile_max_end = tl.max(tl.where(live_q, query_end, 0), axis=0)
 
     sink = tl.load(attention_sink_ptr + head).to(tl.float32)
     running_max = tl.full((BLOCK_M,), sink, tl.float32)
+    if HAS_CU_SEQLENS:
+        running_max = tl.where(query_start < S, running_max, -float("inf"))
     running_sum = tl.full((BLOCK_M,), 1.0, tl.float32)
     # FP64 values promote the weighted sum, and a runtime loop cannot change its type.
     accumulator = tl.zeros((BLOCK_M, BLOCK_D), tl.float64 if query.dtype == tl.float64 else tl.float32)
@@ -730,7 +770,7 @@ def _gather_attn_fwd_tma(
     for selected_slot in tl.range(0, TOPK):
         selected_idx = tl.load(
             kv_indices_ptr
-            + batch * KV_INDICES_STRIDES[0]
+            + domain * KV_INDICES_STRIDES[0]
             + offsets_m * KV_INDICES_STRIDES[1]
             + selected_slot * KV_INDICES_STRIDES[2],
             mask=query_mask,
@@ -751,11 +791,12 @@ def _gather_attn_fwd_tma(
         logit = tl.sum(query.to(tl.float32) * sparse_value.to(tl.float32), axis=1) * SCALE
         logit = tl.where(valid, logit, -float("inf"))
         new_max = tl.maximum(running_max, logit)
-        safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        alpha = tl.exp(running_max - safe_max)
-        probability = tl.exp(logit - safe_max)
+        posinf_max = new_max == float("inf")
+        safe_max = tl.where((new_max == -float("inf")) | posinf_max, 0.0, new_max)
+        alpha = tl.where(posinf_max, 0.0, tl.exp(running_max - safe_max))
+        probability = tl.where(posinf_max, 0.0, tl.exp(logit - safe_max))
         accumulator = accumulator * alpha[:, None] + probability[:, None] * sparse_value
-        running_sum = running_sum * alpha + probability
+        running_sum = tl.where(posinf_max, 1.0, running_sum * alpha + probability)
         running_max = new_max
 
     first_local_position = query_block * BLOCK_M - WINDOW + 1
@@ -768,15 +809,36 @@ def _gather_attn_fwd_tma(
             local_desc.load([batch, head, local_start.to(tl.int32), 0]),
             (BLOCK_N, BLOCK_D),
         )
-        logits = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
-        valid = causal_window_mask(offsets_m, offsets_n, query_mask, local_mask, WINDOW)
         if HAS_CU_SEQLENS:
-            valid &= offsets_n[None, :] >= query_start[:, None]
-
-        logits = tl.where(valid, logits, -float("inf"))
-        accumulator, running_max, running_sum = online_softmax_update(
-            accumulator, running_max, running_sum, logits, local_values
-        )
+            # TMA clips to capacity, not live doc bounds. Zero times NaN would poison PV.
+            local_mask &= (offsets_n >= tile_min_start) & (offsets_n < tile_max_end)
+            local_values = tl.where(local_mask[:, None], local_values, 0.0)
+        if HAS_CU_SEQLENS and tile_min_start < tile_max_start:
+            cur_start = tile_min_start
+            while cur_start <= tile_max_start:
+                in_doc = live_q & (query_start == cur_start)
+                cur_end = tl.max(tl.where(in_doc, query_end, 0), axis=0)
+                doc_k_mask = local_mask & (offsets_n >= cur_start) & (offsets_n < cur_end)
+                doc_vals = tl.where(doc_k_mask[:, None], local_values, 0.0)
+                doc_logits = tl.dot(query, tl.trans(doc_vals), input_precision="tf32x3") * SCALE
+                doc_valid = causal_window_mask(offsets_m, offsets_n, in_doc, doc_k_mask, WINDOW)
+                doc_logits = tl.where(doc_valid, doc_logits, -float("inf"))
+                new_acc, new_max, new_sum = online_softmax_update(
+                    accumulator, running_max, running_sum, doc_logits, doc_vals
+                )
+                accumulator = tl.where(in_doc[:, None], new_acc, accumulator)
+                running_max = tl.where(in_doc, new_max, running_max)
+                running_sum = tl.where(in_doc, new_sum, running_sum)
+                cur_start = tl.min(tl.where(live_q & (query_start > cur_start), query_start, S + 1), axis=0)
+        else:
+            logits = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
+            valid = causal_window_mask(offsets_m, offsets_n, query_mask, local_mask, WINDOW)
+            if HAS_CU_SEQLENS:
+                valid &= offsets_n[None, :] >= query_start[:, None]
+            logits = tl.where(valid, logits, -float("inf"))
+            accumulator, running_max, running_sum = online_softmax_update(
+                accumulator, running_max, running_sum, logits, local_values
+            )
 
     output_desc.store(
         [batch, head, (query_block * BLOCK_M).to(tl.int32), 0],
@@ -895,6 +957,7 @@ def forward_schedule(
     local_v: torch.Tensor | None,
     *,
     kv_heads: int,
+    per_kv_head: bool,
     sliding_window_size: int,
     query_rope: torch.Tensor | None = None,
     sparse_rope: torch.Tensor | None = None,
@@ -903,8 +966,8 @@ def forward_schedule(
     """Name the forward kernel for these inputs: grouped, shared, tma, or generic.
 
     Separate values and 1 < kv_heads < heads run only on the grouped schedule; inputs it
-    cannot run raise rather than fall back to a schedule that would ignore them. Every other
-    input keeps the shared/TMA/generic choice it had before grouped support existed.
+    cannot run raise rather than fall back to a schedule that would ignore them. The shared
+    kernel needs a single selection list even when expanded MHA shares physical KV storage.
     """
     if uses_grouped_schedule(query.shape[1], kv_heads, sparse_v is not None):
         kv_tensors = [sparse_kv, local_kv, sparse_v, local_v]
@@ -914,7 +977,9 @@ def forward_schedule(
             sliding_window_size=sliding_window_size,
         )
         return "grouped"
-    if can_use_shared_kv_schedule(query, sparse_kv, local_kv, sliding_window_size, query_rope, sparse_rope, local_rope):
+    if not per_kv_head and can_use_shared_kv_schedule(
+        query, sparse_kv, local_kv, sliding_window_size, query_rope, sparse_rope, local_rope
+    ):
         return "shared"
     if can_use_tma(query) and (local_kv is None or can_use_tma(local_kv)):
         return "tma"
@@ -958,7 +1023,9 @@ def _launch_grouped_forward(
     v_is_k = sparse_v is None
     sparse_v = sparse_kv if v_is_k else sparse_v
     local_v = local_kv if v_is_k or not sliding_window_size else local_v
-    dense_shape = dense_tile_shape(heads, kv_heads, topk, sliding_window_size)
+    per_kv_head = kv_indices.ndim == 4
+    kv_indices = index_domains(kv_indices)
+    dense_shape = dense_tile_shape(heads, kv_heads, topk, sliding_window_size, per_kv_head)
     tile_queries, mask_words = dense_shape or (0, 0)
     selected_rows, selected_counts, masks, spans = resolve_selected_rows(
         kv_indices, sparse_seq_len, cu_seqlens, cu_seqlens_k, mask_words=mask_words
@@ -1044,6 +1111,7 @@ def _launch_grouped_forward(
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         RESOLVED_INDICES=True,
+        PER_KV_HEAD=per_kv_head,
         tile_spans_ptr=tile_spans,
         DENSE_TILE_QUERIES=tile_queries,
         autotune=autotune,
@@ -1080,6 +1148,7 @@ def _launch_forward(
     if not sliding_window_size:
         # Kernels never read local tensors without a window, so they are passed as None.
         local_kv = local_v = local_rope = None
+    per_kv_head = kv_indices.ndim == 4
     schedule = forward_schedule(
         query,
         sparse_kv,
@@ -1087,6 +1156,7 @@ def _launch_forward(
         sparse_v,
         local_v,
         kv_heads=kv_heads,
+        per_kv_head=per_kv_head,
         sliding_window_size=sliding_window_size,
         query_rope=query_rope,
         sparse_rope=sparse_rope,
@@ -1184,6 +1254,8 @@ def _launch_forward(
     num_local_tiles = triton.cdiv(sliding_window_size + block_m - 1, block_n) if sliding_window_size else 0
     # The final local tile includes masked lanes past the final query.
     wide_counts = max(seq_len + block_m + block_n, sliding_window_size + block_m) >= 2**31
+    # With per-KV-head MHA the grid's batch_head already indexes a metadata domain.
+    kv_indices = index_domains(kv_indices)
     grid = (triton.cdiv(seq_len, block_m), batch * heads)
     if schedule == "tma":
         query_desc = TensorDescriptor.from_tensor(query, [1, 1, block_m, block_d])
@@ -1205,6 +1277,7 @@ def _launch_forward(
             num_documents=num_documents,
             LSE_STRIDES=lse.stride(),
             H=heads,
+            PER_KV_HEAD=per_kv_head,
             S=seq_len,
             D=head_dim,
             SPARSE_SEQ_LEN=sparse_seq_len,
@@ -1238,6 +1311,7 @@ def _launch_forward(
             num_documents=num_documents,
             LSE_STRIDES=lse.stride(),
             H=heads,
+            PER_KV_HEAD=per_kv_head,
             S=seq_len,
             D=head_dim,
             SPARSE_SEQ_LEN=sparse_seq_len,

@@ -99,6 +99,28 @@ def test_local_nan_cannot_cross_document_boundary(rope_dim, component):
         assert_numerics(got[:, :, 2:], ref[:, :, 2:], f"unaffected document {name} gradient")
 
 
+def test_routed_packed_mha_local_nan_cannot_cross_document_boundary():
+    skip_unsupported("triton")
+    torch.manual_seed(77)
+    q = torch.randn(1, 2, 4, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, 2, 4, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with torch.no_grad():
+        k[:, :, :2].fill_(torch.nan)
+    ids = torch.full((1, 2, 4, 1), -1, device="cuda", dtype=torch.int32)
+    cu = torch.tensor([0, 2, 4], device="cuda", dtype=torch.int32)
+    q64, k64 = q.detach().double().requires_grad_(True), k.detach().double().requires_grad_(True)
+    expected = gather_attn(q64, k64, k64, ids, sliding_window_size=3, cu_seqlens=cu, cu_seqlens_k=cu, impl="reference")
+    actual = gather_attn(
+        q, k, k, ids, sliding_window_size=3, cu_seqlens=cu, cu_seqlens_k=cu, kernel_options={"backend": "triton"}
+    )
+    grad = torch.randn_like(actual[:, :, 2:])
+    dq, dk = torch.autograd.grad(actual[:, :, 2:], (q, k), grad)
+    ref_dq, ref_dk = torch.autograd.grad(expected[:, :, 2:], (q64, k64), grad.double())
+    assert_numerics(actual[:, :, 2:], expected[:, :, 2:], "routed MHA unaffected doc output")
+    assert_numerics(dq[:, :, 2:], ref_dq[:, :, 2:], "routed MHA unaffected doc dQ")
+    assert_numerics(dk[:, :, 2:], ref_dk[:, :, 2:], "routed MHA unaffected doc dKV")
+
+
 @pytest.mark.parametrize("rope_dim", [0, 64], ids=["sequence-major", "paired-prefix-view"])
 def test_cute_preserves_aligned_query_storage(monkeypatch, rope_dim):
     skip_unsupported("cute")

@@ -306,8 +306,8 @@ def test_gather_matches_paged_bits(tail, grouped):
 
 
 @blackwell
-@pytest.mark.parametrize("batch_invariant", [False, True])
-def test_gather_backward_and_fullgraph(batch_invariant, no_benchmarking):
+@pytest.mark.parametrize("batch_invariant,routed", [(False, False), (True, False), (True, True)])
+def test_gather_backward_and_fullgraph(batch_invariant, routed, no_benchmarking):
     inputs = make_gather_attn_test_inputs(
         batch=1,
         heads=6,
@@ -323,6 +323,10 @@ def test_gather_backward_and_fullgraph(batch_invariant, no_benchmarking):
     inputs.pop("attention_sink", None)
     leaves = [x.requires_grad_() for x in inputs.values() if x is not None and x.is_floating_point()]
     options = {"batch_invariant": batch_invariant, "autotune": False}
+    if routed:
+        ids = inputs["kv_indices"]
+        inputs["kv_indices"] = torch.stack((ids, ids.flip(1)), dim=1)
+        options["backend"] = "triton"
     actual = torch.compile(gather_attn, fullgraph=True)(**inputs, sliding_window_size=3, kernel_options=options)
     expected = gather_attn(**inputs, sliding_window_size=3, impl="reference", kernel_options=options)
     torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.01)

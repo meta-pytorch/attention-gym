@@ -8,8 +8,9 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from attn_gym._backends import arch
 from attn_gym.sparse import AuxRequest, PagedKV, _warpdrive_routing, gather_attn, paged_sparse_decode
 from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_bwd_op, _gather_attn_fwd_op
+from attn_gym.sparse.paged_decode.ops import decode_op, decode_with_lse_op
 from attn_gym.testing.gather_attn import assert_matches_low_precision_eager, gather_attn_oracle, skip_unsupported
-from attn_gym.testing.paged_decode import make_paged_sparse_decode_inputs
+from attn_gym.testing.paged_decode import make_paged_sparse_decode_inputs, paged_decode_op_args
 
 LSE = AuxRequest(lse=True)
 
@@ -23,22 +24,42 @@ def _gradients(out: Tensor, lse: Tensor, leaves: tuple[Tensor, ...], grad: Tenso
     return out[:, :, :live], lse[:, :, :live], *grads
 
 
+def _require_triton_grouped() -> None:
+    skip_unsupported("triton")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("Triton grouped schedule requires an SM100-family GPU")
+
+
 @pytest.mark.parametrize(
-    "kv_heads,group,packed,separate,backend",
+    "kv_heads,group,packed,separate,backend,dtype,dim,pool",
     [
-        (1, 3, False, False, None),
-        (2, 1, False, True, None),
-        (2, 3, True, True, None),
-        (2, 3, True, False, None),
-        pytest.param(2, 1, False, False, "cute", id="cute-expanded-mha-tied-rope128"),
-        pytest.param(2, 3, True, True, "cute", id="cute-packed-gqa-unequal-rope64"),
+        (1, 3, False, False, None, torch.float64, 5, 9),
+        (2, 1, False, True, None, torch.float64, 5, 9),
+        (2, 3, True, True, None, torch.float64, 5, 9),
+        (2, 3, True, False, None, torch.float64, 5, 9),
+        pytest.param(2, 1, False, False, "cute", torch.bfloat16, 128, 9, id="cute-expanded-mha-tied-rope128"),
+        pytest.param(2, 3, True, True, "cute", torch.bfloat16, 128, 9, id="cute-packed-gqa-unequal-rope64"),
+        pytest.param(2, 1, True, False, "triton", torch.float16, 37, 9, id="triton-packed-mha-generic"),
+        pytest.param(2, 1, False, False, "triton", torch.float32, 64, 9, id="triton-mha-tma"),
+        pytest.param(2, 1, True, False, "triton", torch.bfloat16, 96, 9, id="triton-packed-mha-tma"),
+        pytest.param(16, 1, False, False, "triton", torch.bfloat16, 64, 9, id="triton-expanded-mha"),
+        pytest.param(2, 3, False, False, "triton", torch.bfloat16, 64, 9, id="triton-gqa-prefix"),
+        # Sparse 4-of-257 selections favor the atomic kernel even with three documents.
+        pytest.param(2, 7, True, True, "triton", torch.bfloat16, 32, 257, id="triton-packed-gqa-atomic"),
     ],
 )
-def test_gather_per_head_multisets_and_decomposition(kv_heads, group, packed, separate, backend):
+def test_gather_per_head_multisets_and_decomposition(kv_heads, group, packed, separate, backend, dtype, dim, pool):
     """Compare each gradient to both independent FP64 multisets and legacy shared-row calls."""
-    if backend:
+    if backend == "triton" and group > 1:
+        _require_triton_grouped()
+    elif backend:
         skip_unsupported(backend)
-    dim, rope, val = (128, 64 if separate else 128, 64) if backend else (5, 2, 3)
+    if backend == "triton":
+        rope, val = 0, dim
+    elif backend == "cute":
+        rope, val = (64 if separate else 128), 64
+    else:
+        rope, val = 2, 3
     torch.manual_seed(51)
     batch, heads, tokens = 1 if packed else 2, kv_heads * group, 8
     live = 6 if packed else tokens
@@ -50,24 +71,28 @@ def test_gather_per_head_multisets_and_decomposition(kv_heads, group, packed, se
         [[0, 1, 1, -1], [0, 0, -1, 0], [1, 0, 1, 0], [2, 0, 1, 2], [info.min, 1, info.max, 0], [1, -1, 0, 1]],
         [[0, 1, 1, -1], [1, 1, -1, 1], [1, 1, -1, 1], [1, 2, 2, 0], [info.max, 0, info.min, 1], [0, 0, 1, 0]],
     ]
-    indices = torch.tensor(rows[:kv_heads]).repeat(batch, 1, 2, 1)[:, :, :tokens]
+    indices = torch.tensor(rows[:kv_heads]).repeat(batch, max(1, kv_heads // 2), 2, 1)[:, :, :tokens]
+    if batch > 1:
+        indices[1] = indices[1].flip(0)
     indices = indices.transpose(-2, -1).contiguous().transpose(-2, -1)
 
     def rand(*shape: int) -> Tensor:
         # All three implementations see exactly the same quantized operands.
-        dtype = torch.float32 if len(shape) == 1 else torch.bfloat16
-        return torch.randn(*shape, dtype=dtype if backend else torch.float64).double().requires_grad_()
+        operand_dtype = torch.float32 if backend and len(shape) == 1 else dtype
+        return torch.randn(*shape, dtype=operand_dtype).double().requires_grad_()
 
     query, qr = rand(batch, heads, tokens, dim), rand(batch, heads, tokens, rope)
     local, lr = rand(batch, kv_heads, tokens, dim), rand(batch, kv_heads, tokens, rope)
-    sparse, sr = rand(batch, kv_heads, 9, dim), rand(batch, kv_heads, 9, rope)
-    if backend and group == 1:
+    sparse, sr = rand(batch, kv_heads, pool, dim), rand(batch, kv_heads, pool, rope)
+    if dtype == torch.bfloat16 and group == 1:
         # Physical aliasing does not imply shared routes. Compare individual head gradients too.
         local, lr, sparse, sr = (p[:, :1].expand_as(p).detach().requires_grad_() for p in (local, lr, sparse, sr))
     sink = rand(heads)
-    leaves = (query, qr, local, lr, sparse, sr, sink)
+    leaves = (query, local, sparse, sink)
+    if rope:
+        leaves += (qr, lr, sr)
     if separate:
-        lv, sv = rand(batch, kv_heads, tokens, val), rand(batch, kv_heads, 9, val)
+        lv, sv = rand(batch, kv_heads, tokens, val), rand(batch, kv_heads, pool, val)
         leaves += (lv, sv)
     else:
         lv, sv = local, sparse
@@ -80,18 +105,18 @@ def test_gather_per_head_multisets_and_decomposition(kv_heads, group, packed, se
                 x[:, :, live:] = torch.nan
 
     def run(operands: tuple[Tensor, ...], impl: str) -> tuple[Tensor, ...]:
-        q, q_r, lk, l_r, sk, s_r, bias, *values = operands
-        local_v, sparse_v = values if separate else (None, None)
+        q, lk, sk, bias = operands[:4]
+        local_v, sparse_v = operands[-2:] if separate else (None, None)
         out, aux = gather_attn(
-            (q, q_r),
-            (lk, l_r),
-            (sk, s_r),
+            (q, operands[4]) if rope else q,
+            (lk, operands[5]) if rope else lk,
+            (sk, operands[6]) if rope else sk,
             indices,
             bias,
             local_v=local_v,
             sparse_v=sparse_v,
             impl=impl,
-            kernel_options={"backend": backend} if backend else None,
+            kernel_options={"backend": backend, "autotune": False} if backend else None,
             return_aux=LSE,
             **options,
         )
@@ -104,9 +129,9 @@ def test_gather_per_head_multisets_and_decomposition(kv_heads, group, packed, se
         hs = slice(j * group, (j + 1) * group)
         js = slice(j, j + 1)
         output, aux = gather_attn(
-            (query[:, hs], qr[:, hs]),
-            (local[:, js], lr[:, js]),
-            (sparse[:, js], sr[:, js]),
+            (query[:, hs], qr[:, hs]) if rope else query[:, hs],
+            (local[:, js], lr[:, js]) if rope else local[:, js],
+            (sparse[:, js], sr[:, js]) if rope else sparse[:, js],
             selected,
             sink[hs],
             local_v=lv[:, js] if separate else None,
@@ -137,7 +162,7 @@ def test_gather_per_head_multisets_and_decomposition(kv_heads, group, packed, se
     if backend:
 
         def on_device(x: Tensor) -> Tensor:
-            y = x.detach().to(device="cuda", dtype=torch.float32 if x is sink else torch.bfloat16)
+            y = x.detach().to(device="cuda", dtype=torch.float32 if x is sink else dtype)
             if x.ndim == 4 and x.stride(1) == 0:
                 y = y[:, :1].expand_as(y)
             return y.requires_grad_()
@@ -159,19 +184,37 @@ def _assert_routed_training_close(
 ) -> None:
     for i, (got, low, high) in enumerate(zip(actual, eager, exact, strict=True)):
         high = high.to(got.device)
-        if i == 1:  # LSE has no BF16 intermediate.
+        if i == 1:  # LSE has no low-precision intermediate.
             torch.testing.assert_close(got, high.float(), rtol=1e-5, atol=1e-5)
         else:
-            # Quantized P in forward; backward also uses saved BF16 O in delta and rounds dS for MMA.
+            # Quantized P in forward; backward also uses saved O in delta and rounds dS for MMA.
             assert_matches_low_precision_eager(
                 got,
                 low,
                 high,
                 reductions,
                 quantized_intermediates=1 if i == 0 else 3,
-                intermediate_dtype=torch.bfloat16,
+                intermediate_dtype=actual[0].dtype,
                 max_output_roundings=len(reductions),
             )
+
+
+def test_triton_routed_fp16_combined_pool():
+    """Local and sparse contributions to the same leaf must be summed before the FP16 cast."""
+    skip_unsupported("triton")
+    q = torch.zeros(1, 2, 5, 16, device="cuda", dtype=torch.float16)
+    kv = torch.zeros_like(q, requires_grad=True)
+    ids = torch.full((1, 2, 5, 2), -1, device=q.device, dtype=torch.int32)
+    ids[:, 0, 2:] = 0
+    ids[:, 1, 2:] = 1
+    out = gather_attn(q, kv, kv, ids, sliding_window_size=2, kernel_options={"backend": "triton", "autotune": False})
+    grad = torch.full_like(q, 8)
+    grad[:, 0, :2] = 65504
+    grad[:, 0, 2:] = -65504
+    # Head 0, key 0: local +1.5 * 65504 cancels sparse -1.5 * 65504 exactly.
+    (dkv,) = torch.autograd.grad(out, kv, grad)
+    expected = kv.new_tensor([[0, 16376, -32752, -32752, -16376], [12, 18, 4, 4, 2]])
+    torch.testing.assert_close(dkv, expected[None, :, :, None].expand_as(dkv), rtol=0, atol=0)
 
 
 def test_gather_route_isolation_and_fullgraph():
@@ -217,7 +260,7 @@ def _assert_route_isolation(before: tuple[Tensor, ...], after: tuple[Tensor, ...
         assert not torch.equal(second, other_second)
 
 
-@pytest.mark.parametrize("backend", [None, "cute"])
+@pytest.mark.parametrize("backend", [None, "cute", "triton"])
 @pytest.mark.parametrize("with_sink", [False, True])
 def test_empty_and_invalid_slots(backend, with_sink):
     if backend:
@@ -333,17 +376,23 @@ def test_paged_routes_against_expanded_gather(source, window, kv_heads):
 
 
 @pytest.mark.parametrize("source,window", [("shared", 0), ("shared", 5), ("separate", 5), ("alias", 5)])
-def test_routed_batch_invariant_bits(source, window):
+@pytest.mark.parametrize("backend", ["cute", "triton"])
+def test_routed_batch_invariant_bits(source, window, backend):
     """Map each routed prefix to an ordered logical token stream, including partial tails."""
-    skip_unsupported("cute")
-    options = {"backend": "cute", "batch_invariant": True}
+    tied_mha = backend == "triton" and source == "shared"
+    if backend == "triton" and not tied_mha:
+        _require_triton_grouped()
+    else:
+        skip_unsupported(backend)
+    options = {"backend": backend, "batch_invariant": True}
     inputs = make_paged_sparse_decode_inputs(
         [519],
         [3],
-        heads=6,
+        heads=2 if tied_mha else 6,
         kv_heads=2,
-        head_dim=192,
+        head_dim=192 if backend == "cute" else 128,
         head_dim_v=128,
+        latent_values=tied_mha,
         page_size=13,
         index_block_size=4,
         topk=137,
@@ -390,7 +439,7 @@ def test_routed_batch_invariant_bits(source, window):
         torch.cat((key, wk), dim=1)[None],
         selected.cuda(),
         inputs["attention_sink"],
-        sparse_v=torch.cat((value, wv), dim=1)[None],
+        sparse_v=None if tied_mha else torch.cat((value, wv), dim=1)[None],
         sliding_window_size=0,
         kernel_options=options,
         return_aux=LSE,
@@ -483,25 +532,27 @@ def test_routed_fake_dispatch(monkeypatch, cap, batch_invariant):
 
     with FakeTensorMode():
         for paged in (False, True):
-            with pytest.raises(ValueError, match="Per-KV-head routing"):
-                call(paged, "triton")
-            for backend in (None, "cute"):
-                if not arch.runs_sm100_kernels(cap):
+            for backend in (None, "triton", "cute"):
+                if backend == "cute" and not arch.runs_sm100_kernels(cap):
                     with pytest.raises(ValueError, match="SM100"):
                         call(paged, backend)
                     continue
                 out, aux = call(paged, backend)
                 assert out.shape == ((5, 2, 128) if paged else (1, 2, 5, 128))
-                assert out.is_contiguous() if paged else out.transpose(1, 2).is_contiguous()
+                assert out.transpose(1, 2).is_contiguous() if backend == "cute" and not paged else out.is_contiguous()
                 assert aux.lse.shape == out.shape[:-1] and aux.lse.dtype == torch.float32
-                with pytest.raises(ValueError, match="head_dim"):
-                    call(paged, backend, dim=32)
-                with pytest.raises(ValueError, match="bfloat16"):
-                    call(paged, backend, dtype=torch.float16)
+                if backend == "cute":
+                    with pytest.raises(ValueError, match="head_dim"):
+                        call(paged, backend, dim=32)
+                    with pytest.raises(ValueError, match="bfloat16"):
+                        call(paged, backend, dtype=torch.float16)
+                else:
+                    narrow, _ = call(paged, backend, dim=32, dtype=torch.float16)
+                    assert narrow.is_contiguous() and narrow.dtype == torch.float16 and narrow.shape[-1] == 32
 
 
-@pytest.mark.parametrize("batch_invariant", [False, True])
-def test_routed_paged_capacity_guards(monkeypatch, batch_invariant):
+@pytest.mark.parametrize("backend,batch_invariant", [("cute", False), ("cute", True), ("triton", True)])
+def test_routed_paged_capacity_guards(monkeypatch, backend, batch_invariant):
     """Limits apply per route, not to the product of all routes' expanded widths."""
     monkeypatch.setattr(_warpdrive_routing, "device_runs_sm100_kernels", lambda device: True)
     with FakeTensorMode():
@@ -510,7 +561,7 @@ def test_routed_paged_capacity_guards(monkeypatch, batch_invariant):
         metadata = torch.empty(2, device="cuda", dtype=torch.int32)
         kv = PagedKV(cache, cache, metadata.view(1, 2))
         indices = metadata.new_empty((1, 2, 65536))
-        kwargs = {"kernel_options": {"batch_invariant": batch_invariant}}
+        kwargs = {"kernel_options": {"backend": backend, "batch_invariant": batch_invariant}}
         paged_sparse_decode(query, kv, indices, metadata, metadata[:1], index_block_size=16384, **kwargs)
         with pytest.raises(ValueError, match="int32"):
             paged_sparse_decode(query, kv, indices, metadata, metadata[:1], index_block_size=32768, **kwargs)
@@ -562,6 +613,65 @@ def test_routed_gather_opcheck(permuted, deterministic_algorithms):
         assert state == []
 
 
+@pytest.mark.parametrize(
+    "group,permuted,topk", [(1, False, 13), (1, True, 13), (1, False, 0), (3, False, 13), (3, True, 13)]
+)
+def test_triton_routed_gather_opcheck(group, permuted, topk, deterministic_algorithms):
+    """MHA saves a CSR per route even with a local-only window; GQA rebuilds its inverse."""
+    if group > 1:
+        _require_triton_grouped()
+    else:
+        skip_unsupported("triton")
+    torch.manual_seed(84)
+    batch, routes, tokens, dim, keys = 2, 2, 7, 64, 37
+    heads = routes * group
+
+    def layout(x: Tensor) -> Tensor:
+        # Grouped pools must retain unit inner strides, even when head and time axes are swapped.
+        return x.transpose(1, 2).contiguous().transpose(1, 2) if permuted else x
+
+    def rand(h: int, length: int) -> Tensor:
+        return layout(torch.randn(batch, h, length, dim, device="cuda", dtype=torch.bfloat16))
+
+    q, k, local = rand(heads, tokens), rand(routes, keys), rand(routes, tokens)
+    values = (rand(routes, keys), rand(routes, tokens)) if group > 1 else (None, None)
+    ids = layout(torch.randint(-1, keys, (batch, routes, tokens, topk), device="cuda", dtype=torch.int32))
+    inputs = (q, k, local, ids)
+    meta = (torch.randn(heads, device="cuda"), None, None)
+    schedule = (2, False, dim**-0.5)
+    backend = ("triton", True, None, None, None, *values)
+    flags = {"autotune": False}
+    fwd_args = (*inputs, *meta, *schedule, True, *backend)
+    torch.library.opcheck(_gather_attn_fwd_op, fwd_args, flags)
+    out, lse, tape = _gather_attn_fwd_op(*fwd_args, **flags)
+    assert out.is_contiguous() and lse.is_contiguous()
+    if group > 1:
+        assert tape == [None, None]
+    else:
+        queries, offsets = tape
+        assert queries.shape == (batch * routes, tokens * topk) and queries.dtype == torch.int32
+        assert offsets.shape == (batch * routes, keys + 1) and offsets.dtype == torch.int32
+        if topk == 0:
+            assert torch.count_nonzero(offsets) == 0
+    bwd_args = (*inputs, tape, *meta, out, lse, rand(heads, tokens), *schedule, *backend)
+    torch.library.opcheck(_gather_attn_bwd_op, bwd_args, flags)
+
+
+@pytest.mark.parametrize("width,offset_dtype", [(2**14, torch.int32), (2**16, torch.int64)])
+def test_triton_routed_csr_offset_width(width, offset_dtype):
+    """CSR offsets are domain-relative, even when the flat map has more than INT32_MAX slots."""
+    with FakeTensorMode():
+        tokens = 2**15
+        q = torch.empty(2, 2, tokens, 64, device="cuda", dtype=torch.bfloat16)
+        k = q.new_empty((2, 2, 37, 64))
+        ids = q.new_empty((2, 2, tokens, width), dtype=torch.int32)
+        _, _, (queries, offsets) = _gather_attn_fwd_op(
+            q, k, None, ids, None, None, None, 0, False, 0.125, True, "triton", autotune=False
+        )
+        assert queries.shape == (4, tokens * width) and queries.dtype == torch.int32
+        assert offsets.shape == (4, 38) and offsets.dtype == offset_dtype
+
+
 def test_routed_gather_nsa_and_cache_reuse():
     skip_unsupported("cute")
     from attn_gym.sparse import _warpdrive_batch_invariant as wbi
@@ -605,9 +715,19 @@ def _check_sparse_only(
 
 
 @pytest.mark.usefixtures("fresh_compile_cache")
-def test_cute_route_isolation_compile_and_replay(request):
-    """Two head tiles per route must share a list and ordered dKV destinations across replays."""
-    skip_unsupported("cute")
+@pytest.mark.parametrize("warn_only", [False, True], ids=["strict", "warn_only"])
+@pytest.mark.parametrize("backend", ["cute", "triton"])
+def test_route_isolation_compile_and_replay(request, backend, warn_only):
+    """Head tiles per route must share a list and ordered dKV destinations across replays."""
+    if backend == "triton":
+        _require_triton_grouped()
+        # More 32-key tiles than slots forces the global-sort inverse under determinism.
+        dim, pool = 64, 4481
+        options = {"backend": "triton", "autotune": False}
+    else:
+        skip_unsupported("cute")
+        dim, pool = 128, 23
+        options = None  # Unequal widths must select CuTe automatically.
     from torch._dynamo.testing import CompileCounterWithBackend
 
     torch.manual_seed(238)
@@ -622,23 +742,31 @@ def test_cute_route_isolation_compile_and_replay(request):
         # Use the same storage but keep AccumulateGrad nodes local to the calling stream.
         leaves = tuple(x.detach().requires_grad_() for x in (q, k, v, sink))
         query, key, value, bias = leaves
-        out, aux = call(query, None, key, ids, bias, sparse_v=value, sliding_window_size=0, return_aux=LSE)
+        out, aux = call(
+            query, None, key, ids, bias, sparse_v=value, sliding_window_size=0, kernel_options=options, return_aux=LSE
+        )
         return _gradients(out, aux.lse, leaves, grad, tokens)
 
     initial_frames = None
     for tokens, width in ((7, 137), (11, 139)):
-        q = rand(1, 2 * group, tokens, 128)
-        k, v = rand(1, 2, 23, 128), rand(1, 2, 23, 64)
+        q = rand(1, 2 * group, tokens, dim)
+        k, v = rand(1, 2, pool, dim), rand(1, 2, pool, 64)
         sink = torch.randn(2 * group, device="cuda", requires_grad=True)
         grad = rand(1, 2 * group, tokens, 64).detach()
-        ids = torch.randint(23, (1, 2, tokens, width), device="cuda", dtype=torch.int32)
+        ids = torch.randint(pool, (1, 2, tokens, width), device="cuda", dtype=torch.int32)
         ids[..., [0, 31, 32, 127, 128]] = ids.new_tensor([1, 2, 2, 3, 3])
         if not torch.are_deterministic_algorithms_enabled():
             _check_sparse_only(step(), q, k, v, ids, sink, grad)
-        out, aux = gather_attn(q, None, k, ids, sink, sparse_v=v, sliding_window_size=0, return_aux=LSE)
+        out, aux = gather_attn(
+            q, None, k, ids, sink, sparse_v=v, sliding_window_size=0, kernel_options=options, return_aux=LSE
+        )
         # Determinism is selected at backward launch, not when the tape is built.
-        request.getfixturevalue("deterministic_algorithms")
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+        request.addfinalizer(lambda d=prev_det, w=prev_warn: torch.use_deterministic_algorithms(d, warn_only=w))
+        torch.use_deterministic_algorithms(True, warn_only=warn_only)
         before = _gradients(out, aux.lse, (q, k, v, sink), grad, tokens)
+        _check_sparse_only(before, q, k, v, ids, sink, grad)
         torch.testing.assert_close(step(compiled), before, rtol=0, atol=0)
         if initial_frames is None:
             initial_frames = counter.frame_count
@@ -670,25 +798,27 @@ def test_cute_route_isolation_compile_and_replay(request):
 
     # A strided input must not be replaced on the tape by a private copy.
     ids = ids.transpose(-1, -2).contiguous().transpose(-1, -2)
-    out = gather_attn(q, None, k, ids, sparse_v=v, sliding_window_size=0)
+    out = gather_attn(q, None, k, ids, sparse_v=v, sliding_window_size=0, kernel_options=options)
     ids.zero_()
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         torch.autograd.grad(out, q, grad)
 
 
-def test_explicit_mqa_routes_fused_fullgraph():
-    """A singleton list axis is a view of the legacy fused inputs."""
+@pytest.mark.parametrize("kv_heads", [1, 3], ids=["mqa", "mha"])
+def test_explicit_routes_fused_fullgraph(kv_heads):
+    """Compile the shared MQA and domain-indexed MHA CSR tapes across token counts."""
     skip_unsupported("triton")
     torch.manual_seed(75)
     compiled = torch.compile(gather_attn, fullgraph=True, dynamic=True)
     for tokens in (11, 17):
         q = torch.randn(1, 3, tokens, 16, device="cuda", requires_grad=True)
-        k = torch.randn(1, 1, 19, 16, device="cuda", requires_grad=True)
-        indices = torch.tensor([0, -1, 1, 1, 2], device="cuda", dtype=torch.int32).repeat(1, tokens, 1)
+        k = torch.randn(1, kv_heads, 19, 16, device="cuda", requires_grad=True)
+        indices = torch.tensor([0, -1, 1, 1, 2], device="cuda", dtype=torch.int32).repeat(1, kv_heads, tokens, 1)
+        indices[0, :, :, 0] = torch.arange(kv_heads, device="cuda")[:, None]
         opts = {"kernel_options": {"backend": "triton", "autotune": False}, "sliding_window_size": 0, "return_aux": LSE}
         grad = torch.randn_like(q)
-        expected, aux = gather_attn(q, None, k, indices, **opts)
-        actual, compiled_aux = compiled(q, None, k, indices[:, None], **opts)
+        expected, aux = gather_attn(q, None, k, indices[:, 0] if kv_heads == 1 else indices, **opts)
+        actual, compiled_aux = compiled(q, None, k, indices, **opts)
         torch.testing.assert_close(
             _gradients(actual, compiled_aux.lse, (q, k), grad, tokens),
             _gradients(expected, aux.lse, (q, k), grad, tokens),
@@ -707,3 +837,159 @@ def test_paged_explicit_mqa_routes_fused():
     shared = paged_sparse_decode(q, kv, indices, cu_q, used, topk_length=lengths)
     routed = paged_sparse_decode(q, kv, indices[:, None], cu_q, used, topk_length=lengths[:, None])
     torch.testing.assert_close(routed, shared, rtol=0, atol=0)
+
+
+def _routed_decode_inputs(rows: int, topk: int, *, separate: bool = False) -> dict:
+    inputs = make_paged_sparse_decode_inputs(
+        [519, 283],
+        [rows // 2, rows - rows // 2],
+        heads=6,
+        kv_heads=2,
+        head_dim=128,
+        page_size=13,
+        index_block_size=4,
+        topk=topk,
+        window_size=5,
+        attention_sink=True,
+        compress_ratio=2 if separate else 1,
+        window_page_size=7,
+    )
+    # Keep K contiguous but put requests, not routes, next to each other in storage.
+    ids = inputs["indices"]
+    ids = torch.stack((ids, ids.roll(3, -1))).transpose(0, 1)
+    ids[:, 0, :4] = ids.new_tensor([1, -1, 1, 129])
+    ids[:, 1, :4] = ids.new_tensor([2, 2, 2**31 - 1, 0])
+    lengths = torch.stack((inputs["topk_length"], inputs["topk_length"] // 2), dim=1)
+    lengths[:3] = ids.new_tensor([[topk + 1, 3], [0, 33], [-1, 1]])
+    inputs.update(indices=ids, topk_length=lengths)
+    return inputs
+
+
+@pytest.mark.parametrize(
+    "splits,source,budget",
+    [
+        (1, "shared", "routed"),
+        (3, "shared", "shared"),
+        (1, "separate", "shared"),
+        (3, "separate", "routed"),
+        (3, "alias", None),
+    ],
+)
+def test_triton_routed_paged_decode(splits, source, budget, monkeypatch):
+    skip_unsupported("triton")
+    from attn_gym.sparse.paged_decode.impl import triton
+
+    monkeypatch.setattr(triton, "_choose_splits", lambda *args: splits)
+    inputs = _routed_decode_inputs(7, 137, separate=source == "separate")
+    if source == "alias":
+        inputs["window_kv"] = inputs["kv"]
+    if budget is None:
+        inputs["topk_length"] = None
+    elif budget == "shared":
+        inputs["topk_length"] = inputs["topk_length"][:, 0].contiguous()
+    out, aux = paged_sparse_decode(**inputs, kernel_options={"backend": "triton"}, return_aux=LSE)
+
+    def widen(x):
+        if isinstance(x, PagedKV):
+            return PagedKV(x.key_cache.double(), x.value_cache.double(), x.block_table)
+        return x.double() if isinstance(x, Tensor) and x.is_floating_point() else x
+
+    exact, stats = paged_sparse_decode(**{k: widen(v) for k, v in inputs.items()}, impl="reference", return_aux=LSE)
+    eager = paged_sparse_decode(**inputs, impl="reference")
+    # Round P once for the value dot; split accumulation and LSE stay in FP32.
+    block = inputs["index_block_size"]
+    keys = inputs["indices"].shape[-1] * block + inputs["window_size"] + block - 1
+    reductions = (inputs["query"].shape[-1], keys, keys, splits)
+    assert_matches_low_precision_eager(out, eager, exact, reductions, quantized_intermediates=1)
+    torch.testing.assert_close(aux.lse, stats.lse, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("permuted", [False, True])
+def test_triton_routed_paged_opcheck(permuted):
+    skip_unsupported("triton")
+    inputs = _routed_decode_inputs(5, 17)
+    kv = inputs["kv"]
+
+    def layout(t: Tensor) -> Tensor:
+        return t.transpose(0, 1).contiguous().transpose(0, 1) if permuted else t.contiguous()
+
+    inputs["query"] = layout(inputs["query"])
+    inputs["indices"] = layout(inputs["indices"])
+    inputs["kv"] = PagedKV(layout(kv.key_cache), layout(kv.value_cache), kv.block_table)
+    for op in (decode_op, decode_with_lse_op):
+        torch.library.opcheck(op, paged_decode_op_args(inputs), {"backend": "triton"})
+
+
+@pytest.mark.usefixtures("fresh_compile_cache")
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_triton_routed_paged_compile_and_replay(batch_invariant, triton_compiles, monkeypatch):
+    skip_unsupported("triton")
+    from attn_gym.sparse.paged_decode.impl import triton
+
+    # D128 prefill with >=2048 entries would select CuTe or row-only query tiles for shared lists.
+    monkeypatch.setattr(triton, "_choose_splits", lambda *args: 1)
+    decode = torch.compile(paged_sparse_decode, fullgraph=True, dynamic=True)
+    options = {"batch_invariant": batch_invariant, "backend": "triton"}
+    for rows, topk in ((32, 512), (33, 513)):
+        inputs = _routed_decode_inputs(rows, topk)
+        actual, aux = decode(**inputs, kernel_options=options, return_aux=LSE)
+        auto, stats = paged_sparse_decode(**inputs, kernel_options={"batch_invariant": batch_invariant}, return_aux=LSE)
+        torch.testing.assert_close((actual, aux.lse), (auto, stats.lse), atol=0, rtol=0)
+    assert triton_compiles["_attention" if batch_invariant else "_paged_sparse_decode_kernel"] == 1
+    assert triton_compiles["_selection_bitmap_kernel"] == triton_compiles["_query_tile_kernel"] == 0
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        paged_sparse_decode(**inputs, kernel_options=options, return_aux=LSE)
+    torch.cuda.current_stream().wait_stream(stream)
+    with torch.cuda.graph(graph := torch.cuda.CUDAGraph(), stream=stream):
+        out, aux = paged_sparse_decode(**inputs, kernel_options=options, return_aux=LSE)
+    for tensor in (inputs["indices"], inputs["topk_length"], inputs["kv"].block_table):
+        tensor.copy_(tensor.flip(1))
+    inputs["cu_seqlens_q"][1].sub_(3)
+    graph.replay()
+    expected, stats = paged_sparse_decode(**inputs, kernel_options=options, return_aux=LSE)
+    assert not torch.equal(actual, expected)
+    torch.testing.assert_close((out, aux.lse), (expected, stats.lse), atol=0, rtol=0)
+
+
+def test_paged_triton_grid_yz_limit_guard():
+    from attn_gym.sparse.paged_decode.impl.routing import triton_unsupported_reason
+
+    with FakeTensorMode():
+        q = torch.empty(1, 65536, 16, device="cuda", dtype=torch.bfloat16)
+        v = torch.empty(1, 16, 65536, 16, device="cuda", dtype=torch.bfloat16)
+        assert "65535" in (triton_unsupported_reason(q, v, 65536) or "")
+        assert "65535" in (triton_unsupported_reason(q, v, 65536, register_tile=False) or "")
+        q_bi = torch.empty(1, 65536 * 16, 16, device="cuda", dtype=torch.bfloat16)
+        v_bi = torch.empty(1, 16, 32768, 16, device="cuda", dtype=torch.bfloat16)
+        assert "65535" in (triton_unsupported_reason(q_bi, v_bi, 32768, register_tile=False) or "")
+
+
+@pytest.mark.parametrize("backend", ["triton", "cute"])
+def test_routed_posinf_sink_produces_zero_output_and_posinf_lse(backend):
+    skip_unsupported(backend)
+    torch.manual_seed(303)
+    q = torch.randn(1, 4, 8, 64, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 2, 16, 64, device="cuda", dtype=torch.bfloat16)
+    ids = torch.randint(0, 16, (1, 2, 8, 4), device="cuda", dtype=torch.int32)
+    sink = torch.tensor([0.5, float("inf"), float("-inf"), float("inf")], device="cuda", dtype=torch.float32)
+    ref_out, ref_aux = gather_attn(
+        q.double(), None, k.double(), ids, sink.double(), sliding_window_size=0, impl="reference", return_aux=LSE
+    )
+    out, aux = gather_attn(
+        q, None, k, ids, sink, sliding_window_size=0, kernel_options={"backend": backend}, return_aux=LSE
+    )
+    assert (ref_out[:, [1, 3]] == 0).all() and torch.isposinf(ref_aux.lse[:, [1, 3]]).all()
+    assert (out[:, [1, 3]] == 0).all() and torch.isposinf(aux.lse[:, [1, 3]]).all()
+    torch.testing.assert_close(out[:, [0, 2]], ref_out[:, [0, 2]].to(out.dtype), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(aux.lse[:, [0, 2]], ref_aux.lse[:, [0, 2]].float(), atol=2e-2, rtol=2e-2)
+
+    # Paged decode with mixed +inf / finite sinks on routed indices
+    inputs = _routed_decode_inputs(4, 8)
+    inputs["attention_sink"] = torch.full((inputs["query"].shape[1],), 0.25, device="cuda", dtype=torch.float32)
+    inputs["attention_sink"][1::2] = float("inf")
+    p_out, p_aux = paged_sparse_decode(**inputs, kernel_options={"backend": backend}, return_aux=LSE)
+    assert (p_out[:, 1::2] == 0).all() and torch.isposinf(p_aux.lse[:, 1::2]).all()
+    assert torch.isfinite(p_out[:, 0::2]).all() and torch.isfinite(p_aux.lse[:, 0::2]).all()

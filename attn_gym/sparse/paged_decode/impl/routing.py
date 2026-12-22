@@ -35,11 +35,17 @@ def triton_unsupported_reason(
     for name, dim in (("head_dim", head_dim), ("head_dim_v", head_dim_v)):
         if dim < 16 or dim & (dim - 1):
             return f"needs {name} to be a power of two of at least 16, got {dim}"
+    if kv_heads > 65535:
+        return f"requires kv_heads <= 65535 for CUDA grid Y/Z limits, got {kv_heads}"
     group = query.shape[1] // kv_heads
     width = max(head_dim, head_dim_v)
     if register_tile and max(16, 1 << (group - 1).bit_length()) * width > TRITON_TILE_ELEMENTS:
         return (
             f"keeps {group} query heads per KV head of width {width} in registers, which exceeds its 16K-element tile"
+        )
+    if not register_tile and kv_heads * ((group + 15) // 16) > 65535:
+        return (
+            f"requires at most 65535 batch-invariant head tiles for CUDA grid Z, got {kv_heads * ((group + 15) // 16)}"
         )
     return None
 
@@ -115,7 +121,7 @@ def auto_selects_warpdrive(
     which sustained about 45 GB/s per CTA, so small grids stay latency-bound.
     """
     key, value, table = kv
-    if indices.ndim == 3 or triton_unsupported_reason(query, value, key.shape[2]) is not None:
+    if triton_unsupported_reason(query, value, key.shape[2]) is not None:
         return True
     head_dim, head_dim_v, rows = query.shape[-1], value.shape[-1], query.shape[0]
     selected = indices.shape[-1] * index_block_size
@@ -125,7 +131,7 @@ def auto_selects_warpdrive(
     if head_dim == head_dim_v == 128 and selected >= MIN_D128_TILE_ENTRIES:
         triton_tiles = importlib.import_module(".triton_tiles", __package__)
 
-        return triton_tiles.supported(query, value, table, shared_window, indices.shape[-1], index_block_size)
+        return triton_tiles.supported(query, value, table, shared_window, indices, index_block_size)
     return False
 
 
