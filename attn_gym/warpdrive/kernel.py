@@ -840,6 +840,7 @@ class WarpSpecialized(metaclass=_KernelType):
         self._ws_role_events = []  # RoleEvents of every dispatched role
         self._ws_epoch_seqs = {}  # (owned-epoch channel, role) -> RoleTrace.epoch_sequence
         self._ws_raw_barriers = {}  # barriers handed out by barrier_ptr(): last site by name
+        self._ws_raw_buffers = {}  # buffers handed out by buffer() before roles run: (channels, last site) by name
 
     def _bind_stream(
         self, name: str, st: WorkStream, roles: list, chans: dict, cluster, scheduler_plan: SmemPlan
@@ -1620,30 +1621,31 @@ class WarpSpecialized(metaclass=_KernelType):
         A role body's call is recorded for the alias diagnostic's inspection list
         (``alias.unbound_buffers``) when the role does not bind every channel that binds the
         buffer or a buffer that may overlap it; docs/warpdrive/guarantees.md#unbound-buffers
-        states the rule."""
+        states the rule. For the channels it does bind, and for a call before the roles run, the
+        record tells ``certify`` that accesses may bypass the channel's handles."""
         resolved = self._ws_results.smem
         if name not in resolved:
             raise ProtocolError(
                 f"no allocated SMEM buffer named {name!r} (have {sorted(resolved)}); "
                 "declare it in smem_plan and call begin_roles(layouts=...) first"
             )
+        # Binding one owner leaves the others' refills unordered, and the owners are physical: every
+        # buffer that may overlap this one adds its channels, whatever name the role spells (an
+        # overlap the extents cannot rule out adds owners, never exempts). A raw role may drive an
+        # external side it cannot bind.
+        owners = dict.fromkeys([name, *(o for o in resolved if alias.smem_overlap(self, name, o))])
+        channels = tuple(dict.fromkeys(c for other in owners for c in resolved[other].channels))
         trace = current_trace()
-        if trace is not None:
-            # Binding one owner leaves the others' refills unordered, and the owners are physical: every
-            # buffer that may overlap this one adds its channels, whatever name the role spells (an
-            # overlap the extents cannot rule out adds owners, never exempts). A raw role may drive an
-            # external side it cannot bind.
-            owners = dict.fromkeys([name, *(o for o in resolved if alias.smem_overlap(self, name, o))])
+        if trace is None:
+            self._ws_raw_buffers[name] = (channels, user_site())
+        else:
             unbound = tuple(
-                dict.fromkeys(
-                    c
-                    for other in owners
-                    for c in resolved[other].channels
-                    if c not in trace.channels and not (trace.raw and self._ws_chans[c].external)
-                )
+                c for c in channels if c not in trace.channels and not (trace.raw and self._ws_chans[c].external)
             )
             if unbound:
                 trace.event("unbound_buffer", buffer=name, channels=unbound)
+            if bound := tuple(c for c in channels if c in trace.channels):
+                trace.event("raw_buffer", buffer=name, channels=bound)
         return resolved[name].tensor
 
     def _barrier_init_runs(self, plan: list) -> list[tuple[int, int, dict[int, int]]]:
