@@ -119,10 +119,11 @@ def test_mxfp8_score_handoffs(heads, tmp_path):
 def test_checked_mxfp8_score_zero_one_and_wrap(heads):
     op = IndexerMXFP8ScoreKernel(heads, 128, causal=True, compress_ratio=4, checked=True)
     run = _compile_mxfp8_kernel(op)
-    inputs = _inputs(1, 2053, heads, 4, torch.bfloat16)
+    # T=8213, r=4 -> S=2053 (17 tiles -> max_splits=4; pairs=1 exercises ctas_per_pair=4).
+    inputs = _inputs(1, 8213, heads, 4, torch.bfloat16)
     scores = torch.empty((1, 2, inputs.k.shape[1]), device="cuda")
-    # First pair: no tiles. Second: one tile. Odd final pair: five tiles (K ring wraps).
-    for start in (0, 1, 1026):
+    # First pair: no tiles. Second: one tile (3 idle splits). Odd final pair: 17 tiles (K/acc rings wrap).
+    for start in (0, 1, 4106):
         scores.fill_(float("nan"))
         run(*inputs, scores, cutlass.Int32(start), cutlass.Float32(1 / math.sqrt(heads * 128)))
         _assert_slab(scores, inputs, start, causal=True, ratio=4)
@@ -272,3 +273,14 @@ def test_mxfp8_score_packed_scales(heads, packed_q, packed_k):
             inputs[index] = storage[1:].view(scale.shape).copy_(scale)
         assert tensor_supports_contiguous_dim(inputs[index], alignment_bytes=4) is packed
     _run_slab(tuple(inputs), 261, wide=True)
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("wide", [False, True], ids=["int32", "int64"])
+def test_mxfp8_score_candidate_splitting(heads, wide):
+    """Candidate-tile splitting across CTAs preserves scale prefetching and exact MXFP8 scores."""
+    # T=8213, r=4 -> S=2053 (17 tiles -> max_splits=4; pairs=1 launches 4 splits per pair).
+    inputs = _inputs(1, 8213, heads, 4, torch.bfloat16)
+    # Pair 0: 0 tiles across all splits; pair 1: 1 tile (3 idle splits); pair 4106: 17 tiles (5+5+5+2).
+    for start in (0, 1, 4106):
+        _run_slab(inputs, start, pairs=1, causal=True, ratio=4, wide=wide)

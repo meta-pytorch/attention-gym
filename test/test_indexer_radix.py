@@ -286,7 +286,7 @@ def test_radix_threshold_and_overflow(radix_impl, distribution, topk, tokens, de
         case "few_values":
             scores = torch.randint(0, 16, scores.shape, device="cuda", generator=generator).float()
         case "clustered":
-            # Every candidate lands in bin0, overflowing the 2048-entry shrink slab;
+            # Every candidate lands in bin0, overflowing the 4096-entry shrink slab;
             # tiny spacings also force refinement through the low ten key bits.
             scores = 1 + scores.abs() * 1e-5
         case "signed_zero":
@@ -500,3 +500,67 @@ def test_radix_graph_replay(radix_impl, monkeypatch, strided):
             target.copy_(source)
         graph.replay()
         assert_indexer_selection(actual, *inputs, 7, True)
+
+
+@pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.parametrize("paged", [False, True], ids=["document", "paged"])
+@pytest.mark.parametrize("use_int64_offsets", [False, True], ids=["int32", "int64"])
+@pytest.mark.parametrize("topk,base_len", [(1, 2), (5, 6)], ids=["subvec", "vec"])
+def test_radix_unaligned_packed_prefix_and_suffix(radix_impl, deterministic, paged, use_int64_offsets, topk, base_len):
+    """Vectorized 128-bit score loads stay exact across every start%4, length%4, odd S, and seg_len < 4."""
+    import cutlass
+
+    from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
+
+    generator = torch.Generator(device="cuda").manual_seed(77)
+    # Odd S=33 misaligns row starts even before domain_offset; 16 rows cover all start%4 x len%4.
+    scores = torch.randn(8, 2, 33, device="cuda", generator=generator)
+    bounds_list = [[start, start + base_len + rem] for start in range(4) for rem in range(4)]
+    bounds = torch.tensor(bounds_list, device="cuda", dtype=torch.int32)
+    output = torch.empty((1, len(bounds_list), topk), device="cuda", dtype=torch.int32)
+    with compile_target_scope(detect_compile_target()):
+        kernel = radix_impl._compile_topk(topk, False, 1, use_int64_offsets, deterministic, True, paged=paged)
+    integer = cutlass.Int64 if use_int64_offsets else cutlass.Int32
+    kernel(scores.clone(), output, integer(0), bounds)
+    for row_idx, (start, end) in enumerate(bounds_list):
+        row = scores[row_idx // 2, row_idx % 2, start:end]
+        actual = output[0, row_idx].long()
+        expected = _lowest_index_topk(row[None], topk, paged)[0]
+        if deterministic:
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        else:
+            ordered = actual.sort().values
+            assert ((ordered >= 0) & (ordered < end - start)).all()
+            assert not (ordered[1:] == ordered[:-1]).any()
+            torch.testing.assert_close(row[ordered].sort().values, row[expected].sort().values, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("wide", [False, True], ids=["int32", "int64"])
+def test_radix_score_candidate_splitting(radix_impl, monkeypatch, heads, causal, wide):
+    """Splitting candidate tiles across CTAs preserves exact selection on dense and packed slabs."""
+    # Force 2-pair slabs over 1025 candidates (9 tiles -> max_splits=2, ctas_per_pair=2),
+    # exercising 0-tile/1-tile causal splits, non-divisible tile counts (5 + 4), and wide offsets.
+    monkeypatch.setattr(radix_impl, "_MAX_SCORE_PAIRS", 2)
+    if wide:
+        monkeypatch.setattr(radix_impl, "requires_int64_abi", lambda *args: True)
+    inputs = make_indexer_test_inputs(1025, heads, 128, torch.bfloat16, batch=1, seed=99)
+    actual = lightning_indexer(*inputs, 37, causal=causal, kernel_options={"backend": "cute"})
+    assert_indexer_selection(actual, *inputs, 37, causal)
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+def test_radix_packed_score_candidate_splitting(radix_impl, monkeypatch, heads):
+    """Packed candidate_bounds intervals split cleanly across CTAs, including empty/cross-doc pairs."""
+    monkeypatch.setattr(radix_impl, "_MAX_SCORE_PAIRS", 2)
+    lengths = [0, 3, 130, 0, 892]  # sum = 1025 -> 9 tiles, max_splits=2; includes empty, 1-tile, multi-tile docs
+    q, k, w = make_indexer_test_inputs(sum(lengths), heads, 128, torch.bfloat16, batch=1, seed=101)
+    offsets = torch.tensor([0, 0, 3, 133, 133, 1025], device="cuda", dtype=torch.int32)
+    actual = lightning_indexer(
+        q, k, w, 16, causal=True, cu_seqlens=offsets, cu_seqlens_k=offsets, kernel_options={"backend": "cute"}
+    )
+    for qs, qe in zip(offsets.tolist(), offsets.tolist()[1:]):
+        if qs == qe:
+            continue
+        assert_indexer_selection(actual[:, qs:qe], q[:, qs:qe], k[:, qs:qe], w[:, qs:qe], 16, True)

@@ -16,13 +16,13 @@ candidates are written. The packed specialization reads each query's candidate i
 ``candidate_bounds[T, 2]`` and visits only the absolute M128 tiles covering the union of
 the pair's nonempty intervals.
 
-One work item is one slab pair::
+One work item ``(pair, split_id, 0)`` is one slab pair's share of candidate tiles::
 
     load (warp 5) --q: 1 stage, TMA --> mma (warp 4) --acc: 2 TMEM stages--> epilogue (0-3)
                   --k: 2 stages, TMA -->
 
 Per item, ``q`` carries one epoch, and ``k`` and ``acc`` one per visited candidate tile:
-none for an empty packed interval.
+none for an empty packed interval or an idle split CTA.
 """
 
 import cutlass
@@ -55,26 +55,38 @@ from .cute_kernel_base import IndexerScoreKernelBase, ScoreParams
 class IndexerScoreKernel(IndexerScoreKernelBase):
     """Packed score kernel for H=32/64, D=128 and FP16/BF16 inputs on SM100.
 
-    Each CTA scores two adjacent queries against M128 candidate tiles. UMMA computes
-    ``K[128,D] @ Q[2*H,D].T``; each of the 128 epilogue threads owns one candidate and
-    reduces ``weight * ReLU(dot)`` for each query separately. Warp 5 loads Q once and
-    streams K through two SMEM stages; warp 4 issues UMMA into a two-stage TMEM ring that
-    warps 0--3 drain. Work is ``OneShot``: one item per slab pair, no persistent scheduler.
+    Each CTA scores two adjacent queries against its contiguous slice of M128 candidate
+    tiles. UMMA computes ``K[128,D] @ Q[2*H,D].T``; each of the 128 epilogue threads owns
+    one candidate and reduces ``weight * ReLU(dot)`` for each query separately. Warp 5 loads
+    Q once and streams K through two SMEM stages; warp 4 issues UMMA into a two-stage TMEM
+    ring that warps 0--3 drain. Work is ``OneShot(grid="3d")`` over ``(pairs, splits, 1)``:
+    when a bounded slab holds fewer pairs than one full SM wave, candidate tiles split
+    across ``splits`` CTAs per pair, writing disjoint candidate columns.
 
     Q/K need unit D strides and 16-byte-aligned bases and outer slice origins; their other
     strides are independent. Weights may have any strides and need only element alignment;
     ``contiguous_weight_heads`` records whether the caller's ABI promises a unit head
     stride. ``pair_start`` is a dynamic Int32 scalar, or Int64 with ``use_int64_offsets``,
     which also needs int64 dynamic shapes and strides in the caller's fake signature. Item
-    ``p`` owns flattened pair ``pair_start + p`` and slab row ``p``; only existing pairs
-    launch. Pair numbering restarts at each batch, so odd T ends a batch with an unpaired
-    query.
+    ``(p, s, 0)`` owns flattened pair ``pair_start + p``, slab row ``p``, and candidate-tile
+    split ``s``; only existing pairs launch. Pair numbering restarts at each batch, so odd T
+    ends a batch with an unpaired query.
     """
 
     name_prefix = "indexer_score"
     tile_candidates = 128
     k_stages = 2
     q_stages = 1
+    splits_candidates = True
+    # Keep at least 4 K tiles per split CTA so Q and weight reloads stay amortized.
+    min_tiles_per_split = 4
+
+    @property
+    def target_ctas(self) -> int:
+        # H=64 runs 1 CTA/SM (BF16: 255 regs/thread; MXFP8: 400 TMEM cols); H=32 fits 2 CTAs/SM.
+        # Zero-ABI heuristic sized for GB300 (152 SMs; also hits exact 1x/2x waves on B200's
+        # 148 SMs for slab-capped long-context pairs such as 74 or 37).
+        return 152 if self.heads == 64 else 304
 
     def __init__(
         self,
@@ -119,7 +131,7 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
         self.acc = Ring(self.acc_stages, Umma, Threads, release_fence="tmem_load")
         self.tmem_plan = TmemPlan().region("acc", self.packed_heads, self.acc_stages)
         self.weights_ready = NamedBarrier(threads=128)  # epilogue sW stores before its loads
-        self.work = WorkStream(schedule=OneShot())
+        self.work = WorkStream(schedule=OneShot(grid="3d"))
 
     def q_operand(self, q: cute.Tensor) -> cute.Tensor:
         """Q as ((H, T), D, B): the MMA N mode packs (h, t) as ``h + H * t``.
@@ -130,9 +142,13 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
         q_htdb = cute.make_tensor(q.iterator, cute.select(q.layout, mode=[2, 1, 3, 0]))
         return cute.group_modes(q_htdb, 0, 2)
 
-    def work_space(self, pairs):
-        """One item per slab pair."""
-        return pairs, 1, 1
+    def work_space(self, pairs, candidates):
+        """Split candidate tiles across CTAs when the slab has fewer pairs than one full wave."""
+        num_tiles = cute.ceil_div(candidates, self.tile_candidates)
+        max_splits = num_tiles // self.min_tiles_per_split
+        safe_pairs = cutlass.max(pairs, cutlass.Int32(1))
+        splits = cutlass.max(cutlass.Int32(1), cutlass.min(cutlass.Int32(self.target_ctas) // safe_pairs, max_splits))
+        return pairs, splits, 1
 
     def weight_stage(self, smem) -> cute.Tensor:
         """Both queries' weights, (2*H,) FP32."""
@@ -171,8 +187,8 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
         )
 
     @cute.jit
-    def pair_work(self, params: ScoreParams, local_pair):
-        """Decode slab pair ``local_pair``.
+    def pair_work(self, params: ScoreParams, local_pair, split_id):
+        """Decode slab pair ``local_pair`` and its candidate-tile split ``split_id``.
 
         Every role derives its trip counts from this, so each channel's producer and consumer
         agree on its epoch count.
@@ -197,6 +213,13 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
                 else cute.ceil_div(self.upcast_offset(params.scores.shape[2]), self.tile_candidates)
             )
             intervals = None
+        if params.ctas_per_pair > 1:
+            total_tiles = tile_end - first_tile
+            splits = self.upcast_offset(params.ctas_per_pair)
+            chunk = (total_tiles + splits - 1) // splits
+            split_off = self.upcast_offset(split_id)
+            first_tile = cutlass.min(first_tile + split_off * chunk, tile_end)
+            tile_end = cutlass.min(first_tile + chunk, tile_end)
         return batch, batch_pair, query0, first_tile, tile_end, intervals
 
     # ------------------------------------------------------------------ roles
@@ -209,7 +232,7 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
         cpasync.prefetch_descriptor(params.tma_q)
         mma_zero = params.tiled_mma.get_slice(0)
         while work.valid:
-            batch, batch_pair, _, first_tile, tile_end, _ = self.pair_work(params, work.item[0])
+            batch, batch_pair, _, first_tile, tile_end, _ = self.pair_work(params, work.item[0], work.item[1])
             gQ = cute.local_tile(params.q[None, None, batch], self.mma_tile, (0, batch_pair, 0), proj=(None, 1, 1))
             tQsQ, tQgQ = tma_partition_tiles(params.tma_q, params.sQ, mma_zero.partition_B(gQ))
             # All candidate tiles of this batch element: (128, D, candidate tiles).
@@ -249,7 +272,7 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
         q = q.views(Q=StageView(tiled_mma.make_fragment_B(params.sQ), axis=3))
         k = k.views(K=StageView(fragment_k, axis=3))
         while work.valid:
-            _, _, _, first_tile, tile_end, _ = self.pair_work(params, work.item[0])
+            _, _, _, first_tile, tile_end, _ = self.pair_work(params, work.item[0], work.item[1])
             q_full = q.wait()  # every K tile of the item multiplies this Q stage
             for _candidate_tile in cutlass.range(first_tile, tile_end, unroll=0):
                 acc_empty = acc.acquire()
@@ -288,7 +311,7 @@ class IndexerScoreKernel(IndexerScoreKernelBase):
         num_candidates = self.upcast_offset(params.scores.shape[2])
         while work.valid:
             local_pair = work.item[0]
-            batch, _, query0, first_tile, tile_end, intervals = self.pair_work(params, local_pair)
+            batch, _, query0, first_tile, tile_end, intervals = self.pair_work(params, local_pair, work.item[1])
             # OneShot gives each CTA one item, so nothing rewrites sW after this sync.
             if me.tid < self.packed_heads:
                 query = query0 + me.tid // self.heads

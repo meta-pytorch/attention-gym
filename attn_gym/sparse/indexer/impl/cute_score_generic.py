@@ -111,7 +111,7 @@ class IndexerGenericScoreKernel(IndexerScoreKernelBase):
         """Q as (H, D, T, B)."""
         return cute.make_tensor(q.iterator, cute.select(q.layout, mode=[2, 3, 1, 0]))
 
-    def work_space(self, pairs):
+    def work_space(self, pairs, candidates):
         """Item ``(qi, slab pair, 0)``, ``qi`` fastest."""
         return 2, pairs, 1
 

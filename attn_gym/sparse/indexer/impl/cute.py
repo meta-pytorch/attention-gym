@@ -46,9 +46,9 @@ def score_workspace_pairs(batch: int, tokens: int, candidates: int, *, sm_count:
     """Size a slab for positive B/T and ``candidates <= 2**22``.
 
     When the work spans several slabs, a slab larger than ``sm_count`` pairs is rounded down
-    to a multiple of it. This assumes the dense score kernel launches one CTA per pair with one
-    CTA resident per SM, so no score launch but the last ends in a partial wave; revisit it if
-    that kernel's grid or occupancy changes.
+    to a multiple of it so full-wave slabs avoid partial-wave tails. When the byte budget
+    bounds a slab below one full wave (for example at ``S >= 32,768``), ``IndexerScoreKernel``
+    and ``IndexerMXFP8ScoreKernel`` split each pair's candidate tiles across multiple CTAs.
     """
     total = batch * cdiv(tokens, 2)
     # The byte budget grows with the SM count, never with batch or sequence length.
