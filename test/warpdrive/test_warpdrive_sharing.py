@@ -25,12 +25,15 @@ from attn_gym.warpdrive import (
     Instance,
     OneShot,
     Producer,
+    ProtocolError,
     Ring,
     RoundRobin,
     Sharing,
     StaticPersistent,
     Threads,
     Tma,
+    Turn,
+    Turnstile,
     WarpSpecialized,
     WorkCursor,
     WorkStream,
@@ -342,3 +345,40 @@ def test_external_channels_stay_cta_local():
         "external, driven by raw code in each CTA",
         op.describe,
     )
+
+
+def test_declarations_cannot_be_shared_across_kernels():
+    shared = Ring(1)
+
+    @role(warps=1)
+    @cute.jit
+    def wide_cons(self, ctx, *, ch: Consumer):
+        return ch
+
+    first = probe_kernel({"ch": lambda: shared}, {"prod": _prod, "cons": _cons})
+    first.describe()
+    before = first._barrier_plan()
+
+    second = probe_kernel({"ch": lambda: shared}, {"prod": _prod, "cons": wide_cons})
+    with pytest.raises(ProtocolError, match="this Ring now belongs to"):
+        second.describe()
+    assert first._barrier_plan() == before
+
+    @role(warps=[range(1), range(1, 2)])
+    @cute.jit
+    def worker(self, ctx, *, ts: Turn):
+        return ts
+
+    ts = Turnstile()
+    t1 = probe_kernel({"ts": lambda: ts}, {"worker": worker})
+    t1.describe()
+    t2 = probe_kernel({"ts": lambda: ts}, {"worker": worker})
+    with pytest.raises(ProtocolError, match="this Turnstile now belongs to"):
+        t2.describe()
+
+    # A failed collection does not claim the declaration.
+    retry = Ring(1)
+    with pytest.raises(ValueError, match="at least one role"):
+        probe_kernel({"ch": lambda: retry}, {}).describe()
+    ok = probe_kernel({"ch": lambda: retry}, {"prod": _prod, "cons": _cons})
+    ok.describe()
