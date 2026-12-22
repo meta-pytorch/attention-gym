@@ -83,8 +83,69 @@ PATH=$HOME/.elan/bin:$PATH .venv/bin/python -m pytest -n 6 test/warpdrive/test_f
 
 ## Review record
 
-**Not reviewed** for the #1227 scope revision. The following sign-off covers only the
-prior statement and source; see [SpecReview.md](SpecReview.md).
+**Statement review:** accepted at `a3cce2b7` for the #1227 scope revision, with open items; see
+[Re-review](#re-review-1227-scope-revision). The historical sign-off below covers only the
+prior statement and source.
+
+### Re-review (#1227 scope revision)
+
+- **Verdict:** accepted for [default derived fences and the paired FULL/EMPTY scope selection
+  of managed declarations; PTX 9.5 interpretations X1a and X1b; the hardware assumption
+  `mmaReuse`, including a multicast commit observed at CTA scope; the elected-lane assumption;
+  grade H]. Independent re-review, not by the proof author, following
+  [SpecReview.md](SpecReview.md), 2026-12-22.
+- **Revision:** statement, proof, controls and test at `a3cce2b7`. `channels.py`, `fences.py` and
+  `compat.py` are unchanged from the pin `0d725a16`, which contains #1227 (`abb58e93`).
+- **Statement against source:** no mismatch found.
+  - `remoteScope` is the `__post_init__` branch, including `mma_only`.
+  - `Scope.empty` is `_wait_scope`: only `ProducerEnd` lowers `cluster_smem` to CTA.
+  - `_thread_arrive` gives local and remote `cluster_smem` arrivals the same restricted release
+    and relaxed cluster arrive. Under `cluster`, local arrivals stay at CTA scope.
+  - `mbarrier_try_wait` runs the restricted acquire after every relaxed cluster probe.
+- **ISA text**, read in PTX ISA 9.5 at docs.nvidia.com on the review date:
+  - §9.7.15.4 limits the `sync_restrict::shared::cta` release to objects in `.shared::cta` and
+    the `shared::cluster` acquire to `.shared::cluster`.
+  - §8.8 lists a release fence before a strong write, and a strong read before an acquire fence.
+  - §9.7.18.12.1 multicasts the commit signal “to the same offset as mbar in the shared memory
+    of each destination CTA”.
+  - §8.9.4 names `fence.sc`, `bar{.cta}`, `barrier.cluster` and release/acquire patterns, and
+    not `bar.warp.sync`. The elected-lane paragraph is accurate.
+- **Controls:** each of the three new controls passes under the statement and fails under one
+  single-clause change to Spec (reviewer scratch, not in the tree).
+  - `dropRestrictedRelease` is the only control lost when `Full.sufficient` ignores the release
+    flag.
+  - `mixedNeedsCluster` is lost when `emptySufficient` ignores `onlyCommits`, when `reuse`
+    passes `true`, or when `Scope.empty` lowers `cluster`.
+  - `gmemOrPeerWrite` is lost when `Full.sufficient` ignores `localSmemOnly`. It is a truth
+    table for that function, not a refusal of `Covers`: no `Channel` field describes GMEM or
+    peer writes.
+- **Evidence:** `lake build` passed. `fenceContract` and `witnesses` use `propext` and
+  `Quot.sound`; the other controls use `propext` or no axiom. No `sorry` or `native_decide`.
+  The three tests passed without skips. Recounted: 190 declarations, 270 role plans, a
+  174/10/6 scope split, 60,830 accepted `Slots` settings, 1,580 with explicit `cluster_smem`, and
+  170 rejections.
+- **Open, not blocking:**
+  - No control drops the restricted acquire alone, and none puts a restricted FULL on a mixed
+    channel. No control fails when `Full.sufficient` ignores the acquire flag, or when
+    `publish` passes `true` for `commitOnly c`. Both missing refusals prove under the current
+    statement: `full := .relaxedCluster true false` on `operand`, and
+    `full := .relaxedCluster true true` on `sharedOperand`.
+  - The CTA-scope commit-only EMPTY is a clause of `emptySufficient`, not a field of
+    `ProxyLaws`. `missingMmaReuse` tests only the unpaired case, so nothing separates the
+    local assumption from its cross-CTA use.
+  - The elected-lane assumption is prose only. `generic` merges `Threads` and `Warps`, so the
+    theorem cannot depend on it. Under `cluster_smem` the restricted release also runs only on
+    the elected lane, so the other lanes' stores reach the peer only through this assumption.
+    §9.7.15.2 does say `bar.warp.sync` guarantees “memory ordering among threads participating
+    in barrier”; [WarpReturn.md](WarpReturn.md) lifts that prose as a named law, and this
+    contract does not.
+  - Requiring the unrestricted form for mixed consumers strengthens the MMA rows. There is no
+    row for a generic reader's own cross-CTA visibility.
+  - The fidelity test writes `Scope.<wait scope>.full` on the Python side, so the two restricted
+    flags and `_thread_arrive` are compared by source reading, not by the test.
+    `test_buffered_pair_mma_emits_cluster_handoff` checks the emitted fence pair, and no
+    restricted EMPTY wait, for a `Threads` and a `Warps` pair kernel. It passed here.
+  - The open items of the historical review remain.
 
 ### Historical review
 
