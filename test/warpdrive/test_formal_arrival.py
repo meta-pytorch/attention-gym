@@ -89,7 +89,7 @@ class Host:
         patch.setattr(cute.arch, "elect_one", self.elect_one)
         patch.setattr(cute.arch, "mbarrier_arrive", self.arrive)
         patch.setattr(channels, "mbarrier_arrive", self.arrive)
-        patch.setattr(channels, "_arrive_local_or_remote", lambda bar, dst, scope: self.arrive(bar, dst))
+        patch.setattr(channels, "_arrive_local_or_remote", self.arrive)
         patch.setattr(cute.arch, "mbarrier_arrive_and_expect_tx", lambda bar, tx, dst=None: self.arrive(bar, dst))
         patch.setattr(cute.nvgpu.tcgen05, "commit", self.commit)
 
