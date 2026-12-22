@@ -5,9 +5,10 @@
 
     trace events --(this module, trusted to be faithful)--> one View per channel --(Lean)--> verdicts
 
-One theorem, ``Cert.certContract``, covers every view, so nothing is proved by hand per kernel. A
-view holds one channel and what its roles do with it, so a channel that is refused or not covered
-takes nothing from the others. There is no verdict on a whole kernel: ``Report.boundaries`` names
+One theorem, ``Cert.certContract``, covers every view, so nothing is proved by hand per kernel. Each
+theorem states the hardware assumptions it uses (``Cert.Policy``), and a channel that uses one is
+``conditional``, not ``proved``. A view holds one channel and what its roles do with it, so a channel
+that is refused or not covered takes nothing from the others. There is no verdict on a whole kernel: ``Report.boundaries`` names
 what no channel's theorem speaks about, and ``formal/warpdrive/CertContract.md`` the premises.
 
 Nothing here runs at compile time or launch. Call it on a kernel whose roles were traced in this
@@ -77,6 +78,15 @@ HAND_FENCES = {
     BULK_WAIT: ("a wait for its bulk stores' source reads", (".bulkCommit", ".bulkWait 0")),
 }
 
+# Flags of ``Cert.Policy``: what each assumes beyond PTX.
+ASSUMPTIONS = {
+    "asyncRelay": "async_relay: a TMA byte count or tcgen05.commit also carries what its issuer had observed, "
+    "which PTX does not give (§8.9.1.1)",
+    "electedLane": "elected_lane_sync: bar.warp.sync orders a warp's accesses before its elected lane's signal",
+    "mmaReuse": "mma_reuse: MMA completion orders its SMEM reads before a later write, and a fill before an MMA",
+    "waitSt": "wait_st: tcgen05.wait::st completes a load that a later store of its lane followed",
+}
+
 
 @dataclass(eq=False)
 class Op:
@@ -135,7 +145,8 @@ class Role:
 class View:
     """One channel, or one slot of a ``Slots`` channel, as ``Cert.View`` data.
 
-    ``premises`` names what ``roles`` are assumed to do beyond the trace.
+    ``premises`` names what ``roles`` are assumed to do beyond the trace, and ``policy`` the flags of
+    ``Cert.Policy`` that the theorem assumes.
     """
 
     channel: str
@@ -144,6 +155,12 @@ class View:
     roles: list[Role]
     storages: tuple[str, ...]
     premises: tuple[str, ...] = ()
+    policy: tuple[str, ...] = tuple(ASSUMPTIONS)
+
+    @property
+    def assumed(self) -> tuple[str, ...]:
+        """Every named premise of the view's theorem."""
+        return (*(ASSUMPTIONS[flag] for flag in self.policy), *self.premises)
 
     @property
     def name(self) -> str:
@@ -165,7 +182,8 @@ class View:
         return f"def {self.name}.view : View where\n  chan := {{ {chan} }}\n  roles := [\n    {roles}]\n"
 
     def theorem(self) -> str:
-        return f"theorem {self.name} : Certified {self.name}.view := certContract _ (by decide +kernel)"
+        policy = f"{{{', '.join(f'{flag} := true' for flag in self.policy)}}}"
+        return f"theorem {self.name} : Certified {policy} {self.name}.view := certContract _ _ (by decide +kernel)"
 
 
 @dataclass
@@ -182,8 +200,9 @@ class Certificate:
 class Verdict:
     """One channel's outcome.
 
-    - ``proved``: Lean checked ``Certified`` for the traced channel.
-    - ``conditional``: it did under the premises in ``detail``, which the trace cannot show.
+    - ``proved``: Lean checked ``Certified`` for the traced channel with no assumption of ``Cert.Policy``.
+    - ``conditional``: it did under the premises in ``detail``: hardware assumptions, or facts about the
+      roles that the trace cannot show.
     - ``refused``: the checker stopped at the operations in ``detail``, a possible bug.
     - ``uncovered``: the model does not describe the channel, for the reason in ``detail``.
 
@@ -582,8 +601,40 @@ class _Translator:
             storages = tuple(
                 sorted({f"unnamed {op.effect.storage}" for r in roles for op in r.ops if op.kind == "use"})
             )
-        premises = (*self._raw_signals(chan, slot), *self.assumed[v])
+        premises = (*self._fills(chan), *self._raw_buffers(chan), *self._raw_signals(chan, slot), *self.assumed[v])
         return View(chan.name, slot, data, roles, storages, premises)
+
+    def _fills(self, chan) -> tuple[str, ...]:
+        """The premise that fills land on FULL, unless the TMA check showed it for each of them."""
+        if not isinstance(chan.producer, Tma):
+            return ()
+        tma = self.kernel._ws_results.tma.get(chan.name)
+        if tma and tma.verdict == "verified" and not tma.opted_out:
+            return ()
+        found = "not run" if tma is None else "opted out" if tma.opted_out else tma.verdict
+        fills = f"a copy fills each stage of {chan.name} and completes its FULL barrier with the declared bytes"
+        return (f"tma_fill_unverified: {fills} (TMA check: {found})",)
+
+    def _raw_buffers(self, chan) -> tuple[str, ...]:
+        """The premise for each ``self.buffer()`` tensor over the channel's stages that its roles may use."""
+        taken = [
+            (role.name, ev.data["buffer"], ev.site)
+            for _, role in self.roles
+            for ev in role.events
+            if ev.kind == "raw_buffer" and chan.name in ev.data["channels"]
+        ]
+        taken += [
+            ("each role", name, site)
+            for name, (channels, site) in self.kernel._ws_raw_buffers.items()
+            if chan.name in channels
+        ]
+        return tuple(
+            dict.fromkeys(
+                f"raw_buffer: {who} touches self.buffer({name!r}), taken at {site}, only as its accesses under "
+                f"{chan.name}'s handles say"
+                for who, name, site in taken
+            )
+        )
 
     def _raw_signals(self, chan, slot) -> tuple[str, ...]:
         """The premise that each signal a role issues itself stands where its handle closes."""
@@ -600,11 +651,6 @@ class _Translator:
     def _boundaries(self, views: list[View]) -> list[str]:
         """Accesses that no channel's theorem speaks about."""
         out = [f"raw role {ri.name}" for ri, _ in self.roles if ri.raw]
-        out += [
-            f"{view.channel}: the TMA check cannot tell that its fills land on its FULL barrier"
-            for view in views
-            if (tma := self.kernel._ws_results.tma.get(view.channel)) and (tma.verdict != "verified" or tma.opted_out)
-        ]
         out += self.unleased
         for kind, (a, b) in alias.declared_pairs(self.kernel):
             if a == b or not any({f"{kind} {a}", f"{kind} {b}"} <= set(v.storages) for v in views):
@@ -783,14 +829,15 @@ def check_kernel(kernel) -> Report:
 
 
 def check(cert: Certificate) -> Report:
-    """Have Lean decide every channel of ``cert``, with the hand fences it misses assumed."""
-    final = [assume_hand_fences(v) for v in cert.views]
+    """Have Lean decide every channel of ``cert``, with the hand fences it misses and the hardware
+    assumptions it needs named as premises."""
+    final = assume_policies([assume_hand_fences(v) for v in cert.views])
     failed = decide(final)
     faults = explain([v for v in final if v.name in failed])
     verdicts = {}
     for name in dict.fromkeys(v.channel for v in final):
         slots = [v for v in final if v.channel == name]
-        premises = [p for v in slots for p in v.premises]
+        premises = [p for v in slots for p in v.assumed]
         status: Status = "conditional" if premises else "proved"
         if any(v.name in failed for v in slots):
             status, premises = "refused", [f for v in slots for f in faults.get(v.name, ())]
@@ -802,7 +849,7 @@ def check(cert: Certificate) -> Report:
 
 
 def _emit(cert: Certificate, views: list[View]) -> str:
-    notes = [f"`{v.name}` is conditional: {'; '.join(v.premises)}." for v in views if v.premises]
+    notes = [f"`{v.name}` is conditional: {'; '.join(v.assumed)}." for v in views if v.assumed]
     notes += [f"Channel `{name}` is uncovered: {why}." for name, why in cert.uncovered.items()]
     doc = "\n".join(
         [f"/-! Channel certificates of `{cert.kernel}`, emitted by `attn_gym/warpdrive/certify.py`.", *notes]
@@ -829,21 +876,30 @@ def decide(views: list[View]) -> set[str]:
     return failed
 
 
-def explain(views: list[View]) -> dict[str, list[str]]:
-    """What the checker refuses in each view, for messages only: Lean does not prove these."""
+def evaluate(views: list[View], term: str) -> list:
+    """The value of ``{view}.view.{term}`` for each view: diagnostics and searches, which prove nothing."""
     if not views:
-        return {}
+        return []
     data = "\n".join(v.lean() for v in views)
-    evals = "\n".join(f"#eval {v.name}.view.explain {i}" for i, v in enumerate(views))
-    source = (
+    evals = "\n".join(f"#eval {v.name}.view.{term}" for v in views)
+    messages = _lean(
         f"import Warpdrive.Cert.Explain\nnamespace Warpdrive.Cert.Traced\n{data}{evals}\nend Warpdrive.Cert.Traced\n"
     )
-    faults: dict[str, list[str]] = {v.name: [] for v in views}
-    for msg in _lean(source):
-        for line in re.findall(r'"((?:[^"\\]|\\.)*)"', msg["data"]):
-            i, role, op, text = line.split("|", 3)
-            faults[views[int(i)].name].append(_fault(views[int(i)], role, op, text))
-    return faults
+    if [m["severity"] for m in messages] != ["information"] * len(views):
+        raise CertificateError(f"Lean did not evaluate every view: {messages}")
+    return [json.loads(m["data"]) for m in messages]
+
+
+def assume_policies(views: list[View]) -> list[View]:
+    """``views`` with the fewest hardware assumptions each checks under, or all of them if it never does."""
+    found = evaluate(views, "policy.flags")
+    return [replace(v, policy=tuple(flags)) for v, flags in zip(views, found, strict=True)]
+
+
+def explain(views: list[View]) -> dict[str, list[str]]:
+    """What the checker refuses in each view under every assumption, for messages only."""
+    found = evaluate(views, "explain .all")
+    return {v.name: [_fault(v, *line.split("|", 2)) for line in lines] for v, lines in zip(views, found, strict=True)}
 
 
 def _fault(view: View, role: str, op: str, text: str) -> str:

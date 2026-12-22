@@ -207,94 +207,152 @@ theorem play_reach {V : View} {ts t} (h : play V ts = some t) : Reach V t := by
 
 /-! ## Refuting the statement on a reached state -/
 
-def syncB (V : View) (g : Bool) (e f : Event) : Bool :=
+def syncB (P : Policy) (V : View) (g : Bool) (e f : Event) : Bool :=
   sides.any fun s => e.act == .close s.flip && f.act == .take s &&
     (match s with | .consumer => e.epoch == f.epoch | .producer => e.epoch + V.chan.depth == f.epoch) &&
-    (V.chan.sent s.flip e.who.cta).contains f.who.cta && (!g || e.who.cta == f.who.cta || V.chan.wide s.flip)
+    (V.chan.sent s.flip e.who.cta).contains f.who.cta && (!g || e.who.cta == f.who.cta || V.chan.wide P s.flip) &&
+    (!V.chan.signals s.flip e.who.role (· == .warps) || P.electedLane)
 
-def edgeB (V : View) (g : Bool) (e f : Event) : Bool := (e.who == f.who && e.time < f.time) || syncB V g e f
+theorem syncB_of {P V g e f} (h : Syncs P V g e f) : syncB P V g e f = true := by
+  obtain ⟨s, a, b, c, d, w, l⟩ := h
+  simp only [syncB, List.any_eq_true]
+  refine ⟨s, by cases s <;> simp [sides], ?_⟩
+  simp only [a, b, beq_self_eq_true, Bool.true_and, Bool.and_eq_true, List.contains_iff_mem, Bool.or_eq_true,
+    Bool.not_eq_true', beq_iff_eq]
+  refine ⟨⟨⟨by cases s <;> simpa [Awaits] using c, d⟩, ?_⟩, ?_⟩
+  · cases g with
+    | false => exact .inl (.inl rfl)
+    | true => exact (w rfl).elim (fun x => .inl (.inr x)) .inr
+  · cases h : V.chan.signals s.flip e.who.role (· == .warps) with
+    | false => exact .inl rfl
+    | true => exact .inr (l h)
+
+def drainedB (tr : List Event) (u f : Event) : Bool :=
+  f.who == u.who && u.time < f.time && match f.act with
+    | .fence (.bulkWait n) => n < groups tr u f.time
+    | _ => false
+
+theorem drainedB_of {tr u f} (h : Drained tr u f) : drainedB tr u f = true := by
+  obtain ⟨w, t, n, a, l⟩ := h
+  simp [drainedB, w, t, a, l]
+
+def followsB (V : View) (tr : List Event) (e f : Event) : Bool :=
+  (!e.async && !V.chan.asyncSignal f) ||
+  (e.async && V.chan.asyncSignal f && f.epoch == e.epoch && match e.act, f.act with
+    | .use s _, .close t => s == t
+    | _, _ => false) ||
+  ((match e.act with | .use _ x => x.isBulkRead | _ => false) && drainedB tr e f)
+
+theorem followsB_of {V tr e f} (h : Follows V tr e f) : followsB V tr e f = true := by
+  rcases h with ⟨a, b⟩ | ⟨a, b, c, s, x, d, k⟩ | ⟨⟨s, x, d, k⟩, l⟩
+  · simp [followsB, a, b]
+  · simp only [followsB, a, b, c, d, k]; simp
+  · simp only [followsB, d, k, drainedB_of l]; simp
+
+def edgeB (P : Policy) (V : View) (g : Bool) (tr : List Event) (e f : Event) : Bool :=
+  (e.who == f.who && e.time < f.time && (P.asyncRelay || followsB V tr e f)) || syncB P V g e f
+
+/-- A path from `u` may continue through `e`. -/
+def passes (P : Policy) (u e : Event) : Bool := e == u || P.asyncRelay || !e.async
 
 /-- Everything `u` happens before, by `n` rounds of closure. -/
-def after (V : View) (g : Bool) (tr : List Event) (u : Event) : Nat → List Event
+def after (P : Policy) (V : View) (g : Bool) (tr : List Event) (u : Event) : Nat → List Event
   | 0 => [u]
-  | n + 1 => let s := after V g tr u n
-    tr.filter fun f => s.contains f || s.any (edgeB V g · f)
+  | n + 1 => let s := after P V g tr u n
+    tr.filter fun f => s.contains f || s.any fun e => passes P u e && edgeB P V g tr e f
 
-/-- `v` is outside a set that contains `u` and is closed under every edge. -/
-def apart (V : View) (g : Bool) (tr : List Event) (u v : Event) : Bool :=
-  let s := after V g tr u tr.length
-  s.contains u && !s.contains v && s.all fun e => tr.all fun f => !edgeB V g e f || s.contains f
+/-- `v` is outside a set that contains `u` and is closed under every edge a path may take. -/
+def apart (P : Policy) (V : View) (g : Bool) (tr : List Event) (u v : Event) : Bool :=
+  let s := after P V g tr u tr.length
+  s.contains u && !s.contains v &&
+    s.all fun e => !passes P u e || tr.all fun f => !edgeB P V g tr e f || s.contains f
 
-theorem apart_no_hb {V g tr u v} (h : apart V g tr u v = true) : ¬ HB V g tr u v := by
+theorem apart_no_hb {P V g tr u v} (h : apart P V g tr u v = true) : ¬ HB P V g tr u v := by
   simp only [apart, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true, Bool.or_eq_true, List.contains_iff_mem] at h
   obtain ⟨⟨hu, hv⟩, closed⟩ := h
-  have stay : ∀ {e f}, HB V g tr e f → e ∈ after V g tr u tr.length → f ∈ after V g tr u tr.length := by
+  have stay : ∀ {e f}, HB P V g tr e f → e ∈ after P V g tr u tr.length → passes P u e = true →
+      f ∈ after P V g tr u tr.length := by
     intro e f hb
     induction hb with
-    | @po e f _ fm w l => exact fun m => (closed e m f fm).resolve_left (by simp [edgeB, w, l])
+    | @po e f _ fm w l a =>
+      refine fun m p => ((closed e m).resolve_left (by simp [p]) f fm).resolve_left ?_
+      have : (P.asyncRelay || followsB V tr e f) = true := by
+        rcases a with a | a
+        · simp [a]
+        · simp [followsB_of a]
+      simp [edgeB, w, l, this]
     | @sync e f _ fm sy =>
-      refine fun m => (closed e m f fm).resolve_left ?_
-      obtain ⟨s, a, b, c, d, w⟩ := sy
-      have : syncB V g e f = true := by
-        simp only [syncB, List.any_eq_true]
-        refine ⟨s, by cases s <;> simp [sides], ?_⟩
-        simp only [a, b, beq_self_eq_true, Bool.true_and, Bool.and_eq_true, List.contains_iff_mem, Bool.or_eq_true,
-          Bool.not_eq_true', beq_iff_eq]
-        refine ⟨⟨by cases s <;> simpa [Awaits] using c, d⟩, ?_⟩
-        cases g with
-        | false => exact .inl (.inl rfl)
-        | true => exact (w rfl).elim (fun x => .inl (.inr x)) .inr
-      simp [edgeB, this]
-    | trans _ _ a b => exact fun m => b (a m)
+      exact fun m p => ((closed e m).resolve_left (by simp [p]) f fm).resolve_left (by simp [edgeB, syncB_of sy])
+    | trans _ mid _ a b =>
+      refine fun m p => b (a m p) ?_
+      rcases mid with x | x <;> simp [passes, x]
   intro hb
-  exact absurd (stay hb hu) (by simpa using hv)
+  exact absurd (stay hb hu (by simp [passes])) (by simpa using hv)
 
-/-- Some clause of `Protects` fails for `u` before `v`: the order itself, a completion no fence of
-the trace supplies, or the bytes landing on another word. -/
-def exposed (V : View) (tr : List Event) (r : Nat) (su : Side) (eu ev : Effect) (u v : Event) : Bool :=
-  apart V (eu.generic || ev.generic) tr u v ||
+def fencedB (P : Policy) (tr : List Event) (k : Kind) (u f : Event) : Bool :=
+  f.who == u.who && ((f.act == .fence (.run k) && u.time < f.time) ||
+    (P.waitSt && k == .tmemLoad && f.act == .fence (.run .tmemStore) && tr.any fun w => w.who == u.who &&
+      (match w.act with | .use _ x => x == ⟨.tmem, .threads, true⟩ | _ => false) &&
+      u.time < w.time && w.time < f.time))
+
+theorem fencedB_of {P tr k u f} (h : Fenced P tr k u f) : fencedB P tr k u f = true := by
+  obtain ⟨w, ⟨a, t⟩ | ⟨p, rfl, a, x, m, xw, ⟨s, xa⟩, t1, t2⟩⟩ := h
+  · simp [fencedB, w, a, t]
+  · have : (tr.any fun w => w.who == u.who &&
+        (match w.act with | .use _ x => x == ⟨.tmem, .threads, true⟩ | _ => false) &&
+        u.time < w.time && w.time < f.time) = true :=
+      List.any_eq_true.mpr ⟨x, m, by simp [xw, xa, t1, t2]⟩
+    simp only [fencedB, w, p, a, this]; simp
+
+/-- Some clause of `Protects` fails for `u` before `v`: the order itself, a completion that no fence
+of the trace supplies in time, the bytes landing on another word, or a pair only `mmaReuse` orders. -/
+def exposed (P : Policy) (V : View) (tr : List Event) (r : Nat) (su : Side) (eu ev : Effect) (u v : Event) : Bool :=
+  let late := fun f => apart P V (eu.generic || ev.generic) tr f v
+  late u ||
   ((V.chan.seats su).any fun x => x.role == u.who.role && !publishes x.mech eu) ||
   ([Kind.tmemStore, .tmemLoad, .smemAsync].any fun k => pairRequires eu.storage k eu.access ev.access &&
-    tr.all fun f => f.who != u.who || match f.act with | .fence (.run _) => false | _ => true) ||
-  (eu.isBulkRead && tr.all fun f => match f.act with | .fence (.bulkWait _) => false | _ => true) ||
-  (eu.isFill && tr.all fun t => t.act != .take .consumer || t.epoch != u.epoch || V.chan.word[r]? != some t.who.cta)
+    tr.all fun f => !fencedB P tr k u f || late f) ||
+  (eu.isBulkRead && tr.all fun f => !drainedB tr u f || late f) ||
+  (eu.isFill && tr.all fun t => t.act != .take .consumer || t.epoch != u.epoch || V.chan.word[r]? != some t.who.cta ||
+    late t) ||
+  (mmaPair eu ev && !P.mmaReuse)
 
-theorem exposed_unprotected {V tr r su eu ev u v} (h : exposed V tr r su eu ev u v = true) :
-    ¬ Protects V tr r su eu ev u v := by
-  intro P
+theorem exposed_unprotected {P V tr r su eu ev u v} (h : exposed P V tr r su eu ev u v = true) :
+    ¬ Protects P V tr r su eu ev u v := by
+  intro H
   simp only [exposed, Bool.or_eq_true] at h
-  rcases h with (((h | h) | h) | h) | h
-  · exact apart_no_hb h P.ordered
+  rcases h with ((((h | h) | h) | h) | h) | h
+  · exact apart_no_hb h H.ordered
   · simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at h
     obtain ⟨x, m, a, b⟩ := h
-    rw [P.published x m a] at b; cases b
-  · simp only [List.any_eq_true, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, bne_iff_ne] at h
+    rw [H.published x m a] at b; cases b
+  · simp only [List.any_eq_true, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true] at h
     obtain ⟨k, _, need, none⟩ := h
-    obtain ⟨f, fm, ⟨w, h⟩, _⟩ := P.fenced k need
-    rcases h with ⟨a, _⟩ | ⟨_, a, _⟩ <;> · have := (none f fm).resolve_left (· w); simp [a] at this
-  · simp only [Bool.and_eq_true, List.all_eq_true] at h
-    obtain ⟨f, fm, ⟨_, _, n, a, _⟩, _⟩ := P.drained h.1
-    have := h.2 f fm; simp [a] at this
+    obtain ⟨f, fm, w, hb⟩ := H.fenced k need
+    exact apart_no_hb ((none f fm).resolve_left (by simp [fencedB_of w])) hb
+  · simp only [Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true] at h
+    obtain ⟨f, fm, w, hb⟩ := H.drained h.1
+    exact apart_no_hb ((h.2 f fm).resolve_left (by simp [drainedB_of w])) hb
   · simp only [Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, bne_iff_ne] at h
-    obtain ⟨t, tm, a, b, c, _⟩ := P.landed h.1
-    rcases h.2 t tm with (h | h) | h
-    · exact h a
-    · exact h b
-    · exact h c
+    obtain ⟨t, tm, a, b, c, hb⟩ := H.landed h.1
+    exact apart_no_hb ((h.2 t tm).resolve_left fun h => h.elim (·.elim (· a) (· b)) (· c)) hb
+  · simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
+    rw [H.mma h.1] at h; cases h.2
 
 /-- After `ts`, the events at times `i` and `j` conflict on rank `r`'s copy and neither order protects them. -/
-def racy (V : View) (ts : List Turn) (i j r : Nat) : Bool :=
+def racy (P : Policy) (V : View) (ts : List Turn) (i j r : Nat) : Bool :=
   match play V ts with
   | none => false
   | some s => match s.tr.find? (·.time == i), s.tr.find? (·.time == j) with
     | some u, some v => match u.act, v.act with
       | .use su eu, .use sv ev => clash eu ev && u.epoch % V.chan.depth == v.epoch % V.chan.depth &&
         !(su == sv && u.epoch == v.epoch) && (V.chan.touches eu u.who.cta).contains r &&
-        (V.chan.touches ev v.who.cta).contains r && exposed V s.tr r su eu ev u v && exposed V s.tr r sv ev eu v u
+        (V.chan.touches ev v.who.cta).contains r && exposed P V s.tr r su eu ev u v &&
+        exposed P V s.tr r sv ev eu v u
       | _, _ => false
     | _, _ => false
 
-theorem racy_not_raceFree {V ts i j r} (h : racy V ts i j r = true) : ¬ RaceFree V := by
+theorem racy_not_raceFree {P V ts i j r} (h : racy P V ts i j r = true) : ¬ RaceFree P V := by
   intro free
   simp only [racy] at h
   split at h
@@ -363,7 +421,7 @@ def fills (n : Nat) : Turn := (⟨0, 0, 0⟩, 3 * n, List.replicate n true)
 def reads (lane n : Nat) : Turn := (⟨1, 0, lane⟩, n, [true])
 
 /-- The certified ring reaches its second lap with two leases held and returned out of order. -/
-theorem held_twice : (pairwise returns).check = true ∧ ∃ s, Reach (pairwise returns) s ∧
+theorem held_twice : (pairwise returns).check {} = true ∧ ∃ s, Reach (pairwise returns) s ∧
     s.held .consumer ⟨1, 0, 0⟩ = [2, 3] ∧ s.tr.length = 28 := by
   refine ⟨by decide +kernel, ?_⟩
   have h : (play (pairwise returns) [fills 2, reads 0 7, reads 1 7, fills 2, reads 0 2]).any
@@ -375,15 +433,17 @@ theorem held_twice : (pairwise returns).check = true ∧ ∃ s, Reach (pairwise 
     exact ⟨s, play_reach hs, by simpa [Option.any] using h⟩
 
 /-- `fa4`'s score slot: the reader overwrites what it loaded, so one `wait::st` completes both. -/
-def scores (body : List Op) : View where
+def scores (body : List Op) (lanes : Nat := 1) : View where
   chan := { depth := 1, producers := [{ role := 0, mech := .umma }], consumers := [{ role := 1, mech := .threads }],
             writes := [acc], reads := [ld, st] }
   roles := [{ lanes := 1, body := .loop (ops [.take .producer, .use .producer 0 acc, .close .producer 0]) },
-            { lanes := 1, body := .loop (ops (.take .consumer :: body ++ [.close .consumer 0])) }]
+            { lanes, body := .loop (ops (.take .consumer :: body ++ [.close .consumer 0])) }]
 
-theorem load_then_store : (scores [.use .consumer 0 ld, .use .consumer 0 st, .fence (.run .tmemStore)]).check = true ∧
-    (scores [.use .consumer 0 st, .use .consumer 0 ld, .fence (.run .tmemStore)]).check = false := by
-  decide +kernel
+theorem load_then_store : (scores [.use .consumer 0 ld, .use .consumer 0 st, .fence (.run .tmemStore)]).check
+    { asyncRelay := true, waitSt := true } = true := by decide +kernel
+
+theorem store_then_load : ¬ RaceFree .all (scores [.use .consumer 0 st, .use .consumer 0 ld, .fence (.run .tmemStore)]) :=
+  racy_not_raceFree (ts := [fills 1, reads 0 5, fills 1]) (i := 5) (j := 9) (r := 0) (by decide +kernel)
 
 /-- Two bulk stores in flight: `wait_group 1` completes the older, `wait_group 0` the newer. -/
 def stores (first second : Nat) : View where
@@ -394,8 +454,42 @@ def stores (first second : Nat) : View where
               .take .consumer, .use .consumer 1 bulk, .fence .bulkCommit, .fence (.bulkWait first), .close .consumer 0,
               .fence (.bulkWait second), .close .consumer 0]) }]
 
-theorem bulk_groups : (stores 1 0).check = true ∧ (stores 2 0).check = false ∧ (stores 1 1).check = false := by
-  decide +kernel
+theorem bulk_groups : (stores 1 0).check {} = true := by decide +kernel
+
+/-- Waiting for one group too few leaves the older store's source read open at its return. -/
+theorem older_group_open : ¬ RaceFree .all (stores 2 0) :=
+  racy_not_raceFree (ts := [(⟨0, 0, 0⟩, 8, [true, true]), reads 0 8, (⟨0, 0, 0⟩, 2, [true])]) (i := 9) (j := 17)
+    (r := 0) (by decide +kernel)
+
+theorem newer_group_open : ¬ RaceFree .all (stores 1 1) :=
+  racy_not_raceFree (ts := [(⟨0, 0, 0⟩, 8, [true, true]), reads 0 10, (⟨0, 0, 0⟩, 6, [true, true])]) (i := 12) (j := 23)
+    (r := 0) (by decide +kernel)
+
+/-- A producer that may give up its stage, and a consumer that bulk-stores from it on one path. -/
+def detours : View where
+  chan := { (stores 1 0).chan with depth := 2 }
+  roles := [{ lanes := 1, body := .loop (.branch
+                (ops [.take .producer, .use .producer 0 store, proxy, .close .producer 0])
+                (ops [.take .producer, .retire .producer 0])) },
+            { lanes := 1, body := .loop (block [.op (.take .consumer),
+                .branch (ops [.use .consumer 0 bulk, .fence .bulkCommit, .fence (.bulkWait 0)]) .skip,
+                .op (.close .consumer 0)]) }]
+
+/-- Both arms of a branch, a bulk wait and a retired lease are reached in a certified view. -/
+theorem detours_reached : detours.check {} = true ∧ ∃ s, Reach detours s ∧ s.taken .producer ⟨0, 0, 0⟩ = 2 ∧
+    s.held .producer ⟨0, 0, 0⟩ = [] ∧ (s.tr.map (·.act)).count (.close .producer) = 1 ∧
+    .fence (.bulkWait 0) ∈ s.tr.map (·.act) := by
+  refine ⟨by decide +kernel, ?_⟩
+  let ts : List Turn := [(⟨0, 0, 0⟩, 4, [true, true]), (⟨1, 0, 0⟩, 5, [true, true]), (⟨0, 0, 0⟩, 2, [true, false])]
+  have h : (play detours ts).any (fun s => s.taken .producer ⟨0, 0, 0⟩ == 2 && s.held .producer ⟨0, 0, 0⟩ == [] &&
+      (s.tr.map (·.act)).count (.close .producer) == 1 && (s.tr.map (·.act)).contains (.fence (.bulkWait 0))) = true := by
+    decide +kernel
+  cases hs : play detours ts with
+  | none => rw [hs] at h; cases h
+  | some s =>
+    rw [hs] at h
+    simp only [Option.any, Bool.and_eq_true, beq_iff_eq, List.contains_iff_mem] at h
+    exact ⟨s, play_reach hs, h.1.1.1, h.1.1.2, h.1.2, h.2⟩
 
 /-- Two readers take turns on a depth-2 ring. -/
 def turns (second : Nat) : View where
@@ -423,10 +517,68 @@ def landing (word : List Nat) : View where
               body := .loop (ops [.take .producer, .use .producer 0 fill, .close .producer 0]) },
             { lanes := 1, body := .loop (ops [.take .consumer, .use .consumer 0 mma, .close .consumer 0]) }]
 
-theorem baselines : (turns 1).check = true ∧ (pair .clusterSmem [[0], [0]]).check = true ∧
-    (pair .cluster [[0], [0]]).check = true ∧ (landing [0, 0]).check = true := by decide +kernel
+/-- The assumptions of a channel whose MMA reads what threads or fills wrote. -/
+def operand : Policy := { asyncRelay := true, mmaReuse := true }
 
-/-! ## Mutants: each changes one thing and reaches a violation -/
+theorem baselines : (turns 1).check {} = true ∧ (pair .clusterSmem [[0], [0]]).check operand = true ∧
+    (pair .cluster [[0], [0]]).check operand = true ∧ (landing [0, 0]).check operand = true := by decide +kernel
+
+/-! ## Assumptions: each flag of `Policy` separates a certified view from a race
+
+The view stays the same. With the flag it checks, so it is `Certified`; without it, a race is reached. -/
+
+/-- `scores` whose reader only stores, from `lanes` lanes. -/
+def crew : View := scores [.use .consumer 0 st, .fence (.run .tmemStore)] 2
+
+/-- Lane 0's store and lane 1's store one lap later meet only through the MMA's commit, which in PTX
+does not say that its issuer had observed lane 0's signal (X2). -/
+theorem async_relay : crew.check { asyncRelay := true } = true ∧ ¬ RaceFree {} crew :=
+  ⟨by decide +kernel, racy_not_raceFree (ts := [fills 1, reads 0 4, reads 1 4, fills 1, reads 1 2]) (i := 4) (j := 15)
+    (r := 0) (by decide +kernel)⟩
+
+/-- `Threads → Umma`: two lanes store an operand that an MMA reads. -/
+def operands : View where
+  chan := { depth := 1, producers := [{ role := 0, mech := .threads }], consumers := [{ role := 1, mech := .umma }],
+            writes := [store], reads := [mma] }
+  roles := [{ lanes := 2, body := .loop (ops [.take .producer, .use .producer 0 store, proxy, .close .producer 0]) },
+            { lanes := 1, body := .loop (ops [.take .consumer, .use .consumer 0 mma, .close .consumer 0]) }]
+
+theorem async_relay_operands : operands.check operand = true ∧ ¬ RaceFree { mmaReuse := true } operands :=
+  ⟨by decide +kernel, racy_not_raceFree (ts := [(⟨0, 0, 0⟩, 4, [true]), (⟨0, 0, 1⟩, 4, [true]), reads 0 3,
+    (⟨0, 0, 1⟩, 2, [true])]) (i := 1) (j := 12) (r := 0) (by decide +kernel)⟩
+
+/-- `Tma → Umma` with one lane per side. -/
+def refilled : View where
+  chan := { depth := 1, producers := [{ role := 0, mech := .tma }], consumers := [{ role := 1, mech := .umma }],
+            writes := [fill], reads := [mma] }
+  roles := [{ lanes := 1, body := .loop (ops [.take .producer, .use .producer 0 fill, .close .producer 0]) },
+            { lanes := 1, body := .loop (ops [.take .consumer, .use .consumer 0 mma, .close .consumer 0]) }]
+
+/-- One lane does not help here: a refill follows the previous fill only through the MMA role's
+wait, which again its commit does not carry. -/
+theorem async_relay_refill : refilled.check operand = true ∧ ¬ RaceFree { mmaReuse := true } refilled :=
+  ⟨by decide +kernel, racy_not_raceFree (ts := [fills 1, reads 0 3, fills 1]) (i := 1) (j := 7) (r := 0)
+    (by decide +kernel)⟩
+
+theorem mma_reuse : refilled.check operand = true ∧ ¬ RaceFree { asyncRelay := true } refilled :=
+  ⟨by decide +kernel, racy_not_raceFree (ts := [fills 1, reads 0 3, fills 1]) (i := 4) (j := 7) (r := 0)
+    (by decide +kernel)⟩
+
+/-- `pairwise` whose two readers are lanes of one warp. -/
+def warp : View :=
+  let V := pairwise [.take .consumer, .use .consumer 0 load, proxy, .close .consumer 0]
+  { V with chan := { V.chan with consumers := [{ role := 1, mech := .warps }] } }
+
+theorem elected_lane : warp.check { electedLane := true } = true ∧ ¬ RaceFree {} warp :=
+  ⟨by decide +kernel, racy_not_raceFree (ts := [fills 1, reads 0 4, reads 1 4, fills 2]) (i := 4) (j := 15) (r := 0)
+    (by decide +kernel)⟩
+
+/-- The view of `load_then_store`. -/
+theorem wait_st : ¬ RaceFree { asyncRelay := true }
+    (scores [.use .consumer 0 ld, .use .consumer 0 st, .fence (.run .tmemStore)]) :=
+  racy_not_raceFree (ts := [fills 1, reads 0 5, fills 1]) (i := 4) (j := 9) (r := 0) (by decide +kernel)
+
+/-! ## Mutants: each changes one thing and reaches a violation, even with every assumption -/
 
 /-- Dropped wait: the read names a lease that was never taken. -/
 theorem dropped_wait : ¬ Leased (pairwise [.use .consumer 0 load, proxy, .close .consumer 0]) :=
@@ -438,21 +590,21 @@ theorem late_access : ¬ Leased (pairwise [.take .consumer, proxy, .close .consu
 
 /-- Dropped return: the producer then waits forever, which is a hang and not a race, so the
 statement does not refute it. The checker still refuses: the loop leaks a lease per trip. -/
-theorem dropped_return : (pairwise [.take .consumer, .use .consumer 0 load, proxy]).check = false := by decide +kernel
+theorem dropped_return : (pairwise [.take .consumer, .use .consumer 0 load, proxy]).check .all = false := by decide +kernel
 
 /-- Dropped `fence.proxy.async`: the refill races with a generic read of the previous lap. -/
-theorem dropped_proxy_fence : ¬ RaceFree (pairwise [.take .consumer, .use .consumer 0 load, .close .consumer 0]) :=
+theorem dropped_proxy_fence : ¬ RaceFree .all (pairwise [.take .consumer, .use .consumer 0 load, .close .consumer 0]) :=
   racy_not_raceFree (ts := [fills 1, reads 0 3, reads 1 3, fills 2]) (i := 4) (j := 13) (r := 0) (by decide +kernel)
 
 /-- Dropped `tcgen05.wait::ld` (issue 1304): the next MMA races with the load. -/
-theorem dropped_load_wait : ¬ RaceFree (scores [.use .consumer 0 ld]) :=
+theorem dropped_load_wait : ¬ RaceFree .all (scores [.use .consumer 0 ld]) :=
   racy_not_raceFree (ts := [fills 1, reads 0 3, fills 1]) (i := 4) (j := 7) (r := 0) (by decide +kernel)
 
-theorem dropped_store_wait : ¬ RaceFree (scores [.use .consumer 0 st]) :=
+theorem dropped_store_wait : ¬ RaceFree .all (scores [.use .consumer 0 st]) :=
   racy_not_raceFree (ts := [fills 1, reads 0 3, fills 1]) (i := 4) (j := 7) (r := 0) (by decide +kernel)
 
 /-- A load after the lane's last store is not covered by `wait::st`; the statement says so too. -/
-theorem load_after_store_unfenced : ¬ Fenced [⟨2, ⟨1, 0, 0⟩, .fence (.run .tmemStore), 0⟩, ⟨1, ⟨1, 0, 0⟩, .use .consumer ld, 0⟩,
+theorem load_after_store_unfenced : ¬ Fenced .all [⟨2, ⟨1, 0, 0⟩, .fence (.run .tmemStore), 0⟩, ⟨1, ⟨1, 0, 0⟩, .use .consumer ld, 0⟩,
       ⟨0, ⟨1, 0, 0⟩, .use .consumer st, 0⟩] .tmemLoad ⟨1, ⟨1, 0, 0⟩, .use .consumer ld, 0⟩
       ⟨2, ⟨1, 0, 0⟩, .fence (.run .tmemStore), 0⟩ := by
   simp [Fenced, ld, st]
@@ -460,28 +612,28 @@ theorem load_after_store_unfenced : ¬ Fenced [⟨2, ⟨1, 0, 0⟩, .fence (.run
 /-- Dropped bulk wait: the refill races with the store's source read. -/
 def unwaited : View := { stores 1 0 with roles := (stores 1 0).roles.modify 1 fun r =>
   { r with body := .loop (ops [.take .consumer, .use .consumer 0 bulk, .fence .bulkCommit, .close .consumer 0]) } }
-theorem dropped_bulk_wait : ¬ RaceFree unwaited :=
+theorem dropped_bulk_wait : ¬ RaceFree .all unwaited :=
   racy_not_raceFree (ts := [(⟨0, 0, 0⟩, 8, [true, true]), reads 0 4, (⟨0, 0, 0⟩, 4, [true])]) (i := 9) (j := 13)
     (r := 0) (by decide +kernel)
 
 /-- An epoch nobody owns: both readers take the even ones, so lap 1's fill never waits for a reader
 of epoch 1, and another producer lane may still be filling it. -/
-theorem ownership_hole : ¬ RaceFree (turns 0) :=
+theorem ownership_hole : ¬ RaceFree .all (turns 0) :=
   racy_not_raceFree (ts := [(⟨0, 0, 0⟩, 6, [true, true]), (⟨0, 0, 1⟩, 6, [true, true]), (⟨1, 0, 0⟩, 4, [true]),
     (⟨2, 0, 0⟩, 4, [true]), (⟨0, 0, 1⟩, 6, [true, true])]) (i := 4) (j := 24) (r := 0) (by decide +kernel)
 
 /-- `remote_scope="cta"`: the peer's stores are not published to the leader (issue 1227). -/
-theorem narrow_scope : ¬ RaceFree (pair .cta [[0], [0]]) :=
+theorem narrow_scope : ¬ RaceFree .all (pair .cta [[0], [0]]) :=
   racy_not_raceFree (ts := [(⟨0, 0, 0⟩, 4, [true]), (⟨0, 1, 0⟩, 4, [true]), (⟨1, 0, 0⟩, 2, [true])]) (i := 5) (j := 9)
     (r := 1) (by decide +kernel)
 
 /-- The peer pays its own word instead of the leader's. -/
-theorem wrong_target : ¬ RaceFree (pair .clusterSmem [[0], [1]]) :=
+theorem wrong_target : ¬ RaceFree .all (pair .clusterSmem [[0], [1]]) :=
   racy_not_raceFree (ts := [(⟨0, 0, 0⟩, 4, [true]), (⟨1, 0, 0⟩, 2, [true]), (⟨0, 1, 0⟩, 2, [true])]) (i := 5) (j := 7)
     (r := 1) (by decide +kernel)
 
 /-- The peer copy's bytes count down on a word the leader does not wait on. -/
-theorem wrong_word : ¬ RaceFree (landing [0, 1]) :=
+theorem wrong_word : ¬ RaceFree .all (landing [0, 1]) :=
   racy_not_raceFree (ts := [(⟨0, 0, 0⟩, 3, [true]), (⟨0, 1, 0⟩, 3, [true]), (⟨1, 0, 0⟩, 2, [true])]) (i := 4) (j := 7)
     (r := 1) (by decide +kernel)
 
@@ -491,11 +643,11 @@ def elected : View where
             writes := [store], reads := [load] }
   roles := [{ lanes := 1, body := .loop (ops [.take .producer, .use .producer 0 store, .close .producer 0]) },
             { lanes := 1, body := .loop (ops [.take .consumer, .use .consumer 0 load, .close .consumer 0]) }]
-theorem elected_commit : ¬ RaceFree elected :=
+theorem elected_commit : ¬ RaceFree .all elected :=
   racy_not_raceFree (ts := [fills 1, reads 0 2]) (i := 1) (j := 4) (r := 0) (by decide +kernel)
 
 /-- A checker that skips the fences would violate the contract. -/
-theorem contract_discriminates : ¬ CertContract fun V => V.seated && V.links := fun h =>
-  dropped_proxy_fence (h _ (by decide +kernel)).raceFree
+theorem contract_discriminates : ¬ CertContract fun P V => V.seated P && V.links P := fun h =>
+  dropped_proxy_fence (h _ _ (by decide +kernel)).raceFree
 
 end Warpdrive.Cert.Controls
