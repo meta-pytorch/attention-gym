@@ -360,16 +360,6 @@ def st_global_v4_f32(addr, a, b, c, d):
 
 
 @cute.jit
-def cp_async_4b_zfill(smem_addr, gmem_addr, src_bytes):
-    """``cp.async.ca`` of 4 bytes from global address ``gmem_addr`` (Int64) to 32-bit shared
-    address ``smem_addr``; ``src_bytes`` (0 or 4) below 4 zero-fills without reading."""
-    inline_ptx(
-        "{ .reg .u64 g; cvta.to.global.u64 g, $1; cp.async.ca.shared.global [$0], [g], 4, $2; }",
-        read_only_args=[Int32(smem_addr), cutlass.Int64(gmem_addr), Int32(src_bytes)],
-    )
-
-
-@cute.jit
 def ffma2(a_lo, a_hi, b_lo, b_hi, c_lo, c_hi):
     """Packed fp32 fma ``(a_lo * b_lo + c_lo, a_hi * b_hi + c_hi)`` (SM100 FFMA2)."""
     return inline_ptx(
@@ -388,16 +378,6 @@ def shfl_down(value, offset: cutlass.Constexpr[int], clamp: cutlass.Constexpr[in
 @cute.jit
 def shfl_bfly(value, offset: cutlass.Constexpr[int], clamp: cutlass.Constexpr[int] = 31):
     return cute.arch.shuffle_sync(value, offset, FULL_MASK, clamp, kind=SHFL_BFLY)
-
-
-@cute.jit
-def cp_async_ca_4(dst, src, src_bytes):
-    """4-byte ``cp.async.ca.shared.global`` from 64-bit global ``src`` to 32-bit shared ``dst``;
-    ``src_bytes`` (0 or 4) below 4 zero-fills the rest."""
-    inline_ptx(
-        "cp.async.ca.shared.global [$0], [$1], 4, $2;",
-        read_only_args=[Int32(dst), cutlass.Int64(src), Int32(src_bytes)],
-    )
 
 
 def _vector_operands(first: int, n: int) -> str:

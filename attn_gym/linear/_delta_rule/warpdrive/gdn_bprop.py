@@ -136,9 +136,8 @@ from .common import (
 )
 from .common import GDN_B_T as B_T
 from .contract import tma_divisibility
-from .gate_scan import log2_cumsum
+from .gate_scan import copy_beta, log2_cumsum
 from .ptx import (
-    cp_async_ca_4,
     elect_sync,
     f16x2_to_f32,
     fadd2,
@@ -579,7 +578,8 @@ class GdnBprop(WarpSpecialized):
             # ---- prefetch chunk rev: the log2 cumsum, its exp2 and beta --------------------
             if rev < n:
                 start = it.batch_start + (it.compute_end - 1 - rev) * B_T
-                valid = [start + lane + 32 * col < it.batch_end for col in range(2)]
+                toks = [start + lane + 32 * col for col in range(2)]
+                valid = [t < it.batch_end for t in toks]
                 g = [Float32(0.0), Float32(0.0)]  # neutral past the end (log gate 0)
                 for col in cutlass.range_constexpr(2):
                     if valid[col]:
@@ -593,11 +593,7 @@ class GdnBprop(WarpSpecialized):
                 # Beta through cp.async (zero past the end); each lane's copy completion is
                 # its arrival on the stage (upstream's cp.async.mbarrier.arrive.noinc).
                 bh = beta.acquire()
-                stage = self._addr(s_beta) + bh.index * (B_T * 4)
-                for col in cutlass.range_constexpr(2):
-                    pos = lane + 32 * col
-                    src = params.beta.iterator + params.beta.layout((start + pos, it.head))
-                    cp_async_ca_4(stage + pos * 4, src.toint(), Int32(4) * Int32(valid[col]))
+                copy_beta(bh.data, params.beta, it.head, lane, toks, valid)
                 cute.arch.cp_async_mbarrier_arrive_noinc(bh.full_barrier)
                 bh.commit(signal=False)
             # ---- store chunk rev - 1's dGate and dBeta, once the compute groups released it --

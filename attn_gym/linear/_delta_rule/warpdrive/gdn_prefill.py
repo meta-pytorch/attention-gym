@@ -144,10 +144,9 @@ from .common import (
     uncut_work_items,
 )
 from .common import GDN_B_T as B_T
-from .gate_scan import log2_cumsum
+from .gate_scan import copy_beta, log2_cumsum
 from .kda_common import state_align_suffix, store_tmem_state
 from .ptx import (
-    cp_async_4b_zfill,
     f16x2_to_f32,
     fadd2,
     fmul2,
@@ -538,11 +537,7 @@ class GdnPrefill(WarpSpecialized):
                 params.sGate[pos, 1, gh.index] = cute.math.exp2(g[col], fastmath=True)
         if cutlass.const_expr(self.tinv_source == "compute"):
             bh = beta.acquire()
-            for col in cutlass.range_constexpr(2):
-                pos = lane + 32 * col
-                src = params.beta.iterator + params.beta.layout((toks[col], head_o))
-                dst = params.sBeta.iterator + params.sBeta.layout((pos, bh.index))
-                cp_async_4b_zfill(dst.toint(), src.toint(), Int32(4) * Int32(valid[col]))
+            copy_beta(bh.data, params.beta, head_o, lane, toks, valid)
             # Each lane's arrival lands when its copies do: the 32 arrivals the count expects.
             cute.arch.cp_async_mbarrier_arrive_noinc(bh.full_barrier)
             bh.commit(signal=False)
