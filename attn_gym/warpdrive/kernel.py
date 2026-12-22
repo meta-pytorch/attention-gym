@@ -1015,10 +1015,7 @@ class WarpSpecialized(metaclass=_KernelType):
                 ends = [ch.bound(side) for side in SIDES]
                 if (
                     cluster.size != 1
-                    or any(
-                        len(bound) != 1 or bound[0][0].num_warps != 1 or bound[0][0].raw
-                        for bound in ends
-                    )
+                    or any(len(bound) != 1 or bound[0][0].num_warps != 1 or bound[0][0].raw for bound in ends)
                     or ends[0][0][0] is ends[1][0][0]
                 ):
                     raise ProtocolError(
@@ -1450,9 +1447,7 @@ class WarpSpecialized(metaclass=_KernelType):
             raise ProtocolError(f"no barriers named {name!r} (have {sorted(self._ws_bars)})")
         ch = self._ws_chans.get(name)
         if ch is not None and ch.wait == "reuse":
-            raise ProtocolError(
-                f"channel {name}: barrier_ptr() is not supported with wait='reuse'"
-            )
+            raise ProtocolError(f"channel {name}: barrier_ptr() is not supported with wait='reuse'")
         self._ws_raw_barriers[name] = user_site()
         return self._ws_bars[name]
 
