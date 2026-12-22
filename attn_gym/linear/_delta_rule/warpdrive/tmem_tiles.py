@@ -7,9 +7,9 @@
 
 A warp's tile of a TMEM region is (column, row): mode 0 walks 32-bit columns and mode 1 the
 warp's lanes (``tmem_tile``). A 32-row tile moves with 32x32b, a 16-row tile with 16x256b
-(FP32) or 16x128b (packed 16-bit operands). An M=64 MMA fragment fills rows 0-15
-(``lane_half``); checkpoints, uncoalesced seeds and some restages still move all 32.
-Registers follow the instruction's order (``ptx.tmem_ld``).
+(accumulator order, including packed words) or 16x128b (16-bit MMA operands). An M=64 MMA
+fragment fills rows 0-15 (``lane_half``); checkpoints, uncoalesced seeds and some restages still
+move all 32. Registers follow the instruction's order (``ptx.tmem_ld``).
 
 ``load_tmem`` and ``store_tmem`` lower through the inline-PTX wrappers. The seeds store
 through CuTe copy atoms instead (``state_seed.seed_store``), choosing the same instruction:
@@ -32,7 +32,12 @@ def tmem_tile(tmem, name: str, warp, columns: cutlass.Constexpr[int], dtype: cut
     (``me.warp % 4``) keeps the address in a uniform register, but equals the subpartition only
     in a warpgroup-aligned role; ``me.tmem_row // 32`` is right in any role.
     """
-    ptr = tmem.ptr(name)
+    return warp_tile(tmem.ptr(name), warp, columns, dtype)
+
+
+@cute.jit
+def warp_tile(ptr: cute.Pointer, warp, columns: cutlass.Constexpr[int], dtype: cutlass.Constexpr = Float32):
+    """The same warp tile from an annotated TMEM view or a raw region pointer."""
     if cutlass.const_expr(dtype is not Float32):
         ptr = cute.recast_ptr(ptr, dtype=dtype)
     region = cute.make_tensor(ptr, cute.make_layout((columns, 128), stride=(1, 1 << 16)))
@@ -82,6 +87,18 @@ def load_tmem(src: cute.Tensor, columns: cutlass.Constexpr = None) -> list:
         tile = cute.local_tile(src, (width, src.shape[1]), (block, 0))
         vals += tmem_ld(shape, num, tile.iterator.toint(), src.element_type)
     return vals
+
+
+@cute.jit
+def load_accumulator_words(src: cute.Tensor) -> list:
+    """Read packed words in accumulator order rather than 16-bit MMA operand order.
+
+    KDA backward packs two tokens or values per word. A 16-row tile needs the same
+    four-word lane mapping as an FP32 accumulator (16x256b), not 16x128b.
+    """
+    assert src.element_type is Int32
+    shape, num = tmem_instruction(*src.shape, Float32)
+    return tmem_ld(shape, num, src.iterator.toint(), Int32)
 
 
 @cute.jit

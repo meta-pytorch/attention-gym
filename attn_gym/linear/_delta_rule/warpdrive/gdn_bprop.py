@@ -147,6 +147,7 @@ from .ptx import (
     fp32_to_fp16,
     ldmatrix,
     opaque_f32_zero,
+    scale_pairs,
     shfl_bfly,
     shfl_down,
     shfl_idx,
@@ -154,11 +155,10 @@ from .ptx import (
     stmatrix,
     sub_f16x2,
     swizzle_xor_128b,
-    tmem_ld,
-    tmem_st,
 )
 from .ragged import make_ragged_tmas
 from .raw_signals import RawSignals
+from .tmem_tiles import lane_half, load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, instr_desc, mma_ss, mma_ts, smem_desc
 from .work_item import WorkItem
 
@@ -449,14 +449,6 @@ class GdnBprop(WarpSpecialized):
     @cute.jit
     def _tmem(self, tmem, name: cutlass.Constexpr[str]):
         return tmem.ptr(name).toint()
-
-    @staticmethod
-    @cute.jit
-    def _tmem_lanes():
-        """First TMEM lane of this warp's 32 (``32 * (hardware warp % 4)``, the lanes
-        ``tcgen05.ld``/``st`` reach), warp-uniform: TMEM addresses built from it stay in uniform
-        registers, where ``Local.tmem_row`` (a thread index) needs an ``R2UR`` per access."""
-        return 32 * (cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4)
 
     # ---- load (warp 13): Q, K, V, dO, checkpoints and the scheduler claims ---------------
 
@@ -941,7 +933,6 @@ class GdnBprop(WarpSpecialized):
     def cg0_item(self, params: BpropParams, it: WorkItem, gate, beta, state, a, tinv, dm, sig, ph, tmem, me):
         io = self.io_dtype
         tid, lane, warp = me.tid, me.lane, me.warp
-        lane0 = self._tmem_lanes() << 16
         store_row = warp * 16 + lane % 16
         store_col = (lane // 16) * 8
         n_vals = 32
@@ -949,8 +940,8 @@ class GdnBprop(WarpSpecialized):
         mask_zero = opaque_f32_zero()
         scale = params.scale
         dstate_in0 = 1 if cutlass.const_expr(self.use_dstate_in) else 0
-        acc_a = lane0 + self._tmem(tmem, "acc_a")  # KK, then dM core
-        acc_b = lane0 + self._tmem(tmem, "acc_b")  # QK, then dA
+        acc_a = lane_half(tmem_tile(tmem, "acc_a", warp, B_T), 0)  # KK, then dM core
+        acc_b = lane_half(tmem_tile(tmem, "acc_b", warp, B_T), 0)  # QK, then dA
         s_cumsum, s_cumprod = self.buffer("Cumsum"), self.buffer("Cumprod")
         s_beta = self.buffer("Beta")
         kk_base = self._addr(self.buffer("KK"))
@@ -992,7 +983,7 @@ class GdnBprop(WarpSpecialized):
             # sDm is free: its last reader, the previous chunk's dM-terms GEMM, completed
             # before this chunk's kk_full commit.
             ph = SIG.wait(sig, ph, "kk_full")
-            kk_vec = tmem_ld("16x256b", 8, acc_a)
+            kk_vec = load_tmem(acc_a)
             l_pack = []
             kk_pack = []
             for j in cutlass.range_constexpr(n_vals // 2):
@@ -1016,7 +1007,7 @@ class GdnBprop(WarpSpecialized):
                 SIG.before_sync_and_arrive(sig, "kk_free")
             # ---- A epilogue: A = QK * decay * scale -> sA ----------------------------------
             ph = SIG.wait(sig, ph, "a_acc_full")
-            a_vec = tmem_ld("16x256b", 8, acc_b)
+            a_vec = load_tmem(acc_b)
             a_pack = []
             for j in cutlass.range_constexpr(n_vals // 2):
                 p0, p1 = fmul2(a_vec[2 * j], a_vec[2 * j + 1], decay_t[2 * j], decay_t[2 * j + 1])
@@ -1075,7 +1066,7 @@ class GdnBprop(WarpSpecialized):
                 SIG.arrive(sig, "state_dot_done")
             # ---- dA epilogue -> sA (A's reader, dU intra, completed before da_acc_full) ------
             ph = SIG.wait(sig, ph, "da_acc_full")
-            da_vec = tmem_ld("16x256b", 8, acc_b)
+            da_vec = load_tmem(acc_b)
             da_pack = []
             for j in cutlass.range_constexpr(n_vals // 2):
                 p0, p1 = fmul2(da_vec[2 * j], da_vec[2 * j + 1], decay_t[2 * j], decay_t[2 * j + 1])
@@ -1091,7 +1082,7 @@ class GdnBprop(WarpSpecialized):
             # ---- completed before dm_acc_full). FP16 stages s Z (s = max(Beta, 2^-10)), so ---
             # ---- row i is undone here in FP32. ----------------------------------------------
             ph = SIG.wait(sig, ph, "dm_acc_full")
-            dm_vec = tmem_ld("16x256b", 8, acc_a)
+            dm_vec = load_tmem(acc_a)
             dm_beta = g_beta
             dm_row_beta = [g_beta[0], g_beta[2]]
             dm_inv_s = [acc_zero, acc_zero]
@@ -1307,11 +1298,6 @@ class GdnBprop(WarpSpecialized):
                 stmatrix(base + offs[half][block] * 2, pack, trans=True)
 
     @cute.jit
-    def _rows(self, lane_base, half, col):
-        """TMEM address of column ``col`` for this warp's ``half``-th 16 lanes."""
-        return ((lane_base + half * 16) << 16) + col
-
-    @cute.jit
     def cg1_item(
         self,
         params: BpropParams,
@@ -1333,21 +1319,20 @@ class GdnBprop(WarpSpecialized):
     ):
         io, d = self.io_dtype, self.d
         tid, lane, warp = me.tid, me.lane, me.warp
-        lane_base = self._tmem_lanes()
-        lane0 = lane_base << 16
         halves = d // 64
         n_vals = 32
         scale = params.scale
         offs = self._frag_offsets(tid)
-        dstate_col = self._tmem(tmem, "dstate")
-        dvdk_col = self._tmem(tmem, "dvdk")
-        dsin_col = self._tmem(tmem, "dstate_in")
-        ks_col = self._tmem(tmem, "acc_a")  # KS, then Z
-        u_col = self._tmem(tmem, "acc_b")
-        do_prime_col = self._tmem(tmem, "inputs")
-        du_col = do_prime_col + B_T // 2  # dU, then dY'
-        y_col = self._tmem(tmem, "y")
-        gks_col = self._tmem(tmem, "gks")
+        # Each compute role spans an aligned warpgroup: its local warp selects the TMEM subpartition.
+        state = tmem_tile(tmem, "dstate", warp, d)
+        dvdk = tmem_tile(tmem, "dvdk", warp, B_T)
+        dq_tile = tmem_tile(tmem, "dstate_in", warp, B_T)  # dQ reuses the packed dS operand
+        ks_tile = tmem_tile(tmem, "acc_a", warp, B_T)  # KS, then Z
+        u_tile = tmem_tile(tmem, "acc_b", warp, B_T)
+        inputs = tmem_tile(tmem, "inputs", warp, B_T, Int32)
+        do_prime = cute.local_tile(inputs, (B_T // 2, 32), (0, 0))
+        du_tile = cute.local_tile(inputs, (B_T // 2, 32), (1, 0))  # dU, then dY'
+        y_tile, gks = (tmem_tile(tmem, name, warp, B_T // 2, Int32) for name in ("y", "gks"))
         s_cumsum, s_cumprod = self.buffer("Cumsum"), self.buffer("Cumprod")
         s_beta = self.buffer("Beta")
         v_base = self._addr(self.buffer("V"))
@@ -1379,20 +1364,12 @@ class GdnBprop(WarpSpecialized):
                 ph = SIG.wait(sig, ph, "dstate_smem_full")
                 cumprod_top = s_cumprod[B_T - 1, gs]
                 if cutlass.const_expr(d == 64):
-                    vec = tmem_ld("16x256b", 8, lane0 + dstate_col)
-                    scaled = []
-                    for j in cutlass.range_constexpr(16):
-                        h0, h1 = fmul2(vec[2 * j], vec[2 * j + 1], cumprod_top, cumprod_top)
-                        scaled += [h0, h1]
-                    tmem_st("16x256b", lane0 + dstate_col, scaled)
+                    frag = lane_half(state, 0)
+                    store_tmem(frag, scale_pairs(load_tmem(frag), cumprod_top))
                 else:
                     for i in cutlass.range_constexpr(d // 32):
-                        vec = tmem_ld("32x32b", 32, lane0 + dstate_col + i * 32)
-                        scaled = []
-                        for j in cutlass.range_constexpr(16):
-                            h0, h1 = fmul2(vec[2 * j], vec[2 * j + 1], cumprod_top, cumprod_top)
-                            scaled += [h0, h1]
-                        tmem_st("32x32b", lane0 + dstate_col + i * 32, scaled)
+                        frag = cute.local_tile(state, (32, 32), (i, 0))
+                        store_tmem(frag, scale_pairs(load_tmem(frag), cumprod_top))
                 cute.arch.fence_view_async_tmem_store()
                 SIG.before_sync_and_arrive(sig, "dstate_scaled")
             # ---- V and dO fragments ------------------------------------------------------
@@ -1404,7 +1381,7 @@ class GdnBprop(WarpSpecialized):
             if has_state:
                 ph = SIG.wait(sig, ph, "ks_full")
                 for half in cutlass.range_constexpr(halves):
-                    ks = tmem_ld("16x256b", 8, self._rows(lane_base, half, ks_col))
+                    ks = load_tmem(lane_half(ks_tile, half))
                     gks_pack = []
                     y_pack = []
                     for j in cutlass.range_constexpr(16):
@@ -1412,11 +1389,11 @@ class GdnBprop(WarpSpecialized):
                         word = fp32_to_fp16(g0, g1, dtype=io)
                         gks_pack.append(word)
                         y_pack.append(sub_f16x2(v_frag[half][j], word, dtype=io))
-                    tmem_st("16x128b", self._rows(lane_base, half, y_col), y_pack)
-                    tmem_st("16x128b", self._rows(lane_base, half, gks_col), gks_pack)
+                    store_tmem(lane_half(y_tile, half), y_pack)
+                    store_tmem(lane_half(gks, half), gks_pack)
             else:
                 for half in cutlass.range_constexpr(halves):
-                    tmem_st("16x128b", self._rows(lane_base, half, y_col), v_frag[half])
+                    store_tmem(lane_half(y_tile, half), v_frag[half])
             cute.arch.fence_view_async_tmem_store()
             SIG.before_sync_and_arrive(sig, "y_full")
             # ---- dV inter *= 2^(g_63 - g) in place ------------------------------------------
@@ -1428,7 +1405,7 @@ class GdnBprop(WarpSpecialized):
                 ph = SIG.wait(sig, ph, "du_scale_full")
                 dv_vecs = []
                 for half in cutlass.range_constexpr(halves):
-                    dv_vecs.append(tmem_ld("16x256b", 8, self._rows(lane_base, half, dvdk_col)))
+                    dv_vecs.append(load_tmem(lane_half(dvdk, half)))
                 for half in cutlass.range_constexpr(halves):
                     scaled = []
                     for j in cutlass.range_constexpr(16):
@@ -1439,7 +1416,7 @@ class GdnBprop(WarpSpecialized):
                             decay_scale[2 * j + 1],
                         )
                         scaled += [s0, s1]
-                    tmem_st("16x256b", self._rows(lane_base, half, dvdk_col), scaled)
+                    store_tmem(lane_half(dvdk, half), scaled)
                 cute.arch.fence_view_async_tmem_store()
                 SIG.before_sync_and_arrive(sig, "du_scale_free")
             # ---- dO' = dO * cumprod * scale -> TMEM (cg2 read the last state path) -----------
@@ -1453,15 +1430,14 @@ class GdnBprop(WarpSpecialized):
                     do_pack.append(fp32_to_fp16(q0, q1, dtype=io))
                 if n_valid < B_T:  # upstream's zero dO rows past the sequence end
                     do_pack = _mask_words(do_pack, _token_masks(lane, n_valid))
-                tmem_st("16x128b", self._rows(lane_base, half, do_prime_col), do_pack)
+                store_tmem(lane_half(do_prime, half), do_pack)
             cute.arch.fence_view_async_tmem_store()
             SIG.before_sync_and_arrive(sig, "do_prime_full")
             # ---- dU -> fp16 TMEM --------------------------------------------------------------
             ph = SIG.wait(sig, ph, "du_total_full")
             for half in cutlass.range_constexpr(halves):
-                du = tmem_ld("16x256b", 8, self._rows(lane_base, half, dvdk_col))
-                du_pack = [fp32_to_fp16(du[2 * j], du[2 * j + 1], dtype=io) for j in range(16)]
-                tmem_st("16x128b", self._rows(lane_base, half, du_col), du_pack)
+                du = load_tmem(lane_half(dvdk, half))
+                store_operand(lane_half(du_tile, half), du, io)
             cute.arch.fence_view_async_tmem_store()
             SIG.before_sync_and_arrive(sig, "du_in_full")
             # ---- dQ inter *= cumprod * scale in place ---------------------------------------
@@ -1469,7 +1445,7 @@ class GdnBprop(WarpSpecialized):
                 ph = SIG.wait(sig, ph, "dq_scale_full")
                 dqi = []
                 for half in cutlass.range_constexpr(halves):
-                    dqi.append(tmem_ld("16x256b", 8, self._rows(lane_base, half, dsin_col)))
+                    dqi.append(load_tmem(lane_half(dq_tile, half)))
                 for half in cutlass.range_constexpr(halves):
                     scaled = []
                     for j in cutlass.range_constexpr(16):
@@ -1481,14 +1457,14 @@ class GdnBprop(WarpSpecialized):
                         )
                         s0, s1 = fmul2(p0, p1, scale, scale)
                         scaled += [s0, s1]
-                    tmem_st("16x256b", self._rows(lane_base, half, dsin_col), scaled)
+                    store_tmem(lane_half(dq_tile, half), scaled)
                 cute.arch.fence_view_async_tmem_store()
                 SIG.before_sync_and_arrive(sig, "dq_scale_free")
             # ---- U -> sV (over V) --------------------------------------------------------------
             ph = SIG.wait(sig, ph, "u_acc_full")
             u_regs = []
             for half in cutlass.range_constexpr(halves):
-                u_regs.append(tmem_ld("16x256b", 8, self._rows(lane_base, half, u_col)))
+                u_regs.append(load_tmem(lane_half(u_tile, half)))
             uh = u.acquire(skip_fence="after", reason=AFTER_FENCE_COVERED)
             self._store_tile(v_base, offs, u_regs)
             # The MMA overwrites acc_b with dA after u: complete the U loads (a register
@@ -1503,7 +1479,7 @@ class GdnBprop(WarpSpecialized):
             ph = SIG.wait(sig, ph, "z_acc_full")
             z_regs = []
             for half in cutlass.range_constexpr(halves):
-                z_regs.append(tmem_ld("16x256b", 8, self._rows(lane_base, half, ks_col)))
+                z_regs.append(load_tmem(lane_half(ks_tile, half)))
             # Z = T^T dU with T beta-free: the gradient w.r.t. Beta*Y. The Beta loads precede
             # the cg1 barrier below, after which the beta stage holds dBeta's V-term.
             beta_fp32 = [s_beta[(lane % 4) * 2 + g * 8 + b, bs] for g in range(8) for b in range(2)]
@@ -1531,7 +1507,7 @@ class GdnBprop(WarpSpecialized):
                         neg_beta_cumprod[2 * j + 1],
                     )
                     dyp_pack.append(fp32_to_fp16(n0, n1, dtype=io))
-                tmem_st("16x128b", self._rows(lane_base, half, du_col), dyp_pack)
+                store_tmem(lane_half(du_tile, half), dyp_pack)
             cute.arch.fence_view_async_tmem_store()
             SIG.before_sync_and_arrive(sig, "dyp_full")
             # ---- dV = Beta Z -> sdV (the dV output and dK's state-path operand) ----------------
@@ -1541,10 +1517,10 @@ class GdnBprop(WarpSpecialized):
             dkh = dk.acquire()  # sdK is this group's scratch until the dQ dot
             # ---- dBeta V-term rowsum(Z * Y); dGate state term Beta * rowsum(Z * 2^g KS) ------
             gsum = Float32(0.0)
-            part_y = self._row_parts(z_regs, lane_base, y_col)
+            part_y = self._row_parts(z_regs, y_tile)
             py_lo, py_hi = warp_reduce_scatter_sum_16(part_y, lane)
             if has_state:
-                part_g = self._row_parts(z_regs, lane_base, gks_col)
+                part_g = self._row_parts(z_regs, gks)
                 pg_lo, pg_hi = warp_reduce_scatter_sum_16(part_g, lane)
                 sdk[v_term_off + warp * 64 + tok0] = py_lo
                 sdk[v_term_off + warp * 64 + tok0 + 1] = py_hi
@@ -1591,7 +1567,7 @@ class GdnBprop(WarpSpecialized):
             ph = SIG.wait(sig, ph, "dq_total_full")
             dq_regs = []
             for half in cutlass.range_constexpr(halves):
-                dq_regs.append(tmem_ld("16x256b", 8, self._rows(lane_base, half, dsin_col)))
+                dq_regs.append(load_tmem(lane_half(dq_tile, half)))
             cute.arch.fence_view_async_tmem_load()
             SIG.before_sync_and_arrive(sig, "dq_total_free")
             self._store_tile(dq_base, offs, dq_regs)
@@ -1641,12 +1617,12 @@ class GdnBprop(WarpSpecialized):
         return gate, beta, q, v, do, u, z, dq, dk, dv, ph
 
     @cute.jit
-    def _row_parts(self, z_regs, lane_base, col):
-        """Per-token partials of ``rowsum(Z * X)`` for the fp16 TMEM slot ``X`` at ``col``."""
+    def _row_parts(self, z_regs, operand):
+        """Per-token partials of ``rowsum(Z * X)`` for the packed TMEM operand ``X``."""
         io = self.io_dtype
         part = [None] * 16
         for half in cutlass.range_constexpr(self.d // 64):
-            x = tmem_ld("16x128b", 8, self._rows(lane_base, half, col), Int32)
+            x = load_tmem(lane_half(operand, half))
             for j in cutlass.range_constexpr(16):
                 lo, hi = f16x2_to_f32(x[j], dtype=io)
                 e0 = cutlass.const_expr(2 * j)
@@ -1696,12 +1672,12 @@ class GdnBprop(WarpSpecialized):
         return (tid // 32) * 16 + (tid % 32) % 16, (tid % 32) < 16
 
     @cute.jit
-    def _dstate_to_smem(self, lane0, dstate_col, row, row_valid):
+    def _dstate_to_smem(self, state, row, row_valid):
         """fp16 ``dS^T`` rows from TMEM into sDstate (``[v, k]`` in 64-column swizzled boxes)."""
         io, d = self.io_dtype, self.d
         base = self._addr(self.buffer("Dstate"))
         for i in cutlass.range_constexpr(d // 32):
-            vec = tmem_ld("32x32b", 32, lane0 + dstate_col + i * 32)
+            vec = load_tmem(cute.local_tile(state, (32, 32), (i, 0)))
             for g in cutlass.range_constexpr(4):
                 pack = [fp32_to_fp16(vec[g * 8 + 2 * t], vec[g * 8 + 2 * t + 1], dtype=io) for t in range(4)]
                 col = i * 32 + g * 8
@@ -1730,20 +1706,20 @@ class GdnBprop(WarpSpecialized):
         return vals
 
     @cute.jit
-    def _scale_dk_inter(self, lane_base, dvdk_col, k_stage, offs, decay, masks=None):
+    def _scale_dk_inter(self, dvdk, k_stage, offs, decay, masks=None):
         """dK inter *= ``decay`` in place; returns this thread's part of ``<K, dK inter>``, with
         the K fragment words ANDed with ``masks`` (``_token_masks``) when given."""
         io = self.io_dtype
         lo = [opaque_f32_zero() for _ in range(4)]
         hi = [opaque_f32_zero() for _ in range(4)]
         for half in cutlass.range_constexpr(self.d // 64):
-            addr = self._rows(lane_base, half, dvdk_col)
-            dki = tmem_ld("16x256b", 8, addr)
+            frag = lane_half(dvdk, half)
+            dki = load_tmem(frag)
             scaled = []
             for j in cutlass.range_constexpr(16):
                 s0, s1 = fmul2(dki[2 * j], dki[2 * j + 1], decay[2 * j], decay[2 * j + 1])
                 scaled += [s0, s1]
-            tmem_st("16x256b", addr, scaled)
+            store_tmem(frag, scaled)
             for block in cutlass.range_constexpr(4):
                 k_frag = ldmatrix(k_stage + offs[half][block] * 2, 4, trans=True)
                 for i in cutlass.range_constexpr(4):
@@ -1765,16 +1741,17 @@ class GdnBprop(WarpSpecialized):
     def cg2_item(self, params: BpropParams, item_row, it: WorkItem, gate, k, dk, sig, ph, tmem, me):
         io, d = self.io_dtype, self.d
         tid, lane, warp = me.tid, me.lane, me.warp
-        lane_base = self._tmem_lanes()
-        lane0 = lane_base << 16
         n_vals = 32
         acc_zero = Float32(0.0)
         offs = self._frag_offsets(tid)
         state_row, row_valid = self._state_row(tid)
-        dvdk_col = self._tmem(tmem, "dvdk")
-        spath_col = self._tmem(tmem, "inputs")
-        dstate_col = self._tmem(tmem, "dstate")
-        dsin_col = self._tmem(tmem, "dstate_in")
+        # me.warp is hinted before its role offset is subtracted. Hint the result too: otherwise
+        # these TMEM addresses take thread registers and this role spills.
+        tile_warp = cute.arch.make_warp_uniform(warp)
+        dvdk = tmem_tile(tmem, "dvdk", tile_warp, B_T)
+        spath = tmem_tile(tmem, "inputs", tile_warp, B_T)
+        state = tmem_tile(tmem, "dstate", tile_warp, d)
+        state_in = tmem_tile(tmem, "dstate_in", tile_warp, d // 2, Int32)
         s_cumsum, s_cumprod = self.buffer("Cumsum"), self.buffer("Cumprod")
         k_base = self._addr(self.buffer("K"))
         dk_base = self._addr(self.buffer("dK"))
@@ -1796,13 +1773,13 @@ class GdnBprop(WarpSpecialized):
                         vals = self._state_vector(params.dstate_in, it.batch, it.head, state_row, i * 16, 16)
                         for t in cutlass.range_constexpr(16):
                             block[t] = vals[t]
-                    tmem_st("32x32b", lane0 + dstate_col + i * 16, [block[t] for t in range(16)])
-                    pack = [fp32_to_fp16(block[2 * p], block[2 * p + 1], dtype=io) for p in range(8)]
-                    tmem_st("32x32b", lane0 + dsin_col + i * 8, pack)
+                    vals = [block[t] for t in range(16)]
+                    store_tmem(cute.local_tile(state, (16, 32), (i, 0)), vals)
+                    store_operand(cute.local_tile(state_in, (8, 32), (i, 0)), vals, io)
                 cute.arch.fence_view_async_tmem_store()
                 SIG.before_sync_and_arrive(sig, "dstate_in_full")
                 ph = SIG.wait(sig, ph, "state_dot_done")
-                self._dstate_to_smem(lane0, dstate_col, state_row, row_valid)
+                self._dstate_to_smem(state, state_row, row_valid)
                 SIG.before_sync_and_arrive(sig, "dstate_smem_full")
         for rev in cutlass.range(n, unroll=1):
             chunk = it.compute_end - 1 - rev
@@ -1834,13 +1811,11 @@ class GdnBprop(WarpSpecialized):
                     # run. part_k needs no mask (cg2 drops those tokens' partials).
                     if it.batch_end < B_T:
                         n_valid = it.batch_end - it.batch_start - chunk * B_T
-                        k_part = self._scale_dk_inter(
-                            lane_base, dvdk_col, k_stage, offs, decay, _token_masks(lane, n_valid)
-                        )
+                        k_part = self._scale_dk_inter(dvdk, k_stage, offs, decay, _token_masks(lane, n_valid))
                     else:
-                        k_part = self._scale_dk_inter(lane_base, dvdk_col, k_stage, offs, decay)
+                        k_part = self._scale_dk_inter(dvdk, k_stage, offs, decay)
                 else:
-                    k_part = self._scale_dk_inter(lane_base, dvdk_col, k_stage, offs, decay)
+                    k_part = self._scale_dk_inter(dvdk, k_stage, offs, decay)
                 cute.arch.fence_view_async_tmem_store()
                 SIG.before_sync_and_arrive(sig, "dk_scale_free")
                 k_dot = k_part
@@ -1850,7 +1825,7 @@ class GdnBprop(WarpSpecialized):
             ph = SIG.wait(sig, ph, "dk_attn_full")
             dks = []
             for half in cutlass.range_constexpr(d // 64):
-                dks.append(tmem_ld("16x256b", 8, self._rows(lane_base, half, dvdk_col)))
+                dks.append(load_tmem(lane_half(dvdk, half)))
             cute.arch.fence_view_async_tmem_load()
             SIG.before_sync_and_arrive(sig, "dk_attn_free")
             dkh = dk.acquire(skip_fence="after", reason=AFTER_FENCE_COVERED)
@@ -1889,13 +1864,12 @@ class GdnBprop(WarpSpecialized):
                 ph = SIG.wait(sig, ph, "dstate_full", fence=False)
                 ph = SIG.wait(sig, ph, "dstate_in_free")
                 for i in cutlass.range_constexpr(d // 32):
-                    vec = tmem_ld("32x32b", 32, lane0 + dstate_col + i * 32)
-                    pack = [fp32_to_fp16(vec[2 * j], vec[2 * j + 1], dtype=io) for j in range(16)]
-                    tmem_st("32x32b", lane0 + dsin_col + i * 16, pack)
+                    vec = load_tmem(cute.local_tile(state, (32, 32), (i, 0)))
+                    store_operand(cute.local_tile(state_in, (16, 32), (i, 0)), vec, io)
                 cute.arch.fence_view_async_tmem_store()
                 SIG.before_sync_and_arrive(sig, "dstate_in_full")
                 ph = SIG.wait(sig, ph, "state_dot_done")
-                self._dstate_to_smem(lane0, dstate_col, state_row, row_valid)
+                self._dstate_to_smem(state, state_row, row_valid)
                 SIG.before_sync_and_arrive(sig, "dstate_smem_full")
             # ---- dGate fold ----------------------------------------------------------------------
             ph = SIG.wait(sig, ph, "dgate_cg1", fence=False)
@@ -1911,8 +1885,8 @@ class GdnBprop(WarpSpecialized):
                 ph = SIG.wait(sig, ph, "spath_full", fence=False)
                 ph = SIG.wait(sig, ph, "dk_total_full")
                 for half in cutlass.range_constexpr(d // 64):
-                    sp = tmem_ld("16x256b", 8, self._rows(lane_base, half, spath_col))
-                    dmr = tmem_ld("16x256b", 8, self._rows(lane_base, half, dvdk_col))
+                    sp = load_tmem(lane_half(spath, half))
+                    dmr = load_tmem(lane_half(dvdk, half))
                     cute.arch.fence_view_async_tmem_load()
                     if cutlass.const_expr(half == d // 64 - 1):
                         SIG.before_sync_and_arrive(sig, "dk_total_free")
@@ -1927,7 +1901,7 @@ class GdnBprop(WarpSpecialized):
             else:
                 ph = SIG.wait(sig, ph, "dk_total_full")
                 for half in cutlass.range_constexpr(d // 64):
-                    dmr = tmem_ld("16x256b", 8, self._rows(lane_base, half, dvdk_col))
+                    dmr = load_tmem(lane_half(dvdk, half))
                     cute.arch.fence_view_async_tmem_load()
                     if cutlass.const_expr(half == d // 64 - 1):
                         SIG.before_sync_and_arrive(sig, "dk_total_free")
@@ -1946,7 +1920,7 @@ class GdnBprop(WarpSpecialized):
                 dst = params.items[item_row, DSTATE_DST]
                 if dst >= 0:
                     for i in cutlass.range_constexpr(d // 32):
-                        vec = tmem_ld("32x32b", 32, lane0 + dstate_col + i * 32)
+                        vec = load_tmem(cute.local_tile(state, (32, 32), (i, 0)))
                         if row_valid:
                             self._store_state_row(params.dstate0, dst, it.head, state_row, i * 32, vec)
                     # Before dstate_scaled lets the MMA rewrite dS, or teardown frees TMEM.

@@ -182,12 +182,6 @@ def tmem_st(shape: cutlass.Constexpr[str], taddr, values):
 
 
 @cute.jit
-def tmem_load_16x256b_x8(taddr):
-    """32 fp32 values of 16 TMEM lanes x 64 columns at ``taddr`` (see ``tmem_ld``)."""
-    return tmem_ld("16x256b", 8, taddr)
-
-
-@cute.jit
 def elect_sync():
     """``elect.sync`` over the full warp: true in one (the same) lane each call.
 

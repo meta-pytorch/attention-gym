@@ -114,9 +114,9 @@ from .ptx import (
     opaque_f32_zero,
     stmatrix,
     swizzle_xor_128b,
-    tmem_load_16x256b_x8,
 )
 from .ragged import make_ragged_tmas
+from .tmem_tiles import lane_half, load_tmem, tmem_tile
 from .work_tables import check_packed_offsets, emit_chunk_rows
 
 K_STAGES = 4
@@ -417,9 +417,7 @@ class GdnTinv(WarpSpecialized):
             half_row_base + lane // 4 + 24,
         )
         # TMEM: this warp's 32 lanes, two 16-lane halves; KK member block = 64 columns.
-        tmem_col0 = tmem.ptr("acc").toint()
-        lane_lo = (32 * (me.tmem_row // 32)) << 16
-        lane_hi = (32 * (me.tmem_row // 32) + 16) << 16
+        accumulators = tmem_tile(tmem, "acc", warp, ACC_STAGES * 2 * B_T)
         tile_base = params.sTile.iterator.toint()
         _r0, _h0, _r1, _h1, have_m1 = pair_members(params, t0, end)
         gh = gate.wait()
@@ -453,9 +451,10 @@ class GdnTinv(WarpSpecialized):
         # Warps without a member (2-3 of a lone last tile) load and drop member 0's columns.
         ah = acc.wait()
         tmem.access("acc", 0, read=True, by="threads")
-        col = tmem_col0 + ah.index * (2 * B_T) + kk_idx * B_T
-        kk_lo = tmem_load_16x256b_x8(col + lane_lo)
-        kk_hi = tmem_load_16x256b_x8(col + lane_hi)
+        pair = cute.local_tile(accumulators, (2 * B_T, 32), (ah.index, 0))
+        kk_frag = cute.local_tile(pair, (B_T, 32), (kk_idx, 0))
+        kk_lo = load_tmem(lane_half(kk_frag, 0))
+        kk_hi = load_tmem(lane_half(kk_frag, 1))
         cute.arch.fence_view_async_tmem_load()
         ah.release()
         if do_kk:
