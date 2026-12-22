@@ -97,8 +97,7 @@ would sacrifice most tuning.
   infrastructure and would not have covered `triton.autotune` kernels.
 - **Pin the first usable Triton candidate** ([rules](#tuners)). Pinning skips candidates the
   device cannot run, as tuning already did: some do not fit devices with 99 KiB shared memory.
-  The choice is cached per device and tuning key, which is why `_FWD_SHARED` gained the device
-  key tile.
+  The choice is cached per device and tuning key.
 - **Express a shape heuristic as candidate order.** The recurrent scan's `prune` lists the
   configuration its shape heuristic picks first, so untuned and paged launches go through the
   tuner like every other pinned launch, bit-identical to the separate launch they replaced.

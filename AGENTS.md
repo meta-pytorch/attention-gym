@@ -102,6 +102,8 @@ operations, load the matching project skill from `.agents/skills/` and read the 
 - **Sizes and cache keys:** keep runtime shapes dynamic and tuning keys bounded. Before changing
   a kernel, launcher, compile key or tuning key, follow
   [kernel specialization](docs/developers/kernel-specialization.md).
+- **Host time:** before changing a public function, operator, launcher, tuner or cache lookup, and
+  before pushing a new operation, follow the [host overhead checklist](docs/developers/host-overhead.md).
 - **Tuning:** before adding or changing tuning, follow the
   [tuned-kernel authoring rules](docs/developers/tuned-kernels.md#authoring-rules). Never tune
   state-mutating recurrences.
