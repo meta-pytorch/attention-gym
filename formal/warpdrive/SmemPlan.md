@@ -116,7 +116,7 @@ def observe(smem, buf, layout, table):
     if buf.name == "V":
         half = allocate(smem, replace(buf, name="Vhalf"),
                         cute.make_layout((8192, 3), stride=(1, 8192)), table)
-        probe = SimpleNamespace(_ws_results=SimpleNamespace(smem={
+        probe = SimpleNamespace(_ws_chans=op._ws_chans, _ws_results=SimpleNamespace(smem={
             "Vhalf": replace(half, channels=["kv"]), "K": replace(table["K"], channels=["kv"]),
         }))
         print(alias._stage_alignment(probe, "Vhalf", "K").describe())

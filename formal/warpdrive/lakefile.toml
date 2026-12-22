@@ -8,3 +8,7 @@ name = "Warpdrive"
 [[lean_exe]]
 name = "warpdrive-check"
 root = "Check"
+
+[[lean_lib]]
+name = "WarpdriveGradeF"
+roots = ["Warpdrive.GradeF.Controls"]
