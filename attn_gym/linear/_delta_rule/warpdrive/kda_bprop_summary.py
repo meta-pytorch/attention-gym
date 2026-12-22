@@ -118,7 +118,6 @@ from .common import KDA_B_T as B_T
 from .contract import op_dtype_name
 from .kda_bprop import scale_du, stage_scaled_do
 from .kda_common import (
-    TF32_TILE_BYTES,
     OperandDtypes,
     box128,
     decay_fragment_offsets,
@@ -138,14 +137,14 @@ from .kda_common import (
     precision_suffix,
     solve_mma,
     solve_mma_desc,
+    solve_smem_layout,
     solve_tile,
     solve_tile_desc,
     store_gate_prefix,
     store_solve_operand,
-    store_tf32_k_major,
+    store_solve_tile,
     sts_f32,
     sts_tf32x8,
-    swz32,
 )
 from .ptx import (
     f16x2_to_f32,
@@ -155,13 +154,11 @@ from .ptx import (
     ldmatrix,
     st_global_v4_f32,
     st_shared_v4,
-    stmatrix,
     swizzle_xor_128b,
 )
 from .ragged import make_ragged_tmas
 from .tmem_tiles import lane_half, load_tmem, pack_operand, store_operand, store_tmem, tmem_tile
 from .umma import (
-    SWIZZLE_32B,
     SWIZZLE_128B,
     MmaDesc,
     desc_opaque,
@@ -201,8 +198,6 @@ class KdaBpropSummaryParams:
     s_kdecay: Int32
     s_kinv: Int32  # K_inv occupies FP32 words with TF32 decay.
     s_qdecay: Int32
-    s_a: Int32
-    s_tinv: Int32
 
 
 class KdaBpropSummary(WarpSpecialized):
@@ -231,7 +226,6 @@ class KdaBpropSummary(WarpSpecialized):
         self.tf32_decay = self.precision.decay_dtype == "tf32"
         self.tf32_solve = self.precision.solve_dtype == "tf32"
         self.solve_t = Float32 if self.tf32_solve else io_t
-        self.solve_stage_bytes = TF32_TILE_BYTES if self.tf32_solve else B_T * B_T * 2
         self.g_solve32 = solve_mma_desc(d_v, Float32)
         self.decay_t = Float32 if self.tf32_decay else io_t
         plan = self.smem_plan = SmemPlan()
@@ -564,13 +558,14 @@ class KdaBpropSummary(WarpSpecialized):
         me: Local,
     ):
         lane = me.lane
-        io = self.io_dtype
-        t_row = (lane & 7) + (8 if (lane // 8) & 1 else 0)
-        t_col = 8 if lane // 8 >= 2 else 0
-        t_idx = t_row * B_T + swz32(t_row, t_col)
         kd_offs, ki_offs = decay_fragment_offsets(lane, self.d_k, self.tf32_decay)
         row_lo = lane // 4
         row_hi = row_lo + 8
+        beta_lo_off, beta_hi_off = 4 * row_lo, 4 * row_hi
+        if cutlass.const_expr(self.tf32_solve):
+            # Keeping both offsets in registers saves two spill pairs in a seeded TF32 inverse.
+            # The 16-bit inverse spills more with them held live.
+            beta_lo_off, beta_hi_off = opaque_i32(beta_lo_off), opaque_i32(beta_hi_off)
         while work.valid:
             _seq, _head, write_start, compute_end, _start, _end = work.item
             for _ in cutlass.range(compute_end - write_start, unroll=1):
@@ -584,8 +579,8 @@ class KdaBpropSummary(WarpSpecialized):
                 mma_decay_16x16(acc, *operands, kd_offs, ki_offs, self.d_k, self.decay_t)
                 bh = beta.wait()
                 s_beta = bh.view(read=True).iterator.toint()
-                beta_lo = lds_f32(s_beta + 4 * row_lo)
-                beta_hi = lds_f32(s_beta + 4 * row_hi)
+                beta_lo = lds_f32(s_beta + beta_lo_off)
+                beta_hi = lds_f32(s_beta + beta_hi_off)
                 bh.release()
                 l_regs = cute.make_rmem_tensor((8,), Float32)
                 for i in cutlass.range_constexpr(8):
@@ -597,15 +592,7 @@ class KdaBpropSummary(WarpSpecialized):
                     l_regs[2 * p], l_regs[2 * p + 1] = fmul2(l_regs[2 * p], l_regs[2 * p + 1], bs, bs)
                 t = invert_solve(l_regs, lane, self.solve_t)
                 with tinv.produce() as th:
-                    th.access(write=True, by="threads")
-                    addr = params.s_tinv + th.index * self.solve_stage_bytes
-                    if cutlass.const_expr(self.tf32_solve):
-                        store_tf32_k_major(addr, t, lane, transpose=True)
-                    else:
-                        stmatrix(
-                            addr + 2 * t_idx,
-                            [fp32_to_fp16(t[2 * i], t[2 * i + 1], dtype=io) for i in range(4)],
-                        )
+                    store_solve_tile(th.view(write=True), t, lane, adjoint=True)
                 kh.release()
             work.advance()
         return kk, beta, tinv, work
@@ -625,10 +612,6 @@ class KdaBpropSummary(WarpSpecialized):
         me: Local,
     ):
         lane = me.lane
-        io = self.io_dtype
-        a_row = (lane & 7) + (8 if (lane // 8) & 1 else 0)
-        a_col = 8 if lane // 8 >= 2 else 0
-        a_idx = a_row * B_T + swz32(a_row, a_col)
         qd_offs, ki_offs = decay_fragment_offsets(lane, self.d_k, self.tf32_decay)
         while work.valid:
             _seq, _head, write_start, compute_end, _start, _end = work.item
@@ -647,15 +630,7 @@ class KdaBpropSummary(WarpSpecialized):
                     c = (i // 4) * 8 + 2 * (lane % 4) + (i % 2)
                     acc[i] = acc[i] if r >= c else Float32(0.0)
                 with a.produce() as ah:
-                    ah.access(write=True, by="threads")
-                    addr = params.s_a + ah.index * self.solve_stage_bytes
-                    if cutlass.const_expr(self.tf32_solve):
-                        store_tf32_k_major(addr, acc, lane, transpose=True)
-                    else:
-                        stmatrix(
-                            addr + 2 * a_idx,
-                            [fp32_to_fp16(acc[2 * i], acc[2 * i + 1], dtype=io) for i in range(4)],
-                        )
+                    store_solve_tile(ah.view(write=True), acc, lane, adjoint=True)
                 kh.release()
                 qh.release()
             work.advance()
@@ -714,24 +689,22 @@ class KdaBpropSummary(WarpSpecialized):
                 ah = a.wait()
                 do_addr = params.s_do + doh.index * self.do_stage_bytes
                 desc_do = desc_opaque(smem_desc(do_addr, B_T * 128, 8 * 128, SWIZZLE_128B))
-                a_addr = params.s_a + ah.index * self.solve_stage_bytes
                 if cutlass.const_expr(self.tf32_solve):
                     th.commit()
                     th = trip.acquire()  # dO TF32 now in TMEM.
-                ah.access(read=True, by="umma")
+                desc_a = solve_tile_desc(ah.view(read=True, by="umma"))
                 mma_tmem_access(tmem, "du", self.d_v, read=self.tf32_solve, write=True)  # two K steps for TF32
                 if cutlass.const_expr(self.tf32_solve):
                     mma_tmem_access(tmem, "du_in", self.d_v, read=True)
                     solve_mma(
                         self.g_solve32,
                         du_in_col,
-                        solve_tile_desc(a_addr, Float32),
+                        desc_a,
                         du_col,
                         False,
                         issue,
                     )
                 else:
-                    desc_a = desc_opaque(smem_desc(a_addr, 16, 8 * B_T * 2, SWIZZLE_32B))
                     doh.access(read=True, by="umma")
                     mma_ss(dua_desc, desc_do, desc_a, du_col, False)
                 th.commit()
@@ -751,21 +724,19 @@ class KdaBpropSummary(WarpSpecialized):
                 doh.release()
                 # dY uses dU rounded to the solve dtype.
                 tih = tinv.wait()
-                tih.access(read=True, by="umma")
+                desc_t = solve_tile_desc(tih.view(read=True, by="umma"))
                 mma_tmem_access(tmem, "du_in", self.d_v, read=True)
                 mma_tmem_access(tmem, "dy", self.d_v, read=self.tf32_solve, write=True)
-                t_addr = params.s_tinv + tih.index * self.solve_stage_bytes
                 if cutlass.const_expr(self.tf32_solve):
                     solve_mma(
                         self.g_solve32,
                         du_in_col,
-                        solve_tile_desc(t_addr, Float32),
+                        desc_t,
                         dy_col,
                         False,
                         issue,
                     )
                 else:
-                    desc_t = desc_opaque(smem_desc(t_addr, 16, 8 * B_T * 2, SWIZZLE_32B))
                     mma_ts(dy_desc, du_in_col, desc_t, dy_col, False)
                 th.commit()
                 tih.release()
@@ -1016,8 +987,6 @@ class KdaBpropSummary(WarpSpecialized):
             s_kdecay=addr["Kdecay"],
             s_kinv=addr["Kinv"],
             s_qdecay=addr["Qdecay"],
-            s_a=addr["A"],
-            s_tinv=addr["Tinv"],
         )
         self.run_roles(params)
 
@@ -1064,8 +1033,8 @@ class KdaBpropSummary(WarpSpecialized):
             "Kdecay": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Kinv": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Qdecay": cute.make_layout((d_k * B_T, DECAY_STAGES)),
-            "A": cute.make_layout((B_T * B_T, INTER_STAGES)),
-            "Tinv": cute.make_layout((B_T * B_T, INTER_STAGES)),
+            "A": solve_smem_layout(self.solve_t, INTER_STAGES),
+            "Tinv": solve_smem_layout(self.solve_t, INTER_STAGES),
             "dO": cute.make_layout((d_v * B_T, RAW_STAGES)),
             "Q": cute.make_layout((d_k * B_T, RAW_STAGES)),
             "K": cute.make_layout((d_k * B_T, RAW_STAGES)),

@@ -34,20 +34,19 @@ from .ptx import (
     mma_step_tf32,
     st_global_v,
     st_shared_v4,
-    stmatrix,
     swizzle_xor_128b,
     tf32_round,
 )
 from .tmem_tiles import lane_half, load_tmem, pack_operand, store_tmem, tmem_tile
 from .umma import (
     SWIZZLE_32B,
+    SWIZZLE_NONE,
     MmaDesc,
     desc_opaque,
     instr_desc,
     mma_ts_op,
     mma_ts_tf32_op,
     smem_desc,
-    tf32_k_major_desc,
 )
 
 
@@ -687,25 +686,25 @@ def precision_suffix(io: str, dtypes: OperandDtypes) -> str:
 
 def tf32_k_major_tile():
     """Map (n, k) to a 32-bit word in the 16 x 16 TF32 B tile. Each unswizzled core matrix
-    has eight rows of four words; ``tf32_k_major_desc`` describes that layout to the MMA."""
+    has eight rows of four words; ``solve_tile_desc`` describes that layout to the MMA."""
     return cute.make_layout(((8, 2), (4, 4)), stride=((4, 128), (1, 32)))
 
 
-TF32_TILE_BYTES = B_T * B_T * 4
-
-
 @cute.jit
-def store_tf32_k_major(base, acc, lane, transpose: cutlass.Constexpr[bool] = False):
+def store_tf32_k_major(dst: cute.Tensor, acc, lane, transpose: cutlass.Constexpr[bool] = False):
     """Round an m16n16 mma.sync accumulator fragment to tf32 and store it K-major."""
+    # Keep the byte address as a scalar until the stores. Native indexed stores split the
+    # pairs and grow the TF32 recompute stack; per-element pointer casts also spill in bprop.
+    base = dst.iterator.toint()
     for p in cutlass.range_constexpr(4):
         n = lane // 4 + (8 if p % 2 else 0)
         k = (p // 2) * 8 + 2 * (lane % 4)
         if cutlass.const_expr(transpose):
             for j in cutlass.range_constexpr(2):
-                addr = base + 4 * cute.crd2idx((k + j, n), tf32_k_major_tile())
+                addr = base + 4 * dst.layout((k + j, n))
                 inline_ptx("st.shared.b32 [$0], $1;", read_only_args=[addr, tf32_round(acc[2 * p + j])])
         else:
-            addr = base + 4 * cute.crd2idx((n, k), tf32_k_major_tile())
+            addr = base + 4 * dst.layout((n, k))
             sts_v2_b32(addr, tf32_round(acc[2 * p]), tf32_round(acc[2 * p + 1]))
 
 
@@ -740,7 +739,7 @@ def a_record_words(dtypes: OperandDtypes) -> int:
 
 def solve_tile_bytes(dtype) -> int:
     """Bytes of one 16 x 16 T^-1 or A tile of solve dtype ``dtype``."""
-    return TF32_TILE_BYTES if dtype is Float32 else B_T * B_T * 2
+    return B_T * B_T * (dtype.width // 8)
 
 
 def solve_tile(tmem, name: str, warp, dtype):
@@ -761,18 +760,30 @@ def store_solve_operand(dst, vals, dtype: cutlass.Constexpr):
         store_tmem(dst, pack_operand(vals, dtype))
 
 
+def solve_smem_layout(dtype, stages: int):
+    """SMEM (row, column, stage) layout shared by the inverse and causal-score rings: K-major
+    TF32, or 16-bit rows in a 32-byte swizzle. ``solve_tile_desc`` describes it to the MMA."""
+    if dtype is Float32:
+        return cute.append(tf32_k_major_tile(), cute.make_layout(stages, stride=B_T * B_T))
+    atom = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW32, dtype)
+    return cute.tile_to_shape(atom, (B_T, B_T, stages), (0, 1, 2))
+
+
 @cute.jit
-def store_solve_tile(base, acc, lane, idx, dtype: cutlass.Constexpr):
-    """Store a 16 x 16 fp32 mma.sync accumulator fragment (T^-1 or A) as the solve MMA's B tile
-    at shared address ``base``: K-major tf32 (``store_tf32_k_major``), or 16-bit through
-    ``stmatrix`` at the lane's 32-byte swizzled element offset ``idx``."""
+def store_solve_tile(dst: cute.Tensor, acc, lane, adjoint: cutlass.Constexpr[bool] = False):
+    """Store one 16 x 16 accumulator as T^-1 or A. The adjoint uses an MN-major
+    16-bit MMA, but TF32 must transpose the tile itself to stay K-major."""
+    dtype = dst.element_type
     if cutlass.const_expr(dtype is Float32):
-        store_tf32_k_major(base, acc, lane)
+        store_tf32_k_major(dst, acc, lane, transpose=adjoint)
     else:
-        stmatrix(
-            base + 2 * idx,
-            [fp32_to_fp16(acc[2 * i], acc[2 * i + 1], dtype=dtype) for i in range(4)],
-        )
+        atom = cute.make_copy_atom(cute.nvgpu.warp.StMatrix8x8x16bOp(num_matrices=4), dtype)
+        regs = cute.make_rmem_tensor((4,), Int32)
+        for i in cutlass.range_constexpr(4):
+            regs[i] = fp32_to_fp16(acc[2 * i], acc[2 * i + 1], dtype=dtype)
+        # Each lane supplies one 16-byte row of the four 8 x 8 matrices, rows first.
+        row = cute.local_tile(dst, (1, 8), (lane % 16, lane // 16))
+        cute.copy(atom, cute.recast_tensor(regs, dtype), cute.coalesce(row))
 
 
 @cute.jit
@@ -784,11 +795,19 @@ def invert_solve(l_regs, lane, dtype: cutlass.Constexpr):
 
 
 @cute.jit
-def solve_tile_desc(addr, dtype: cutlass.Constexpr):
-    """Shared-memory descriptor of the solve B tile at ``addr`` (``store_solve_tile``)."""
-    if cutlass.const_expr(dtype is Float32):
-        return desc_opaque(tf32_k_major_desc(addr))
-    return desc_opaque(smem_desc(addr, 16, 256, SWIZZLE_32B))
+def solve_tile_desc(src: cute.Tensor, stage=None):
+    """The solve MMA's B descriptor. The stride spans eight rows; the leading offset is
+    128 bytes between adjacent TF32 core matrices in K, or 16 bytes for SW32."""
+    width = src.element_type.width // 8
+    addr = src.iterator.toint()
+    if cutlass.const_expr(stage is not None):
+        # KDA summary: keeping the stage displacement in bytes avoids extra spills for d_k=64.
+        addr += src.layout((0, 0, stage)) * width
+        src = src[None, None, 0]
+    stride = src.layout((8, 0)) * width
+    if cutlass.const_expr(src.element_type is Float32):
+        return desc_opaque(smem_desc(addr, src.layout((0, 4)) * width, stride, SWIZZLE_NONE))
+    return desc_opaque(smem_desc(addr, 16, stride, SWIZZLE_32B))
 
 
 @cute.jit

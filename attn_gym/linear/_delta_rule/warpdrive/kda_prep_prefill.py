@@ -120,6 +120,7 @@ from .kda_common import (
     operand_dtypes,
     solve_mma,
     solve_mma_desc,
+    solve_smem_layout,
     solve_suffix,
     solve_tile_bytes,
     solve_tile_desc,
@@ -205,7 +206,6 @@ class KdaPrepPrefillParams:
     s_kd: Int32
     s_qd: Int32
     s_t: Int32
-    s_a: Int32
     s_o: Int32
 
 
@@ -439,7 +439,7 @@ class KdaPrepPrefill(WarpSpecialized):
             dst = smem_box(Float32, params.s_diag + h.index * (d_k * 4), cute.make_layout((d_k,)), align=128)
             tma_load(params.tma_diag, src, dst, h.barrier)
         with rec.produce() as h:
-            for name in ("Kdecay", "Qdecay", "T", "A"):
+            for name in ("Kdecay", "Qdecay", "T"):
                 h.access(name, write=True, by="tma")
             stage = h.index * (d_k * B_T * 2)
             for atom, view, base in (
@@ -453,7 +453,7 @@ class KdaPrepPrefill(WarpSpecialized):
             src = cute.local_tile(params.mA[None, head_o, row], (words,), (0,))
             dst = smem_box(
                 Int32,
-                params.s_a + h.index * self.tile_bytes,
+                h.view("A", write=True, by="tma").iterator.toint(),
                 cute.make_layout((words,)),
                 align=128,
             )
@@ -925,7 +925,7 @@ class KdaPrepPrefill(WarpSpecialized):
                 for local in cutlass.range(n_local, unroll=1):
                     have_state = local > 0 or seeded
                     kh = rec.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
-                    for name in ("Kdecay", "Qdecay", "T", "A"):
+                    for name in ("Kdecay", "Qdecay", "T"):
                         kh.access(name, read=True, by="umma")
                     stage = kh.index * stage_bytes
                     desc_kd = desc_opaque(smem_desc(params.s_kd + stage, 16, 1024, SWIZZLE_128B))
@@ -986,7 +986,7 @@ class KdaPrepPrefill(WarpSpecialized):
                         )
                     umma_commit(tstate + SACC_R + (cum & 3), elect)
                     # ---- O += Y A -----------------------------------------------------------
-                    desc_a = solve_tile_desc(params.s_a + kh.index * self.tile_bytes, self.solve_type)
+                    desc_a = solve_tile_desc(kh.view("A", read=True, by="umma"))
                     if cutlass.const_expr(self.tf32_solve):  # Y's tf32 copy
                         with self.trace_region("y32.wait"):
                             spin_wait(tstate + Y32, cum & 1)
@@ -1067,7 +1067,6 @@ class KdaPrepPrefill(WarpSpecialized):
             s_kd=addr["Kdecay"],
             s_qd=addr["Qdecay"],
             s_t=addr["T"],
-            s_a=addr["A"],
             s_o=addr["O"],
         )
         self.run_roles(params, trace_buffer=trace_buffer)
@@ -1128,7 +1127,7 @@ class KdaPrepPrefill(WarpSpecialized):
             "Kdecay": cute.make_layout((d_k * B_T, REC_STAGES)),
             "Qdecay": cute.make_layout((d_k * B_T, REC_STAGES)),
             "T": cute.make_layout((d_k * B_T, REC_STAGES)),
-            "A": cute.make_layout((B_T * B_T, REC_STAGES)),
+            "A": solve_smem_layout(self.solve_type, REC_STAGES),
             "V": cute.make_layout((D_V * B_T, RAW_STAGES)),
             "Diag": cute.make_layout((d_k, RAW_STAGES)),
             "O": cute.make_layout((D_V * B_T, O_STAGES)),
