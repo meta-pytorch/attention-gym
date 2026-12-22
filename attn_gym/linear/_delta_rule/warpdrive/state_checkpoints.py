@@ -9,6 +9,7 @@ from attn_gym._backends.cute.device import upper_bound
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
 
 from .bundles.tvm_ffi import make_counter_signature, make_dynamic_signature_tensor
+from .common import resolve_paged_state
 from .kda_common import store_tmem_state
 
 
@@ -44,6 +45,61 @@ def checkpoint_row(checkpoints: CheckpointTensors | None, routes, batch, length,
     return result
 
 
+# For NOTE [Boundary commit] in PagedState, an interior boundary reuses the checkpoint
+# store; a sequence ending on one keeps the exit store. In a chain, the owning piece
+# writes the dense FP32 seed buffer instead of the last piece writing its exit state. With no
+# boundary the gathered seed stays put: the scatter skips resumed slots and stores fresh zeros.
+@cute.jit
+def commit_position(active, length):
+    """The last complete boundary strictly inside an active sequence, else -1; see NOTE [Boundary
+    commit]."""
+    boundary = length - length % DEFAULT_CHUNK_SIZE
+    return cutlass.select_(active & (boundary > 0) & (boundary < length), boundary, -1)
+
+
+@cute.jit
+def store_on_exit(commit_boundary: cutlass.Constexpr[bool], seqlen, clear_empty):
+    """Whether to store the exit state or clear a fresh slot (NOTE [Boundary commit])."""
+    stores = seqlen > 0
+    if cutlass.const_expr(commit_boundary):
+        stores = stores & (seqlen % DEFAULT_CHUNK_SIZE == 0)
+        clear_empty = clear_empty & (seqlen < DEFAULT_CHUNK_SIZE)
+    return stores, clear_empty
+
+
+@cute.jit
+def paged_commit(
+    enabled: cutlass.Constexpr[bool], state_out, state_indices, has_initial_state, batch, length, head, row
+):
+    """The ``store_checkpoint`` target of ``commit_position`` for row ``row`` of a
+    ``[slots, H, V, K]`` pool, or None when disabled."""
+    result = None
+    if cutlass.const_expr(enabled):
+        slot, active, _, _ = resolve_paged_state(batch, state_indices, has_initial_state)
+        result = commit_position(active, length), state_out[slot, head, row, None]
+    return result
+
+
+@cute.jit
+def piece_sequence(cu_seqlens, start):
+    """Locate a nonempty piece by its first token, excluding the end sentinel."""
+    return upper_bound(cu_seqlens, start, Int32(1), Int32(cu_seqlens.shape[0]) - 1) - 1
+
+
+@cute.jit
+def chain_commit(cu_seqlens, start):
+    """The sequence's boundary relative to this piece's start, and its dense row.
+
+    Only positive tile ends match, so a cut on the boundary commits the preceding piece's
+    exit, not the next piece's seed. Only the last piece can have a padded tile end, which
+    lies past the sequence end and therefore cannot match a complete boundary.
+    """
+    batch = piece_sequence(cu_seqlens, start)
+    begin = Int32(cu_seqlens[batch])
+    end = Int32(cu_seqlens[batch + 1])
+    return end - start - (end - begin) % DEFAULT_CHUNK_SIZE, batch
+
+
 @cute.jit
 def item_checkpoint_row(
     checkpoints: CheckpointTensors | None,
@@ -61,7 +117,7 @@ def item_checkpoint_row(
     the end sentinel) and test the piece's interval of it."""
     offset = 0
     if cutlass.const_expr(checkpoints is not None and chained):
-        batch = upper_bound(cu_seqlens, start, Int32(1), Int32(cu_seqlens.shape[0]) - 1) - 1
+        batch = piece_sequence(cu_seqlens, start)
         offset = start - Int32(cu_seqlens[batch])
     return checkpoint_row(checkpoints, routes, batch, length, head, row, offset)
 

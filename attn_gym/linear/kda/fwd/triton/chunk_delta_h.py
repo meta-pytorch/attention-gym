@@ -96,6 +96,7 @@ def _run_chunk_delta_h_sequence(
     IS_VARLEN: tl.constexpr,
     USE_STATE_INDICES: tl.constexpr,
     USE_HAS_INITIAL_STATE: tl.constexpr,
+    COMMIT_BOUNDARY: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
     SCALAR_GATE: tl.constexpr,
     FASTMATH: tl.constexpr,
@@ -173,6 +174,9 @@ def _run_chunk_delta_h_sequence(
 
     if checkpoints is not None:
         checkpoint_position, slot = load_checkpoint_target(checkpoints, i_n, T)
+    # Replay commits the state at the last complete chunk boundary, which the loop below
+    # leaves in b_h, so a boundary commit skips the partial tail's state update.
+    need_final_state: tl.constexpr = STORE_FINAL_STATE and not COMMIT_BOUNDARY
 
     for i_t in tl.range(0, NT_full, warp_specialize=WARP_SPECIALIZE, num_stages=NUM_STAGES):
         chunk = (boh + i_t).to(tl.int32)
@@ -235,24 +239,33 @@ def _run_chunk_delta_h_sequence(
             b_vnew.to(k.dtype.element_ty),
             mask=m_t[:, None],
         )
-        if SCALAR_GATE:
-            b_decay = tl.load(gk + (bos + T - 1) * H + head)
-            b_h = b_h * exp2(b_decay, FASTMATH)
-        else:
-            b_decay = tl.reshape(gk_desc.load([0, (bos + T - 1).to(tl.int32), i_h, 0]), [K])
-            b_h = b_h * exp2(b_decay, FASTMATH)[:, None]
-        b_k = tl.load(
-            k + ptr_offset((o_t[:, None], head, o_k[None, :]), (H * K, K, 1)),
-            mask=m_t[:, None],
-            other=0.0,
-        )
-        b_h = tl.dot(tl.permute(b_k, [1, 0]), b_vnew.to(k.dtype.element_ty), acc=b_h)
+        if need_final_state:
+            if SCALAR_GATE:
+                b_decay = tl.load(gk + (bos + T - 1) * H + head)
+                b_h = b_h * exp2(b_decay, FASTMATH)
+            else:
+                b_decay = tl.reshape(gk_desc.load([0, (bos + T - 1).to(tl.int32), i_h, 0]), [K])
+                b_h = b_h * exp2(b_decay, FASTMATH)[:, None]
+            b_k = tl.load(
+                k + ptr_offset((o_t[:, None], head, o_k[None, :]), (H * K, K, 1)),
+                mask=m_t[:, None],
+                other=0.0,
+            )
+            b_h = tl.dot(tl.permute(b_k, [1, 0]), b_vnew.to(k.dtype.element_ty), acc=b_h)
 
     if STORE_FINAL_STATE:
-        tl.store(
-            ht + p_ht,
-            b_h,
-        )
+        if COMMIT_BOUNDARY:
+            # Without a complete chunk a resumed slot keeps its boundary and a fresh one is zeroed
+            # (see NOTE [Boundary commit] in _delta_rule/paged_state.py).
+            if NT_full > 0:
+                tl.store(ht + p_ht, b_h)
+            elif not load_initial:
+                tl.store(ht + p_ht, tl.zeros([K, BV], dtype=b_h.dtype))
+        else:
+            tl.store(
+                ht + p_ht,
+                b_h,
+            )
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -297,6 +310,7 @@ def chunk_delta_h_kernel(
     IS_VARLEN: tl.constexpr,
     USE_STATE_INDICES: tl.constexpr,
     USE_HAS_INITIAL_STATE: tl.constexpr,
+    COMMIT_BOUNDARY: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
     SCALAR_GATE: tl.constexpr,
     FASTMATH: tl.constexpr = True,
@@ -339,6 +353,7 @@ def chunk_delta_h_kernel(
         IS_VARLEN,
         USE_STATE_INDICES,
         USE_HAS_INITIAL_STATE,
+        COMMIT_BOUNDARY,
         USE_INT64_OFFSETS,
         SCALAR_GATE,
         FASTMATH,
@@ -386,6 +401,7 @@ def chunk_delta_h_persistent_kernel(
     STORE_FINAL_STATE: tl.constexpr,
     USE_STATE_INDICES: tl.constexpr,
     USE_HAS_INITIAL_STATE: tl.constexpr,
+    COMMIT_BOUNDARY: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
     SCALAR_GATE: tl.constexpr,
     NUM_SEQUENCES,
@@ -438,6 +454,7 @@ def chunk_delta_h_persistent_kernel(
             True,
             USE_STATE_INDICES,
             USE_HAS_INITIAL_STATE,
+            COMMIT_BOUNDARY,
             USE_INT64_OFFSETS,
             SCALAR_GATE,
             FASTMATH,
@@ -493,6 +510,7 @@ def _delta_h_launch(
     schedule: ScheduleRequest = ScheduleRequest.AUTO,
     fastmath: bool = True,
     state_checkpoints: StateCheckpoints | None = None,
+    commit_boundary: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate outputs and launch the recurrence; runs eagerly inside the op."""
     validate_state_checkpoints(state_checkpoints, k, u, cu_seqlens)
@@ -566,6 +584,7 @@ def _delta_h_launch(
         "STORE_FINAL_STATE": final_state is not None,
         "USE_STATE_INDICES": state_indices is not None,
         "USE_HAS_INITIAL_STATE": has_initial_state is not None,
+        "COMMIT_BOUNDARY": commit_boundary,
         "SCALAR_GATE": scalar_gate,
         "FASTMATH": fastmath,
         **reflect_ftz_option(fastmath),
@@ -686,6 +705,7 @@ def _delta_h_paged_cuda(
     checkpoint_states: torch.Tensor | None = None,
     checkpoint_positions: torch.Tensor | None = None,
     checkpoint_slots: torch.Tensor | None = None,
+    commit_boundary: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return _delta_h_launch(
         k,
@@ -701,6 +721,7 @@ def _delta_h_paged_cuda(
         state_cache,
         fastmath=fastmath,
         state_checkpoints=state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots),
+        commit_boundary=commit_boundary,
     )
 
 
@@ -850,6 +871,7 @@ def _run_chunk_recurrence(
             chunks,
             fastmath,
             *state_checkpoint_op_args(state_checkpoints),
+            initial_state.commit_boundary,
         )
         return h, v_new, None
     if output_final_state:

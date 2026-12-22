@@ -41,14 +41,17 @@ torch.library.define(
 )
 # The dispatcher omits trailing arguments set to their schema defaults, so the Python
 # implementations and fakes below need those defaults too.
+# Version both paged warpdrive ops: Inductor can cache an explicit commit_boundary=False
+# even for a plain call. An older branch sharing that cache rejects the unknown keyword.
 # The paged forward checks that it can store into ``out``, not that ``out`` aliases nothing, and
 # leaves its autograd version alone: its caller owns both (``paged_call.py``).
 torch.library.define(
-    "attn_gym::gdn_chunk_warpdrive_packed_fwd_paged",
+    "attn_gym::gdn_chunk_warpdrive_packed_fwd_paged_v2",
     "(Tensor q, Tensor k, Tensor value, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
     "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, Tensor(c!) out, "
     "bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, "
-    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None, bool device_plan=False) -> ()",
+    "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None, "
+    "bool device_plan=False, bool commit_boundary=False) -> ()",
 )
 torch.library.define(
     "attn_gym::gdn_chunk_warpdrive_packed_bwd",
@@ -170,6 +173,7 @@ def _packed_fwd_paged_cuda(
     checkpoint_positions: Tensor | None = None,
     checkpoint_slots: Tensor | None = None,
     device_plan: bool = False,
+    commit_boundary: bool = False,
 ) -> None:
     """Advance selected pool slots in place and store into ``out``; neither is ever copied. The
     caller's operands are validated before any is normalized into a copy."""
@@ -191,6 +195,7 @@ def _packed_fwd_paged_cuda(
         checkpoint_states,
         checkpoint_positions,
         checkpoint_slots,
+        commit_boundary=commit_boundary,
     )
     q, k, value = (normalize_tma_tensor(tensor) for tensor in (q, k, value))
     gate, beta = (normalize_scalar_rows(tensor) for tensor in (gate, beta))
@@ -288,7 +293,7 @@ def _packed_bwd_with_state_cuda(
 
 
 torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_fwd", "CUDA", _packed_fwd_cuda)
-torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_fwd_paged", "CUDA", _packed_fwd_paged_cuda)
+torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_fwd_paged_v2", "CUDA", _packed_fwd_paged_cuda)
 torch.library.impl("attn_gym::gdn_chunk_warpdrive_packed_bwd", "CUDA", _run_packed_bwd)
 torch.library.impl(
     "attn_gym::gdn_chunk_warpdrive_packed_bwd_with_state",
@@ -334,7 +339,7 @@ def _packed_fwd_fake(
     return value.new_empty(value.shape), final_state, entry_states
 
 
-@torch.library.register_fake("attn_gym::gdn_chunk_warpdrive_packed_fwd_paged")
+@torch.library.register_fake("attn_gym::gdn_chunk_warpdrive_packed_fwd_paged_v2")
 def _packed_fwd_paged_fake(
     q: Tensor,
     k: Tensor,
@@ -352,6 +357,7 @@ def _packed_fwd_paged_fake(
     checkpoint_positions: Tensor | None = None,
     checkpoint_slots: Tensor | None = None,
     device_plan: bool = False,
+    commit_boundary: bool = False,
 ) -> None:
     """The pool, checkpoint and output mutations are declared in the schema."""
     check_packed_forward(
@@ -421,7 +427,7 @@ def _packed_bwd_with_state_fake(
 
 
 chunk_gdn_warpdrive_packed_fwd_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd.default
-chunk_gdn_warpdrive_packed_fwd_paged_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd_paged.default
+chunk_gdn_warpdrive_packed_fwd_paged_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_fwd_paged_v2.default
 chunk_gdn_warpdrive_packed_bwd_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_bwd.default
 chunk_gdn_warpdrive_packed_bwd_with_state_op = torch.ops.attn_gym.gdn_chunk_warpdrive_packed_bwd_with_state.default
 

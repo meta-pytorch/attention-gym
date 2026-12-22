@@ -203,6 +203,40 @@ def test_paged_replays(family, dim, pool_dtype, with_replay_state) -> None:
     check_flips(family, cu, call, dim=dim)
 
 
+@pytest.mark.parametrize("family", FAMILIES)
+@torch.no_grad()
+def test_boundary_commit_replays(family) -> None:
+    """Compare each graph commit with the selected plan's ordinary checkpoint. A short
+    resumed row keeps its seed and a short fresh row clears, even on a chain pick."""
+    from attn_gym.linear.gdn.impl.warpdrive_ops import chunk_gdn_warpdrive_packed_fwd_paged_op
+    from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_paged_op
+
+    forward = chunk_gdn_warpdrive_packed_fwd_paged_op if family == "gdn" else chunk_warpdrive_packed_fwd_paged_op
+    short = (31, 17, 0, 64, 65, 64, 64)
+    skewed = (TOKENS - sum(short), *short)
+    balanced = (1535, 1537) * 4
+    inputs, cu = make_inputs(family), cumulative_sequence_offsets(skewed)
+    initial = torch.randn(len(skewed) + 1, HEADS, 128, 128, device="cuda") * 0.05
+    routes = torch.arange(1, len(initial), dtype=torch.int32, device="cuda")
+    resumed = routes != 3
+
+    def call(options):
+        pool, out = initial.clone(), torch.empty_like(inputs[2])
+        args = (*inputs, pool, routes, resumed, cu, 128**-0.5, out)
+        if options is DEVICE_PLAN:
+            forward(*args, device_plan=True, commit_boundary=True)
+            return out, pool
+        # Position zero requests no checkpoint. Seed those rows with their expected values.
+        boundaries = initial.clone()
+        boundaries[3].zero_()
+        forward(
+            *args, checkpoint_states=boundaries, checkpoint_positions=torch.diff(cu) // 64 * 64, checkpoint_slots=routes
+        )
+        return out, boundaries
+
+    check_flips(family, cu, call, packs=(skewed, balanced, skewed))
+
+
 @torch.no_grad()
 def test_saving_forward_still_lets_the_device_plan() -> None:
     """A forward handed a piece-state buffer (as compiled training always is) still captures both

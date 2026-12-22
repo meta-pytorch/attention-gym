@@ -282,6 +282,8 @@ def validate_paged_state(
     state_indices: torch.Tensor,
     has_initial_state: torch.Tensor | None = None,
     checkpoints: StateCheckpoints | None = None,
+    *,
+    commit_boundary: bool = False,
 ) -> PagedState:
     """Validate the shared mutable ``[slots, H, V, K]`` pool, its routes and mask, and return them
     with ``checkpoints`` (validated by the caller) as a ``PagedState``.
@@ -293,7 +295,7 @@ def validate_paged_state(
     validate_state_pool(state_cache, heads=v.shape[2], value_dim=v.shape[-1], key_dim=q.shape[3], device=device)
     validate_state_indices(state_indices, num_sequences, device)
     validate_has_initial_state(has_initial_state, num_sequences, device)
-    return PagedState(state_cache, state_indices, has_initial_state, checkpoints)
+    return PagedState(state_cache, state_indices, has_initial_state, checkpoints, commit_boundary)
 
 
 def replay_pack_capacity(tokens: int, sequences: int) -> int:

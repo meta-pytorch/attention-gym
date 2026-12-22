@@ -241,6 +241,7 @@ def _compile_warmup_forward(
     entry_states: bool = False,
     checkpoint_dtype=None,
     work_table=True,
+    commit_boundary: bool = False,
 ):
     """Compile the warmup / uncut forward host for one static config over fake tensors that repeat
     the standalone builds' placeholders; absent tensors have a None dtype. ``paged_state`` is 0
@@ -265,6 +266,7 @@ def _compile_warmup_forward(
             *states,
             state_align=state_align,
             solve_dtype=precision.solve_dtype,
+            commit_boundary=commit_boundary,
         )
         prep_op = kda_prep.KdaPrep(
             io,
@@ -287,6 +289,7 @@ def _compile_warmup_forward(
             state_align=state_align,
             precision=precision,
             entry_states=entry_states,
+            commit_boundary=commit_boundary,
         )
     static = (
         num_sms,
@@ -337,6 +340,8 @@ def _compile_warmup_forward(
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
     if not work_table:
         name += "_prefill_only"
+    if commit_boundary:
+        name += "_commit"
     return compile_tvm_ffi(
         warmup_forward_host,
         split,
@@ -409,6 +414,7 @@ def build_warmup_forward(
     entry_states=None,
     pieces=0,
     work_table=True,
+    commit_boundary=False,
 ):
     """Compile (persisted per static config: dtypes, dims, the split-K
     geometry, the d_v split, state presence, the int64 ABI) the warmup or uncut forward launch over
@@ -481,6 +487,7 @@ def build_warmup_forward(
         entry_states is not None,
         floating_tensor_dtype(pool),
         work_table,
+        commit_boundary,
     )
     return compiled, facts
 

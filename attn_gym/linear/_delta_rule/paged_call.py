@@ -129,6 +129,8 @@ def check_paged_operator_call(
     checkpoint_states: torch.Tensor | None,
     checkpoint_positions: torch.Tensor | None,
     checkpoint_slots: torch.Tensor | None,
+    *,
+    commit_boundary: bool = False,
 ) -> tuple[PagedState, torch.Tensor]:
     """Check a raw paged forward operator's pool, routes, checkpoints and ``out`` layout from their
     metadata (operands already checked), so the fakes run it too. Returns the paged state and
@@ -136,7 +138,16 @@ def check_paged_operator_call(
     checkpoints = state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots)
     validate_state_checkpoints(checkpoints, q, value, cu_seqlens)
     rows = paged_output_rows(out, value, q.dtype)
-    paged_state = validate_paged_state(q, value, state_cache, cu_seqlens, state_indices, has_initial_state, checkpoints)
+    paged_state = validate_paged_state(
+        q,
+        value,
+        state_cache,
+        cu_seqlens,
+        state_indices,
+        has_initial_state,
+        checkpoints,
+        commit_boundary=commit_boundary,
+    )
     return paged_state, rows
 
 
@@ -154,6 +165,8 @@ def validate_paged_operator_call(
     checkpoint_states: torch.Tensor | None,
     checkpoint_positions: torch.Tensor | None,
     checkpoint_slots: torch.Tensor | None,
+    *,
+    commit_boundary: bool = False,
 ) -> tuple[PagedState, torch.Tensor]:
     """Validate a raw paged forward operator's real operands before any is normalized into a copy:
     ``check_paged_operator_call``, then the alignment of ``out`` and the pool's aliasing, which read
@@ -170,6 +183,7 @@ def validate_paged_operator_call(
         checkpoint_states,
         checkpoint_positions,
         checkpoint_slots,
+        commit_boundary=commit_boundary,
     )
     validate_paged_output_alignment(rows)
     if overlaps_any(state_cache, (q, k, value, gate, beta, cu_seqlens, *paged_state.routing)):

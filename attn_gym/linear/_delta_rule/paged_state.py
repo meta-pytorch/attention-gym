@@ -172,12 +172,20 @@ class PagedState:
             ``True`` resumes the selected slot. ``False`` starts from zero and
             overwrites the slot; if omitted, every active route resumes.
         checkpoints: Optional validated prefix-cache destinations for a paged chunk forward.
+        commit_boundary: Internal replay mode (see NOTE [Boundary commit]).
+
+    NOTE [Boundary commit]: replay keeps each active slot at its sequence's last complete
+    64-token boundary instead of its exit state. The replay cache holds the tokens after it.
+    With no complete chunk, leave a resumed slot untouched and zero a fresh one. A chain
+    commits its own checkpoint bits, which can differ from an uncut scan's rounding;
+    ``batch_invariant`` pins the uncut scan.
     """
 
     cache: torch.Tensor
     indices: torch.Tensor
     has_initial_state: torch.Tensor | None
     checkpoints: StateCheckpoints | None = None
+    commit_boundary: bool = False
 
     @property
     def routing(self) -> tuple[torch.Tensor, ...]:
