@@ -170,8 +170,8 @@ def test_padded_pack_past_a_span_step(family) -> None:
 @torch.no_grad()
 def test_paged_replays(family, dim, pool_dtype, with_replay_state) -> None:
     """Without ``replay_state``: a fresh slot, a null route, a checkpoint per sequence and a
-    caller-owned output slice. With it the device plans the prefix pack of completed chunks, here
-    the whole call, and the implementation allocates the output."""
+    caller-owned output slice. With it the device plans the combined pack and the
+    implementation allocates the output."""
     paged, _ = paged_operations(family)
     inputs, cu, num_seqs = make_inputs(family, dim), cumulative_sequence_offsets(SKEWED), len(SKEWED)
     initial = (torch.randn(num_seqs + 2, HEADS, dim, dim, device="cuda") * 0.05).to(pool_dtype)
@@ -204,8 +204,9 @@ def test_paged_replays(family, dim, pool_dtype, with_replay_state) -> None:
 
 
 @pytest.mark.parametrize("family", FAMILIES)
+@pytest.mark.parametrize("replay_tokens", [0, 17], ids=["raw", "public-replay"])
 @torch.no_grad()
-def test_boundary_commit_replays(family) -> None:
+def test_boundary_commit_replays(family, replay_tokens) -> None:
     """Compare each graph commit with the selected plan's ordinary checkpoint. A short
     resumed row keeps its seed and a short fresh row clears, even on a chain pick."""
     from attn_gym.linear.gdn.impl.warpdrive_ops import chunk_gdn_warpdrive_packed_fwd_paged_op
@@ -219,10 +220,33 @@ def test_boundary_commit_replays(family) -> None:
     initial = torch.randn(len(skewed) + 1, HEADS, 128, 128, device="cuda") * 0.05
     routes = torch.arange(1, len(initial), dtype=torch.int32, device="cuda")
     resumed = routes != 3
+    paged, _ = paged_operations(family)
 
     def call(options):
-        pool, out = initial.clone(), torch.empty_like(inputs[2])
+        pool = initial.clone()
+        if replay_tokens and options is DEVICE_PLAN:
+            # The first request already has the first 17 tokens in its replay cache.
+            # The plan must see the whole pack, but only return outputs for the new rows.
+            replay = zero_replay_state(family, len(pool), HEADS, key_heads=inputs[0].shape[2])
+            replay.count[1] = replay_tokens
+            for cache, src in zip(replay[:-1], inputs, strict=True):
+                cache[1, :replay_tokens].copy_(src[0, :replay_tokens])
+            offsets = cu.clone()
+            offsets[1:] -= replay_tokens
+            out = paged(
+                *(x[:, replay_tokens:] for x in inputs),
+                pool,
+                routes,
+                has_initial_state=resumed,
+                cu_seqlens=offsets,
+                replay_state=replay,
+                kernel_options=options,
+            )
+            return out, pool, replay.count[1:, 0]
+        out = torch.empty_like(inputs[2])
         args = (*inputs, pool, routes, resumed, cu, 128**-0.5, out)
+        if family == "kda" and replay_tokens:
+            args += ("tf32+bf16",)  # match the public default
         if options is DEVICE_PLAN:
             forward(*args, device_plan=True, commit_boundary=True)
             return out, pool
@@ -232,6 +256,8 @@ def test_boundary_commit_replays(family) -> None:
         forward(
             *args, checkpoint_states=boundaries, checkpoint_positions=torch.diff(cu) // 64 * 64, checkpoint_slots=routes
         )
+        if replay_tokens:
+            return out[:, replay_tokens:], boundaries, torch.diff(cu) % 64
         return out, boundaries
 
     check_flips(family, cu, call, packs=(skewed, balanced, skewed))

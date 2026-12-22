@@ -22,9 +22,10 @@ from attn_gym.linear._delta_rule.paged_state import (
     overlaps_any,
     validate_paged_output_alignment,
     validate_paged_output_storage,
+    validate_state_pool,
 )
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoints_from_op_args, validate_state_checkpoints
-from attn_gym.linear._delta_rule.validation import validate_paged_state, validate_replay_state
+from attn_gym.linear._delta_rule.validation import validate_paged_state
 from attn_gym.linear.types import ReplayState, StateCheckpoints
 
 torch.library.define("attn_gym::validate_paged_output", "(Tensor out, Tensor?[] operands) -> ()")
@@ -86,14 +87,13 @@ def validate_paged_chunk_call(
     state_checkpoints: StateCheckpoints | None,
     replay_state: ReplayState | None,
     out: torch.Tensor | None,
-    scalar_gate: bool = False,
     warpdrive_operator: bool = False,
 ) -> ReplayState | None:
     """Validate the state, checkpoints, replay state and caller-owned ``out`` of a paged chunk call
     (operands already validated) and return the replay state as a ``ReplayState``.
-    ``scalar_gate=True`` selects GDN's replay gate layout. With ``warpdrive_operator`` (no replay),
-    the registered warpdrive paged operator checks the state and checkpoints itself
-    (``validate_paged_operator_call``), so only ``out``'s relation to the call is checked here."""
+    The replay pack checks the replay buffers and routes before the plan kernel reads them.
+    Without replay, the registered warpdrive operator checks the state and checkpoints itself.
+    Check the caller's output here, before any forward can change the pool."""
     if warpdrive_operator:
         # The operator receives the checkpoints flattened, so their container is checked here.
         if state_checkpoints is not None and (
@@ -103,14 +103,17 @@ def validate_paged_chunk_call(
         paged_state = (
             None if out is None else PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
         )
+    elif replay_state is not None:
+        replay_state = ReplayState(*replay_state)
+        # Pack sizes the replay caches from the pool and translates the checkpoint positions.
+        validate_state_pool(state_cache, heads=v.shape[2], value_dim=v.shape[-1], key_dim=q.shape[3], device=q.device)
+        validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
+        paged_state = PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
     else:
         validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
         paged_state = validate_paged_state(
             q, v, state_cache, cu_seqlens, state_indices, has_initial_state, state_checkpoints
         )
-    if replay_state is not None:
-        replay_state = ReplayState(*replay_state)
-        validate_replay_state(replay_state, q, v, state_cache.shape[0], scalar_gate=scalar_gate)
     if out is not None:
         rows = paged_output_rows(out, v, q.dtype)
         operands = [q, k, v, gate, beta, cu_seqlens, *paged_state.operands, *(replay_state or ())]

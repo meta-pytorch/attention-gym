@@ -14,12 +14,7 @@ from attn_gym.linear import (
     copy_replay_tails,
     paged_chunk_gdn,
 )
-from attn_gym.linear._delta_rule.replay_ops import (
-    chunk_replay_prefill_prepare_op,
-    chunk_replay_prepare_op,
-    chunk_replay_state_gather_op,
-    copy_replay_tails_op,
-)
+from attn_gym.linear._delta_rule.replay_ops import chunk_replay_pack_op, chunk_replay_unpack_op, copy_replay_tails_op
 from attn_gym.testing import assert_bitwise, clone_replay_state, int32_tensor, zero_replay_state
 from attn_gym.testing.gdn import make_gdn_test_inputs
 
@@ -159,7 +154,7 @@ def test_gdn_replay_checkpoints_and_copy_replay_tails_restore_prefix(cuda: None,
 
 
 def test_gdn_replay_and_copy_tails_opcheck(cuda: None) -> None:
-    """Grouped-head scalar-gate copy_replay_tails and prepare ops pass opcheck on token-innermost inputs."""
+    """Grouped-head scalar-gate copy_replay_tails, pack and unpack pass opcheck on token-innermost inputs."""
     inputs = tuple(
         t.movedim(1, -1).contiguous().movedim(-1, 1)
         for t in make_gdn_test_inputs(5, key_heads=1, value_heads=2, seed=11)[:5]
@@ -183,18 +178,22 @@ def test_gdn_replay_and_copy_tails_opcheck(cuda: None) -> None:
         for t in make_gdn_test_inputs(2, batch=2, key_heads=1, value_heads=2, seed=12)[:5]
     )
     q_d, k_d, v_d, g_d, b_d = (t[:, :1] for t in dense)
-    # BF16 state pool checks the FP32 fake/real output dtype of both gather paths.
     state_cache = torch.zeros(4, 2, 128, 128, device="cuda", dtype=torch.bfloat16)
-    replay1 = _make_replay(4, counts=[0, 0, 0, 63])
+    # Full replay rows fill the pack capacity, so no output holds unwritten rows.
+    replay1 = _make_replay(4, counts=[0, 63, 0, 63])
     indices = int32_tensor([3, 1])
-    prep_args = (q_d, k_d, v_d, g_d, b_d, state_cache, *replay1, indices, None)
-    torch.library.opcheck(chunk_replay_prepare_op, prep_args)
-    assert chunk_replay_prepare_op(*prep_args)[-2].dtype == torch.float32
-    torch.library.opcheck(chunk_replay_state_gather_op, (state_cache, indices))
-    assert chunk_replay_state_gather_op(state_cache, indices).dtype == torch.float32
+    packed_inputs = tuple(t.reshape(1, 4, *t.shape[2:]) for t in dense)
+    packed_args = (*packed_inputs, state_cache, *replay1, indices, None, int32_tensor([0, 2, 4]), int32_tensor([1, 1]))
+    for args in (
+        (q_d, k_d, v_d, g_d, b_d, state_cache, *replay1, indices, None, None),
+        (*dense, state_cache, *replay1, indices, None, None, int32_tensor([1, 1])),
+        packed_args,
+    ):
+        torch.library.opcheck(chunk_replay_pack_op, args)
+    packed = chunk_replay_pack_op(*packed_args)
     torch.library.opcheck(
-        chunk_replay_prefill_prepare_op,
-        (*dense, state_cache, *replay1, indices, None, int32_tensor([0, 2, 4]), int32_tensor([1, 1])),
+        chunk_replay_unpack_op,
+        (torch.zeros_like(packed[2]), *packed[5:8], *packed[:5], *replay1, indices, v_d.new_empty(4, 2 * 128)),
     )
 
 
@@ -215,19 +214,21 @@ def test_gdn_replay_validation_rejects_bad_gate_and_grad(cuda: None) -> None:
         paged_chunk_gdn(q.requires_grad_(), k, v, gate, beta, pool, slots, replay_state=replay)
 
 
-@pytest.mark.parametrize(
-    "operand_elements, blocks",
-    [((2**24, 2**24, 2**24 + 1, 2**16, 64), 196_866)],
-)
-def test_operand_grid_covers_blocks_in_balanced_rows(operand_elements, blocks) -> None:
-    """The operand-range grid covers every operand block with at most 2**16 programs per row and
-    fewer idle programs than rows, so no row is left nearly empty."""
-    from attn_gym.linear._delta_rule.triton.paged_replay import _OPERAND_GRID_X, _operand_grid
-
-    block = 256
-    columns, rows = _operand_grid(operand_elements, block)
-    assert columns <= _OPERAND_GRID_X
-    assert blocks <= columns * rows < blocks + rows
+@torch.no_grad()
+def test_replay_routes_past_grid_y_limit(cuda: None) -> None:
+    """The pack and unpack cover all five operands even past 65,535 token rows."""
+    tokens = 2**16 + 1
+    inputs = make_gdn_test_inputs(tokens, key_heads=1, value_heads=2, seed=20)[:5]
+    replay = _make_replay(2)
+    pool = torch.zeros(2, 2, 128, 128, device="cuda")
+    indices = int32_tensor([1])
+    packed = chunk_replay_pack_op(*inputs, pool, *replay, indices, None, None)
+    out = inputs[2].new_empty(tokens, 2 * 128)
+    chunk_replay_unpack_op(packed[2], *packed[5:8], *packed[:5], *replay, indices, out)
+    assert_bitwise(out.view_as(inputs[2]), inputs[2], "unpacked rows")
+    assert replay.count[1].item() == 1
+    for cache, source in zip(replay[:-1], inputs, strict=True):
+        assert_bitwise(cache[1, 0], source[0, -1], "last token")
 
 
 @pytest.mark.parametrize(
@@ -283,7 +284,7 @@ def test_gdn_replay_fused_grid_limit_preserves_caches(cuda: None) -> None:
 def test_paged_chunk_gdn_replay_autotune_pinning(
     cuda: None, no_benchmarking: None, request: pytest.FixtureRequest
 ) -> None:
-    """Replay-backed fused GDN prefill (prefix + tail) pins identically under autotune=False and deterministic mode."""
+    """Replay-backed fused GDN prefill pins identically under autotune=False and deterministic mode."""
     inputs = make_gdn_test_inputs(70, batch=1, key_heads=1, value_heads=2, seed=31)[:5]
     initial_pool = torch.randn(4, 2, 128, 128, device="cuda") * 0.01
     initial_replay = _make_replay(4, counts=[0, 63, 15, 0])
@@ -317,7 +318,7 @@ def test_paged_chunk_gdn_replay_autotune_pinning(
 
 @torch.no_grad()
 def test_gdn_replay_prefill_transposed_reuses_pack_kernel(cuda: None, triton_compiles) -> None:
-    """Token-innermost conv views whose inner strides scale with T reuse _pack_prefill_kernel."""
+    """Token-innermost conv views whose inner strides scale with T reuse _pack_kernel."""
     pool = torch.zeros(2, 2, 128, 128, device="cuda")
     replay = _make_replay(2)
     slots = int32_tensor([1])
@@ -351,4 +352,52 @@ def test_gdn_replay_prefill_transposed_reuses_pack_kernel(cuda: None, triton_com
             assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
             assert torch.equal(pool.view(torch.uint8), ref_pool.view(torch.uint8))
             assert_bitwise(replay, ref_replay, "replay state")
-    assert triton_compiles.get("_pack_prefill_kernel", 0) == 0
+    assert triton_compiles.get("_pack_kernel", 0) == 0
+
+
+_REPLAY_KERNELS = ("_plan_kernel", "_pack_kernel", "_unpack_kernel")
+
+
+@torch.no_grad()
+def test_gdn_replay_kernels_reuse_compiles_across_batch_sizes(cuda: None, triton_compiles) -> None:
+    """The replay kernels reuse one binary per power-of-two request bucket (16, then 13)."""
+    pool = torch.zeros(19, 2, 128, 128, device="cuda")
+    replay = _make_replay(19)
+    opts = {"backend": "fused", "batch_invariant": True}
+    for index, batch in enumerate((1, 16, 13)):
+        inputs = make_gdn_test_inputs(1, batch=batch, key_heads=1, value_heads=2, seed=140 + index)[:5]
+        slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+        if index == 2:
+            triton_compiles.clear()
+        paged_chunk_gdn(*inputs, pool, slots, replay_state=replay, kernel_options=opts)
+    assert not any(triton_compiles.get(name, 0) for name in _REPLAY_KERNELS)
+
+
+@torch.no_grad()
+def test_gdn_replay_kernels_reuse_compiles_across_layouts(cuda: None, triton_compiles) -> None:
+    """Replay reuses one binary as slot, count, input batch and output token strides change."""
+    opts = {"backend": "fused", "batch_invariant": True}
+    batch = 129  # Cover a second count block in the unpack.
+    slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+    # Padding of 8 tokens keeps every slot stride a multiple of 16, the divisibility Triton still keys on.
+    for index, (slot_padding, batch_step) in enumerate(((0, 1), (8, 3))):
+        layout = ReplayState.slot_layout(2, 128, key_heads=1, scalar_gate=True)
+        replay = ReplayState(
+            *(
+                torch.zeros((batch + 1, 64 + slot_padding, *shape[1:]), device="cuda", dtype=dtype)[:, :64]
+                for shape, dtype in layout[:-1]
+            ),
+            torch.zeros((batch + 1, 1 + slot_padding), device="cuda", dtype=torch.int32)[:, :1],
+        )
+        inputs = make_gdn_test_inputs(1, batch=batch, key_heads=1, value_heads=2, seed=160 + index)[:5]
+        # Every batch_step-th row of a larger batch: a wider batch stride for the same shapes.
+        q, k, v = (torch.cat([x] * batch_step)[::batch_step] for x in inputs[:3])
+        if index == 1:
+            triton_compiles.clear()
+        pool = torch.zeros(batch + 1, 2, 128, 128, device="cuda")
+        # The second output has aligned BF16 rows, but its token stride is not divisible by 16.
+        buffer = v.new_empty(batch, 2 * 128 + slot_padding)
+        out = buffer[:, : 2 * 128].view_as(v)
+        paged_chunk_gdn(q, k, v, *inputs[3:], pool, slots, replay_state=replay, kernel_options=opts, out=out)
+        assert replay.count.flatten().tolist() == [0] + [1] * batch
+    assert not any(triton_compiles.get(name, 0) for name in _REPLAY_KERNELS)

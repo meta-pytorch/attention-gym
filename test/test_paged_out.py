@@ -51,9 +51,9 @@ def _rows(buffer: torch.Tensor) -> torch.Tensor:
     return buffer[:, :ROW].unflatten(-1, (HEADS, DIM)).unsqueeze(0)
 
 
-def _routed_rows(tensor: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-    """The first 64 token rows of slot 1's storage, viewed as ``dtype``."""
-    return tensor[1].view(dtype).flatten()[: 64 * ROW].view(1, 64, HEADS, DIM)
+def _routed_rows(tensor: torch.Tensor, dtype: torch.dtype = torch.bfloat16, tokens: int = 64) -> torch.Tensor:
+    """The first ``tokens`` token rows of slot 1's storage, viewed as ``dtype``."""
+    return tensor[1].view(dtype).flatten()[: tokens * ROW].view(1, tokens, HEADS, DIM)
 
 
 # Padded rows on the chained pack (warpdrive's chain bundle) and compact rows on the mixed one; padded
@@ -142,11 +142,13 @@ def test_out_ignores_a_single_heads_stride(family, checkpoint_backend) -> None:
     assert_bitwise((out, pool), (expected, expected_pool), "output and pool")
 
 
+@pytest.mark.parametrize("gap", [0, 64], ids=["compact", "gapped"])
 @pytest.mark.parametrize("family", FAMILIES)
 @torch.no_grad()
-def test_out_with_replay_matches_returned_output(family, checkpoint_backend) -> None:
+def test_out_with_replay_matches_returned_output(family, checkpoint_backend, gap) -> None:
     """Replay routes its output through its own packs; ``out`` must still receive it, for a
-    streaming prefill that leaves unfinished chunks and a decode step that completes none."""
+    streaming prefill that leaves unfinished chunks and a decode step that completes none, in
+    token rows that may be padded."""
     paged, opts = _paged(family), _options(checkpoint_backend)
     replay, pool = zero_replay_state(family, 3), _pool(3)
     routes = int32_tensor([2, 1])
@@ -157,23 +159,35 @@ def test_out_with_replay_matches_returned_output(family, checkpoint_backend) -> 
     )
     for inputs, extra in steps:
         expected = paged(*inputs, expected_pool, routes, kernel_options=opts, replay_state=expected_replay, **extra)
-        out = torch.full_like(expected, SENTINEL)
+        buffer = torch.full((expected.shape[0] * expected.shape[1], ROW + gap), SENTINEL, **BF16)
+        out = _rows(buffer).view(expected.shape)
         result = paged(*inputs, pool, routes, kernel_options=opts, replay_state=replay, out=out, **extra)
         assert result is out
         assert_bitwise((out, pool, *replay), (expected, expected_pool, *expected_replay), "output, pool and replay")
+        assert torch.all(buffer[:, ROW:] == SENTINEL)
 
 
+@pytest.mark.parametrize("replay", [False, True], ids=["plain", "replay"])
 @torch.no_grad()
-def test_kda_out_receives_cast_fp32_output(requires_blackwell) -> None:
+def test_kda_out_receives_cast_fp32_output(requires_blackwell, replay) -> None:
     pytest.importorskip("cutlass.cute")
-    inputs = make_paged_test_inputs("kda", 256, dtype=torch.float32)
-    cu = cumulative_sequence_offsets([256])
+    tokens = 250 if replay else 256  # replay leaves an unfinished chunk
+    inputs = make_paged_test_inputs("kda", tokens, dtype=torch.float32)
+    cu = cumulative_sequence_offsets([tokens])
     routes = torch.ones(1, dtype=torch.int32, device="cuda")
     pool = torch.zeros(2, HEADS, DIM, DIM, device="cuda")
-    expected = paged_chunk_kda(*inputs, pool.clone(), routes, cu_seqlens=cu, kernel_options=_options("warpdrive"))
+    replay_state = zero_replay_state("kda", 2) if replay else None
+    expected_replay = clone_replay_state(replay_state) if replay else None
+    expected_pool = pool.clone()
+    opts = _options("warpdrive")
+    expected = paged_chunk_kda(
+        *inputs, expected_pool, routes, cu_seqlens=cu, kernel_options=opts, replay_state=expected_replay
+    )
     out = torch.empty_like(expected)
-    paged_chunk_kda(*inputs, pool, routes, cu_seqlens=cu, kernel_options=_options("warpdrive"), out=out)
-    assert_bitwise(out, expected, "output")
+    paged_chunk_kda(*inputs, pool, routes, cu_seqlens=cu, kernel_options=opts, replay_state=replay_state, out=out)
+    assert_bitwise((out, pool), (expected, expected_pool), "output and pool")
+    if replay:
+        assert_bitwise(tuple(replay_state), tuple(expected_replay), "replay")
 
 
 @pytest.mark.parametrize("family", FAMILIES)
@@ -237,9 +251,10 @@ def test_out_rejects_unusable_outputs_before_the_update(family, bad) -> None:
     assert_bitwise(pool, expected_pool, "pool")
 
 
+@pytest.mark.parametrize("replay", [False, True], ids=["plain", "replay"])
 @pytest.mark.parametrize("compile_backend", [None, "eager", "inductor"], ids=["eager", "dynamo", "inductor"])
 @pytest.mark.parametrize("family", FAMILIES)
-def test_out_write_invalidates_saved_tensors(family, checkpoint_backend, compile_backend) -> None:
+def test_out_write_invalidates_saved_tensors(family, checkpoint_backend, compile_backend, replay) -> None:
     """Every path bumps ``out``'s autograd version, compiled too, so a graph that saved it raises on
     backward instead of differentiating through the new values."""
     inputs = make_paged_test_inputs(family, 64)
@@ -250,8 +265,9 @@ def test_out_write_invalidates_saved_tensors(family, checkpoint_backend, compile
     paged = partial(_paged(family), kernel_options=_options(checkpoint_backend))
     if compile_backend is not None:
         paged = torch.compile(paged, backend=compile_backend, fullgraph=True)
+    replay_state = zero_replay_state(family, 2) if replay else None
     with torch.no_grad():
-        paged(*inputs, _pool(2), routes, out=out)
+        paged(*inputs, _pool(2), routes, replay_state=replay_state, out=out)
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         loss.backward()
 
@@ -286,9 +302,10 @@ def test_inference_tensor_out_is_written_under_inference_mode(family, checkpoint
 @torch.no_grad()
 def test_out_rejects_aliasing_an_operand(family, target, replay) -> None:
     """An ``out`` overlapping anything the call reads or writes raises before any state moves,
-    whether the kernels store into it or the call copies its result there (replay, fused). A
-    separately wrapped view of an operand's memory (``torch.from_dlpack``) counts."""
-    q, k, v, gate, beta = make_paged_test_inputs(family, 64)
+    whether the kernels store into it directly (warpdrive, replay) or the call copies its result
+    there (fused). A separately wrapped view of an operand's memory (``torch.from_dlpack``) counts.
+    The call leaves an unfinished chunk, so replay counts would move if it ran."""
+    q, k, v, gate, beta = make_paged_test_inputs(family, 63)
     pool = _pool(2)
     routes = torch.ones(1, dtype=torch.int32, device="cuda")
     one = torch.ones(1, dtype=torch.int32, device="cuda")
@@ -297,10 +314,10 @@ def test_out_rejects_aliasing_an_operand(family, target, replay) -> None:
     out = {
         # A fused-QKV style buffer: storing O over V would race with other CTAs still reading it.
         "v": lambda: v,
-        "state_cache": lambda: _routed_rows(pool),
-        "wrapped_state_cache": lambda: _routed_rows(torch.from_dlpack(pool)),
-        "checkpoints": lambda: _routed_rows(checkpoints.state_pool),
-        "replay_v": lambda: replay_state.v[1].unsqueeze(0),
+        "state_cache": lambda: _routed_rows(pool, tokens=63),
+        "wrapped_state_cache": lambda: _routed_rows(torch.from_dlpack(pool), tokens=63),
+        "checkpoints": lambda: _routed_rows(checkpoints.state_pool, tokens=63),
+        "replay_v": lambda: replay_state.v[1, :63].unsqueeze(0),
     }[target]()
     mutable = (pool, checkpoints.state_pool, *(replay_state or ()))
     snapshot = [tensor.clone() for tensor in mutable]
@@ -314,7 +331,7 @@ def test_out_rejects_aliasing_an_operand(family, target, replay) -> None:
             beta,
             pool,
             routes,
-            cu_seqlens=cumulative_sequence_offsets([64]),
+            cu_seqlens=cumulative_sequence_offsets([63]),
             kernel_options=_options("fused"),
             replay_state=replay_state,
             state_checkpoints=checkpoints,
@@ -329,16 +346,18 @@ def test_out_rejects_aliasing_an_operand(family, target, replay) -> None:
     [("gdn", "fused"), ("kda", "fused"), ("gdn", "replay"), ("kda", "replay"), ("kda", "fp32")],
 )
 @torch.no_grad()
-def test_compiled_copy_paths_reject_an_out_over_the_routed_slot(family, path, request) -> None:
-    """Under ``torch.compile`` the copy paths (fused, replay, FP32-input KDA) write ``out`` after
-    advancing the state; the alias check still runs on the real operands first. The ``out`` wraps
+def test_compiled_late_writes_reject_an_out_over_the_routed_slot(family, path, request) -> None:
+    """Under ``torch.compile`` some paths write ``out`` only after advancing the state (the fused
+    and FP32-input KDA copies, replay's unpack); the alias check still runs on the real operands
+    first, before replay counts move (the call leaves an unfinished chunk). The ``out`` wraps
     the routed slot's memory separately (``torch.from_dlpack``), so no graph input aliases."""
     backend = "fused" if path == "fused" else "warpdrive"
     if backend == "warpdrive":
         request.getfixturevalue("requires_blackwell")
         pytest.importorskip("cutlass.cute")
     dtype = torch.float32 if path == "fp32" else torch.bfloat16
-    q, k, v, gate, beta = make_paged_test_inputs(family, 64, dtype=dtype)
+    tokens = 63 if path == "replay" else 64
+    q, k, v, gate, beta = make_paged_test_inputs(family, tokens, dtype=dtype)
     pool = _pool(2)
     one = torch.ones(1, dtype=torch.int32, device="cuda")
     checkpoints = StateCheckpoints(torch.zeros_like(pool), one * 64, one)
@@ -354,7 +373,7 @@ def test_compiled_copy_paths_reject_an_out_over_the_routed_slot(family, path, re
             beta,
             pool,
             one,
-            cu_seqlens=cumulative_sequence_offsets([64]),
+            cu_seqlens=cumulative_sequence_offsets([tokens]),
             kernel_options=opts,
             replay_state=replay_state,
             state_checkpoints=checkpoints,
@@ -362,11 +381,11 @@ def test_compiled_copy_paths_reject_an_out_over_the_routed_slot(family, path, re
         )
 
     compiled = torch.compile(run, fullgraph=True)
-    compiled(pool.clone(), torch.empty(1, 64, HEADS, DIM, dtype=dtype, device="cuda"))
+    compiled(pool.clone(), torch.empty(1, tokens, HEADS, DIM, dtype=dtype, device="cuda"))
     mutable = (pool, checkpoints.state_pool, *(replay_state or ()))
     snapshot = [tensor.clone() for tensor in mutable]
     with pytest.raises(ValueError, match="alias"):
-        compiled(pool, _routed_rows(torch.from_dlpack(pool), dtype))
+        compiled(pool, _routed_rows(torch.from_dlpack(pool), dtype, tokens))
     assert_bitwise(mutable, snapshot, "state")
 
 

@@ -280,10 +280,10 @@ def paged_chunk_forward(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the warpdrive KDA kernels, optionally through
-    replay-backed decode and prefill; ``batch_invariant`` pins the plans of both. A validated
+    the replay-backed packed pass; ``batch_invariant`` pins its plan. A validated
     caller-owned ``out`` receives the output: the plain paged forward stores into it when the
-    kernels run in its dtype, other paths copy into it. The plain paged forward operator checks its
-    operands; replay checks the backend before it moves state."""
+    kernels run in its dtype, replay's unpack stores into it and other paths copy into it. The plain
+    paged forward operator checks its operands; replay checks the backend before it moves state."""
     require_inference_only(
         (q, k, value, gate, beta, state_cache, *(replay_state or ())),
         "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
@@ -294,7 +294,6 @@ def paged_chunk_forward(
         validate_warpdrive_constraints(q, value)
     elif not q.is_cuda:  # The operators dispatch only CUDA tensors.
         raise ValueError("the warpdrive KDA backend requires CUDA tensors")
-    options = {"intra_chunk_dtypes": intra_chunk_dtypes, "batch_invariant": batch_invariant}
     return replay_paged_chunk_forward(
         q,
         k,
@@ -306,14 +305,13 @@ def paged_chunk_forward(
         replay_state,
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
-        # Only the prefix can chain, and only cu_seqlens varies it; replay's decode and tail packs
-        # hold at most 64 tokens per sequence.
-        chunk_forward=partial(chunk_forward, scale=scale, device_plan=False, **options),
         paged_forward=partial(
             _paged_chunk_state_forward,
             scale=scale,
+            intra_chunk_dtypes=intra_chunk_dtypes,
+            batch_invariant=batch_invariant,
+            # Only caller-packed lengths can vary by more than a replay suffix (<64 tokens).
             device_plan=device_plan and cu_seqlens is not None,
-            **options,
         ),
         state_checkpoints=state_checkpoints,
         out=out,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 import sys
 from collections.abc import Iterable, Mapping
 from numbers import Real
@@ -306,6 +307,18 @@ def replay_pack_capacity(tokens: int, sequences: int) -> int:
     return capacity
 
 
+def has_dense_token_rows(tensor: torch.Tensor) -> bool:
+    """Whether each `[slot, token]` row of a `[slots, tokens, ...]` tensor is one dense run."""
+    if tensor.is_contiguous():
+        return True
+    expected_stride = 1
+    for size, stride in reversed(tuple(zip(tensor.shape[2:], tensor.stride()[2:]))):
+        if size != 1 and stride != expected_stride:
+            return False
+        expected_stride *= size
+    return tensor.shape[1] == 1 or tensor.stride(1) == expected_stride
+
+
 def validate_replay_state(
     replay_state: ReplayState,
     q: torch.Tensor,
@@ -334,14 +347,9 @@ def validate_replay_state(
             raise ValueError(f"replay_state {name} tensor must have shape {expected_shape}, got {tuple(tensor.shape)}")
         if tensor.dtype != expected_dtype or tensor.device != q.device:
             raise TypeError(f"replay_state {name} tensor must use {expected_dtype} on the input device")
-        expected_stride = 1
-        dense_inner = True
-        for size, stride in reversed(tuple(zip(tensor.shape[2:], tensor.stride()[2:]))):
-            dense_inner &= size == 1 or stride == expected_stride
-            expected_stride *= size
-        if not dense_inner or tensor.stride(1) != expected_stride:
+        if not has_dense_token_rows(tensor):
             raise ValueError(f"replay_state {name} tensor must have dense per-token rows")
-        if num_slots > 1 and tensor.stride(0) < _CHUNK_SIZE * expected_stride:
+        if num_slots > 1 and tensor.stride(0) < _CHUNK_SIZE * math.prod(tensor.shape[2:]):
             raise ValueError(f"replay_state {name} tensor slots must not overlap")
     count_shape, count_dtype = layout[-1]
     if replay_state.count.shape not in ((num_slots,), (num_slots, *count_shape)):
@@ -364,6 +372,7 @@ def validate_chunk_grid_y(chunks: int, op: str) -> None:
 
 __all__ = [
     "SUPPORTED_ACTIVATION_DTYPES",
+    "has_dense_token_rows",
     "replay_pack_capacity",
     "require_inference_only",
     "resolve_chunk_backend",

@@ -39,37 +39,21 @@ def validate_state_checkpoints(
     """Check checkpoint metadata against token-major operands without reading device values."""
     if checkpoints is None:
         return
-    validate_state_checkpoints_metadata(
-        checkpoints,
-        num_sequences=q.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1,
-        state_shape=(v.shape[2], v.shape[-1], q.shape[-1]),
-        device=q.device,
-    )
-
-
-def validate_state_checkpoints_metadata(
-    checkpoints: StateCheckpoints,
-    *,
-    num_sequences: int,
-    state_shape: tuple[int, int, int],
-    device: torch.device,
-) -> None:
-    """Validate caller-owned checkpoints, including commits that have no token operands."""
     if not isinstance(checkpoints, StateCheckpoints):
         raise TypeError("state_checkpoints must be a StateCheckpoints instance")
+    num_sequences = q.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
     state_pool, positions, slots = checkpoints
-    heads, value_dim, key_dim = state_shape
     validate_state_pool(
         state_pool,
-        heads=heads,
-        value_dim=value_dim,
-        key_dim=key_dim,
-        device=device,
+        heads=v.shape[2],
+        value_dim=v.shape[-1],
+        key_dim=q.shape[-1],
+        device=q.device,
         name="state_checkpoints.state_pool",
         any_unit_dim_stride=True,
     )
-    validate_sequence_vector("state_checkpoints.checkpoint_positions", positions, num_sequences, device)
-    validate_sequence_vector("state_checkpoints.checkpoint_slots", slots, num_sequences, device)
+    validate_sequence_vector("state_checkpoints.checkpoint_positions", positions, num_sequences, q.device)
+    validate_sequence_vector("state_checkpoints.checkpoint_slots", slots, num_sequences, q.device)
     require_inference_only(
         (state_pool,),
         "state_checkpoints is inference-only; call under torch.no_grad() or torch.inference_mode()",
@@ -104,5 +88,4 @@ __all__ = [
     "state_checkpoint_op_args",
     "state_checkpoints_from_op_args",
     "validate_state_checkpoints",
-    "validate_state_checkpoints_metadata",
 ]

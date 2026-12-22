@@ -231,13 +231,14 @@ opt-in and capture-only:
 - `chunk_kda` with `exact_recompute=True` (the default when autograd records it) keeps the
   host plan. A chain backward can rely on the uncut forward's saved piece entry states, which
   a length-aware chain would not produce. Paged KDA has no backward and ignores that option.
-- With `replay_state`, only the prefix pack of completed chunks can choose on device. Decode
-  and tail packs hold at most 64 tokens per sequence and never chain.
+- With `replay_state` and `cu_seqlens`, the device chooses from the packed lengths including
+  each replayed suffix. Either plan commits the last complete chunk boundary, not the exit state.
 - Under capture, on packs where the chain can win, the graph holds both plans. The work-table
   kernel decides from `cu_seqlens` on every replay and sets the condition of a CUDA-graph IF node
   around the chain; on a chain pick the uncut scan and any shared KDA prep find no work. Calls
-  without `cu_seqlens` keep the default plan: their rows have equal lengths in every replay. Other
-  shapes, and every eager call, run the default plan: eager calls accept and ignore the option.
+  without `cu_seqlens` keep the default plan: dense rows have equal input lengths and active rows
+  differ only by their replayed suffixes (at most 63 tokens). Other shapes and every eager call
+  run the default plan: eager calls accept and ignore the option.
 - An eager warmup therefore cannot compile the plans the graph selects on device, so the first
   capture compiles any that the on-disk compile cache does not hold yet. CUDA allows loading
   modules during capture; expect a slower first capture on a cold cache.
@@ -415,8 +416,8 @@ too. A layout the kernels cannot store into raises rather than being copied. Row
 autograd version, so a graph that saved it raises on backward (CUDA Graph replay advances none).
 
 Warpdrive GDN and KDA without replay store into `out` directly (KDA when Q/K/V are FP16 or
-BF16). Replay (both families), the fused backend and FP32-input KDA copy their result into `out`
-once.
+BF16), and replay (both families and backends) scatters the new tokens' rows into `out` directly.
+Without replay, the fused backend and FP32-input KDA copy their result into `out` once.
 
 ## Gate Transforms
 
@@ -823,10 +824,11 @@ The current fused KDA kernel requires key and value dimensions of 128; GDN suppo
 A pool may pad the stride between slots, and the count tensor may be shaped `[num_slots, 1]`
 or `[num_slots]`.
 
-Replay runs on either chunk backend. Triton kernels maintain the replay caches for both, and the
-prefix and tail chunk passes run on the backend that `kernel_options["backend"]` selects. The
-result reproduces that backend's `chunk_kda` or `chunk_gdn` over the whole stream bit for bit
-when the inputs are equal and both calls run the same plan:
+Replay runs on either chunk backend. Triton kernels maintain the replay caches for both, and one
+chunk pass over each request's suffix and new tokens runs on the backend that
+`kernel_options["backend"]` selects. Dense decode, ragged decode and speculative verify rows all
+take that path. The result reproduces that backend's `chunk_kda` or `chunk_gdn` over the whole
+stream bit for bit when the inputs are equal and both calls run the same plan:
 
 - **Math:** use the same backend and operand precision. For KDA, keep `chunk_kda` at its default
   `scale=1/sqrt(K)` and `fastmath=True`, since `paged_chunk_kda` fixes both. For GDN, pass the
@@ -837,12 +839,12 @@ when the inputs are equal and both calls run the same plan:
   and a BF16 pool rounds each completed boundary state before the next call resumes from it.
 - **Kernel configurations:** the fused backend autotunes its kernels per shape/mode bucket
   (for example, the output kernel picks `BK` in `{32, 64}` for KDA and `{32, 64, 128}` for
-  GDN), so a 64-token replay window and a full-stream call can reduce in a different order.
+  GDN), so a replay call and a full-stream call can reduce in a different order.
   Bitwise agreement needs `kernel_options={"batch_invariant": True}` on both calls, or
   matching configurations.
 - **Plans:** apart from those configurations the fused backend has a single plan. warpdrive's plan
   depends on the packed shape and SM count: it may share KDA prep or pick a piece-chain plan
-  ([Batch invariance](#batch-invariance)). Paged replay plans each pass from its own pack. GDN's
+  ([Batch invariance](#batch-invariance)). Paged replay plans one pass over its pack. GDN's
   training plans also depend on whether autograd records the call, so reentrant activation
   checkpointing differs at rounding level between its passes
   ([Operand precision](#operand-precision)). Each choice rounds differently, so a replay step can

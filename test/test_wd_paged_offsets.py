@@ -61,7 +61,7 @@ with torch.no_grad():
         pytest.param("kda", False, [0, 100, 2**31 - 1], id="int32-max-kda"),
         # Its first sequence ends within the tokens, so only the decreasing check rejects it.
         pytest.param("kda", True, [0, 100, 50], id="decreasing-kda-replay"),
-        # Past the 200 output tokens but within the replay pack and prefix capacities, so it
+        # Past the 200 output tokens but within the replay pack capacity, so it
         # checks that the planner bounds the offsets by the output tokens.
         pytest.param("kda", True, [0, 100, 260], id="past-end-kda-replay"),
         # GDN replay shares the delta-rule planner; this case checks that its entry reaches it and
@@ -71,7 +71,7 @@ with torch.no_grad():
 )
 def test_paged_warpdrive_rejects_invalid_packed_offsets(family, replay, offsets):
     """Without the check these read and write past the tensors or fault (illegal address). The
-    replay planner reads the caller's offsets before warpdrive sees the derived prefix offsets,
+    replay planner reads the caller's offsets before warpdrive sees the derived packed offsets,
     so it checks them itself."""
     result = subprocess.run(
         [sys.executable, "-c", _CODE.format(family=family, offsets=offsets, replay=replay)],
