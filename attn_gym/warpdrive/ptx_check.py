@@ -1313,9 +1313,10 @@ def check_sys_comm(ptx: str, *, aliased: bool = True) -> list[Finding]:
     Mark exactly one instruction per line with a trailing ``// sys_comm:wait``, ``:release``,
     ``:store``, ``:load``, ``:put`` or ``:get``. Each issuer serializes handoffs; other memory
     accesses (including local cursor updates) are not symmetric sites. A standalone poll
-    or release is legal; a successful poll cannot be followed by another poll before
-    a payload and its release. Missing module metadata, ambiguous lines and unsupported
-    payloads raise. As in ``check_bulk_copies``,
+    or release is legal, but a poll followed by a release without a marked payload
+    reports ``sys-pattern``. A successful poll cannot start another handoff before release.
+    Missing module metadata, ambiguous lines and unsupported payloads raise. As in
+    ``check_bulk_copies``, resolving lane guards requires a one-dimensional ``.reqntid``;
     unknown guards can run or skip. Require an equality branch on the polled value and
     a blocking acquire wait on the exact token, barrier and byte count of a bulk get.
     The caller owns marker coverage, pointer identity, epochs and mbarrier initialization.
