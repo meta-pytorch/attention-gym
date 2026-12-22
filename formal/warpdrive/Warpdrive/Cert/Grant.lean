@@ -5,18 +5,17 @@ import Warpdrive.RingFifo.Proof
 /-! # Where the grant premise comes from
 
 `Step.take` assumes `Grant`: a passing wait has observed every close it awaits. Real waits observe
-one mbarrier word's completed phases. `grant_of_words` reduces `Grant` to two facts about such
-words, each already a contract of this library:
+one mbarrier word's completed phases. `grant_of_words` proves `Grant` from two facts about such words:
 
-* `Paid`: a completed phase means every lane that pays the word arrived. `phase_paid` gets it from
-  the join counter of `Phase.phaseContract`; that the programmed count is the number of arrivals is
+* `Paid`: a completed phase means every lane that pays the word arrived. `phase_paid` is that fact in the
+  model of `Phase.phaseContract`, for one word; that the programmed count is the number of arrivals is
   `Arrival.arrivalContract`.
-* `Passed`: a wait for epoch `n` passes only after its lap completed. `phase_passed` gets it from
-  `Phase.phaseContract` for any one word, `ring_full_passed` and `ring_empty_passed` from
-  `RingFifo.ringContract` for a ring's cursors.
+* `Passed`: a wait for epoch `n` passes only after its lap completed. `phase_passed` is that fact for one
+  word; `ring_full_passed` and `ring_empty_passed` are it for the cursors of `RingFifo.ringContract`.
 
-What stays a premise is the **binding**: that the kernel's words are instances of those models.
-`ring_grant` discharges `Grant` outright for the ring model itself, one aggregate lane per side. -/
+The **binding** stays a premise: that a kernel's words are instances of those models, so that these
+facts are `Paid` and `Passed` of its view. For a ring with one lane per side nothing is left:
+`ring_grant` takes the binding as `Mirrors`, and `ring_grant_single` constructs it. -/
 namespace Warpdrive.Cert
 open FencePolicy (Side)
 
@@ -135,6 +134,26 @@ theorem ring_grant {V : View} {tr p} (pos : 0 < d) (assumed : Assumes B low) (ru
     simp only [Awaits, mirror.depth] at aw
     have := started_writing fifo held free
     simp only [abstract] at this; omega
+
+/-- The closes a ring with one lane per side has counted, as events of the view. -/
+def counted (who : Side → Part) (s : RingFifo.State) : List Event :=
+  (List.range s.produced).map (fun m => ⟨m, who .producer, .close .producer, m⟩) ++
+    (List.range s.consumed).map fun m => ⟨m, who .consumer, .close .consumer, m⟩
+
+/-- **No premise is left for a single-word ring with one lane per side**: its own counters say which
+closes happened, and every wait that passes has observed what `Grant` says. -/
+theorem ring_grant_single {V : View} {who : Side → Part} (depth : V.chan.depth = d)
+    (single : ∀ s q m, V.owns s q m → q = who s) (pos : 0 < d) (assumed : Assumes B low)
+    (run : RingFifo.Reachable d B low s) (step : RingFifo.Step d B low s t) :
+    (t.holdC = true → s.holdC = false → Grant V (counted who s) .consumer (who .consumer) s.consumed) ∧
+    (t.holdP = true → s.holdP = false → Grant V (counted who s) .producer (who .producer) s.produced) :=
+  have mirror : Mirrors (d := d) V (counted who s) s :=
+    { depth
+      produced := fun q m own lt => ⟨⟨m, who .producer, .close .producer, m⟩,
+        List.mem_append_left _ (List.mem_map.mpr ⟨m, List.mem_range.mpr lt, rfl⟩), rfl, (single _ q m own).symm, rfl⟩
+      consumed := fun q m own lt => ⟨⟨m, who .consumer, .close .consumer, m⟩,
+        List.mem_append_right _ (List.mem_map.mpr ⟨m, List.mem_range.mpr lt, rfl⟩), rfl, (single _ q m own).symm, rfl⟩ }
+  ⟨(ring_grant pos assumed run mirror step).1, (ring_grant pos assumed run mirror step).2⟩
 
 end Ring
 end Warpdrive.Cert
