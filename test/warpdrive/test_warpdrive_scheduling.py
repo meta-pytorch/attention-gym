@@ -163,6 +163,22 @@ def test_bound_static_tile_extents_stay_static(mapping):
     assert mapping.bind((0, Int32(3), Int32(5))) == (1, 1, 0)  # statically empty
 
 
+def test_raster_rejects_unrepresentable_static_extents_instead_of_losing_work():
+    stream = WorkStream(schedule=StaticPersistent())
+    assert stream.bind((2**31 - 1, 1, 1), max_ctas=1).total == 2**31 - 1
+    for space in [(2**31, 1, 1), (1, 2**31, Int32(1)), (1, 1, 2**31)]:
+        with pytest.raises(ValueError, match="Int32"):
+            stream.bind(space, max_ctas=1)
+
+
+def test_flat_oneshot_empty_runtime_layer_has_safe_divisors():
+    # The 1-D prologue computes words even for the idle CTA. Its Uint32 layer size would wrap to zero.
+    stream = WorkStream(schedule=OneShot(grid="1d"))
+    bound = stream.bind((65536, 65536, Int32(0)))
+    _, index, _, _ = scheduling._local_start(stream, Int32(0), bound)
+    assert int(index) >= int(bound.total) == 0
+
+
 @pytest.mark.parametrize("space", [(5, 3, 2), (2**31 - 1, 1, 1), (65537, 65537, 1), (2**31 - 1, 2**31 - 1, 4)])
 def test_count64_is_exact_within_int32_and_never_wraps(space):
     exact = space[0] * space[1] * space[2]

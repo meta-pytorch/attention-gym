@@ -74,8 +74,9 @@ decodes to ``ctaid.x // cs``.
 
 Counter lifetime (``AtomicPersistent``): the workspace holds ``[claims, finished]``. Each work
 unit's scheduler reports once after its last claim, and the last one to report zeroes both
-words. Launches ordered on one stream, including CUDA-graph replays, therefore reuse one
-workspace with no host reset. Concurrently running launches must not share a workspace.
+words. Eager launches ordered on one stream can reuse that workspace without another reset.
+During graph capture, ``launch_args`` records a zero-fill of a private workspace: replay order
+need not follow capture order. Concurrent launches must not share mutable scheduler counters.
 
 Custom schedules subclass the public protocols the built-ins use: ``IndexSchedule`` (next
 index), ``WorkMap`` (index -> ``(keep, item)``) and ``Readiness`` (a wait before the first
@@ -271,11 +272,13 @@ class Raster(WorkMap):
         static = [e for e in space if isinstance(e, int)]
         if static and min(static) <= 0:  # statically empty: the same rule on the host
             return (1, 1, 0)
+        if any(e > INT32_MAX for e in static):
+            raise ValueError(f"Raster extents must fit Int32, got {space!r}")
         if len(static) == 3:
-            return tuple(min(e, INT32_MAX) for e in space)
+            return tuple(space)
         # Static tile extents stay constants (positive, checked above). l is never a divisor,
         # so it is always a runtime value that can carry the emptiness of the space.
-        *tiles, el = (min(e, INT32_MAX) if isinstance(e, int) else Int32(e) for e in space)
+        *tiles, el = (e if isinstance(e, int) else Int32(e) for e in space)
         el = Int32(el)
         runtime = [e for e in tiles if not isinstance(e, int)] + [el]
         # INT32_MAX when every runtime extent is positive, else 0 (clamping the runtime tile
@@ -369,8 +372,9 @@ class Limit:
     (each role of a local schedule, ``single_item``, a plain kernel's cursor), after the
     readiness hook and before the first decode, and returns an Int32. Every site ends its
     stream at ``min(total, max(read(), 0))`` in the schedule's index order: indices at or past it
-    are terminal, are never decoded, and ``single_item()`` reports them invalid. A limit of 0 (or
-    below) runs no item; one at or past ``total`` changes nothing.
+    are terminal and ``single_item()`` reports them invalid. A ``decodes_any_index`` mapping
+    may still compute unused words there. A limit of 0 (or below) runs no item; one at or past
+    ``total`` changes nothing.
 
     Roles read the limit separately, so ``read()`` must return the same value in every role
     and CTA: it may read only memory written before the launch, or before ``ready`` returns,
@@ -774,7 +778,7 @@ class TilePersistent(IndexSchedule):
     The stream's index is that axis coordinate, and ``total`` is the axis extent (0 for an empty
     space), so a ``Limit`` bounds the coordinate. Items are decoded without division: the words
     are ``blockIdx`` with the axis coordinate replaced. Needs the plain ``Raster()`` mapping;
-    ``"y"`` and ``"z"`` also need a single-CTA cluster. ``n_tiles`` and ``l`` must fit
+    ``"y"`` and ``"z"`` also need a single-CTA cluster and cap workers at 65535. ``n_tiles`` and ``l`` must fit
     ``gridDim.y``/``z`` unless that axis is the capped one.
     """
 
@@ -810,7 +814,8 @@ class TilePersistent(IndexSchedule):
     def launch_units(self, total, max_units):
         if self.units is not None:
             return self.units
-        return super().launch_units(total, max_units)
+        units = super().launch_units(total, max_units)
+        return units if self.axis == "x" else cutlass.min(units, MAX_GRID_YZ)
 
     def first_index(self, problem):
         if self.axis == "x":
@@ -1173,9 +1178,11 @@ class WorkStream:
     def launch_args(self, device, max_ctas: int | None = None):
         """``(workspace, max_ctas)`` for the compiled entry point.
 
-        One workspace is cached per (device, current stream): launches on one stream run in
-        order, so they may share it. A schedule that reads no workspace gets one placeholder per
-        device, which the kernel never reads or writes.
+        Eager launches reuse one workspace per (device, current stream). During CUDA graph
+        capture, each call allocates its own workspace and records its zero-fill: graphs
+        captured on the same stream can replay independently. A workspace obtained before
+        capture still requires ordered reuse. Schedules that read no workspace share one
+        untouched placeholder per device instead.
 
         ``max_ctas`` defaults to the CTAs of every cluster that can be resident at once (the SM
         count for one CTA; fewer for clusters that do not tile the GPCs), so a persistent grid
@@ -1198,6 +1205,9 @@ class WorkStream:
                 new = torch.empty if capturing else torch.zeros
                 ws = self._workspaces[device] = new(words, dtype=torch.int32, device=device)
             return ws, max_ctas or sms
+        with torch.cuda.device(index):
+            if torch.cuda.is_current_stream_capturing():
+                return torch.zeros(words, dtype=torch.int32, device=device), max_ctas or sms
         stream = torch.cuda.current_stream(device).cuda_stream
         ws = self._workspaces.get((device, stream))
         if ws is None:
@@ -1528,6 +1538,10 @@ def _unsigned_raster_words(mapping, index, space):
     decode's instructions. Only ``OneShot(grid="1d")`` decodes this way; the other schedules
     use the signed decode.
     """
+    em, en, _ = space
+    if isinstance(em, int) and isinstance(en, int) and em * en > INT32_MAX:
+        # Only a runtime-empty layer count can launch. Avoid a wrapped divisor in the idle CTA.
+        return Int32(0), Int32(0), Int32(0)
     _, words, _ = mapping.decode(Uint32(index), tuple(Uint32(e) for e in space), None)
     return tuple(Int32(w) for w in words)
 
