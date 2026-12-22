@@ -4,7 +4,7 @@
 
 Ported from cudnn-frontend's GDN engine plans: the forward runs ``uncut`` (one work item
 per sequence and value head), the d_v split, or the exact piece ``chain`` when few tiles leave
-SMs idle. A call carves its workspace regions out of one allocation (``plan.carve``).
+SMs idle. A call carves its workspace regions out of one allocation (``scratch.py``).
 """
 
 from __future__ import annotations
@@ -24,16 +24,15 @@ from .. import gdn_bprop
 from ..bundles.gdn_chain_backward import build_chain_backward, run_chain_backward
 from ..bundles.gdn_chain_forward import build_chain_forward, run_chain_forward
 from ..bundles.gdn_warmup_backward import build_warmup_backward, run_warmup_backward
-from ..bundles.gdn_warmup_forward import build_warmup_forward, run_warmup_forward
+from ..bundles.gdn_warmup_forward import build_warmup_forward, scratch_specs
 from ..common import GDN_B_T, chunk_series_rows
 from ..contract import STATE_DTYPES, validate_state_series
 from ..piece_chain import chain_rows_per_cta
-from .forward import capture_device_plan, chain_launch, prefill_scratch
+from ..scratch import Spec, carve
+from .forward import capture_device_plan, chain_launch, run_warmup_forward, warmup_scratch
 from .plan import BackwardPlan as _BackwardPlan
 from .plan import (
     ChainCost,
-    Spec,
-    carve,
     chain_buffers,
     counters,
     kernel_operands,
@@ -208,8 +207,6 @@ def gdn_forward(
             final_state = initial_state.clone(memory_format=torch.contiguous_format)
         else:
             final_state = torch.zeros(shape, dtype=torch.float32, device=device)
-    slots = tma_slots(tensors=4, b_t=B_T, keys=heads_out * plan.tiles_per_head)
-    ideal, n_tiles, specs = prefill_scratch(plan, slots, tokens, num_seqs, heads_out, B_T, split)
     table = plan.chain or (plan.device_chain and plan.device_chain.table)
     if table:
         saved = {}
@@ -227,10 +224,14 @@ def gdn_forward(
             device,
             backward=False,
             summary_scheduler=False,
-            scratch={**specs, **seeds, **_tinv_buffers(tokens, table.slots, heads_out, q.dtype)},
+            scratch={
+                "slots": tma_slots(tensors=4, b_t=B_T, keys=heads_out),
+                **seeds,
+                **_tinv_buffers(tokens, table.slots, heads_out, q.dtype),
+            },
             **saved,
         )
-        scratch = tuple(chain.pop(name) for name in specs)
+        slots = chain.pop("slots")
         seed = chain.pop("seeds") if paged else initial_state
         chain_final = seed if paged else final_state
         # The builders cache compiled launches by their static configuration; everything
@@ -259,7 +260,7 @@ def gdn_forward(
             launch,
             table,
             chain,
-            scratch[0],
+            slots,
             q,
             k,
             v,
@@ -279,9 +280,8 @@ def gdn_forward(
         if plan.chain:
             run_chain()
             return o, final_state
-    else:
-        scratch = carve(device, *specs.values())
-    slots, work_items, work_count, scheduler, item_scratch, chunk_scratch = scratch
+    warmup = warmup_scratch(scratch_specs, tokens, num_seqs, heads_out, plan.tiles_per_head, plan.num_sm, B_T, split)
+    scratch = torch.empty(warmup.nbytes, dtype=torch.uint8, device=device)
     state_out = initial_state if paged else final_state
     compiled, facts = build_warmup_forward(
         q=q,
@@ -296,11 +296,11 @@ def gdn_forward(
         seed_indices=state_indices,
         has_initial_state=has_initial_state,
         checkpoints=state_checkpoints,
-        chunk_scratch=chunk_scratch,
+        int64_scratch=warmup.int64,
         split=split,
         tiles_per_head=plan.tiles_per_head,
-        n_tiles=n_tiles,
-        ideal_chunks=ideal,
+        n_tiles=warmup.n_tiles,
+        ideal_chunks=warmup.ideal_chunks,
         num_sm=plan.num_sm,
         b_t=B_T,
         paged_state=paged,
@@ -310,6 +310,7 @@ def gdn_forward(
     prefill = (
         compiled,
         facts,
+        scale,
         q,
         k,
         v,
@@ -321,27 +322,22 @@ def gdn_forward(
         state_out,
         state_indices,
         has_initial_state,
-        work_items,
-        work_count,
-        item_scratch,
-        chunk_scratch,
-        scheduler,
-        slots,
+        scratch,
+        warmup.item_rows,
         state_checkpoints,
     )
     if plan.device_chain is None:
-        run_warmup_forward(*prefill, scale=scale)
+        run_warmup_forward(*prefill)
     else:
         capture_device_plan(
             plan,
             gate,
             cu_seqlens,
-            work_items,
-            work_count,
-            scheduler,
+            scratch,
+            warmup.specs,
             state_indices,
             has_initial_state,
-            partial(run_warmup_forward, *prefill, scale=scale),
+            partial(run_warmup_forward, *prefill),
             run_chain,
         )
     return o, final_state

@@ -12,6 +12,9 @@ For a new operation, or a change to a public function, operator, launcher, tuner
   the kernel that reads it.
 - **Tensors:** each allocation or view costs 1-5 us. Allocate scratch once, and avoid `x[0]`,
   `unsqueeze` and `detach` calls the kernel does not need.
+- **Scratch views:** when a CuTeDSL launch needs several scratch buffers, pass one byte tensor and make
+  the typed views in its compiled host code (`cute_views` in `_delta_rule/warpdrive/scratch.py`). This
+  took 11-37 us off small GDN and KDA forwards. Memoize the size arithmetic by shape.
 - **Checks:** give each check one owner ("Check Inputs Once" in `AGENTS.md`).
 - **Keys:** a tuning or compile key holds the values that decide the result. Do not add one that the
   others and the device already determine.

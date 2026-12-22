@@ -35,19 +35,20 @@ Every kernel is a warpdrive kernel (``work_tables``, ``kda_prep``, ``kda_prefill
 ``kda_prep_prefill``) addressing every sequence through ``ragged_tma`` descriptors."""
 
 from functools import partial
+from typing import NamedTuple
 
 import cuda.bindings.driver as cuda
 import cutlass
+import cutlass.torch
 import torch
 from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
-from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
 from .. import kda_prefill, kda_prep, kda_prep_prefill, work_tables
 from ..common import KDA_B_T as B_T
-from ..common import TORCH_NAMES
+from ..common import TORCH_NAMES, chunk_series_rows
 from ..contract import (
     floating_tensor_dtype,
     get_dtype,
@@ -57,16 +58,49 @@ from ..contract import (
 )
 from ..kda_common import (
     OperandDtypes,
+    a_record_words,
     operand_dtypes,
     state_align_suffix,
 )
+from ..scratch import cute_views, warmup_specs
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
 from .tvm_ffi import (
     make_dynamic_signature_tensor,
     make_paged_route_signatures,
     paged_pool_signature,
-    work_items_signature,
+    scratch_signature,
 )
+
+
+class PrepStatic(NamedTuple):
+    """The static part of the shared prep's record shapes."""
+
+    io_dtype: torch.dtype
+    dim_k: int
+    a_words: int
+
+
+def scratch_specs(
+    tokens, num_seqs, heads_out, item_rows, tiles_per_head: int, split: bool, prep: PrepStatic | None = None
+):
+    """The launch's scratch: the driver allocates it, the launch views it. ``prep`` adds the K/Q
+    decay, T, A, diagonal and row table that the value tiles share."""
+    specs = warmup_specs(
+        tokens, num_seqs, heads_out, item_rows, b_t=B_T, tiles_per_head=tiles_per_head, slot_tensors=5, split=split
+    )
+    if prep is not None:
+        rows = chunk_series_rows(tokens, num_seqs, B_T)
+        operand = (rows, heads_out, B_T, prep.dim_k), prep.io_dtype
+        specs.update(
+            prep_k_decay=operand,
+            prep_q_decay=operand,
+            prep_t=operand,
+            prep_a=((rows, heads_out, prep.a_words), torch.int32),
+            prep_diag=((rows, heads_out, prep.dim_k), torch.float32),
+            prep_rows=((rows, 4), torch.int32),
+            prep_row_count=((1,), torch.int32),
+        )
+    return specs
 
 
 @cute.jit
@@ -75,8 +109,10 @@ def warmup_forward_host(
     work_table: cutlass.Constexpr[bool],
     prefill_op: cutlass.Constexpr,
     prep_op: cutlass.Constexpr,
+    prep_static: cutlass.Constexpr,
     tiles_per_head: cutlass.Constexpr[int],
     num_sms: cutlass.Constexpr[int],
+    use_int64_offsets: cutlass.Constexpr[bool],
     n_heads_out: cutlass.Int32,
     n_tiles: cutlass.Int32,
     ideal_chunks: cutlass.Int32,
@@ -97,30 +133,29 @@ def warmup_forward_host(
     state_out: cute.Tensor | None,
     state_indices: cute.Tensor | None,
     has_initial_state: cute.Tensor | None,
-    work_items: cute.Tensor,
-    work_count: cute.Tensor,
-    item_scratch: cute.Tensor | None,
-    chunk_scratch: cute.Tensor | None,
-    scheduler: cute.Tensor,
-    prep_k_decay: cute.Tensor | None,
-    prep_q_decay: cute.Tensor | None,
-    prep_t: cute.Tensor | None,
-    prep_a: cute.Tensor | None,
-    prep_diag: cute.Tensor | None,
-    prep_rows: cute.Tensor | None,
-    prep_row_count: cute.Tensor | None,
-    tma_slots: cute.Tensor,
+    scratch: cute.Tensor,
+    item_rows: cutlass.Int64,
     pieces: cutlass.Int32,
     entry_states: cute.Tensor | None,
     checkpoints: CheckpointTensors | None,
     stream: cuda.CUstream,
 ) -> None:
     """``split`` is the split table's :class:`~work_tables.SplitStatic` (None: the uncut
-    table); the eight scalars after ``num_sms`` are its runtime values (zeros when uncut).
+    table); the eight scalars after the constexprs are its runtime values (zeros when uncut).
     Without ``work_table``, the device plan already built both tables.
     ``prep_op`` (None without the shared prep) runs the prep ahead of the prep-fed prefill.
     With ``entry_states`` the prefill stores the state entering each piece of a
-    ``pieces``-piece chain backward."""
+    ``pieces``-piece chain backward. ``scratch`` holds the ``scratch_specs`` buffers."""
+    specs = scratch_specs(
+        cutlass.Int64(gate.shape[0]),
+        cutlass.Int64(cu_seqlens.shape[0]) - 1,
+        cutlass.Int64(gate.shape[1]),
+        item_rows,
+        tiles_per_head,
+        split is not None,
+        prep_static,
+    )
+    views = cute_views(scratch, specs, use_int64_offsets)
     if cutlass.const_expr(split is not None):
         work_tables.launch_split_table(
             split,
@@ -134,9 +169,9 @@ def warmup_forward_host(
             n_walk_ctas,
             gate,
             cu_seqlens,
-            chunk_scratch,
-            item_scratch,
-            work_count,
+            views["chunk_scratch"],
+            views["item_scratch"],
+            views["work_count"],
             stream,
         )
     if cutlass.const_expr(work_table):
@@ -146,16 +181,16 @@ def warmup_forward_host(
             cutlass.Int32(gate.shape[1]) * cutlass.Int32(tiles_per_head),
             cutlass.Int32(gate.shape[0]),
             cu_seqlens,
-            item_scratch,
-            work_count,
-            work_items,
-            scheduler,
+            views["item_scratch"],
+            views["work_count"],
+            views["work_items"],
+            views["scheduler"],
             stream,
             num_ctas=num_sms,
             state_indices=state_indices,
             has_initial_state=has_initial_state,
-            rows=prep_rows,
-            row_count=prep_row_count,
+            rows=views.get("prep_rows"),
+            row_count=views.get("prep_row_count"),
             rows_b_t=B_T if cutlass.const_expr(prep_op is not None) else 0,
         )
     if cutlass.const_expr(prep_op is not None):
@@ -164,32 +199,32 @@ def warmup_forward_host(
             k,
             gate,
             beta,
-            prep_k_decay,
-            prep_q_decay,
-            prep_t,
-            prep_a,
-            prep_diag,
-            prep_rows,
-            prep_row_count,
-            tma_slots,
+            views["prep_k_decay"],
+            views["prep_q_decay"],
+            views["prep_t"],
+            views["prep_a"],
+            views["prep_diag"],
+            views["prep_rows"],
+            views["prep_row_count"],
+            views["tma_slots"],
             stream,
         )
         prefill_op.launch(
             v,
-            prep_k_decay,
-            prep_q_decay,
-            prep_t,
-            prep_a,
-            prep_diag,
+            views["prep_k_decay"],
+            views["prep_q_decay"],
+            views["prep_t"],
+            views["prep_a"],
+            views["prep_diag"],
             state_in,
             o,
             state_out,
             state_indices,
             has_initial_state,
-            work_items,
-            work_count,
-            scheduler,
-            tma_slots,
+            views["work_items"],
+            views["work_count"],
+            views["scheduler"],
+            views["tma_slots"],
             scale,
             stream,
             checkpoints=checkpoints,
@@ -206,10 +241,10 @@ def warmup_forward_host(
             state_out,
             state_indices,
             has_initial_state,
-            work_items,
-            work_count,
-            scheduler,
-            tma_slots,
+            views["work_items"],
+            views["work_count"],
+            views["scheduler"],
+            views["tma_slots"],
             scale,
             stream,
             entry_states=entry_states,
@@ -317,7 +352,6 @@ def _compile_warmup_forward(
 
     extent = cute.sym_int64 if i64 else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=i64)
-    counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
 
     def state_signature(dtype):
         if dtype is not None and paged_state:
@@ -348,8 +382,10 @@ def _compile_warmup_forward(
         work_table,
         prefill_op,
         prep_op,
+        PrepStatic(cutlass.torch.dtype(io_dtype), d_k, a_record_words(precision)) if prep else None,
         tiles_per_head,
         num_sms,
+        use_int64_offsets,
         *(cutlass.Int32(0) for _ in range(4)),  # n_heads_out, n_tiles, ideal_chunks, batch_size
         cutlass.Float32(0),  # log2_thresh
         *(cutlass.Int32(0) for _ in range(3)),  # n_scan_ctas, n_scan_blocks, n_walk_ctas
@@ -363,17 +399,8 @@ def _compile_warmup_forward(
         state_signature(state_out_dtype),
         routes,
         mask,
-        work_items_signature(extent()),
-        counter(),  # work_count
-        work_items_signature(extent()) if split else None,
-        tensor(cutlass.Float32, 2, assumed_align=4) if split else None,  # chunk_scratch
-        counter(),  # scheduler
-        *(tensor(io_dtype, 4, assumed_align=128) if prep else None for _ in range(3)),  # K/Q/T
-        tensor(cutlass.Int32, 3) if prep else None,  # prep_a
-        tensor(cutlass.Float32, 3) if prep else None,  # prep_diag
-        tensor(cutlass.Int32, 2) if prep else None,  # prep_rows
-        counter() if prep else None,  # prep_row_count
-        make_fake_tma_slots(extent()),
+        scratch_signature(),
+        cutlass.Int64(0),  # item_rows
         cutlass.Int32(0),  # pieces
         tensor(cutlass.Float32, 5) if entry_states else None,
         make_checkpoint_signature(checkpoint_dtype, i64),
@@ -394,7 +421,7 @@ def build_warmup_forward(
     state_in,
     state_out,
     checkpoints,
-    chunk_scratch,
+    int64_scratch,
     split,
     n_tiles,
     ideal_chunks,
@@ -402,17 +429,11 @@ def build_warmup_forward(
     b_t,
     tiles_per_head=1,
     prep=False,
-    prep_k_decay=None,
-    prep_q_decay=None,
-    prep_t=None,
-    prep_a=None,
-    prep_diag=None,
     state_indices=None,
     has_initial_state=None,
     intra_chunk_dtypes,
     fastmath=True,
     entry_states=None,
-    pieces=0,
     work_table=True,
     commit_boundary=False,
 ):
@@ -425,34 +446,12 @@ def build_warmup_forward(
     routed per sequence (null, fresh and resumed slots). ``checkpoints`` optionally publishes
     the state at one selected prefix per sequence. ``fastmath=False`` selects the non-flushing
     gate exponentials. The requested operand precision selects the kernel variant.
-    ``entry_states`` stores the state entering each piece of a ``pieces``-piece chain backward
-    (``pieces`` is a launch argument)."""
-    del pieces
+    ``entry_states`` stores the state entering each piece of a chain backward. ``int64_scratch`` marks scratch past the int32 ABI."""
     facts = None
     if split:
         facts = work_tables.split_table_facts(
             gate, cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=b_t
         )
-    # Every tensor the launch addresses except the int32 offsets, routes, counters, prep rows and
-    # work tables: their fakes are compact with a static unit stride, and they hold a few entries
-    # per sequence or chunk, or a work table that ``drivers.plan.work_table`` bounds.
-    tensors = (
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        o,
-        state_in,
-        state_out,
-        chunk_scratch,
-        prep_k_decay,
-        prep_q_decay,
-        prep_t,
-        prep_a,
-        prep_diag,
-        entry_states,
-    )
     if state_indices is not None:
         if state_in is None or state_in is not state_out:
             raise ValueError("paged state routes one aliased state pool")
@@ -465,7 +464,11 @@ def build_warmup_forward(
     paged_state = 0 if state_indices is None else 1 + (has_initial_state is not None)
     state_align = 16 if state_indices is None else paged_state_align(state_in)
     pool = None if checkpoints is None else checkpoints.state_pool
-    use_int64_offsets = requires_int64_abi(*tensors, pool)
+    # Every tensor the launch addresses except the int32 offsets and routes: their fakes are compact
+    # with a static unit stride, and they hold one entry per sequence.
+    use_int64_offsets = int64_scratch or requires_int64_abi(
+        q, k, v, gate, beta, o, state_in, state_out, entry_states, pool
+    )
     compiled = _compile_warmup_forward.by_args(
         None if facts is None else facts.static,
         int(num_sm),
@@ -490,89 +493,3 @@ def build_warmup_forward(
         commit_boundary,
     )
     return compiled, facts
-
-
-def run_warmup_forward(
-    compiled,
-    facts: work_tables.SplitTableFacts | None,
-    q,
-    k,
-    v,
-    gate,
-    beta,
-    o,
-    cu_seqlens,
-    state_in,
-    state_out,
-    work_items,
-    work_count,
-    item_scratch,
-    chunk_scratch,
-    scheduler,
-    tma_slots,
-    scale: float,
-    prep_k_decay=None,
-    prep_q_decay=None,
-    prep_t=None,
-    prep_a=None,
-    prep_diag=None,
-    prep_rows=None,
-    prep_row_count=None,
-    state_indices=None,
-    has_initial_state=None,
-    checkpoints=None,
-    entry_states=None,
-    pieces: int = 0,
-) -> None:
-    """Replay the warmup or uncut forward: one crossing into the DSL for the table, prologue,
-    prep and prefill launches, on the current Torch stream, over the buffers the plan was built with."""
-    split = facts is not None
-    (
-        _,
-        n_heads_out,
-        n_tiles,
-        ideal_chunks,
-        batch_size,
-        log2_threshold,
-        n_scan_ctas,
-        n_scan_blocks,
-        n_walk_ctas,
-    ) = facts if split else (None, 0, 0, 0, 0, 0.0, 0, 0, 0)
-    compiled(
-        n_heads_out,
-        n_tiles,
-        ideal_chunks,
-        batch_size,
-        log2_threshold,
-        n_scan_ctas,
-        n_scan_blocks,
-        n_walk_ctas,
-        float(scale),
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        o,
-        cu_seqlens,
-        state_in,
-        state_out,
-        state_indices,
-        has_initial_state,
-        work_items,
-        work_count,
-        item_scratch if split else None,
-        chunk_scratch if split else None,
-        scheduler,
-        prep_k_decay,
-        prep_q_decay,
-        prep_t,
-        prep_a,
-        prep_diag,
-        prep_rows,
-        prep_row_count,
-        tma_slots,
-        int(pieces),
-        entry_states,
-        checkpoints,
-    )

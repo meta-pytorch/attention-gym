@@ -25,7 +25,11 @@ def record_work_counts(monkeypatch: pytest.MonkeyPatch, driver) -> list[torch.Te
 
         def launch(*args, **kwargs):
             result = run(*args, **kwargs)
-            counts.append(signature.bind(*args, **kwargs).arguments["work_count"].clone())
+            buffers = signature.bind(*args, **kwargs).arguments
+            count = buffers.get("work_count")
+            if count is None:  # a launch that views its own scratch keeps the count first
+                count = buffers["scratch"][:4].view(torch.int32)
+            counts.append(count.clone())
             return result
 
         return launch
