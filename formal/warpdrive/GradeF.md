@@ -84,7 +84,7 @@ The [independent spec review](SpecReview.md) below records the re-review accepta
   following [SpecReview.md](SpecReview.md). Statement files last changed at `c3a24197` (Memory,
   Contract), `0bc521e0` (Decode, Interpreter, Spec), `dfd02da4` (Semantics), `a6780e08` (Action,
   Machine, Code, Stamp, Barrier) and `03e19832` (Verified.lean); fixtures at `b5ce4358`. All are
-  ancestors of this commit. Lean 4.19.0: `lake build` is green here and from an empty build
+  ancestors of this commit. Lean 4.19.0: `lake build WarpdriveGradeF` is green here and from an empty build
   directory on `git archive ccf642b9`. `verified`, the six controls and `noArriveRun` use
   `propext`, `Classical.choice`, `Quot.sound`; `decodedNoArrive` uses `propext`. No `sorry`,
   `native_decide` or added axiom. No device run.
@@ -141,7 +141,7 @@ The [independent spec review](SpecReview.md) below records the re-review accepta
   2. **Statement revision.** `2b41c8ab` is not an ancestor of this branch. The same tree is
      `0bcb443b`; the statement files last changed at `0bc521e0` (Decode, Interpreter, Spec),
      `a19377c5` (Memory), `5988a3a4` (Contract) and `dfd02da4` (Semantics).
-- **Revision:** `03e19832`, reviewed 2026-12-21. Lean 4.19.0, `lake build` green. `verified`,
+- **Revision:** `03e19832`, reviewed 2026-12-21. Lean 4.19.0, `lake build WarpdriveGradeF` green. `verified`,
   the four controls and `binding_all` use `propext`, `Classical.choice`, `Quot.sound`; `decoded`
   uses `propext`. No `sorry`, `native_decide` or added axiom. The two `unsafe evalTerm`
   elaborators in Binding only reify literals that `decide +kernel` rechecks. Fixtures unchanged
