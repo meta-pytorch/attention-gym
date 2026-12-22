@@ -1,6 +1,6 @@
-# SysRing: one directed tile stream over symmetric memory (proposal)
+# SysRing: one directed tile stream over symmetric memory
 
-**Keep the NVLink handoff separate from local staging.** Add a `SysRing` declaration with
+**Keep the NVLink handoff separate from local staging.** Use a `SysRing` declaration with
 one producer and one consumer per directed (rank pair, persistent CTA lane, channel). Its
 scope is always system; don't extend `Channel.remote_scope`, which selects cross-CTA
 mbarrier lowering. Reuse the handle lifecycle, not the barrier arena. Unlike
@@ -8,47 +8,48 @@ mbarrier lowering. Reuse the handle lifecycle, not the barrier arena. Unlike
 each rank's persistent kernel, not on a CUDA copy stream.
 
 ```python
-link = SysRing(depth=2, transport="bulk", storage=peer_slots, signals=pad)
-# Sender comm role: src is a held local Ring stage filled by compute.
-tx = link.producer.acquire()        # FREE; returns slot + epoch
-link.producer.commit(tx, src)       # put, observe completion, READY; now return src
-# Receiver comm role: dst is a reserved local Ring stage.
-rx = link.consumer.wait()           # READY
-link.consumer.release(rx, dst)      # get into dst, observe completion, FREE
-# Publish dst to the local Ring; MMA/compute can still be using its previous stage.
+link = SysRing(depth=2, slot_bytes=128, payload="bulk")
+# Host, once per rank. Synchronize both ranks out of band after reset.
+slots, local, remote = link.bind(handle, peer, sender=is_sender, reset_pad=True)
+# Sender comm lane, holding a local Ring stage filled by compute:
+tx = link.producer(slots, local, remote).acquire()  # FREE
+tx.commit(src.data.iterator)  # put, observe completion, READY; now return src
+# Receiver comm lane, with a reserved local stage and a Barriers(1, counts=1) pointer:
+rx = link.consumer(slots, local, remote, barrier=done).wait()  # READY
+rx.release(dst.data.iterator)  # get, observe completion, FREE; now publish dst
 ```
 
-Bind payload storage on the receiver for a remote put/local get, or the sender for a
-local store/remote get. Start with one stable issuer per end; a full drain blocks that
-issuer, **not** the other warps. For concurrent outstanding puts use independent issuers
-per slot, dispatch in cursor order and retire in order. Never have one lane wait on
+The receiver owns the slots: remote put, local get. Use one stable issuer per end;
+a full drain blocks that issuer, **not** the other warps. Never have one lane wait on
 another's bulk group. Keep the local `Ring`'s joins, proxy fences and stage lifetime checks.
 
 ## Signal pad and progress
 
 Rendezvous once, pin mappings and reserve **private**, aligned `u64` READY (receiver-local)
-and FREE (sender-local) per slot. Check pad capacity or allocate a separate symmetric
-control buffer; don't alias PyTorch `put_signal`/`wait_signal` words. Require peer access,
-system-atomic signal loads/stores, one synchronization domain or system-scope bridging,
-and a common PTX program/address interpretation. **Gate on alias safety**: rendezvous
-alone doesn't prove identical virtual addresses. Require non-aliased accesses for this
-profile; distinct aliases need separate validation of alias fencing *and* signal observation
-(§§8.2.2, 8.6–8.7, 8.9.5). An async fence is not an alias fence.
+and FREE (sender-local) per slot. Reserve one extra local word for the cursor.
+`bind` requires a dedicated allocation at offset zero and the default `aliased=True`:
+PyTorch peer mappings need not have identical virtual addresses. Only raw tensor callers
+that prove identical addresses may disable alias fences. Never share the pad with PyTorch
+signals or barriers. Require peer access, system-atomic signal loads/stores, one
+synchronization domain or system-scope bridging, and a common PTX program/address
+interpretation. Alias fencing does not itself prove signal observation (§§8.2.2, 8.6–8.7,
+8.9.5). An async fence is not an alias fence.
 
-Zero both pads before launch, synchronized across ranks. Item `k` uses `i=k%d`, `g=k//d`:
-acquire FREE[i] == g (skip first use), commit READY[i] = g+1, wait READY[i] == g+1,
+Zero both local pads and cursors before first use, including after pooled block reuse.
+Quiesce prior users before reset and synchronize ranks after it. Item `k` uses `i=k%d`, `g=k//d`:
+acquire FREE[i] == g (including epoch zero), commit READY[i] = g+1, wait READY[i] == g+1,
 release FREE[i] = g+1 **after the last read**. Both polls local; two remote stores per item.
 Compared to reusable bits this costs wider words but no clear/RMW or ambiguous old success.
-The two-way credit limits skew to one per slot. Forbid counter overflow; across graph
-replays continue epochs or reset collectively after quiescence, never independently.
+The two-way credit limits skew to one per slot. Stop before `2**63` items.
+Serialize launches per end and continue epochs across graph replays.
 
 **V4 is a launch obligation.** Size each persistent grid to simultaneous residency on
 its own GPU (actual registers, SMEM, clusters and competing work); require concurrent
 peer launch/progress and an acyclic wait plan. Occupancy alone isn't a guarantee: a
 resident CTA can spin on an unscheduled peer CTA, or both peers can wait for READY first.
-Use guaranteed resident launches or fall back to stream transfers. Bound polling from
-wait entry (e.g. `%globaltimer`, `ATTN_GYM_SYMM_TIMEOUT_MS`, 0 disables); record rank,
-peer, channel, slot, side, expected/seen and `trap;` on expiry. Abort the group; never
+Use guaranteed resident launches or fall back to stream transfers. Polling measures
+`%globaltimer` from wait entry and issues only `trap;` on expiry. `timeout_ns` defaults
+to `ATTN_GYM_SYMM_TIMEOUT_MS` converted to nanoseconds (600000 ms; 0 disables). Abort the group; never
 manufacture credit. Keep an external watchdog for stalled kernels or drains.
 
 ## Lowering — [PTX ISA 9.5](SpecVersions.md)
@@ -80,17 +81,18 @@ manufacture credit. Keep an external watchdog for stalled kernels or drains.
   `fence.proxy.alias.release.sys` / `fence.proxy.alias.acquire.sys` (PTX 9.4+, §9.7.15.4, §8.6.1)
   around aliased cross-GPU handoffs, or prove identical virtual addresses.
 - **Ownership, first use, and CUDA graphs:** async-groups are per-thread, so the same elected
-  lane must issue, commit, wait, and release. Treat first use as epoch 0 after a collective reset
-  (no unmodeled skip exemptions). For CUDA-graph replay, store the running epoch cursor in device
-  state or reset the signal pad collectively between replays rather than capturing a scalar kernel
-  argument.
+  lane must issue, commit, wait, and release. Graph replay reads each end's running
+  cursor from its local pad instead of capturing a scalar kernel argument.
 
-## Proposed `ptx_check.check_sys_comm(ptx, sites)`
+## `ptx_check.check_sys_comm(ptx, *, aliased=True)`
 
-Bind signal and payload sites to channel/slot families and roles from lowering metadata;
-reject ambiguous binding. Use `_parse`, `_threads` and per-issuer CFG may-analysis,
-including predicates and backedges. Report a `Finding` at the sink with offending origin:
+Trailing `// sys_comm:` comments identify signal and payload instructions. The checker
+rejects ambiguous marker lines and follows each issuer's paths, including backedges.
+It reports a `Finding` at the sink with the offending origin. The lowering emits direct
+acquires and releases; the checker also accepts the table's fenced relaxed forms.
 
+- `sys-alias`: with alias checking enabled, require the directional alias fences after
+  a successful poll and before publication.
 - `sys-scope`: allow only the table's exact signal widths/opcodes; reject default,
   volatile, `.cta`, `.cluster` or `.gpu`. `sys-pattern`: a relaxed store needs the system
   fence **after** last payload/completion; a successful relaxed poll needs it **before**
