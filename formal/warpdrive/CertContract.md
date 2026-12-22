@@ -1,6 +1,6 @@
 # The channel certificate: one theorem, instantiated by every compile
 
-**[Grade M](Verified.md), instantiated from each kernel's trace. Review: [changes required](#review-record) at `5007f0c3`; [fixed since](#changes-since-the-review), re-review pending.**
+**[Grade M](Verified.md), instantiated from each kernel's trace. Review: [changes required](#re-review) at `c4b17263`. Four of the first review's five items are closed; `HB` still orders more than this page says, with and without `asyncRelay`.**
 [Statement](Warpdrive/Cert/Spec.lean) · [Checker](Warpdrive/Cert/Check.lean) · [Proof](Warpdrive/Cert/Proof.lean) ·
 [Grant rule](Warpdrive/Cert/Grant.lean) · [Controls](Warpdrive/Cert/Controls.lean) ·
 [Emitter](../../attn_gym/warpdrive/certify.py) · [Tests](../../test/warpdrive/test_formal_cert.py)
@@ -235,6 +235,69 @@ Each blocking item below, by number. **Not reviewed yet.**
 Also: `test_contract_axioms` covers every control, and controls reach `retire`, both arms of a branch and a bulk wait.
 
 ## Review record
+
+### Re-review
+
+- **Verdict:** changes required. Items 1, 3, 4 and 5 of the first review are closed. Item 2 is closed except
+  for two edges of `HB` that this page does not name. A narrowing of `Follows` and `HB` removes both, and
+  no verdict moves.
+- **Revision:** `c4b17263` (statement, checker, emitter and tests); Lean 4.19.0.
+- **Reviewer:** an independent agent, not the proof author, following [SpecReview.md](SpecReview.md).
+- **Sources:** [OrderAudit.md](OrderAudit.md) X1a, X1b, X2, X4; `channels.py:_End._arrive`;
+  `kernel.py:WarpSpecialized.buffer`; `certify.py:_fills`, `_raw_buffers`, `assume_policies`.
+- **Closed:**
+  1. `Warps`. `Syncs` and `View.seated` need `electedLane` for a `warps` seat, and `_arrive` elects a
+     lane only for `Warps` and `Umma`. `elected_lane` checks one view with the flag and reaches a race without it.
+  2. `asyncRelay` is a flag of the theorem. Without it no path enters an asynchronous signal from its lane's
+     earlier operations or passes through an asynchronous effect. `async_relay`, `async_relay_operands` and
+     `async_relay_refill` each vary it on one view; so do `mma_reuse` for `mmaReuse`, and `wait_st` with
+     `load_then_store` for `waitSt`. §8.9.1.1 is quoted and the channels are counted.
+  3. `RefilledRing(None)` is `conditional` on `elected_lane_sync` and `tma_fill_unverified`.
+  4. Toy `Threads → Threads` rings, traced on CPU. `conditional` on `raw_buffer`: either side writing
+     `self.buffer("X")` after its release, the same through a helper or through a declared overlap, and a
+     tensor the kernel takes before or after `run_roles`. A role that binds nothing: `proved` with a boundary
+     line. `h.data` kept past the `with` block: `conditional`, on a premise about that role which is then false.
+     `h.view(read=True)` kept and written through after the release: `proved`, as Premises says.
+  5. `Grant` is listed as open for every channel, and `ring_grant_single` as a statement about `counted`.
+- **Blocking:**
+  1. **`HB` orders more than this page says, with and without `asyncRelay`.**
+     - *Under `{}`.* The first clause of `Follows` does not exclude an asynchronous signal as its *earlier*
+       event, and `HB.trans` passes through a `close`. So an asynchronous effect precedes whatever its issuer
+       does after its signal, though no wait observed the signal. X2 gives a byte count no such successor:
+       it "is ordered only with respect to the memory operations performed by the same asynchronous
+       instruction", and this page knows of no rule that gives one to `tcgen05.commit`. Witness, in scratch: in a reached
+       trace of an MMA role with no consumer, hence with no synchronization edge, `Protects {}` holds from
+       the MMA's TMEM write to the same lane's `tcgen05.st` one lap later. The checker refuses that view, and
+       neither it nor its proof uses the edge.
+     - *Under `asyncRelay := true`.* `HB.po` then orders any two events of a lane, and `HB.trans` passes
+       through effects. The flag assumes that asynchronous effects are in program order: one `po` edge
+       orders the pair above. `async_relay` says only that a signal carries what its issuer had observed.
+     - *Required.* Make the first clause
+       `e.async = false ∧ asyncSignal e = false ∧ (P.asyncRelay = true ∨ asyncSignal f = false)`, let `HB.po`
+       take `Follows` alone and `HB.trans` take `f.async = false` alone. Tried in scratch: `certContract`,
+       every control and the 112 theorems emitted for the 15 kernels traced here still build. The checker is
+       untouched; 37 lines of `Spec`, `Proof` and `Controls` change. The witness then reaches a race under
+       `Policy.all`; add it as a control. Otherwise name both edges under Premises, and `proved` is not PTX alone.
+- **Checked, no finding:**
+  - The other clauses under `{}`: `Syncs` is X4, the second clause of `Follows` and the guard of
+    `HB.trans` are X2, `fenced` for `smemAsync` is X1a and `landed` is X1b. `mma` gates the two pairs that
+    PTX has no rule for, and `published` every effect that its seat's signal does not complete.
+  - `View.carries`. The new path needs no relay: a lane that holds the same stages every lap (`steady`,
+    `same_lane`) waited for the earlier lease itself, and its two waits are in program order.
+    `held_twice` and `turns 1`, whose TMA producer does not relay, check under `{}` only through it.
+  - `#print axioms` on `certContract`, the 10 theorems of `Grant.lean` and all 43 of `Controls.lean`: at
+    most `propext`, `Classical.choice`, `Quot.sound`. No `sorry`, `native_decide`, `axiom` or
+    `implemented_by` under `Cert/`.
+  - `lake build` passes. `pytest -n 8 test/warpdrive/test_formal_cert.py`: 62 passed, 4 skipped. The rows of
+    the 15 kernels traced here reproduce: 7 proved, 104 conditional, 44 of them on `async_relay`, 26 uncovered.
+- **Not blocking:**
+  - "Changes since the review" still says "Not reviewed yet".
+  - From the first review, still open: a conditional theorem keeps its premises about roles in the module
+    comment, and the FA4 rows skip without `flash_attn` where they should fail.
+- **Not reproduced:** the four FA4 rows (no `flash_attn` on this aarch64 host), and so the premise counts and
+  the totals of the coverage and mutation tables; the 129-configuration sweep; `kda_prep`.
+
+### First review
 
 - **Verdict:** changes required. The Lean statement is closed and reads as this page says. The premise
   inventory and two verdict labels do not match it yet (blocking list below).
