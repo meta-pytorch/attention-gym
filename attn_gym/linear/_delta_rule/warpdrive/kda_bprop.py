@@ -2144,9 +2144,7 @@ class KdaBprop(WarpSpecialized):
                     # ---- A = lower(Q decay K inv^T) ------------------------------------------
                     ah = a.acquire()
                     dh = decay.wait()
-                    s_qd, s_ki, op = decay_stage_addresses(
-                        dh, "Qdecay", dh, params.s_qdecay, params.s_kinv, self.d_k, self.tf32_decay
-                    )
+                    s_qd, s_ki, op = decay_stage_addresses(dh, "Qdecay", dh, self.buffer("Qdecay"), self.buffer("Kinv"))
                     acc = self.decay_dot(s_qd + op, s_ki + op, offs, frag)
                     for i in cutlass.range_constexpr(8):
                         acc[i] = acc[i] if (incl >> i) & 1 else Float32(0.0)

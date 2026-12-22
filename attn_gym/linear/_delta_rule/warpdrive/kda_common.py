@@ -873,6 +873,71 @@ def sts_tf32x8(base, row, dim, values, d_k: cutlass.Constexpr[int], umma: cutlas
         st_shared_v4(base + tf32_offset(row, dim + 4 * half, d_k, umma), words[4 * half : 4 * half + 4])
 
 
+def stage_offset(tile: cute.Tensor, stage):
+    """Byte offset of a decay stage in a flat (element, stage) ring. Keep it separate
+    from the lane offset: projecting 16-bit stores first with ``h.view`` costs four spill
+    pairs on d_k 128 KDA prefill. Scaling the combined offsets also changes scheduling."""
+    return tile.layout((0, stage)) * (tile.element_type.width // 8)
+
+
+def stage_address(tile: cute.Tensor, stage):
+    return tile.iterator.toint() + stage_offset(tile, stage)
+
+
+@cute.jit
+def store_decay_keys(params, kh, row, lane_in_row, kd, ki, kd32, ki32, restore=None):
+    """Store this lane's K decay and inverse rows. Backward summary includes the restored
+    key in this stage; other kernels pass it on a separate channel."""
+    decay, inv = params.s_kdecay, params.s_kinv
+    kh.access("Kdecay", write=True)
+    d_k = cute.size(decay, mode=[0]) // B_T
+    if cutlass.const_expr(inv.element_type is Float32):
+        inv32 = kh.view("Kinv", write=True)
+        decay32 = kh.view("Kdecay32", write=True)
+    else:
+        assert decay.layout == inv.layout
+        kh.access("Kinv", write=True)
+    if cutlass.const_expr(restore is not None):
+        restored = kh.view("Krestore", write=True)
+    for half in cutlass.range_constexpr(d_k // 64):
+        col = half * 64 + lane_in_row * 8
+        box = 2 * box128(row, col)
+        off = stage_offset(decay, kh.index) + box
+        if cutlass.const_expr(inv.element_type is Float32):
+            sts_tf32x8(inv32.iterator.toint(), row, col, ki32[8 * half : 8 * half + 8], d_k)
+            sts_tf32x8(decay32.iterator.toint(), row, col, kd32[8 * half : 8 * half + 8], d_k)
+        else:
+            st_shared_v4(inv.iterator.toint() + off, ki[4 * half : 4 * half + 4])
+        if cutlass.const_expr(restore is not None):
+            st_shared_v4(restored.iterator.toint() + box, restore[4 * half : 4 * half + 4])
+        st_shared_v4(decay.iterator.toint() + off, kd[4 * half : 4 * half + 4])
+
+
+@cute.jit
+def store_decay_queries(decay: cute.Tensor, qh, row, lane_in_row, qd, qd32, tf32: cutlass.Constexpr[bool]):
+    """Store the IO query and, for a TF32 decay product, its TF32 copy."""
+    qh.access("Qdecay", write=True)
+    d_k = cute.size(decay, mode=[0]) // B_T
+    if cutlass.const_expr(tf32):
+        decay32 = qh.view("Qdecay32", write=True)
+    for half in cutlass.range_constexpr(d_k // 64):
+        col = half * 64 + lane_in_row * 8
+        off = stage_offset(decay, qh.index) + 2 * box128(row, col)
+        st_shared_v4(decay.iterator.toint() + off, qd[4 * half : 4 * half + 4])
+        if cutlass.const_expr(tf32):
+            sts_tf32x8(decay32.iterator.toint(), row, col, qd32[8 * half : 8 * half + 8], d_k)
+
+
+@cute.jit
+def store_restore(dst: cute.Tensor, h, row, lane_in_row, words):
+    """Store one lane of the restored key at its own ring stage."""
+    h.access("Krestore", write=True)
+    for half in cutlass.range_constexpr(cute.size(dst, mode=[0]) // (B_T * 64)):
+        col = half * 64 + lane_in_row * 8
+        off = stage_offset(dst, h.index) + 2 * box128(row, col)
+        st_shared_v4(dst.iterator.toint() + off, words[4 * half : 4 * half + 4])
+
+
 def _tf32_period(umma: bool) -> tuple[int, int]:
     """K steps after which a tile's row offsets repeat, and the bytes the next period adds."""
     return (4, 2048) if umma else (8, 256)
@@ -951,17 +1016,17 @@ def decay_fragment_offsets(lane, d_k: cutlass.Constexpr[int], tf32: cutlass.Cons
     return a_offs, kinv_offs
 
 
-def decay_stage_addresses(h_rows, rows: str, kh, s_rows, s_kinv, d_k: int, tf32: bool):
-    """``mma_decay_16x16``'s ``(s_a, s_kinv, stage)`` at a decay ring stage, recording the
-    reads: the views of the tf32 tiles ``rows + "32"`` of handle ``h_rows`` and ``Kinv`` of
-    ``kh`` (stage 0) under ``tf32``, else the 16-bit tiles at ``s_rows`` and ``s_kinv`` and
-    ``h_rows``'s stage offset (the rings advance together)."""
-    if tf32:
+def decay_stage_addresses(h_rows, rows: str, kh, src: cute.Tensor, inv: cute.Tensor):
+    """Return (s_a, s_kinv, stage) for the register MMA, recording both reads. The byte
+    displacement stage is zero for TF32: those views already select the stage."""
+    if inv.element_type is Float32:
         return (
             h_rows.view(rows + "32", read=True).iterator.toint(),
             kh.view("Kinv", read=True).iterator.toint(),
             0,
         )
-    h_rows.access(rows, read=True, by="threads")
-    kh.access("Kinv", read=True, by="threads")
-    return s_rows, s_kinv, h_rows.index * (d_k * B_T * 2)
+    assert src.layout == inv.layout
+    h_rows.access(rows, read=True)
+    kh.access("Kinv", read=True)
+    # The two rings advance together; share the stage displacement across all ldmatrix loads.
+    return src.iterator.toint(), inv.iterator.toint(), stage_offset(src, h_rows.index)

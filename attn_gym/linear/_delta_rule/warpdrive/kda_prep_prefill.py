@@ -126,6 +126,7 @@ from .kda_common import (
     solve_tile_desc,
     solve_type,
     spin_wait,
+    stage_address,
     state_align_suffix,
     store_solve_operand,
     store_tmem_state,
@@ -203,10 +204,11 @@ class KdaPrepPrefillParams:
     scale: Float32
     s_v: Int32  # SMEM byte addresses of the buffers (stage 0)
     s_diag: Int32
-    s_kd: Int32
-    s_qd: Int32
-    s_t: Int32
     s_o: Int32
+    # Prep record rings (element, stage)
+    s_kd: cute.Tensor
+    s_qd: cute.Tensor
+    s_t: cute.Tensor
 
 
 class KdaPrepPrefill(WarpSpecialized):
@@ -441,13 +443,12 @@ class KdaPrepPrefill(WarpSpecialized):
         with rec.produce() as h:
             for name in ("Kdecay", "Qdecay", "T"):
                 h.access(name, write=True, by="tma")
-            stage = h.index * (d_k * B_T * 2)
-            for atom, view, base in (
+            for atom, view, ring in (
                 (params.tma_kd, params.mKd, params.s_kd),
                 (params.tma_qd, params.mQd, params.s_qd),
                 (params.tma_t, params.mT, params.s_t),
             ):
-                boxes = boxes_at(io, base + stage, params.box_io, d_k // 64)
+                boxes = boxes_at(io, stage_address(ring, h.index), params.box_io, d_k // 64)
                 tma_load_boxes(atom, view[None, None, head_o, row], boxes, h.barrier)
             words = self.tile_bytes // 4
             src = cute.local_tile(params.mA[None, head_o, row], (words,), (0,))
@@ -909,7 +910,6 @@ class KdaPrepPrefill(WarpSpecialized):
         b_seg = ksd.smem_subtile_B >> 4
         half_steps = ksd.num_k_steps // 2
         split = self.n_update < self.d_k
-        stage_bytes = self.d_k * B_T * 2
         n_sin = Int32(0)  # completed waits on the two state-operand halves
         cum = Int32(0)
         while work.valid:
@@ -927,9 +927,8 @@ class KdaPrepPrefill(WarpSpecialized):
                     kh = rec.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
                     for name in ("Kdecay", "Qdecay", "T"):
                         kh.access(name, read=True, by="umma")
-                    stage = kh.index * stage_bytes
-                    desc_kd = desc_opaque(smem_desc(params.s_kd + stage, 16, 1024, SWIZZLE_128B))
-                    desc_qd = desc_opaque(smem_desc(params.s_qd + stage, 16, 1024, SWIZZLE_128B))
+                    desc_kd = desc_opaque(smem_desc(stage_address(params.s_kd, kh.index), 16, 1024, SWIZZLE_128B))
+                    desc_qd = desc_opaque(smem_desc(stage_address(params.s_qd, kh.index), 16, 1024, SWIZZLE_128B))
                     # Upstream waits for the O accumulator after KS; acquiring first keeps KS
                     # and QS under one have_state branch (two made ptxas wrap the QS MMAs in
                     # per-lane ELECT loops). Each descriptor is built next to its GEMM: built
@@ -969,7 +968,7 @@ class KdaPrepPrefill(WarpSpecialized):
                                     elect,
                                 )
                     # ---- S += T^T Y, left then right key half -------------------------------
-                    desc_t = desc_opaque(smem_desc(params.s_t + stage, B_T * 128, 1024, SWIZZLE_128B))
+                    desc_t = desc_opaque(smem_desc(stage_address(params.s_t, kh.index), B_T * 128, 1024, SWIZZLE_128B))
                     with self.trace_region("uin.wait"):
                         spin_wait(tstate + UIN, cum & 1)
                     mma_ts_op(td, uin_col, desc_t, state_col, 0, have_state, elect)
@@ -1064,9 +1063,9 @@ class KdaPrepPrefill(WarpSpecialized):
             scale=scale,
             s_v=addr["V"],
             s_diag=addr["Diag"],
-            s_kd=addr["Kdecay"],
-            s_qd=addr["Qdecay"],
-            s_t=addr["T"],
+            s_kd=self.buffer("Kdecay"),
+            s_qd=self.buffer("Qdecay"),
+            s_t=self.buffer("T"),
             s_o=addr["O"],
         )
         self.run_roles(params, trace_buffer=trace_buffer)

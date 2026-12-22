@@ -152,12 +152,14 @@ from .kda_common import (
     solve_tile_desc,
     solve_type,
     spin_wait,
+    stage_address,
     stage_u16,
     stage_y,
+    store_decay_keys,
     store_gate_prefix,
+    store_restore,
     store_solve_tile,
     sts_f32,
-    sts_tf32x8,
     umma_commit,
     warp_arrive,
 )
@@ -216,11 +218,12 @@ class KdaRecomputeParams:
     s_v: Int32
     s_g: Int32
     s_ex: Int32
-    s_kdecay: Int32
-    s_krestore: Int32
-    s_kinv: Int32  # fp32 (tf32) under tf32 decay products
     s_ckpt: Int32
     s_beta: Int32
+    # Decay rings (element, stage)
+    s_kdecay: cute.Tensor
+    s_krestore: cute.Tensor
+    s_kinv: cute.Tensor  # fp32 (tf32) under tf32 decay products
 
 
 class KdaRecompute(WarpSpecialized):
@@ -684,36 +687,10 @@ class KdaRecompute(WarpSpecialized):
             raw_k, exp_g, s_ex, lane_in_row, io, self.tf32_decay, self.fastmath
         )
         kh = kk.acquire(skip_fence="both", reason=BOTH_FENCES_COVERED)
-        kh.access("Kdecay", write=True, by="threads")
-        if cutlass.const_expr(self.tf32_decay):
-            tiles32 = [
-                (kh.view(name, write=True).iterator.toint(), vals)
-                for name, vals in (("Kinv", ki32), ("Kdecay32", kd32))
-            ]
-        else:
-            kh.access("Kinv", write=True, by="threads")
-        decay_stage = kh.index * (d_k * B_T * 2)
-        for half in cutlass.range_constexpr(dk_halves):
-            off = decay_stage + 2 * box128(decay_row, half * 64 + lane_in_row * 8)
-            if cutlass.const_expr(self.tf32_decay):
-                for base, vals in tiles32:
-                    sts_tf32x8(
-                        base,
-                        decay_row,
-                        half * 64 + lane_in_row * 8,
-                        vals[8 * half : 8 * half + 8],
-                        d_k,
-                    )
-            else:
-                st_shared_v4(params.s_kinv + off, ki_pack[4 * half : 4 * half + 4])
-            st_shared_v4(params.s_kdecay + off, kd_pack[4 * half : 4 * half + 4])
+        store_decay_keys(params, kh, decay_row, lane_in_row, kd_pack, ki_pack, kd32, ki32)
         kh.commit()
         with restore.produce(skip_fence="before", reason=BEFORE_FENCE_COVERED) as qh:
-            qh.access(write=True, by="threads")
-            decay_stage = qh.index * (d_k * B_T * 2)
-            for half in cutlass.range_constexpr(dk_halves):
-                off = decay_stage + 2 * box128(decay_row, half * 64 + lane_in_row * 8)
-                st_shared_v4(params.s_krestore + off, kr_pack[4 * half : 4 * half + 4])
+            store_restore(params.s_krestore, qh, decay_row, lane_in_row, kr_pack)
 
         # ---- left key half of the state: io operand, decay by exp2(g_last), checkpoint ----
         if c > 0:  # the previous chunk's left update has landed
@@ -1096,9 +1073,7 @@ class KdaRecompute(WarpSpecialized):
                     acc = cute.make_rmem_tensor((8,), Float32)
                     for i in cutlass.range_constexpr(8):
                         acc[i] = Float32(0.0)
-                    operands = decay_stage_addresses(
-                        kh, "Kdecay", kh, params.s_kdecay, params.s_kinv, self.d_k, self.tf32_decay
-                    )
+                    operands = decay_stage_addresses(kh, "Kdecay", kh, params.s_kdecay, params.s_kinv)
                     mma_decay_16x16(acc, *operands, kd_offs, ki_offs, self.d_k, self.decay_t)
                     bh = beta.wait()
                     bh.access(read=True, by="threads")
@@ -1189,7 +1164,6 @@ class KdaRecompute(WarpSpecialized):
         b_seg = ksd.smem_subtile_B >> 4
         half_steps = ksd.num_k_steps // 2
         split = self.n_update < self.d_k
-        stage_bytes = self.d_k * B_T * 2
         # Completed waits on the two state-operand halves, Y and the U operand.
         n_sin = Int32(0)
         n_y = Int32(0)
@@ -1208,7 +1182,7 @@ class KdaRecompute(WarpSpecialized):
                     have_state = local > 0 or seeded
                     kh = kk.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
                     kh.access("Kdecay", read=True, by="umma")
-                    desc_kd = desc_opaque(smem_desc(params.s_kdecay + kh.index * stage_bytes, 16, 1024, SWIZZLE_128B))
+                    desc_kd = desc_opaque(smem_desc(stage_address(params.s_kdecay, kh.index), 16, 1024, SWIZZLE_128B))
                     if have_state:
                         # ---- KS = S K_decay^T: the left half of S lands first ----------------
                         with self.trace_region("sin_l.wait"):
@@ -1245,7 +1219,7 @@ class KdaRecompute(WarpSpecialized):
                     umma_commit(tstate + U, elect)
                     # ---- S += K_restore^T U, left then right key half ---------------------------
                     desc_kr = desc_opaque(
-                        smem_desc(params.s_krestore + qh.index * stage_bytes, 2048, 1024, SWIZZLE_128B)
+                        smem_desc(stage_address(params.s_krestore, qh.index), 2048, 1024, SWIZZLE_128B)
                     )
                     with self.trace_region("uin.wait"):
                         spin_wait(tstate + UIN, n_uin & 1)
@@ -1316,9 +1290,9 @@ class KdaRecompute(WarpSpecialized):
             s_v=addr["V"],
             s_g=addr["Gate"],
             s_ex=addr["Exchange"] if "Exchange" in addr else addr["Gate"],
-            s_kdecay=addr["Kdecay"],
-            s_krestore=addr["Krestore"],
-            s_kinv=addr["Kinv"],
+            s_kdecay=self.buffer("Kdecay"),
+            s_krestore=self.buffer("Krestore"),
+            s_kinv=self.buffer("Kinv"),
             s_ckpt=addr["Ckpt"],
             s_beta=addr["Beta"],
         )

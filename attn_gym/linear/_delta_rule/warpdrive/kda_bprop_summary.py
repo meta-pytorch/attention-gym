@@ -140,11 +140,13 @@ from .kda_common import (
     solve_smem_layout,
     solve_tile,
     solve_tile_desc,
+    stage_address,
+    store_decay_keys,
+    store_decay_queries,
     store_gate_prefix,
     store_solve_operand,
     store_solve_tile,
     sts_f32,
-    sts_tf32x8,
 )
 from .ptx import (
     f16x2_to_f32,
@@ -153,7 +155,6 @@ from .ptx import (
     ld_shared_f32,
     ldmatrix,
     st_global_v4_f32,
-    st_shared_v4,
     swizzle_xor_128b,
 )
 from .ragged import make_ragged_tmas
@@ -195,9 +196,10 @@ class KdaBpropSummaryParams:
     s_k: Int32
     s_g: Int32
     s_do: Int32
-    s_kdecay: Int32
-    s_kinv: Int32  # K_inv occupies FP32 words with TF32 decay.
-    s_qdecay: Int32
+    # Decay rings (element, stage)
+    s_kdecay: cute.Tensor
+    s_kinv: cute.Tensor  # K_inv occupies FP32 words with TF32 decay.
+    s_qdecay: cute.Tensor
 
 
 class KdaBpropSummary(WarpSpecialized):
@@ -491,32 +493,7 @@ class KdaBpropSummary(WarpSpecialized):
             raw_k, exp_g, exp_last, io, self.tf32_decay, self.fastmath
         )
         with kk.produce() as kh:
-            kh.access("Kdecay", write=True, by="threads")
-            if cutlass.const_expr(self.tf32_decay):
-                tiles32 = [
-                    (kh.view(name, write=True).iterator.toint(), vals)
-                    for name, vals in (("Kinv", ki32), ("Kdecay32", kd32))
-                ]
-            else:
-                kh.access("Kinv", write=True, by="threads")
-            s_kr = kh.view("Krestore", write=True).iterator.toint()
-            decay_stage = kh.index * self.qk_stage_bytes
-            for half in cutlass.range_constexpr(dk_halves):
-                box = 2 * box128(decay_row, half * 64 + lane_in_row * 8)
-                off = decay_stage + box
-                if cutlass.const_expr(self.tf32_decay):
-                    for base, vals in tiles32:
-                        sts_tf32x8(
-                            base,
-                            decay_row,
-                            half * 64 + lane_in_row * 8,
-                            vals[8 * half : 8 * half + 8],
-                            d_k,
-                        )
-                else:
-                    st_shared_v4(params.s_kinv + off, ki_pack[4 * half : 4 * half + 4])
-                st_shared_v4(s_kr + box, kr_pack[4 * half : 4 * half + 4])
-                st_shared_v4(params.s_kdecay + off, kd_pack[4 * half : 4 * half + 4])
+            store_decay_keys(params, kh, decay_row, lane_in_row, kd_pack, ki_pack, kd32, ki32, restore=kr_pack)
 
         # ---- Q decay = Q exp2(g) (scale applies to the output) ---------------------------------
         qd_pack = []
@@ -526,21 +503,7 @@ class KdaBpropSummary(WarpSpecialized):
             qd_pack.append(fp32_to_fp16(qd0, qd1, dtype=io))
             qd32 += [qd0, qd1]
         with qk.produce() as qh:
-            qh.access("Qdecay", write=True, by="threads")
-            if cutlass.const_expr(self.tf32_decay):
-                s_qd32 = qh.view("Qdecay32", write=True).iterator.toint()
-            decay_stage = qh.index * self.qk_stage_bytes
-            for half in cutlass.range_constexpr(dk_halves):
-                off = decay_stage + 2 * box128(decay_row, half * 64 + lane_in_row * 8)
-                st_shared_v4(params.s_qdecay + off, qd_pack[4 * half : 4 * half + 4])
-                if cutlass.const_expr(self.tf32_decay):
-                    sts_tf32x8(
-                        s_qd32,
-                        decay_row,
-                        half * 64 + lane_in_row * 8,
-                        qd32[8 * half : 8 * half + 8],
-                        d_k,
-                    )
+            store_decay_queries(params.s_qdecay, qh, decay_row, lane_in_row, qd_pack, qd32, self.tf32_decay)
         return raw, kk, qk, dscale
 
     # ---- register MMA (warp 8): KK, L, T ----------------------------------------------------
@@ -573,9 +536,7 @@ class KdaBpropSummary(WarpSpecialized):
                 acc = cute.make_rmem_tensor((8,), Float32)
                 for i in cutlass.range_constexpr(8):
                     acc[i] = Float32(0.0)
-                operands = decay_stage_addresses(
-                    kh, "Kdecay", kh, params.s_kdecay, params.s_kinv, self.d_k, self.tf32_decay
-                )
+                operands = decay_stage_addresses(kh, "Kdecay", kh, params.s_kdecay, params.s_kinv)
                 mma_decay_16x16(acc, *operands, kd_offs, ki_offs, self.d_k, self.decay_t)
                 bh = beta.wait()
                 s_beta = bh.view(read=True).iterator.toint()
@@ -621,9 +582,7 @@ class KdaBpropSummary(WarpSpecialized):
                 acc = cute.make_rmem_tensor((8,), Float32)
                 for i in cutlass.range_constexpr(8):
                     acc[i] = Float32(0.0)
-                operands = decay_stage_addresses(
-                    qh, "Qdecay", kh, params.s_qdecay, params.s_kinv, self.d_k, self.tf32_decay
-                )
+                operands = decay_stage_addresses(qh, "Qdecay", kh, params.s_qdecay, params.s_kinv)
                 mma_decay_16x16(acc, *operands, qd_offs, ki_offs, self.d_k, self.decay_t)
                 for i in cutlass.range_constexpr(8):
                     r = lane // 4 + (8 if i % 4 >= 2 else 0)
@@ -674,7 +633,6 @@ class KdaBpropSummary(WarpSpecialized):
                 if cutlass.const_expr(self.seeded):
                     have = cutlass.Boolean(True)
                 kh = kk.wait()
-                kstage = kh.index * self.qk_stage_bytes
                 s_dui = self.buffer("Krestore")[None, kh.index].iterator.toint()
                 doh = dout.wait()
                 # ---- dU state term: CG1 staged D16 before rescaling D -------------------------
@@ -713,7 +671,7 @@ class KdaBpropSummary(WarpSpecialized):
                 # ---- D (+)= dO^T @ Q_decay -----------------------------------------------------
                 qh = qk.wait()
                 qh.access("Qdecay", read=True, by="umma")
-                qd_addr = params.s_qdecay + qh.index * self.qk_stage_bytes
+                qd_addr = stage_address(params.s_qdecay, qh.index)
                 desc_qd = desc_opaque(smem_desc(qd_addr, B_T * 128, 8 * 128, SWIZZLE_128B))
                 doh.access(read=True, by="umma")
                 if have:
@@ -745,7 +703,9 @@ class KdaBpropSummary(WarpSpecialized):
                 kh.access("Kdecay", read=True, by="umma")
                 mma_tmem_access(tmem, "nbdy", self.d_v, read=True)
                 mma_tmem_access(tmem, "dstate", self.d_v, read=True, write=True)
-                desc_kd = desc_opaque(smem_desc(params.s_kdecay + kstage, B_T * 128, 8 * 128, SWIZZLE_128B))
+                desc_kd = desc_opaque(
+                    smem_desc(stage_address(params.s_kdecay, kh.index), B_T * 128, 8 * 128, SWIZZLE_128B)
+                )
                 mma_ts(kterm_desc, nbdy_col, desc_kd, dstate_col, True)
                 th.commit()
                 kh.release()
@@ -984,9 +944,9 @@ class KdaBpropSummary(WarpSpecialized):
             s_k=addr["K"],
             s_g=addr["Gate"],
             s_do=addr["dO"],
-            s_kdecay=addr["Kdecay"],
-            s_kinv=addr["Kinv"],
-            s_qdecay=addr["Qdecay"],
+            s_kdecay=self.buffer("Kdecay"),
+            s_kinv=self.buffer("Kinv"),
+            s_qdecay=self.buffer("Qdecay"),
         )
         self.run_roles(params)
 
