@@ -219,9 +219,10 @@ def Effect.generic (e : Effect) : Bool := e.storage == .smem && e.access.agent =
 def Effect.isFill (e : Effect) : Bool := e == ⟨.smem, .tma, true⟩
 def Effect.isBulkRead (e : Effect) : Bool := e == ⟨.smem, .tma, false⟩
 
-/-- Ranks whose copy of the stage an access issued in rank `r` touches. -/
+/-- Ranks whose copy of the stage an access issued in rank `r` touches: its own unless a table
+says otherwise. -/
 def Chan.touches (c : Chan) (e : Effect) (r : Nat) : List Nat :=
-  if e.isFill then c.fill.getD r [] else if e.access.agent = .umma then c.pair.getD r [] else [r]
+  if e.isFill then c.fill.getD r [r] else if e.access.agent = .umma then c.pair.getD r [r] else [r]
 
 /-- A side's signal carries generic SMEM order to another CTA. `clusterSmem` publishes the
 signaller's own SMEM on FULL; its EMPTY side is commit-only and rests on the hardware
@@ -240,7 +241,10 @@ def Syncs (V : View) (generic : Bool) (e f : Event) : Prop :=
     f.who.cta ∈ V.chan.sent s.flip e.who.cta ∧
     (generic = true → e.who.cta = f.who.cta ∨ V.chan.wide s.flip = true)
 
-/-- Happens-before through this channel alone. -/
+/-- Happens-before through this channel alone. Every signal extends the order of its lane, also the
+asynchronous ones (a transaction count, `tcgen05.commit`): the premise `asyncRelay` of
+`CertContract.md`, which PTX does not state. It matters where an MMA or a fill stands between two
+thread accesses. -/
 inductive HB (V : View) (generic : Bool) (tr : List Event) : Event → Event → Prop where
   | po {e f} : e ∈ tr → f ∈ tr → e.who = f.who → e.time < f.time → HB V generic tr e f
   | sync {e f} : e ∈ tr → f ∈ tr → Syncs V generic e f → HB V generic tr e f
@@ -262,10 +266,11 @@ def Drained (tr : List Event) (u f : Event) : Prop :=
   f.who = u.who ∧ u.time < f.time ∧ ∃ n, f.act = .fence (.bulkWait n) ∧ n < groups tr u f.time
 
 /-- Which accesses a signal of mechanism `m` can publish: MMAs complete only through
-`tcgen05.commit`, fills only through the transaction count. -/
+`tcgen05.commit`, fills only through the transaction count. One elected lane issues a commit, which says
+nothing about the loads and stores of its warp's other lanes. -/
 def publishes (m : Mech) (e : Effect) : Bool :=
   match e.access.agent with
-  | .threads => m != .tma
+  | .threads => m == .threads || m == .warps
   | .umma => m == .umma
   | .tma => if e.access.write then m == .tma else m == .threads || m == .warps
 
@@ -283,8 +288,9 @@ structure Protects (V : View) (tr : List Event) (r : Nat) (su : Side) (eu ev : E
 
 def Clash (e f : Effect) : Prop := e.storage = f.storage ∧ (e.access.write = true ∨ f.access.write = true)
 
-/-- Two accesses to the same slot of rank `r`'s copy. Lanes sharing one lease epoch on one side
-are excluded: splitting a stage among them is a footprint obligation of the author. -/
+/-- Two accesses to the same slot of rank `r`'s copy, in different epochs or on opposite sides.
+Accesses of one side in one epoch are excluded, whoever makes them: joined roles, the lanes of a
+role, or one lane that needs a fence between its own two accesses. -/
 def Conflict (V : View) (r : Nat) (su sv : Side) (eu ev : Effect) (u v : Event) : Prop :=
   u.act = .use su eu ∧ v.act = .use sv ev ∧ Clash eu ev ∧
   u.epoch % V.chan.depth = v.epoch % V.chan.depth ∧ ¬(su = sv ∧ u.epoch = v.epoch) ∧

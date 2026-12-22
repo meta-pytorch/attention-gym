@@ -251,19 +251,23 @@ theorem apart_no_hb {V g tr u v} (h : apart V g tr u v = true) : ¬ HB V g tr u 
 
 /-- Some clause of `Protects` fails for `u` before `v`: the order itself, a completion no fence of
 the trace supplies, or the bytes landing on another word. -/
-def exposed (V : View) (tr : List Event) (r : Nat) (eu ev : Effect) (u v : Event) : Bool :=
+def exposed (V : View) (tr : List Event) (r : Nat) (su : Side) (eu ev : Effect) (u v : Event) : Bool :=
   apart V (eu.generic || ev.generic) tr u v ||
+  ((V.chan.seats su).any fun x => x.role == u.who.role && !publishes x.mech eu) ||
   ([Kind.tmemStore, .tmemLoad, .smemAsync].any fun k => pairRequires eu.storage k eu.access ev.access &&
     tr.all fun f => f.who != u.who || match f.act with | .fence (.run _) => false | _ => true) ||
   (eu.isBulkRead && tr.all fun f => match f.act with | .fence (.bulkWait _) => false | _ => true) ||
   (eu.isFill && tr.all fun t => t.act != .take .consumer || t.epoch != u.epoch || V.chan.word[r]? != some t.who.cta)
 
-theorem exposed_unprotected {V tr r su eu ev u v} (h : exposed V tr r eu ev u v = true) :
+theorem exposed_unprotected {V tr r su eu ev u v} (h : exposed V tr r su eu ev u v = true) :
     ¬ Protects V tr r su eu ev u v := by
   intro P
   simp only [exposed, Bool.or_eq_true] at h
-  rcases h with ((h | h) | h) | h
+  rcases h with (((h | h) | h) | h) | h
   · exact apart_no_hb h P.ordered
+  · simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at h
+    obtain ⟨x, m, a, b⟩ := h
+    rw [P.published x m a] at b; cases b
   · simp only [List.any_eq_true, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, bne_iff_ne] at h
     obtain ⟨k, _, need, none⟩ := h
     obtain ⟨f, fm, ⟨w, h⟩, _⟩ := P.fenced k need
@@ -286,7 +290,7 @@ def racy (V : View) (ts : List Turn) (i j r : Nat) : Bool :=
     | some u, some v => match u.act, v.act with
       | .use su eu, .use sv ev => clash eu ev && u.epoch % V.chan.depth == v.epoch % V.chan.depth &&
         !(su == sv && u.epoch == v.epoch) && (V.chan.touches eu u.who.cta).contains r &&
-        (V.chan.touches ev v.who.cta).contains r && exposed V s.tr r eu ev u v && exposed V s.tr r ev eu v u
+        (V.chan.touches ev v.who.cta).contains r && exposed V s.tr r su eu ev u v && exposed V s.tr r sv ev eu v u
       | _, _ => false
     | _, _ => false
 
@@ -480,6 +484,15 @@ theorem wrong_target : ¬ RaceFree (pair .clusterSmem [[0], [1]]) :=
 theorem wrong_word : ¬ RaceFree (landing [0, 1]) :=
   racy_not_raceFree (ts := [(⟨0, 0, 0⟩, 3, [true]), (⟨0, 1, 0⟩, 3, [true]), (⟨1, 0, 0⟩, 2, [true])]) (i := 4) (j := 7)
     (r := 1) (by decide +kernel)
+
+/-- The MMA role stores the stage with ordinary stores, which its `tcgen05.commit` does not publish. -/
+def elected : View where
+  chan := { depth := 1, producers := [{ role := 0, mech := .umma }], consumers := [{ role := 1, mech := .threads }],
+            writes := [store], reads := [load] }
+  roles := [{ lanes := 1, body := .loop (ops [.take .producer, .use .producer 0 store, .close .producer 0]) },
+            { lanes := 1, body := .loop (ops [.take .consumer, .use .consumer 0 load, .close .consumer 0]) }]
+theorem elected_commit : ¬ RaceFree elected :=
+  racy_not_raceFree (ts := [fills 1, reads 0 2]) (i := 1) (j := 4) (r := 0) (by decide +kernel)
 
 /-- A checker that skips the fences would violate the contract. -/
 theorem contract_discriminates : ¬ CertContract fun V => V.seated && V.links := fun h =>
