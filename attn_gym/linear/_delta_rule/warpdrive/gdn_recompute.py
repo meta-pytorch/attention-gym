@@ -132,6 +132,7 @@ from .ptx import (
     fmul2,
     fp32_to_fp16,
     ldmatrix,
+    scale_pairs,
     shfl_idx,
     st_shared_v4,
     sub_f16x2,
@@ -141,7 +142,7 @@ from .ptx import (
 )
 from .ragged import make_ragged_tmas
 from .raw_signals import RawSignals
-from .tmem_tiles import store_tmem, tmem_tile
+from .tmem_tiles import load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_step, smem_desc
 from .work_item import WorkItem
 
@@ -694,15 +695,14 @@ class GdnRecompute(WarpSpecialized):
     def restage(self, params: RecomputeParams, it: WorkItem, chunk, scale, ckpt, sig, tmem, me):
         """fp16 state into ``state_in``, the chunk's checkpoint, then ``state *= scale``."""
         io = self.io_dtype
-        lane0 = (32 * (me.tmem_row // 32)) << 16
-        state_col = tmem.ptr("state").toint()
-        state_in_col = tmem.ptr("state_in").toint()
+        warp = me.warp
+        state = tmem_tile(tmem, "state", warp, self.d_k)
+        operand = tmem_tile(tmem, "state_in", warp, self.d_k // 2, Int32)
         n_ld = self.d_k // 32
-        vecs = [tmem_ld("32x32b", 32, lane0 + state_col + i * 32) for i in range(n_ld)]
+        vals = load_tmem(state, 32)
+        vecs = [vals[32 * i : 32 * (i + 1)] for i in range(n_ld)]
         tmem.access("state_in", write=True)
-        for i in cutlass.range_constexpr(n_ld):
-            pack = [fp32_to_fp16(vecs[i][2 * j], vecs[i][2 * j + 1], dtype=io) for j in range(16)]
-            tmem_st("32x32b", lane0 + state_in_col + i * 16, pack)
+        store_operand(operand, vals, io, 32)
         cute.arch.fence_view_async_tmem_store()
         SIG.before_sync_and_arrive(sig, "state_in")
         if chunk >= it.write_start:
@@ -722,11 +722,7 @@ class GdnRecompute(WarpSpecialized):
                             off = box * self.d_v * BOX + row * BOX + swizzle_xor_128b(row, in_box)
                             st_shared_v4(base + off * 2, packs)
         for i in cutlass.range_constexpr(n_ld):
-            scaled = []
-            for j in cutlass.range_constexpr(16):
-                s0, s1 = fmul2(vecs[i][2 * j], vecs[i][2 * j + 1], scale, scale)
-                scaled += [s0, s1]
-            tmem_st("32x32b", lane0 + state_col + i * 32, scaled)
+            store_tmem(cute.local_tile(state, (32, 32), (i, 0)), scale_pairs(vecs[i], scale))
         cute.arch.fence_view_async_tmem_store()
         return ckpt
 

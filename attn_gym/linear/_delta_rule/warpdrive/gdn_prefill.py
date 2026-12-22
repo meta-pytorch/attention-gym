@@ -153,6 +153,7 @@ from .ptx import (
     fp32_to_fp16,
     ldmatrix,
     opaque_f32_zero,
+    scale_pairs,
     stmatrix,
     sub_f16x2,
     swizzle_xor_128b,
@@ -162,7 +163,7 @@ from .ptx import (
 from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, item_checkpoint_row, store_checkpoint
 from .state_seed import clear_state, seed_gdn
-from .tmem_tiles import tmem_tile
+from .tmem_tiles import load_tmem, store_operand, store_tmem, tmem_tile
 from .work_item import WorkItem, chunk_rows
 
 BOX_ELEMS = B_T * BOX  # one 64-row x 128-byte swizzled TMA box of 16-bit values
@@ -1077,15 +1078,13 @@ class GdnPrefill(WarpSpecialized):
         dtype = self.io_dtype
         tid, lane = me.tid, me.lane
         warp_lane = 32 * (me.tmem_row // 32)
-        lane0 = warp_lane << 16
-        state_col = tmem.ptr("state").toint()
-        state_in_col = tmem.ptr("state_in").toint()
+        tmem_warp = me.tmem_row // 32
+        state_tmem = tmem_tile(tmem, "state", tmem_warp, self.d_k)
         qs_col = tmem.ptr("qs").toint()
         cg1_col = tmem.ptr("cg1").toint()
         inp0_col = tmem.ptr("slot0").toint()
         inp1_col = tmem.ptr("slot1").toint()
         dv_halves = self.d_v // 64
-        n_ld = self.d_k // 32
         v_o_row = tid % 8 + (tid // 16 % 2) * 8
         if cutlass.const_expr(self.d_v == 128):
             o_col_base = (tid // 32 % 2) * 32
@@ -1106,55 +1105,22 @@ class GdnPrefill(WarpSpecialized):
             if cutlass.const_expr(wait_state):
                 sh = state.wait()
             tmem.access("state", read=True, write=True)
-            state_tmem = tmem_tile(tmem, "state", me.tmem_row // 32, self.d_k)
             self.store_chunk_checkpoint(params, checkpoint, state_tmem, row_valid)
             tmem.access("state_in", write=True)  # KS/QS(c - 1) read it before KV(c - 1) (§7 7)
-            state_halves = []
-            state_regs = [[Float32(0.0) for _ in range(n_ld)] for _ in range(32)]
-            if cutlass.const_expr(self.d_v == 64):
-                for hh in cutlass.range_constexpr(self.d_k // 64):
-                    state_halves.append(tmem_ld("16x256b", 8, lane0 + state_col + hh * 64))
-                pack = [
-                    fp32_to_fp16(state_halves[hh][2 * j], state_halves[hh][2 * j + 1], dtype=dtype)
-                    for hh in range(self.d_k // 64)
-                    for j in range(16)
-                ]
-                tmem_st("16x128b", lane0 + state_in_col, pack)
-            else:
-                for i in cutlass.range_constexpr(n_ld):
-                    vec = tmem_ld("32x32b", 32, lane0 + state_col + i * 32)
-                    for k in cutlass.range_constexpr(32):
-                        state_regs[k][i] = vec[k]
-                for i in cutlass.range_constexpr(n_ld):
-                    pack = [
-                        fp32_to_fp16(state_regs[2 * j][i], state_regs[2 * j + 1][i], dtype=dtype) for j in range(16)
-                    ]
-                    tmem_st("32x32b", lane0 + state_in_col + i * 16, pack)
+            # 16 value rows per warp at d_v 64 (16x256b, 64 columns per copy and one operand
+            # store), 32 at d_v 128 (32x32b, 32 columns per copy).
+            rows, columns = (16, 64) if self.d_v == 64 else (32, 32)
+            state_rows = cute.local_tile(state_tmem, (self.d_k, rows), (0, 0))
+            operand = tmem_tile(tmem, "state_in", tmem_warp, self.d_k // 2, Int32)
+            vals = load_tmem(state_rows, columns)
+            store_operand(
+                cute.local_tile(operand, (self.d_k // 2, rows), (0, 0)), vals, dtype, None if rows == 16 else 32
+            )
             self.publish_tmem("state_in")
-            if cutlass.const_expr(self.d_v == 64):
-                for hh in cutlass.range_constexpr(self.d_k // 64):
-                    scaled = []
-                    for j in cutlass.range_constexpr(16):
-                        s0, s1 = fmul2(
-                            state_halves[hh][2 * j],
-                            state_halves[hh][2 * j + 1],
-                            cumprod_total,
-                            cumprod_total,
-                        )
-                        scaled += [s0, s1]
-                    tmem_st("16x256b", lane0 + state_col + hh * 64, scaled)
-            else:
-                for i in cutlass.range_constexpr(n_ld):
-                    scaled = []
-                    for j in cutlass.range_constexpr(16):
-                        s0, s1 = fmul2(
-                            state_regs[2 * j][i],
-                            state_regs[2 * j + 1][i],
-                            cumprod_total,
-                            cumprod_total,
-                        )
-                        scaled += [s0, s1]
-                    tmem_st("32x32b", lane0 + state_col + i * 32, scaled)
+            per = columns * rows // 32
+            for b in cutlass.range_constexpr(self.d_k // columns):
+                scaled = scale_pairs(vals[b * per : (b + 1) * per], cumprod_total)
+                store_tmem(cute.local_tile(state_rows, (columns, rows), (b, 0)), scaled)
             # The KV GEMM accumulates S only after the decayed U, published after this (§7 8).
             cute.arch.fence_view_async_tmem_store()
             if cutlass.const_expr(wait_state):

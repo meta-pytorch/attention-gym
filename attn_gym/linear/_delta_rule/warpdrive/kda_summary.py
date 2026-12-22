@@ -123,9 +123,9 @@ from .kda_common import (
     check_operand_dtypes,
     decay_fragment_offsets,
     decay_stage_addresses,
+    decay_state_row,
     decay_tile,
     gate_fragment,
-    gate_offset,
     invert_solve,
     ldg_l2_f32,
     lds_f32,
@@ -160,18 +160,15 @@ from .ptx import (
     elect_sync,
     f16x2_to_f32,
     fmul2,
-    fp32_to_fp16,
-    ld_shared_f32,
     opaque_f32_zero,
     opaque_i32_zero,
     st_global_v,
     st_shared_v4,
     swizzle_xor_128b,
     tmem_ld,
-    tmem_st,
 )
 from .ragged import make_ragged_tmas
-from .tmem_tiles import tmem_tile
+from .tmem_tiles import load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
 RAW_STAGES = 8
@@ -549,9 +546,11 @@ class KdaSummary(WarpSpecialized):
             gate_offsets = [opaque_i32(raw_seg * (B_T * 64) + swizzle_xor_128b(j, raw_col, 2)) for j in range(8)]
         decay_row = warp * 4 + lane // 8
         lane_in_row = lane - (lane // 8) * 8
-        lane_base = tmem.base.toint() + ((32 * (warp % 4)) << 16)  # warp-uniform: this subpartition
-        cols = {
-            chain: (lane_base + tmem.cols(f"state_{name}"), lane_base + tmem.cols(f"sin_{name}"))
+        tiles = {
+            chain: (
+                tmem_tile(tmem, f"state_{name}", warp % 4, d_k),
+                tmem_tile(tmem, f"sin_{name}", warp % 4, d_k // 2, Int32),
+            )
             for chain, name in self.chain_names()
         }
         barrier = self.exchange0 if stage == 0 else self.exchange1
@@ -588,7 +587,7 @@ class KdaSummary(WarpSpecialized):
                         seg_base,
                         segment,
                         col,
-                        cols,
+                        tiles,
                     )
                 cum_base += n_local
                 sched, tile = next_tile(sched)
@@ -618,7 +617,7 @@ class KdaSummary(WarpSpecialized):
         seg_base,
         segment,
         col,
-        cols,
+        tiles,
     ):
         io = self.io_dtype
         d_k = self.d_k
@@ -695,31 +694,19 @@ class KdaSummary(WarpSpecialized):
 
         # ---- left key half of both states: fp16 operand, then decay by exp2(g_last) ---------
         for chain in cutlass.range_constexpr(self.first_chain, M + 1, CHAIN):
-            state_col, sin_col = cols[chain]
+            state, operand = tiles[chain]
+            left = cute.local_tile(state, (d_k // 2, 32), (0, 0))
             if c > 0:  # the previous chunk's left update has landed
                 with self.trace_region("sacc_l.wait"):
                     spin_wait(tstate + chain + SACC_L + ((c - 1) & 1), ((c - 1) >> 1) & 1)
             if local > 0:
-                blocks = [tmem_ld("32x32b", 32, state_col + b * 32) for b in range(dk_halves)]
-                for b in cutlass.range_constexpr(dk_halves):
-                    words = [fp32_to_fp16(blocks[b][2 * i], blocks[b][2 * i + 1], dtype=io) for i in range(16)]
-                    tmem_st("32x32b", sin_col + b * 16, words)
+                vals = load_tmem(left, 32)
+                store_operand(cute.local_tile(operand, (d_k // 4, 32), (0, 0)), vals, io, 32)
                 cute.arch.fence_view_async_tmem_store()
                 warp_arrive(tstate + chain + SIN_L)
                 for b in cutlass.range_constexpr(dk_halves):
-                    scaled = []
-                    for grp in cutlass.range_constexpr(8):
-                        dim = b * 32 + grp * 4
-                        f = ld_shared_f32(s_ex + gate_offset(B_T - 1, dim), 4)
-                        for t in cutlass.range_constexpr(2):
-                            s0, s1 = fmul2(
-                                blocks[b][grp * 4 + 2 * t],
-                                blocks[b][grp * 4 + 2 * t + 1],
-                                f[2 * t],
-                                f[2 * t + 1],
-                            )
-                            scaled += [s0, s1]
-                    tmem_st("32x32b", state_col + b * 32, scaled)
+                    scaled = decay_state_row(vals[b * 32 : (b + 1) * 32], b * 32, s_ex)
+                    store_tmem(cute.local_tile(left, (32, 32), (b, 0)), scaled)
                 cute.arch.fence_view_async_tmem_store()
         # Both left halves are decayed (with CG1's U operands).
         for chain in cutlass.range_constexpr(self.first_chain, M + 1, CHAIN):
@@ -772,6 +759,8 @@ class KdaSummary(WarpSpecialized):
         ov_hi = box128(ov_row, value_base + 16 + ov_col)
         tiles = {}
         for chain, name in self.chain_names():
+            tiles[chain, "state"] = tmem_tile(tmem, f"state_{name}", warp % 4, self.d_k)
+            tiles[chain, "sin"] = tmem_tile(tmem, f"sin_{name}", warp % 4, self.d_k // 2, Int32)
             tiles[chain, "u"] = tmem_tile(tmem, f"u_{name}", warp % 4, B_T)
             tiles[chain, "uin"] = tmem_tile(tmem, f"uin_{name}", warp % 4, B_T // 2, Int32)
         geo = (lane, cols, ov_lo, ov_hi, value_dim, row_valid_h, key_dim, row_valid_m, tiles)
@@ -890,7 +879,7 @@ class KdaSummary(WarpSpecialized):
     def seed_identity(self, geo, tstate, s_ex):
         """M's identity seed -> fp16 state operand (left half, then right, each published as
         soon as it is stored) and fp32 state decayed by the first chunk's exp2(g_last)."""
-        _l, cols, _lo, _hi, _vd, _rvh, key_dim, _rvm, _t = geo
+        _l, _c, _lo, _hi, _vd, _rvh, key_dim, _rvm, tiles = geo
         io = self.io_dtype
         zero = opaque_f32_zero()
         one = zero + Float32(1.0)
@@ -899,25 +888,13 @@ class KdaSummary(WarpSpecialized):
             vecs = []
             for i in cutlass.range_constexpr(blocks.start, blocks.stop):
                 vecs.append([one if key_dim == i * 16 + j else zero for j in range(16)])
-            for j, i in enumerate(blocks):
-                words = [fp32_to_fp16(vecs[j][2 * p], vecs[j][2 * p + 1], dtype=io) for p in range(8)]
-                tmem_st("32x32b", cols[M, "sin"] + i * 8, words)
+            state = cute.local_tile(tiles[M, "state"], (self.d_k // 2, 32), (half, 0))
+            operand = cute.local_tile(tiles[M, "sin"], (self.d_k // 4, 32), (half, 0))
+            store_operand(operand, [v for vec in vecs for v in vec], io, 16)
             cute.arch.fence_view_async_tmem_store()
             warp_arrive(tstate + M + (SIN_L if half == 0 else SIN_R))
             for j, i in enumerate(blocks):
-                scaled = []
-                for grp in cutlass.range_constexpr(4):
-                    dim = i * 16 + grp * 4
-                    f = ld_shared_f32(s_ex + gate_offset(B_T - 1, dim), 4)
-                    for t in cutlass.range_constexpr(2):
-                        s0, s1 = fmul2(
-                            vecs[j][grp * 4 + 2 * t],
-                            vecs[j][grp * 4 + 2 * t + 1],
-                            f[2 * t],
-                            f[2 * t + 1],
-                        )
-                        scaled += [s0, s1]
-                tmem_st("32x32b", cols[M, "state"] + i * 16, scaled)
+                store_tmem(cute.local_tile(state, (16, 32), (j, 0)), decay_state_row(vecs[j], i * 16, s_ex))
         cute.arch.fence_view_async_tmem_store()
 
     @cute.jit
@@ -961,41 +938,23 @@ class KdaSummary(WarpSpecialized):
     def right_half(self, params, tstate, n_upd, geo, chain: cutlass.Constexpr, exchange, eh):
         """``chain``'s right key half after the previous update: fp16 operand, then the fp32
         decay by exp2(g_last). Takes the exchange stage on the first chain."""
-        _l, cols, _lo, _hi, _vd, _rvh, _kd, _rvm, _t = geo
+        _l, _c, _lo, _hi, _vd, _rvh, _kd, _rvm, tiles = geo
         io = self.io_dtype
-        half_blocks = self.d_k // 32
         with self.trace_region("sacc_r.wait"):
             spin_wait(tstate + chain + SACC_R + (n_upd & 1), (n_upd >> 1) & 1)
-        state = []
-        for j in cutlass.range_constexpr(half_blocks):
-            state.append(tmem_ld("32x32b", 16, cols[chain, "state"] + (half_blocks + j) * 16))
-        for j in cutlass.range_constexpr(half_blocks):
-            words = [fp32_to_fp16(state[j][2 * p], state[j][2 * p + 1], dtype=io) for p in range(8)]
-            tmem_st("32x32b", cols[chain, "sin"] + (half_blocks + j) * 8, words)
+        # The right key half, 16 columns per copy.
+        right = cute.local_tile(tiles[chain, "state"], (self.d_k // 2, 32), (1, 0))
+        state = load_tmem(right, 16)
+        store_operand(cute.local_tile(tiles[chain, "sin"], (self.d_k // 4, 32), (1, 0)), state, io, 16)
         if cutlass.const_expr(chain == self.first_chain):
             eh = exchange.wait()
         s_ex = params.s_g + eh.index * (self.d_k * B_T * 4)
         if cutlass.const_expr(self.gate != "fp32"):
             s_ex = params.s_ex + eh.index * (self.d_k * B_T * 4)
-        scaled = []
-        for j in cutlass.range_constexpr(half_blocks):
-            block = []
-            for grp in cutlass.range_constexpr(4):
-                dim = (half_blocks + j) * 16 + grp * 4
-                f = ld_shared_f32(s_ex + gate_offset(B_T - 1, dim), 4)
-                for t in cutlass.range_constexpr(2):
-                    s0, s1 = fmul2(
-                        state[j][grp * 4 + 2 * t],
-                        state[j][grp * 4 + 2 * t + 1],
-                        f[2 * t],
-                        f[2 * t + 1],
-                    )
-                    block += [s0, s1]
-            scaled.append(block)
+        scaled = decay_state_row(state, self.d_k // 2, s_ex)
         cute.arch.fence_view_async_tmem_store()
         warp_arrive(tstate + chain + SIN_R)
-        for j in cutlass.range_constexpr(half_blocks):
-            tmem_st("32x32b", cols[chain, "state"] + (half_blocks + j) * 16, scaled[j])
+        store_tmem(right, scaled, 16)
         return exchange, eh
 
     @cute.jit
@@ -1046,7 +1005,7 @@ class KdaSummary(WarpSpecialized):
     def store_states(self, params, geo, piece, head, write_end, seqlen):
         """TMEM H and M -> ``state_h`` / ``state_m`` when the item ends its piece; an empty
         piece writes H = 0 and M = I."""
-        _l, cols, _lo, _hi, value_dim, row_valid_h, key_dim, row_valid_m, _t = geo
+        _l, _c, _lo, _hi, value_dim, row_valid_h, key_dim, row_valid_m, tiles = geo
         d_k = self.d_k
         outs = ((M, params.state_m, key_dim, row_valid_m),)
         if cutlass.const_expr(not self.transition_only):
@@ -1056,7 +1015,7 @@ class KdaSummary(WarpSpecialized):
                 for chain, out, row, valid in outs:
                     addr = (out.iterator + out.layout((piece, head, row, 0))).toint()
                     for kb in cutlass.range_constexpr(0, d_k, 32):
-                        vals = tmem_ld("32x32b", 32, cols[chain, "state"] + kb)
+                        vals = load_tmem(cute.local_tile(tiles[chain, "state"], (32, 32), (kb // 32, 0)))
                         if valid:
                             for g in cutlass.range_constexpr(8):
                                 st_global_v(

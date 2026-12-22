@@ -135,6 +135,7 @@ from .kda_common import (
     check_operand_dtypes,
     decay_fragment_offsets,
     decay_stage_addresses,
+    decay_state_row,
     decay_tile,
     gate_fragment,
     gate_offset,
@@ -191,8 +192,8 @@ from .ptx import (
 )
 from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, item_checkpoint_row, store_checkpoint
-from .state_seed import kda_seed_tiles, seed_kda, store_sin
-from .tmem_tiles import tmem_tile
+from .state_seed import kda_seed_tiles, seed_kda
+from .tmem_tiles import load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import (
     SWIZZLE_128B,
     MmaDesc,
@@ -1001,27 +1002,13 @@ class KdaPrefill(WarpSpecialized):
                 )
         if local > 0:
             store_checkpoint(checkpoint, chunk_start, state_tmem, lane < self.d_v // 4, 0, d_k // 2)
-            state_col = state_tmem.iterator.toint()
-            sin_col = sin_tmem.iterator.toint()
-            state = cute.make_rmem_tensor((d_k // 2,), Float32)
+            # 32 value rows per warp at d_v 128 (32x32b, 32 columns per copy), 16 at d_v 64 (16x256b).
+            rows = 32 if self.d_v == 128 else 16
+            columns = 32 if rows == 32 else None
+            left = cute.local_tile(state_tmem, (d_k // 2, rows), (0, 0))
             # The state-operand store and its wait::st order this read before the state update.
-            if cutlass.const_expr(self.d_v == 128):
-                blocks = [tmem_ld("32x32b", 32, state_col + b * 32) for b in range(dk_halves)]
-                for b in cutlass.range_constexpr(dk_halves):
-                    for i in cutlass.range_constexpr(32):
-                        state[b * 32 + i] = blocks[b][i]
-                for b in cutlass.range_constexpr(dk_halves):
-                    words = [fp32_to_fp16(blocks[b][2 * i], blocks[b][2 * i + 1], dtype=io) for i in range(16)]
-                    tmem_st("32x32b", sin_col + b * 16, words)
-            else:
-                vals = tmem_ld("16x256b", d_k // 16, state_col)
-                for i in cutlass.range_constexpr(d_k // 4):
-                    state[i] = vals[i]
-                words = []
-                for m in cutlass.range_constexpr(d_k // 16):
-                    words.append(fp32_to_fp16(vals[4 * m], vals[4 * m + 1], dtype=io))
-                    words.append(fp32_to_fp16(vals[4 * m + 2], vals[4 * m + 3], dtype=io))
-                tmem_st("16x128b", sin_col, words)
+            state = load_tmem(left, columns)
+            store_operand(cute.local_tile(sin_tmem, (d_k // 4, rows), (0, 0)), state, io, columns)
             cute.arch.fence_view_async_tmem_store()
             warp_arrive(state_signals + STATE_SLOT["left_state_operand_ready"])
             if cutlass.const_expr(params.entry_states is not None):  # noqa: SIM102 (static, then dynamic)
@@ -1029,18 +1016,8 @@ class KdaPrefill(WarpSpecialized):
                     self.store_entry(params, entry[0], entry[2], state, 0, lane)
             if cutlass.const_expr(self.d_v == 128):
                 for b in cutlass.range_constexpr(dk_halves):
-                    scaled = []
-                    for grp in cutlass.range_constexpr(8):
-                        f = ld_shared_f32(s_ex + gate_offset(B_T - 1, b * 32 + grp * 4, layout), 4)
-                        for t in cutlass.range_constexpr(2):
-                            s0, s1 = fmul2(
-                                state[b * 32 + grp * 4 + 2 * t],
-                                state[b * 32 + grp * 4 + 2 * t + 1],
-                                f[2 * t],
-                                f[2 * t + 1],
-                            )
-                            scaled += [s0, s1]
-                    tmem_st("32x32b", state_col + b * 32, scaled)
+                    scaled = decay_state_row(state[b * 32 : (b + 1) * 32], b * 32, s_ex, layout)
+                    store_tmem(cute.local_tile(left, (32, 32), (b, 0)), scaled)
             else:
                 scaled = []
                 for m in cutlass.range_constexpr(d_k // 16):
@@ -1052,10 +1029,9 @@ class KdaPrefill(WarpSpecialized):
                         s_ex + 4 * (base + (pack_col_x if cutlass.const_expr(sxor & 4) else pack_col)),
                         2,
                     )
-                    s0, s1 = fmul2(state[4 * m], state[4 * m + 1], f[0], f[1])
-                    s2, s3 = fmul2(state[4 * m + 2], state[4 * m + 3], f[0], f[1])
-                    scaled += [s0, s1, s2, s3]
-                tmem_st("16x256b", state_col, scaled)
+                    scaled += fmul2(state[4 * m], state[4 * m + 1], f[0], f[1])
+                    scaled += fmul2(state[4 * m + 2], state[4 * m + 3], f[0], f[1])
+                store_tmem(left, scaled)
             cute.arch.fence_view_async_tmem_store()
         # The decayed left half joins the U operand from stage_state.
         warp_arrive(state_signals + STATE_SLOT["state_update_inputs_ready"])
@@ -1102,8 +1078,14 @@ class KdaPrefill(WarpSpecialized):
         ov_hi = box128(ov_row, value_base + 16 + ov_col)
         pack_col = opaque_i32(2 * (lane % 4))
         pack_col_x = opaque_i32(2 * (lane % 4) ^ 4)
-        # Region tiles are built where they are used: (tmem, me) carries no registers.
-        tiles = (tmem, me)
+        tiles = {
+            # The seed's tiles (me.tmem_row // 32) unless d_k is 64: at d_k 128 a warp-uniform
+            # state tile spills the chain-piece kernel, at 64 it saves 0.1-0.4%.
+            "state": tmem_tile(tmem, "state", warp % 4, self.d_k) if cutlass.const_expr(self.d_k == 64) else state,
+            "sin": sin,
+            "u": tmem_tile(tmem, "u", warp % 4, B_T),
+            "uin": tmem_tile(tmem, "uin", warp % 4, B_T // 2, Int32),
+        }
         geo = (lane, lane_base, cols, ov_lo, ov_hi, pack_col, pack_col_x, value_dim, row_valid, tiles)
         entry_row = self.entry_row(warp, lane)
         # Completed waits on the KS and U accumulators and on the right-half state updates.
@@ -1169,7 +1151,6 @@ class KdaPrefill(WarpSpecialized):
                         n_u,
                         n_upd,
                         geo,
-                        sin,
                         active,
                         (compute_start + local) * B_T,
                         seqlen,
@@ -1187,7 +1168,7 @@ class KdaPrefill(WarpSpecialized):
                         )
                     n_upd += 1
                     output_accum, output_tiles = self.drain_o(params, output_accum, output_tiles, geo, active)
-                    store_checkpoint(checkpoint, write_end * B_T, self.region(tiles, "state"), row_valid, 0, self.d_k)
+                    store_checkpoint(checkpoint, write_end * B_T, tiles["state"], row_valid, 0, self.d_k)
                 final_dst = params.work_items[tile, FINAL_DST]
                 if cutlass.const_expr(self.store_final_state):
                     self.final_state(
@@ -1299,13 +1280,6 @@ class KdaPrefill(WarpSpecialized):
         eh.release(signal=False)  # signal-only channel (see __init__)
         return gate_prefix, n_ks, n_u
 
-    def region(self, tiles, name):
-        """This warp's tile of a stage_state region (see the role)."""
-        tmem, me = tiles
-        if name == "uin":
-            return tmem_tile(tmem, name, me.warp % 4, B_T // 2, Int32)
-        return tmem_tile(tmem, name, me.warp % 4, self.d_k if name == "state" else B_T)
-
     @cute.jit
     def stage_u(self, state_signals, n_u, geo):
         """Publish U in the input dtype for the state update, then in TF32 for A @ U if needed."""
@@ -1325,8 +1299,8 @@ class KdaPrefill(WarpSpecialized):
             warp_arrive(state_signals + STATE_SLOT["tf32_output_operand_ready"])
         else:
             stage_u16(
-                self.region(tiles, "u"),
-                self.region(tiles, "uin"),
+                tiles["u"],
+                tiles["uin"],
                 self.io_dtype,
                 state_signals + STATE_SLOT["state_update_inputs_ready"],
             )
@@ -1355,7 +1329,6 @@ class KdaPrefill(WarpSpecialized):
         n_u,
         n_upd,
         geo,
-        sin,
         active,
         chunk_start,
         seqlen,
@@ -1367,7 +1340,6 @@ class KdaPrefill(WarpSpecialized):
         lane, lane_base, cols, ov_lo, ov_hi, pack_col, pack_col_x, _vd, row_valid, tiles = geo
         io = self.io_dtype
         d_k = self.d_k
-        half_blocks = d_k // 32
         stage = raw_beta_wait(input_tiles, beta_weights, n_raw, self.raw_stages, fence=False)
         with self.trace_region("right_state_updated.wait"):
             spin_wait(
@@ -1375,23 +1347,15 @@ class KdaPrefill(WarpSpecialized):
                 (n_upd >> 1) & 1,
             )
         n_upd += 1
-        store_checkpoint(checkpoint, chunk_start, self.region(tiles, "state"), row_valid, d_k // 2, d_k // 2)
+        store_checkpoint(checkpoint, chunk_start, tiles["state"], row_valid, d_k // 2, d_k // 2)
+        # 32 value rows per warp at d_v 128 (32x32b, 16 columns per copy), 16 at d_v 64 (16x256b).
+        rows = 32 if self.d_v == 128 else 16
+        columns = 16 if rows == 32 else None
+        right = cute.local_tile(tiles["state"], (d_k // 2, rows), (1, 0))
         # The state-operand store and its wait::st order this read before the state update.
-        if cutlass.const_expr(self.d_v == 128):
-            state = cute.make_rmem_tensor((d_k // 2,), Float32)
-            for j in cutlass.range_constexpr(half_blocks):
-                vals = tmem_ld("32x32b", 16, lane_base + cols["state"] + (half_blocks + j) * 16)
-                for i in cutlass.range_constexpr(16):
-                    state[j * 16 + i] = vals[i]
-        else:
-            state = tmem_ld("16x256b", d_k // 16, lane_base + cols["state"] + d_k // 2)
+        state = load_tmem(right, columns)
         oh = output_tiles.acquire()
-        if cutlass.const_expr(self.d_v == 128):
-            for j in cutlass.range_constexpr(half_blocks):
-                dst = cute.local_tile(sin, (8, 32), (half_blocks + j, 0))
-                store_sin(dst, cute.local_tile(state, (16,), (j,)), io)
-        else:
-            store_sin(cute.local_tile(sin, (d_k // 4, 16), (1, 0)), state, io)
+        store_operand(cute.local_tile(tiles["sin"], (d_k // 4, rows), (1, 0)), state, io, columns)
         if cutlass.const_expr(params.entry_states is not None):  # noqa: SIM102 (static, then dynamic)
             if entry[1]:
                 self.store_entry(params, entry[0], entry[2], state, 1, lane)
@@ -1399,16 +1363,10 @@ class KdaPrefill(WarpSpecialized):
         s_ex = params.s_g + eh.index * (d_k * B_T * 4)
         if cutlass.const_expr(self.gate != "fp32"):
             s_ex = params.s_ex + eh.index * (d_k * B_T * 4)
-        scaled = cute.make_rmem_tensor((d_k // 2,), Float32)
         if cutlass.const_expr(self.d_v == 128):
-            for j in cutlass.range_constexpr(half_blocks):
-                for grp in cutlass.range_constexpr(4):
-                    dim = (half_blocks + j) * 16 + grp * 4
-                    f = ld_shared_f32(s_ex + gate_offset(B_T - 1, dim, gate_tile(d_k)), 4)
-                    for t in cutlass.range_constexpr(2):
-                        k = j * 16 + grp * 4 + 2 * t
-                        scaled[k], scaled[k + 1] = fmul2(state[k], state[k + 1], f[2 * t], f[2 * t + 1])
+            scaled = decay_state_row(state, d_k // 2, s_ex, gate_tile(d_k))
         else:
+            scaled = []
             for m in cutlass.range_constexpr(d_k // 16):
                 dim = d_k // 2 + 8 * m
                 seg = dim // 32
@@ -1418,26 +1376,14 @@ class KdaPrefill(WarpSpecialized):
                     s_ex + 4 * (base + (pack_col_x if cutlass.const_expr(sxor & 4) else pack_col)),
                     2,
                 )
-                scaled[4 * m], scaled[4 * m + 1] = fmul2(state[4 * m], state[4 * m + 1], f[0], f[1])
-                scaled[4 * m + 2], scaled[4 * m + 3] = fmul2(state[4 * m + 2], state[4 * m + 3], f[0], f[1])
+                scaled += fmul2(state[4 * m], state[4 * m + 1], f[0], f[1])
+                scaled += fmul2(state[4 * m + 2], state[4 * m + 3], f[0], f[1])
         cute.arch.fence_view_async_tmem_store()
         warp_arrive(state_signals + STATE_SLOT["right_state_operand_ready"])
         oa = output_accum.wait()
         # Ordered before oa.release() by the state store below and stage_y's wait::st.
         o_lo, o_hi = self.load_o(geo, oa.index)
-        if cutlass.const_expr(self.d_v == 128):
-            for j in cutlass.range_constexpr(half_blocks):
-                tmem_st(
-                    "32x32b",
-                    lane_base + cols["state"] + (half_blocks + j) * 16,
-                    [scaled[j * 16 + i] for i in range(16)],
-                )
-        else:
-            tmem_st(
-                "16x256b",
-                lane_base + cols["state"] + d_k // 2,
-                [scaled[i] for i in range(d_k // 4)],
-            )
+        store_tmem(right, scaled, columns)
         self.stage_o(params, oh, o_lo, o_hi, ov_lo, ov_hi, active)
         # ---- Y = beta (V - K_decay S), U -------------------------------------------------------
         v_lo, v_hi = load_v(params.s_v, stage, ov_lo, ov_hi, lane, chunk_start, seqlen, self.d_v)
@@ -1532,7 +1478,7 @@ class KdaPrefill(WarpSpecialized):
                 if cutlass.const_expr(self.paged_state > 0):
                     row = slot
                 dst = out[row, head_o, value_dim + v_offset, None]
-                store_tmem_state(dst, self.region(tiles, "state"), row_valid, 0, self.d_k, self.state_align)
+                store_tmem_state(dst, tiles["state"], row_valid, 0, self.d_k, self.state_align)
         else:
             if cutlass.const_expr(self.paged_state > 0):
                 if row_valid and owns and clear_empty:

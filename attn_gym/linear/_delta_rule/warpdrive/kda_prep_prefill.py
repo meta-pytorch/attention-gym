@@ -146,8 +146,8 @@ from .ptx import (
 )
 from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
-from .state_seed import kda_seed_tiles, seed_kda, store_sin
-from .tmem_tiles import tmem_tile
+from .state_seed import kda_seed_tiles, seed_kda
+from .tmem_tiles import load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
 D_V = 64  # value tile width: the driver only runs the prep scheme under the d_v split
@@ -461,10 +461,10 @@ class KdaPrepPrefill(WarpSpecialized):
         io, d_k = self.io_dtype, self.d_k
         lane, warp = me.lane, me.warp
         pack_col = opaque_i32(2 * (lane % 4))
-        lane_base = tmem.base.toint() + ((32 * warp) << 16)  # warp-uniform: this subpartition
-        state_tmem = tmem_tile(tmem, "state", warp, d_k)
-        state_col = lane_base + tmem.cols("state")
-        sin_col = lane_base + tmem.cols("sin")
+        state = tmem_tile(tmem, "state", warp, d_k)
+        # The left key half of this warp's 16 value rows.
+        left = cute.local_tile(state, (d_k // 2, 16), (0, 0))
+        left_in = cute.local_tile(tmem_tile(tmem, "sin", warp, d_k // 2, Int32), (d_k // 4, 16), (0, 0))
         cum = Int32(0)
         while work.valid:
             unit, _, _ = work.item
@@ -491,26 +491,21 @@ class KdaPrepPrefill(WarpSpecialized):
                         store_checkpoint(
                             checkpoint,
                             (compute_start + local) * B_T,
-                            state_tmem,
+                            state,
                             lane < 16,
                             0,
                             d_k // 2,
                         )
-                        vals = tmem_ld("16x256b", d_k // 16, state_col)
-                        words = []
-                        for m in cutlass.range_constexpr(d_k // 16):
-                            words.append(fp32_to_fp16(vals[4 * m], vals[4 * m + 1], dtype=io))
-                            words.append(fp32_to_fp16(vals[4 * m + 2], vals[4 * m + 3], dtype=io))
-                        tmem_st("16x128b", sin_col, words)
+                        vals = load_tmem(left)
+                        store_operand(left_in, vals, io)
                         cute.arch.fence_view_async_tmem_store()
                         warp_arrive(tstate + SIN_L)
                         scaled = []
                         for m in cutlass.range_constexpr(d_k // 16):
                             f = ld_shared_f32(s_diag + 4 * (8 * m + pack_col), 2)
-                            s0, s1 = fmul2(vals[4 * m], vals[4 * m + 1], f[0], f[1])
-                            s2, s3 = fmul2(vals[4 * m + 2], vals[4 * m + 3], f[0], f[1])
-                            scaled += [s0, s1, s2, s3]
-                        tmem_st("16x256b", state_col, scaled)
+                            scaled += fmul2(vals[4 * m], vals[4 * m + 1], f[0], f[1])
+                            scaled += fmul2(vals[4 * m + 2], vals[4 * m + 3], f[0], f[1])
+                        store_tmem(left, scaled)
                         cute.arch.fence_view_async_tmem_store()
                     warp_arrive(tstate + UIN)  # the left half is decayed (with CG2's Y operand)
                     rh.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
@@ -589,7 +584,10 @@ class KdaPrepPrefill(WarpSpecialized):
         state, sin = kda_seed_tiles(tmem, me.tmem_row // 32, self.d_k)
         names = ["state", "ks", "uin"] + (["y32"] if self.tf32_solve else [])
         cols = {name: lane_base + tmem.cols(name) for name in names}
-        tiles = {"state": tmem_tile(tmem, "state", warp, self.d_k)}
+        tiles = {
+            "state": tmem_tile(tmem, "state", warp, self.d_k),
+            "sin": tmem_tile(tmem, "sin", warp, self.d_k // 2, Int32),
+        }
         geo = (
             lane,
             cols,
@@ -650,7 +648,6 @@ class KdaPrepPrefill(WarpSpecialized):
                         n_ks,
                         n_upd,
                         geo,
-                        sin,
                         (compute_start + local) * B_T,
                         seqlen,
                         checkpoint,
@@ -749,7 +746,7 @@ class KdaPrepPrefill(WarpSpecialized):
             warp_arrive(tstate + Y32)
 
     @cute.jit
-    def cg2_chunk(self, params, raw, tstate, n_ks, n_upd, geo, sin, chunk_start, seqlen, checkpoint):
+    def cg2_chunk(self, params, raw, tstate, n_ks, n_upd, geo, chunk_start, seqlen, checkpoint):
         """A chunk after the first: right state half (b16 operand, diag decay), then Y."""
         lane, cols, ov, pack_col, _vd, tiles = geo
         io = self.io_dtype
@@ -762,17 +759,18 @@ class KdaPrepPrefill(WarpSpecialized):
             spin_wait(tstate + SACC_R + (n_upd & 3), (n_upd >> 2) & 1)
         n_upd += 1
         store_checkpoint(checkpoint, chunk_start, tiles["state"], lane < 16, d_k // 2, d_k // 2)
-        vals = tmem_ld("16x256b", d_k // 16, cols["state"] + d_k // 2)
-        store_sin(cute.local_tile(sin, (d_k // 4, 16), (1, 0)), vals, io)
+        # The right key half of this warp's 16 value rows.
+        right = cute.local_tile(tiles["state"], (d_k // 2, 16), (1, 0))
+        vals = load_tmem(right)
+        store_operand(cute.local_tile(tiles["sin"], (d_k // 4, 16), (1, 0)), vals, io)
         scaled = []
         for m in cutlass.range_constexpr(d_k // 16):
             f = ld_shared_f32(s_diag + 4 * (d_k // 2 + 8 * m + pack_col), 2)
-            s0, s1 = fmul2(vals[4 * m], vals[4 * m + 1], f[0], f[1])
-            s2, s3 = fmul2(vals[4 * m + 2], vals[4 * m + 3], f[0], f[1])
-            scaled += [s0, s1, s2, s3]
+            scaled += fmul2(vals[4 * m], vals[4 * m + 1], f[0], f[1])
+            scaled += fmul2(vals[4 * m + 2], vals[4 * m + 3], f[0], f[1])
         cute.arch.fence_view_async_tmem_store()
         warp_arrive(tstate + SIN_R)
-        tmem_st("16x256b", cols["state"] + d_k // 2, scaled)
+        store_tmem(right, scaled)
         # ---- Y = V - k_decay S ----------------------------------------------------------------
         v, _ = load_v(params.s_v, rh.index, ov, None, lane, chunk_start, seqlen, D_V)
         with self.trace_region("ks.wait"):

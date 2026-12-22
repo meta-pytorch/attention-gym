@@ -88,6 +88,15 @@ def opaque_i32_zero():
 
 
 @cute.jit
+def scale_pairs(vals, scale) -> list:
+    """Every value of ``vals`` (an even count) times ``scale``, two per FMUL2."""
+    out = []
+    for i in cutlass.range_constexpr(0, len(vals), 2):
+        out += fmul2(vals[i], vals[i + 1], scale, scale)
+    return out
+
+
+@cute.jit
 def fmul2(a_lo, a_hi, b_lo, b_hi):
     """Packed fp32 multiply ``(a_lo * b_lo, a_hi * b_hi)`` (SM100 FMUL2)."""
     return inline_ptx(

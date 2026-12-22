@@ -128,9 +128,9 @@ from .kda_common import (
     check_operand_dtypes,
     decay_fragment_offsets,
     decay_stage_addresses,
+    decay_state_row,
     decay_tile,
     gate_fragment,
-    gate_offset,
     invert_solve,
     lds_f32,
     lds_v4,
@@ -165,16 +165,13 @@ from .ptx import (
     elect_sync,
     f16x2_to_f32,
     fmul2,
-    fp32_to_fp16,
     ld_global_v,
-    ld_shared_f32,
     st_shared_v4,
     swizzle_xor_128b,
     tmem_ld,
-    tmem_st,
 )
 from .ragged import make_ragged_tmas
-from .tmem_tiles import tmem_tile
+from .tmem_tiles import load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
 CG0_WARPS = [range(4), range(4, 8)]  # two round-robin compute-group-0 instances
@@ -561,9 +558,9 @@ class KdaRecompute(WarpSpecialized):
             gate_offsets = [opaque_i32(raw_seg * (B_T * 64) + swizzle_xor_128b(j, raw_col, 2)) for j in range(8)]
         decay_row = warp * 4 + lane // 8
         lane_in_row = lane - (lane // 8) * 8
-        lane_base = tmem.base.toint() + ((32 * (warp % 4)) << 16)  # warp-uniform: this subpartition
-        state_col = lane_base + tmem.cols("state")
-        sin_col = lane_base + tmem.cols("sin")
+        # The left key half of this warp's 32 rows.
+        left = cute.local_tile(tmem_tile(tmem, "state", warp % 4, d_k), (d_k // 2, 32), (0, 0))
+        left_in = cute.local_tile(tmem_tile(tmem, "sin", warp % 4, d_k // 2, Int32), (d_k // 4, 32), (0, 0))
         ckpt_row, ckpt_valid = self._state_row(lane, warp % 4)
         barrier = self.exchange_sync[stage]
         raw_next = Int32(0)  # next raw epoch this instance takes (both instances join raw)
@@ -604,8 +601,8 @@ class KdaRecompute(WarpSpecialized):
                         seg_base,
                         segment,
                         col,
-                        state_col,
-                        sin_col,
+                        left,
+                        left_in,
                         ckpt_row,
                         ckpt_valid,
                     )
@@ -641,8 +638,8 @@ class KdaRecompute(WarpSpecialized):
         seg_base,
         segment,
         col,
-        state_col,
-        sin_col,
+        left,
+        left_in,
         ckpt_row,
         ckpt_valid,
     ):
@@ -725,28 +722,13 @@ class KdaRecompute(WarpSpecialized):
             with self.trace_region("sacc_l.wait"):
                 spin_wait(tstate + SACC_L + ((c - 1) & 1), ((c - 1) >> 1) & 1)
         if local > 0:
-            blocks = [tmem_ld("32x32b", 32, state_col + b * 32) for b in range(dk_halves)]
-            packed = []
-            for b in cutlass.range_constexpr(dk_halves):
-                words = [fp32_to_fp16(blocks[b][2 * i], blocks[b][2 * i + 1], dtype=io) for i in range(16)]
-                tmem_st("32x32b", sin_col + b * 16, words)
-                packed.append(words)
+            state = load_tmem(left, 32)
+            packed = store_operand(left_in, state, io, 32)
             cute.arch.fence_view_async_tmem_store()
             warp_arrive(tstate + SIN_L)
             for b in cutlass.range_constexpr(dk_halves):
-                scaled = []
-                for grp in cutlass.range_constexpr(8):
-                    dim = b * 32 + grp * 4
-                    f = ld_shared_f32(s_ex + gate_offset(B_T - 1, dim), 4)
-                    for t in cutlass.range_constexpr(2):
-                        s0, s1 = fmul2(
-                            blocks[b][grp * 4 + 2 * t],
-                            blocks[b][grp * 4 + 2 * t + 1],
-                            f[2 * t],
-                            f[2 * t + 1],
-                        )
-                        scaled += [s0, s1]
-                tmem_st("32x32b", state_col + b * 32, scaled)
+                scaled = decay_state_row(state[b * 32 : (b + 1) * 32], b * 32, s_ex)
+                store_tmem(cute.local_tile(left, (32, 32), (b, 0)), scaled)
             cute.arch.fence_view_async_tmem_store()
             if store_row:
                 self.ckpt_left(params, row_index, packed, ckpt_row, ckpt_valid)
@@ -766,7 +748,7 @@ class KdaRecompute(WarpSpecialized):
                 for wg in cutlass.range_constexpr(4):
                     st_shared_v4(
                         params.s_ckpt + self._ckpt_offset(stage, ckpt_row, b * 32 + wg * 8),
-                        packed[b][wg * 4 : wg * 4 + 4],
+                        packed[b * 16 + wg * 4 : b * 16 + wg * 4 + 4],
                     )
         cute.arch.fence_view_async_shared()
         warp_arrive(full + stage)
@@ -798,7 +780,12 @@ class KdaRecompute(WarpSpecialized):
         cols = {name: tmem.cols(name) for name in ("state", "sin", "ks", "u", "yin", "uin")}
         ov_lo = box128(ov_row, value_base + ov_col)
         ov_hi = box128(ov_row, value_base + 16 + ov_col)
-        tiles = {"u": tmem_tile(tmem, "u", warp % 4, B_T), "uin": tmem_tile(tmem, "uin", warp % 4, B_T // 2, Int32)}
+        tiles = {
+            "state": tmem_tile(tmem, "state", warp % 4, self.d_k),
+            "sin": tmem_tile(tmem, "sin", warp % 4, self.d_k // 2, Int32),
+            "u": tmem_tile(tmem, "u", warp % 4, B_T),
+            "uin": tmem_tile(tmem, "uin", warp % 4, B_T // 2, Int32),
+        }
         geo = (lane, lane_base, cols, ov_lo, ov_hi, value_dim, row_valid, tiles)
         # Completed waits on the KS and U accumulators and on the right-half state updates.
         n_ks = Int32(0)
@@ -936,7 +923,7 @@ class KdaRecompute(WarpSpecialized):
         as it is stored), fp32 state decayed by the first chunk's exp2(g_last), and with
         ``with_row`` (the item writes chunk 0) the chunk-0 checkpoint row from the operand
         words."""
-        _l, lane_base, cols, _lo, _hi, value_dim, row_valid, _t = geo
+        _l, _lb, _c, _lo, _hi, value_dim, row_valid, tiles = geo
         io = self.io_dtype
         if cutlass.const_expr(not self.entry_states):
             src = params.state_in[batch, head, value_dim, None]
@@ -950,28 +937,13 @@ class KdaRecompute(WarpSpecialized):
                     vals += [as_f32(w) for w in ld_global_v(quad.iterator.toint(), Int32, 4)]
             else:
                 vals = load_state(cute.local_tile(src, (self.d_k // 2,), (half,)))
-            vecs = [vals[16 * j : 16 * j + 16] for j in range(half_blocks)]
-            packed = []
-            for j, i in enumerate(blocks):
-                words = [fp32_to_fp16(vecs[j][2 * p], vecs[j][2 * p + 1], dtype=io) for p in range(8)]
-                tmem_st("32x32b", lane_base + cols["sin"] + i * 8, words)
-                packed.append(words)
+            state = cute.local_tile(tiles["state"], (self.d_k // 2, 32), (half, 0))
+            packed = store_operand(cute.local_tile(tiles["sin"], (self.d_k // 4, 32), (half, 0)), vals, io, 16)
             cute.arch.fence_view_async_tmem_store()
             warp_arrive(tstate + (SIN_L if half == 0 else SIN_R))
             for j, i in enumerate(blocks):
-                scaled = []
-                for grp in cutlass.range_constexpr(4):
-                    dim = i * 16 + grp * 4
-                    f = ld_shared_f32(s_ex + gate_offset(B_T - 1, dim), 4)
-                    for t in cutlass.range_constexpr(2):
-                        s0, s1 = fmul2(
-                            vecs[j][grp * 4 + 2 * t],
-                            vecs[j][grp * 4 + 2 * t + 1],
-                            f[2 * t],
-                            f[2 * t + 1],
-                        )
-                        scaled += [s0, s1]
-                tmem_st("32x32b", lane_base + cols["state"] + i * 16, scaled)
+                scaled = decay_state_row(vals[16 * j : 16 * j + 16], i * 16, s_ex)
+                store_tmem(cute.local_tile(state, (16, 32), (j, 0)), scaled)
             if cutlass.const_expr(with_row):
                 if cutlass.const_expr(half == 0):
                     ch = ckpt.acquire()
@@ -981,7 +953,7 @@ class KdaRecompute(WarpSpecialized):
                         for wg in cutlass.range_constexpr(2):
                             st_shared_v4(
                                 params.s_ckpt + self._ckpt_offset(ch.index, value_dim, i * 16 + wg * 8),
-                                packed[j][wg * 4 : wg * 4 + 4],
+                                packed[j * 8 + wg * 4 : j * 8 + wg * 4 + 4],
                             )
         cute.arch.fence_view_async_tmem_store()
         if cutlass.const_expr(with_row):
@@ -1040,7 +1012,7 @@ class KdaRecompute(WarpSpecialized):
         seqlen,
     ):
         """A chunk after the first: right state half (operand, decay, checkpoint), Y, U."""
-        lane, lane_base, cols, ov_lo, ov_hi, value_dim, row_valid, _t = geo
+        lane, lane_base, cols, ov_lo, ov_hi, value_dim, row_valid, tiles = geo
         io = self.io_dtype
         d_k = self.d_k
         half_blocks = d_k // 32
@@ -1048,35 +1020,18 @@ class KdaRecompute(WarpSpecialized):
         with self.trace_region("sacc_r.wait"):
             spin_wait(tstate + SACC_R + (n_upd & 1), (n_upd >> 1) & 1)
         n_upd += 1
-        state = [tmem_ld("32x32b", 16, lane_base + cols["state"] + (half_blocks + j) * 16) for j in range(half_blocks)]
-        packed = []
-        for j in cutlass.range_constexpr(half_blocks):
-            words = [fp32_to_fp16(state[j][2 * p], state[j][2 * p + 1], dtype=io) for p in range(8)]
-            tmem_st("32x32b", lane_base + cols["sin"] + (half_blocks + j) * 8, words)
-            packed.append(words)
+        # The right key half of this warp's 32 rows, 16 columns per copy.
+        right = cute.local_tile(tiles["state"], (d_k // 2, 32), (1, 0))
+        state = load_tmem(right, 16)
+        packed = store_operand(cute.local_tile(tiles["sin"], (d_k // 4, 32), (1, 0)), state, io, 16)
         eh = exchange.wait()
         s_ex = params.s_g + eh.index * (d_k * B_T * 4)
         if cutlass.const_expr(self.gate != "fp32"):
             s_ex = params.s_ex + eh.index * (d_k * B_T * 4)
-        scaled = []
-        for j in cutlass.range_constexpr(half_blocks):
-            vals = []
-            for grp in cutlass.range_constexpr(4):
-                dim = (half_blocks + j) * 16 + grp * 4
-                f = ld_shared_f32(s_ex + gate_offset(B_T - 1, dim), 4)
-                for t in cutlass.range_constexpr(2):
-                    s0, s1 = fmul2(
-                        state[j][grp * 4 + 2 * t],
-                        state[j][grp * 4 + 2 * t + 1],
-                        f[2 * t],
-                        f[2 * t + 1],
-                    )
-                    vals += [s0, s1]
-            scaled.append(vals)
+        scaled = decay_state_row(state, d_k // 2, s_ex)
         cute.arch.fence_view_async_tmem_store()
         warp_arrive(tstate + SIN_R)
-        for j in cutlass.range_constexpr(half_blocks):
-            tmem_st("32x32b", lane_base + cols["state"] + (half_blocks + j) * 16, scaled[j])
+        store_tmem(right, scaled, 16)
         # ---- the right key half of the chunk's checkpoint row -------------------------------
         if store_row:
             with ckpt.produce(skip_fence="after", reason=AFTER_FENCE_COVERED) as ch:
@@ -1087,7 +1042,7 @@ class KdaRecompute(WarpSpecialized):
                             dk = (half_blocks + j) * 16 + wg * 8
                             st_shared_v4(
                                 params.s_ckpt + self._ckpt_offset(ch.index, value_dim, dk),
-                                packed[j][wg * 4 : wg * 4 + 4],
+                                packed[j * 8 + wg * 4 : j * 8 + wg * 4 + 4],
                             )
         # ---- Y = beta (V - K_decay S), U -------------------------------------------------------
         v_lo, v_hi = load_v(params.s_v, stage, ov_lo, ov_hi, lane, chunk_start, seqlen, self.d_v)
