@@ -28,7 +28,7 @@ def _key_tile(dtype, dim, dim_v, shared_memory):
     # also cannot fit 64 BF16 keys at width 512. Keep the choice common to both APIs.
     if dtype == torch.float32 and max(dim, dim_v) >= 256:
         return 16
-    if max(dim, dim_v) > 256 and shared_memory < 147456:
+    if max(dim, dim_v) > 256 and shared_memory < 163840:
         return 16
     return 64
 
@@ -40,12 +40,262 @@ def _head_tile(dtype, dim, dim_v, shared_memory):
 
 
 @triton.jit
-def _load_cache(K, strides, page, slot, head, dims, valid_rows, WIDTH: tl.constexpr):
+def _row_ptrs(
+    base_ptr,
+    row_indices,
+    dims,
+    strides,
+    UNIT_LAST_STRIDE: tl.constexpr,
+    ALIGNED_16B: tl.constexpr,
+):
+    if UNIT_LAST_STRIDE:
+        base = ptr_offset(row_indices, strides[:3])
+        if ALIGNED_16B:
+            align: tl.constexpr = 128 // base_ptr.dtype.element_ty.primitive_bitwidth
+            base = tl.multiple_of(base, (1, align))
+        return base_ptr + base + dims[None, :]
+    return base_ptr + ptr_offset(row_indices + (dims[None, :],), strides)
+
+
+@triton.jit
+def _load_cache(
+    K,
+    strides,
+    page,
+    slot,
+    head,
+    dims,
+    valid_rows,
+    WIDTH: tl.constexpr,
+    UNIT_LAST_STRIDE: tl.constexpr,
+    ALIGNED_16B: tl.constexpr,
+):
     return tl.load(
-        K + ptr_offset((page[:, None], slot[:, None], head, dims[None, :]), strides),
+        _row_ptrs(K, (page[:, None], slot[:, None], head), dims, strides, UNIT_LAST_STRIDE, ALIGNED_16B),
         valid_rows[:, None] & (dims[None, :] < WIDTH),
         0.0,
     )
+
+
+@triton.jit
+def _load_straddling_cache(
+    K,
+    WK,
+    strides_k,
+    strides_wk,
+    page,
+    slot,
+    wpage,
+    wslot,
+    head,
+    dims,
+    sparse,
+    valid_rows,
+    WIDTH: tl.constexpr,
+    UNIT_LAST_STRIDE: tl.constexpr,
+    ALIGNED_16B: tl.constexpr,
+):
+    # Select row pointers rather than loaded tiles so only one (BN, WIDTH) tile is live in registers.
+    if UNIT_LAST_STRIDE:
+        k_base = ptr_offset((page[:, None], slot[:, None], head), strides_k[:3])
+        wk_base = ptr_offset((wpage[:, None], wslot[:, None], head), strides_wk[:3])
+        row_ptrs = tl.where(sparse[:, None], K + k_base, WK + wk_base)
+        if ALIGNED_16B:
+            # Triton pointer tt.divisibility is in bytes, unlike integer offsets (in elements).
+            row_ptrs = tl.multiple_of(row_ptrs, (1, 16))
+        ptrs = row_ptrs + dims[None, :]
+    else:
+        k_ptrs = K + ptr_offset((page[:, None], slot[:, None], head, dims[None, :]), strides_k)
+        wk_ptrs = WK + ptr_offset((wpage[:, None], wslot[:, None], head, dims[None, :]), strides_wk)
+        ptrs = tl.where(sparse[:, None], k_ptrs, wk_ptrs)
+    return tl.load(ptrs, valid_rows[:, None] & (dims[None, :] < WIDTH), 0.0)
+
+
+@triton.jit
+def _single_pool_tile(
+    q,
+    qr,
+    accumulator,
+    maximum,
+    denominator,
+    K,
+    V,
+    KR,
+    Table,
+    strides_k,
+    strides_v,
+    strides_kr,
+    table_strides,
+    sequence,
+    batch,
+    kv_head,
+    entry,
+    valid,
+    head_valid,
+    dims,
+    dims_v,
+    dims_r,
+    PAGE,
+    D: tl.constexpr,
+    DV: tl.constexpr,
+    DR: tl.constexpr,
+    BN: tl.constexpr,
+    SCALE: tl.constexpr,
+    PAGED: tl.constexpr,
+    V_IS_K: tl.constexpr,
+    UNIT_LAST_STRIDE: tl.constexpr,
+    ALIGNED_16B: tl.constexpr,
+    offset_type: tl.constexpr,
+):
+    """Load one BN-key tile from a single KV pool and merge into online softmax state."""
+    if PAGED:
+        page = tl.load(
+            Table + ptr_offset((sequence, entry // PAGE), table_strides),
+            valid,
+            0,
+        ).to(offset_type)
+        slot = entry % PAGE
+    else:
+        page = tl.full((BN,), 0, offset_type) + batch
+        slot = entry
+    keys = _load_cache(K, strides_k, page, slot, kv_head, dims, valid, D, UNIT_LAST_STRIDE, ALIGNED_16B)
+    logits = tl.dot(q, tl.trans(keys), input_precision="tf32x3")
+    if DR:
+        ropes = _load_cache(KR, strides_kr, page, slot, kv_head, dims_r, valid, DR, UNIT_LAST_STRIDE, ALIGNED_16B)
+        logits += tl.dot(qr, tl.trans(ropes), input_precision="tf32x3")
+    logits = tl.where(head_valid[:, None] & valid[None, :], logits * SCALE, -float("inf"))
+    if V_IS_K:
+        values = keys
+    else:
+        values = _load_cache(V, strides_v, page, slot, kv_head, dims_v, valid, DV, UNIT_LAST_STRIDE, ALIGNED_16B)
+    return online_softmax_update(accumulator, maximum, denominator, logits, values, WIDE_FP16_PV=True)
+
+
+@triton.jit
+def _straddling_tile(
+    q,
+    qr,
+    accumulator,
+    maximum,
+    denominator,
+    K,
+    V,
+    KR,
+    Table,
+    WK,
+    WV,
+    WR,
+    WTable,
+    strides_k,
+    strides_v,
+    strides_kr,
+    table_strides,
+    strides_wk,
+    strides_wv,
+    strides_wr,
+    wtable_strides,
+    sequence,
+    batch,
+    kv_head,
+    entry,
+    sparse,
+    valid,
+    head_valid,
+    dims,
+    dims_v,
+    dims_r,
+    PAGE,
+    WPAGE,
+    D: tl.constexpr,
+    DV: tl.constexpr,
+    DR: tl.constexpr,
+    BN: tl.constexpr,
+    SCALE: tl.constexpr,
+    PAGED: tl.constexpr,
+    V_IS_K: tl.constexpr,
+    UNIT_LAST_STRIDE: tl.constexpr,
+    ALIGNED_16B: tl.constexpr,
+    offset_type: tl.constexpr,
+):
+    """Load one BN-key tile straddling separate sparse and window KV pools."""
+    sparse_valid = sparse & valid
+    window_valid = ~sparse & valid
+    if PAGED:
+        page = tl.load(
+            Table + ptr_offset((sequence, entry // PAGE), table_strides),
+            sparse_valid,
+            0,
+        ).to(offset_type)
+        wpage = tl.load(
+            WTable + ptr_offset((sequence, entry // WPAGE), wtable_strides),
+            window_valid,
+            0,
+        ).to(offset_type)
+        slot, wslot = entry % PAGE, entry % WPAGE
+    else:
+        page = tl.full((BN,), 0, offset_type) + batch
+        wpage = page
+        slot = entry
+        wslot = entry
+    keys = _load_straddling_cache(
+        K,
+        WK,
+        strides_k,
+        strides_wk,
+        page,
+        slot,
+        wpage,
+        wslot,
+        kv_head,
+        dims,
+        sparse,
+        valid,
+        D,
+        UNIT_LAST_STRIDE,
+        ALIGNED_16B,
+    )
+    logits = tl.dot(q, tl.trans(keys), input_precision="tf32x3")
+    if DR:
+        ropes = _load_straddling_cache(
+            KR,
+            WR,
+            strides_kr,
+            strides_wr,
+            page,
+            slot,
+            wpage,
+            wslot,
+            kv_head,
+            dims_r,
+            sparse,
+            valid,
+            DR,
+            UNIT_LAST_STRIDE,
+            ALIGNED_16B,
+        )
+        logits += tl.dot(qr, tl.trans(ropes), input_precision="tf32x3")
+    logits = tl.where(head_valid[:, None] & valid[None, :], logits * SCALE, -float("inf"))
+    if V_IS_K:
+        values = keys
+    else:
+        values = _load_straddling_cache(
+            V,
+            WV,
+            strides_v,
+            strides_wv,
+            page,
+            slot,
+            wpage,
+            wslot,
+            kv_head,
+            dims_v,
+            sparse,
+            valid,
+            DV,
+            UNIT_LAST_STRIDE,
+            ALIGNED_16B,
+        )
+    return online_softmax_update(accumulator, maximum, denominator, logits, values, WIDE_FP16_PV=True)
 
 
 # Triton 3.9 still specializes tuple members. Pass arbitrary layout strides as
@@ -185,6 +435,11 @@ def _attention(
     PAGED: tl.constexpr,
     HAS_CU: tl.constexpr,
     HAS_SINK: tl.constexpr,
+    V_IS_K: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    SAME_WINDOW_POOL: tl.constexpr,
+    UNIT_LAST_STRIDE: tl.constexpr,
+    ALIGNED_16B: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
 ):
     offset_type: tl.constexpr = tl.int64 if USE_INT64_OFFSETS else tl.int32
@@ -202,10 +457,10 @@ def _attention(
     strides_wk = offset_strides((wk_page, wk_slot, wk_head, wk_dim), USE_INT64_OFFSETS)
     strides_wv = offset_strides((wv_page, wv_slot, wv_head, wv_dim), USE_INT64_OFFSETS)
     row = batch * T + query
-    count = tl.load(Counts + row)
+    count = tl.load(Counts + row).to(offset_type)
+    table_strides = offset_strides((table_seq, table_page), USE_INT64_OFFSETS)
+    wtable_strides = offset_strides((wtable_seq, wtable_page), USE_INT64_OFFSETS)
     if PAGED:
-        table_strides = offset_strides((table_seq, table_page), USE_INT64_OFFSETS)
-        wtable_strides = offset_strides((wtable_seq, wtable_page), USE_INT64_OFFSETS)
         sequence = tl.load(Meta + row * 3)
         window_start = tl.load(Meta + row * 3 + 1)
         window_end = tl.load(Meta + row * 3 + 2)
@@ -223,66 +478,204 @@ def _attention(
     dims = tl.arange(0, BD)
     dims_v = tl.arange(0, BV)
     q = tl.load(
-        Q + ptr_offset((batch, heads[:, None], query, dims[None, :]), strides_q),
+        _row_ptrs(Q, (batch, heads[:, None], query), dims, strides_q, UNIT_LAST_STRIDE, ALIGNED_16B),
         head_valid[:, None] & (dims[None, :] < D),
         0.0,
     )
+    dims_r = tl.arange(0, BR)
+    strides_kr = offset_strides((kr_page, kr_slot, kr_head, kr_dim), USE_INT64_OFFSETS)
+    strides_wr = offset_strides((wr_page, wr_slot, wr_head, wr_dim), USE_INT64_OFFSETS)
     if DR:
-        dims_r = tl.arange(0, BR)
         strides_qr = offset_strides((qr_batch, qr_head, qr_token, qr_dim), USE_INT64_OFFSETS)
-        strides_kr = offset_strides((kr_page, kr_slot, kr_head, kr_dim), USE_INT64_OFFSETS)
-        strides_wr = offset_strides((wr_page, wr_slot, wr_head, wr_dim), USE_INT64_OFFSETS)
         qr = tl.load(
-            QR + ptr_offset((batch, heads[:, None], query, dims_r[None, :]), strides_qr),
+            _row_ptrs(QR, (batch, heads[:, None], query), dims_r, strides_qr, UNIT_LAST_STRIDE, ALIGNED_16B),
             head_valid[:, None] & (dims_r[None, :] < DR),
             0.0,
         )
+    else:
+        qr = q
     maximum = tl.full((BH,), -float("inf"), tl.float32)
     denominator = tl.full((BH,), 0.0, tl.float32)
     accumulator = tl.zeros((BH, BV), tl.float32)
-    for start in range(0, total, BN):
-        column = start + tl.arange(0, BN)
-        sparse = column < count
-        selected = tl.load(Indices + row * TOPK + column, sparse, 0)
-        entry = tl.where(sparse, selected, window_start + column - count)
-        entry = entry.to(offset_type)
-        valid = column < total
-        sparse_valid = sparse & valid
-        window_valid = ~sparse & valid
-        if PAGED:
-            page = tl.load(
-                Table + ptr_offset((sequence, entry // PAGE), table_strides),
-                sparse_valid,
-                0,
+    if SAME_WINDOW_POOL or not HAS_WINDOW:
+        for start in range(0, total, BN):
+            column = start + tl.arange(0, BN)
+            valid = column < total
+            if HAS_WINDOW:
+                sparse = column < count
+                selected = tl.load(Indices + row * TOPK + column, sparse, 0)
+                entry = tl.where(sparse, selected, window_start + column - count).to(offset_type)
+            else:
+                entry = tl.load(Indices + row * TOPK + column, valid, 0).to(offset_type)
+            accumulator, maximum, denominator = _single_pool_tile(
+                q,
+                qr,
+                accumulator,
+                maximum,
+                denominator,
+                K,
+                V,
+                KR,
+                Table,
+                strides_k,
+                strides_v,
+                strides_kr,
+                table_strides,
+                sequence,
+                batch,
+                kv_head,
+                entry,
+                valid,
+                head_valid,
+                dims,
+                dims_v,
+                dims_r,
+                PAGE,
+                D,
+                DV,
+                DR,
+                BN,
+                SCALE,
+                PAGED,
+                V_IS_K,
+                UNIT_LAST_STRIDE,
+                ALIGNED_16B,
+                offset_type,
             )
-            wpage = tl.load(
-                WTable + ptr_offset((sequence, entry // WPAGE), wtable_strides),
-                window_valid,
-                0,
+    else:
+        # Split into pure sparse tiles, at most one straddling tile, and pure window tiles.
+        # Every tile covers the exact same BN columns and runs identical FP operations.
+        full_sparse = count - (count % BN)
+        all_valid = tl.full((BN,), True, tl.int1)
+        for start in range(0, full_sparse, BN):
+            column = start + tl.arange(0, BN)
+            entry = tl.load(Indices + row * TOPK + column).to(offset_type)
+            accumulator, maximum, denominator = _single_pool_tile(
+                q,
+                qr,
+                accumulator,
+                maximum,
+                denominator,
+                K,
+                V,
+                KR,
+                Table,
+                strides_k,
+                strides_v,
+                strides_kr,
+                table_strides,
+                sequence,
+                batch,
+                kv_head,
+                entry,
+                all_valid,
+                head_valid,
+                dims,
+                dims_v,
+                dims_r,
+                PAGE,
+                D,
+                DV,
+                DR,
+                BN,
+                SCALE,
+                PAGED,
+                V_IS_K,
+                UNIT_LAST_STRIDE,
+                ALIGNED_16B,
+                offset_type,
             )
-            slot, wslot = entry % PAGE, entry % WPAGE
-        else:
-            page = tl.full((BN,), 0, offset_type) + batch
-            wpage = page
-            slot = entry
-            wslot = entry
-        page = page.to(offset_type)
-        wpage = wpage.to(offset_type)
-        ks = _load_cache(K, strides_k, page, slot, kv_head, dims, sparse_valid, D)
-        kw = _load_cache(WK, strides_wk, wpage, wslot, kv_head, dims, window_valid, D)
-        keys = tl.where(sparse[:, None], ks, kw)
-        vs = _load_cache(V, strides_v, page, slot, kv_head, dims_v, sparse_valid, DV)
-        vw = _load_cache(WV, strides_wv, wpage, wslot, kv_head, dims_v, window_valid, DV)
-        values = tl.where(sparse[:, None], vs, vw)
-        logits = tl.dot(q, tl.trans(keys), input_precision="tf32x3")
-        if DR:
-            rs = _load_cache(KR, strides_kr, page, slot, kv_head, dims_r, sparse_valid, DR)
-            rw = _load_cache(WR, strides_wr, wpage, wslot, kv_head, dims_r, window_valid, DR)
-            logits += tl.dot(qr, tl.trans(tl.where(sparse[:, None], rs, rw)), input_precision="tf32x3")
-        logits = tl.where(head_valid[:, None] & valid[None, :], logits * SCALE, -float("inf"))
-        accumulator, maximum, denominator = online_softmax_update(
-            accumulator, maximum, denominator, logits, values, WIDE_FP16_PV=True
-        )
+        if full_sparse < count:
+            column = full_sparse + tl.arange(0, BN)
+            sparse = column < count
+            selected = tl.load(Indices + row * TOPK + column, sparse, 0)
+            entry = tl.where(sparse, selected, window_start + column - count).to(offset_type)
+            valid = column < total
+            accumulator, maximum, denominator = _straddling_tile(
+                q,
+                qr,
+                accumulator,
+                maximum,
+                denominator,
+                K,
+                V,
+                KR,
+                Table,
+                WK,
+                WV,
+                WR,
+                WTable,
+                strides_k,
+                strides_v,
+                strides_kr,
+                table_strides,
+                strides_wk,
+                strides_wv,
+                strides_wr,
+                wtable_strides,
+                sequence,
+                batch,
+                kv_head,
+                entry,
+                sparse,
+                valid,
+                head_valid,
+                dims,
+                dims_v,
+                dims_r,
+                PAGE,
+                WPAGE,
+                D,
+                DV,
+                DR,
+                BN,
+                SCALE,
+                PAGED,
+                V_IS_K,
+                UNIT_LAST_STRIDE,
+                ALIGNED_16B,
+                offset_type,
+            )
+        window_tile_start = tl.where(full_sparse < count, full_sparse + BN, full_sparse)
+        for start in range(window_tile_start, total, BN):
+            column = start + tl.arange(0, BN)
+            valid = column < total
+            entry = (window_start + column - count).to(offset_type)
+            accumulator, maximum, denominator = _single_pool_tile(
+                q,
+                qr,
+                accumulator,
+                maximum,
+                denominator,
+                WK,
+                WV,
+                WR,
+                WTable,
+                strides_wk,
+                strides_wv,
+                strides_wr,
+                wtable_strides,
+                sequence,
+                batch,
+                kv_head,
+                entry,
+                valid,
+                head_valid,
+                dims,
+                dims_v,
+                dims_r,
+                WPAGE,
+                D,
+                DV,
+                DR,
+                BN,
+                SCALE,
+                PAGED,
+                V_IS_K,
+                UNIT_LAST_STRIDE,
+                ALIGNED_16B,
+                offset_type,
+            )
     key_scale = 1.0
     if HAS_SINK:
         # Merge the zero-value sink without adding a column to the value dot.
@@ -296,7 +689,7 @@ def _attention(
     output = accumulator * tl.where(denominator > 0, key_scale / denominator, 0.0)[:, None]
     strides_o = offset_strides((o_batch, o_head, o_token, o_dim), USE_INT64_OFFSETS)
     tl.store(
-        Out + ptr_offset((batch, heads[:, None], query, dims_v[None, :]), strides_o),
+        _row_ptrs(Out, (batch, heads[:, None], query), dims_v, strides_o, UNIT_LAST_STRIDE, ALIGNED_16B),
         output,
         head_valid[:, None] & (dims_v[None, :] < DV),
     )
@@ -307,6 +700,20 @@ def _attention(
             lse = tl.where(total == 0, sink, lse)
         strides_lse = offset_strides((lse_batch, lse_head, lse_token), USE_INT64_OFFSETS)
         tl.store(Lse + ptr_offset((batch, heads, query), strides_lse), lse, head_valid)
+
+
+def _same_tensor(a, b):
+    return a is b or (
+        a is not None
+        and b is not None
+        and a.device == b.device
+        and a.device.type == "cuda"
+        and a.dtype == b.dtype
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.data_ptr() != 0
+        and a.data_ptr() == b.data_ptr()
+    )
 
 
 def _launch(
@@ -324,6 +731,7 @@ def _launch(
     kv_heads,
     scale,
     window=0,
+    has_window=True,
     cu_seqlens=None,
     query_rope=None,
     key_rope=None,
@@ -341,11 +749,17 @@ def _launch(
     dim_r = 0 if query_rope is None else query_rope.shape[-1]
     if max(dim, dim_v) > 512 or dim_r > 128:
         raise ValueError("batch-invariant sparse attention requires head dims <= 512 and RoPE <= 128")
-    local_key = key if local_key is None else local_key
-    local_value = value if local_value is None else local_value
     query_rope = query if not dim_r else query_rope
     key_rope = key if not dim_r else key_rope
-    local_rope = key_rope if local_rope is None else local_rope
+    if not has_window:
+        local_key = key
+        local_value = value
+        local_rope = key_rope
+        window_table = table
+    else:
+        local_key = key if local_key is None else local_key
+        local_value = value if local_value is None else local_value
+        local_rope = key_rope if local_rope is None else local_rope
     qkv = (query, key, value, local_key, local_value)
     ropes = (query_rope, key_rope, local_rope)
     routing = (indices, counts, cu_seqlens, table, window_table, metadata)
@@ -359,12 +773,31 @@ def _launch(
     shared_memory = get_device_properties(query.device.index).shared_memory_per_block_optin
     block_d = max(16, triton.next_power_of_2(dim))
     block_v = max(16, triton.next_power_of_2(dim_v))
+    block_r = max(16, triton.next_power_of_2(dim_r))
     block_n = _key_tile(query.dtype, block_d, block_v, shared_memory)
     wide_counts = tokens + indices.shape[-1] + block_n - 1 >= 2**31
     if table is not None:
         wide_counts |= max(table.shape[1] * key.shape[1], window_table.shape[1] * local_key.shape[1]) >= 2**31
     head_tile = _head_tile(query.dtype, dim, dim_v, shared_memory)
     head_tiles = kv_heads * triton.cdiv(heads // kv_heads, head_tile)
+    v_is_k = _same_tensor(value, key) and _same_tensor(local_value, local_key)
+    same_window_pool = not has_window or (
+        _same_tensor(local_key, key)
+        and _same_tensor(local_value, value)
+        and _same_tensor(local_rope, key_rope)
+        and (table is None or _same_tensor(window_table, table))
+    )
+    unit_last_stride = all(tensor.stride(-1) == 1 for tensor in (*qkv, *ropes, out))
+    elem_align = max(1, 16 // query.element_size())
+    aligned_16b = unit_last_stride and all(
+        tensor.data_ptr() % 16 == 0 and all(s % elem_align == 0 for s in tensor.stride()[:-1])
+        for tensor in (*qkv, *ropes, out)
+    )
+    num_warps = 8 if max(block_d, block_v) > 256 and shared_memory >= 163840 else 4
+    effective_d = block_d + (block_r if dim_r else 0)
+    num_stages = (
+        2 if shared_memory >= 163840 and query.dtype != torch.float32 and max(effective_d, block_v) <= 256 else 1
+    )
     # CUDA grid Y is limited to 65535; keep the full token range on grid X.
     for batch_start in range(0, batch, 65535):
         grid = (tokens, min(65535, batch - batch_start), head_tiles)
@@ -385,7 +818,7 @@ def _launch(
             DR=dim_r,
             BD=block_d,
             BV=block_v,
-            BR=max(16, triton.next_power_of_2(dim_r)),
+            BR=block_r,
             BN=block_n,
             BH=head_tile,
             WINDOW=window,
@@ -393,9 +826,14 @@ def _launch(
             PAGED=table is not None,
             HAS_CU=cu_seqlens is not None,
             HAS_SINK=sink is not None,
+            V_IS_K=v_is_k,
+            HAS_WINDOW=has_window,
+            SAME_WINDOW_POOL=same_window_pool,
+            UNIT_LAST_STRIDE=unit_last_stride,
+            ALIGNED_16B=aligned_16b,
             int64_offsets=wide_counts,
-            num_warps=4,
-            num_stages=1,
+            num_warps=num_warps,
+            num_stages=num_stages,
             enable_fp_fusion=False,
         )
 
@@ -431,12 +869,17 @@ def gather_forward(
     def cache(tensor):
         return None if tensor is None else tensor.permute(0, 2, 1, 3)
 
+    key = cache(sparse_kv)
+    value = key if sparse_v is None else cache(sparse_v)
+    local_key = cache(local_kv)
+    local_value = local_key if local_v is None else cache(local_v)
+
     _launch(
         query,
-        cache(sparse_kv),
-        cache(sparse_kv if sparse_v is None else sparse_v),
-        cache(local_kv),
-        cache(local_kv if local_v is None else local_v),
+        key,
+        value,
+        local_key,
+        local_value,
         rows,
         counts,
         sink,
@@ -445,6 +888,7 @@ def gather_forward(
         kv_heads=kv_heads,
         scale=scale,
         window=window,
+        has_window=window > 0,
         cu_seqlens=cu_seqlens,
         query_rope=query_rope,
         key_rope=cache(sparse_rope),
@@ -567,6 +1011,7 @@ def paged_forward(
         None if lse is None else lse.T.unsqueeze(0),
         kv_heads=key.shape[2],
         scale=scale,
+        has_window=window > 0 or (shared_window and index_block_size > 1),
         table=table,
         window_table=window_table,
         metadata=metadata,

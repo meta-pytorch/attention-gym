@@ -380,12 +380,13 @@ def test_gather_operator_contract(permuted, no_benchmarking):
 
 
 @gpu
-def test_gather_tokens_and_topk_reuse_batch_invariant_kernels(triton_compiles):
+@pytest.mark.parametrize("head_dim", [24, 32])
+def test_gather_tokens_and_topk_reuse_batch_invariant_kernels(head_dim, triton_compiles):
     for tokens, topk in ((1, 1), (16, 16), (17, 17)):
         inputs = make_gather_attn_test_inputs(
             heads=4,
             kv_heads=1,
-            head_dim=32,
+            head_dim=head_dim,
             tokens=tokens,
             sparse_tokens=tokens,
             topk=topk,
@@ -393,7 +394,7 @@ def test_gather_tokens_and_topk_reuse_batch_invariant_kernels(triton_compiles):
             dtype=torch.bfloat16,
         )
         gather_attn(**inputs, sliding_window_size=3, kernel_options=OPTIONS)
-    # Cross the stride specialization classes for both the LSE and the indices.
+    # Cross the stride specialization classes for operands (head_dim=24), LSE, and indices.
     assert triton_compiles["_attention"] == 1
     assert triton_compiles["_resolve_selected_rows"] == 1
 
@@ -514,6 +515,176 @@ def test_large_fp32_gather(dim, small_head_tile, monkeypatch):
 
 
 @gpu
+def test_gather_split_boundaries_aliasing_and_alignment_bits(no_benchmarking):
+    # Cover 0 sparse (pure window), exact BN=64 (no straddle), and 67 (pure sparse + straddle + pure window).
+    inputs = make_gather_attn_test_inputs(
+        batch=1,
+        heads=16,
+        kv_heads=1,
+        head_dim=128,
+        tokens=150,
+        sparse_tokens=150,
+        topk=70,
+        separate_values=False,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    indices = torch.full((1, 150, 70), -1, device="cuda", dtype=torch.int32)
+    for row, count in ((140, 0), (141, 64), (142, 67), (143, 70)):
+        indices[0, row, :count] = torch.arange(count, device="cuda", dtype=torch.int32)
+    inputs["kv_indices"] = indices
+    inputs["local_kv"] = inputs["sparse_kv"]
+    kwargs = {"sliding_window_size": 75, "kernel_options": OPTIONS, "return_aux": AuxRequest(lse=True)}
+    same_out, same_aux = gather_attn(**inputs, **kwargs)
+    ref_out, ref_aux = gather_attn(**inputs, sliding_window_size=75, impl="reference", return_aux=AuxRequest(lse=True))
+    torch.testing.assert_close(same_out, ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(same_aux.lse, ref_aux.lse, atol=2e-5, rtol=2e-5)
+
+    # Distinct local pool triggers the 3-phase split path; bits must match the single-pool path.
+    split_inputs = {**inputs, "local_kv": inputs["sparse_kv"].clone()}
+    split_out, split_aux = gather_attn(**split_inputs, **kwargs)
+    assert torch.equal(split_out, same_out)
+    assert torch.equal(split_aux.lse, same_aux.lse)
+
+    # Unaligned base pointer (with 16B-aligned strides) and non-unit inner stride must stay bit-exact.
+    # Shift a flat buffer by one element so strides stay divisible by elem_align while data_ptr % 16 != 0.
+    def unalign(tensor):
+        if tensor is None or tensor.ndim != 4:
+            return tensor
+        buf = torch.empty(tensor.numel() + 1, dtype=tensor.dtype, device=tensor.device)
+        view = buf[1:].view(tensor.shape)
+        view.copy_(tensor)
+        return view
+
+    unaligned = {name: unalign(tensor) for name, tensor in split_inputs.items()}
+    assert unaligned["sparse_kv"].data_ptr() % 16 != 0
+    assert all(s % 8 == 0 for s in unaligned["sparse_kv"].stride()[:-1])
+    unaligned_out, unaligned_aux = gather_attn(**unaligned, **kwargs)
+    assert torch.equal(unaligned_out, same_out)
+    assert torch.equal(unaligned_aux.lse, same_aux.lse)
+
+    nonunit = {
+        name: tensor.transpose(-2, -1).contiguous().transpose(-2, -1)
+        if tensor is not None and tensor.ndim == 4
+        else tensor
+        for name, tensor in split_inputs.items()
+    }
+    assert nonunit["sparse_kv"].stride(-1) != 1
+    nonunit_out, nonunit_aux = gather_attn(**nonunit, **kwargs)
+    assert torch.equal(nonunit_out, same_out)
+    assert torch.equal(nonunit_aux.lse, same_aux.lse)
+
+
+@gpu
+def test_gather_unused_local_kv_reuses_compile(triton_compiles):
+    inputs = make_gather_attn_test_inputs(
+        batch=1,
+        heads=16,
+        kv_heads=1,
+        head_dim=64,
+        tokens=19,
+        sparse_tokens=19,
+        topk=9,
+        separate_values=False,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    expected = gather_attn(**{**inputs, "local_kv": None}, sliding_window_size=0, kernel_options=OPTIONS)
+    # Distinct unaligned local_kv is unread at window=0 and must not specialize a new kernel.
+    buf = torch.empty(inputs["sparse_kv"].numel() + 1, dtype=torch.bfloat16, device="cuda")
+    unaligned_local = buf[1:].view(inputs["sparse_kv"].shape)
+    unaligned_local.copy_(inputs["sparse_kv"])
+    assert unaligned_local.data_ptr() % 16 != 0
+    actual = gather_attn(**{**inputs, "local_kv": unaligned_local}, sliding_window_size=0, kernel_options=OPTIONS)
+    assert torch.equal(actual, expected)
+    assert triton_compiles["_attention"] == 1
+
+
+@gpu
+def test_paged_split_boundaries_and_value_aliasing_bits(no_benchmarking):
+    # Separate window pool with sparse counts {0, 64, 68} straddling BN=64 plus multi-tile window (75).
+    inputs = make_paged_sparse_decode_inputs(
+        [512],
+        [3],
+        heads=16,
+        kv_heads=1,
+        head_dim=256,
+        index_block_size=4,
+        topk=17,
+        compress_ratio=4,
+        window_size=75,
+        latent_values=True,
+        dtype=torch.bfloat16,
+    )
+    inputs["topk_length"] = torch.tensor([0, 16, 17], device="cuda", dtype=torch.int32)
+    inputs["indices"][:] = torch.arange(17, device="cuda", dtype=torch.int32)
+    shared_out, shared_aux = paged_sparse_decode(**inputs, kernel_options=OPTIONS, return_aux=AuxRequest(lse=True))
+    ref_out, ref_aux = paged_sparse_decode(**inputs, impl="reference", return_aux=AuxRequest(lse=True))
+    torch.testing.assert_close(shared_out, ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(shared_aux.lse, ref_aux.lse, atol=2e-5, rtol=2e-5)
+
+    # Cloned value caches disable V_IS_K; bits must remain identical across all three rows.
+    cloned = {
+        **inputs,
+        "kv": PagedKV(inputs["kv"].key_cache, inputs["kv"].value_cache.clone(), inputs["kv"].block_table),
+        "window_kv": PagedKV(
+            inputs["window_kv"].key_cache,
+            inputs["window_kv"].value_cache.clone(),
+            inputs["window_kv"].block_table,
+        ),
+    }
+    sep_out, sep_aux = paged_sparse_decode(**cloned, kernel_options=OPTIONS, return_aux=AuxRequest(lse=True))
+    assert torch.equal(sep_out, shared_out)
+    assert torch.equal(sep_aux.lse, shared_aux.lse)
+
+    # Unaligned query base pointer with aligned strides must also remain bit-exact.
+    q = inputs["query"]
+    q_buf = torch.empty(q.numel() + 1, dtype=q.dtype, device=q.device)
+    q_unaligned = q_buf[1:].view(q.shape)
+    q_unaligned.copy_(q)
+    assert q_unaligned.data_ptr() % 16 != 0
+    assert all(s % 8 == 0 for s in q_unaligned.stride()[:-1])
+    u_out, u_aux = paged_sparse_decode(
+        **{**inputs, "query": q_unaligned}, kernel_options=OPTIONS, return_aux=AuxRequest(lse=True)
+    )
+    assert torch.equal(u_out, shared_out)
+    assert torch.equal(u_aux.lse, shared_aux.lse)
+
+
+@gpu
+@pytest.mark.parametrize(
+    "capability,budget,dtype",
+    [
+        ((8, 0), 163840, torch.bfloat16),
+        ((8, 0), 163840, torch.float16),
+        ((8, 6), 101376, torch.bfloat16),
+        ((9, 0), 232448, torch.bfloat16),
+        ((10, 0), 232448, torch.float16),
+        ((12, 0), 101376, torch.bfloat16),
+    ],
+)
+def test_paged_separate_window_tiles_fit_target(capability, budget, dtype):
+    from attn_gym.testing.triton_budget import compile_only_for_target
+
+    inputs = make_paged_sparse_decode_inputs(
+        [128],
+        [1],
+        heads=24,
+        kv_heads=2,
+        head_dim=256,
+        index_block_size=4,
+        topk=32,
+        compress_ratio=4,
+        window_size=32,
+        dtype=dtype,
+    )
+    with compile_only_for_target(capability, budget) as launches:
+        paged_sparse_decode(**inputs, kernel_options=OPTIONS)
+    assert "_attention" in {launch.kernel for launch in launches}
+    assert all(launch.fits(budget, 512) for launch in launches), launches
+
+
+@gpu
 @pytest.mark.parametrize(
     "capability,budget,dtype,dim,rope",
     [
@@ -525,6 +696,7 @@ def test_large_fp32_gather(dim, small_head_tile, monkeypatch):
         ((12, 0), 101376, torch.float16, 512, 0),
         ((8, 0), 163840, torch.bfloat16, 512, 128),
         ((8, 6), 101376, torch.bfloat16, 512, 128),
+        ((8, 0), 163840, torch.float32, 512, 0),
         ((8, 6), 101376, torch.float32, 512, 0),
         ((8, 6), 101376, torch.float32, 384, 0),
         ((9, 0), 232448, torch.float32, 512, 0),
