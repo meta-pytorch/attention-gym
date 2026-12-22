@@ -141,6 +141,7 @@ from .ptx import (
 )
 from .ragged import make_ragged_tmas
 from .raw_signals import RawSignals
+from .tmem_tiles import store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_step, smem_desc
 from .work_item import WorkItem
 
@@ -743,8 +744,7 @@ class GdnRecompute(WarpSpecialized):
     @cute.jit
     def seed_state(self, params: RecomputeParams, it: WorkItem, tmem, me):
         """``state_in[batch, head]`` (fp32 or bf16) into the state columns."""
-        lane0 = (32 * (me.tmem_row // 32)) << 16
-        state_col = tmem.ptr("state").toint()
+        state = tmem_tile(tmem, "state", me.warp, self.d_k)
         row, _ = self._state_row(me.tid)
         src = params.state_in[it.batch, it.head, row, None]
         dtype = src.element_type
@@ -758,7 +758,7 @@ class GdnRecompute(WarpSpecialized):
                     cute.make_layout(vw),
                 ).load()
                 words += [vec[t].to(Float32) for t in range(vw)]
-            tmem_st("32x32b", lane0 + state_col + i * 32, words)
+            store_tmem(cute.local_tile(state, (32, 32), (i, 0)), words)
         cute.arch.fence_view_async_tmem_store()
 
     # ---- store (warp 7): checkpoint TMA stores ---------------------------------------------

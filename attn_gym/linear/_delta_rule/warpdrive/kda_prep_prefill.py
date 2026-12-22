@@ -147,6 +147,7 @@ from .ptx import (
 from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
 from .state_seed import kda_seed_tiles, seed_kda, store_sin
+from .tmem_tiles import tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
 D_V = 64  # value tile width: the driver only runs the prep scheme under the d_v split
@@ -461,6 +462,7 @@ class KdaPrepPrefill(WarpSpecialized):
         lane, warp = me.lane, me.warp
         pack_col = opaque_i32(2 * (lane % 4))
         lane_base = tmem.base.toint() + ((32 * warp) << 16)  # warp-uniform: this subpartition
+        state_tmem = tmem_tile(tmem, "state", warp, d_k)
         state_col = lane_base + tmem.cols("state")
         sin_col = lane_base + tmem.cols("sin")
         cum = Int32(0)
@@ -489,7 +491,7 @@ class KdaPrepPrefill(WarpSpecialized):
                         store_checkpoint(
                             checkpoint,
                             (compute_start + local) * B_T,
-                            state_col,
+                            state_tmem,
                             lane < 16,
                             0,
                             d_k // 2,
@@ -587,12 +589,14 @@ class KdaPrepPrefill(WarpSpecialized):
         state, sin = kda_seed_tiles(tmem, me.tmem_row // 32, self.d_k)
         names = ["state", "ks", "uin"] + (["y32"] if self.tf32_solve else [])
         cols = {name: lane_base + tmem.cols(name) for name in names}
+        tiles = {"state": tmem_tile(tmem, "state", warp, self.d_k)}
         geo = (
             lane,
             cols,
             box128(ov_row, warp * 16 + ov_col),
             opaque_i32(2 * (lane % 4)),
             warp * 16 + lane % 16,  # value row of the state
+            tiles,
         )
         # Completed waits on the KS accumulator and the right-half state updates.
         n_ks = Int32(0)
@@ -660,7 +664,7 @@ class KdaPrepPrefill(WarpSpecialized):
                         # Paged calls store final state, so checkpoint reads also retain this fence.
                         spin_wait(tstate + ODONE, odone_phase, fence=self.store_final_state)
                     odone_phase ^= 1
-                    store_checkpoint(checkpoint, write_end * B_T, cols["state"], lane < 16, 0, self.d_k)
+                    store_checkpoint(checkpoint, write_end * B_T, tiles["state"], lane < 16, 0, self.d_k)
                 if cutlass.const_expr(self.store_final_state):
                     self.final_state(
                         params,
@@ -697,7 +701,7 @@ class KdaPrepPrefill(WarpSpecialized):
     ):
         """An item's first chunk: optional seed of both state halves, then Y (V, or V - KS
         of the seeded state)."""
-        lane, cols, ov, _pc, value_dim = geo
+        lane, cols, ov, _pc, value_dim, _t = geo
         io = self.io_dtype
         rh = raw.wait()
         rh.access("V", read=True, by="threads")
@@ -735,7 +739,7 @@ class KdaPrepPrefill(WarpSpecialized):
     def stage_y(self, tstate, geo, y):
         """Publish Y in the input dtype for the state update, then in TF32 for the output
         product if the solve uses TF32."""
-        _l, cols, _ov, _pc, _vd = geo
+        _l, cols, _ov, _pc, _vd, _t = geo
         tmem_st("16x128b", cols["uin"], pack_fragment(y, self.io_dtype))
         cute.arch.fence_view_async_tmem_store()
         warp_arrive(tstate + UIN)
@@ -747,7 +751,7 @@ class KdaPrepPrefill(WarpSpecialized):
     @cute.jit
     def cg2_chunk(self, params, raw, tstate, n_ks, n_upd, geo, sin, chunk_start, seqlen, checkpoint):
         """A chunk after the first: right state half (b16 operand, diag decay), then Y."""
-        lane, cols, ov, pack_col, _vd = geo
+        lane, cols, ov, pack_col, _vd, tiles = geo
         io = self.io_dtype
         d_k = self.d_k
         rh = raw.wait(skip_fence="both", reason=BOTH_FENCES_COVERED)
@@ -757,7 +761,7 @@ class KdaPrepPrefill(WarpSpecialized):
         with self.trace_region("sacc_r.wait"):
             spin_wait(tstate + SACC_R + (n_upd & 3), (n_upd >> 2) & 1)
         n_upd += 1
-        store_checkpoint(checkpoint, chunk_start, cols["state"], lane < 16, d_k // 2, d_k // 2)
+        store_checkpoint(checkpoint, chunk_start, tiles["state"], lane < 16, d_k // 2, d_k // 2)
         vals = tmem_ld("16x256b", d_k // 16, cols["state"] + d_k // 2)
         store_sin(cute.local_tile(sin, (d_k // 4, 16), (1, 0)), vals, io)
         scaled = []
@@ -786,7 +790,7 @@ class KdaPrepPrefill(WarpSpecialized):
     def final_state(self, params, geo, batch, head_o, v_offset, seqlen, final_dst, slot, active, clear_empty):
         """TMEM state -> ``state_out``; empty items copy the initial state or write zeros (paged:
         fresh empty routes clear their slot)."""
-        lane, cols, _ov, _pc, value_dim = geo
+        lane, _c, _ov, _pc, value_dim, tiles = geo
         row_valid = lane < 16  # 64 value rows: lanes 16-31 of each subpartition hold no state
         out = params.state_out
         owns = final_dst >= 0
@@ -798,7 +802,7 @@ class KdaPrepPrefill(WarpSpecialized):
                 if cutlass.const_expr(self.paged_state > 0):
                     row = slot
                 dst = out[row, head_o, value_dim + v_offset, None]
-                store_tmem_state(dst, cols["state"], row_valid, 0, self.d_k, self.state_align)
+                store_tmem_state(dst, tiles["state"], row_valid, 0, self.d_k, self.state_align)
         else:
             if cutlass.const_expr(self.paged_state > 0):
                 if row_valid and owns and clear_empty:

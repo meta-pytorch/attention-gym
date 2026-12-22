@@ -37,9 +37,9 @@ from .ptx import (
     stmatrix,
     swizzle_xor_128b,
     tf32_round,
-    tmem_ld,
     tmem_st,
 )
+from .tmem_tiles import load_tmem, pack_operand, store_tmem
 from .umma import (
     SWIZZLE_32B,
     MmaDesc,
@@ -301,18 +301,18 @@ def store_state_32(tile, vals, align: cutlass.Constexpr[int] = 16):
 @cute.jit
 def store_tmem_state(
     dst,
-    taddr,
+    state: cute.Tensor,
     row_valid,
     first: cutlass.Constexpr[int],
     width: cutlass.Constexpr[int],
     align: cutlass.Constexpr[int],
 ):
-    """Store a key slice of this lane's FP32 TMEM state row as the destination dtype.
+    """Store a key slice of this lane's row of the FP32 TMEM ``state`` tile as the destination dtype.
 
     The load is warp-wide even for a 64-row value tile, where only half the lanes own rows.
     """
     for block in cutlass.range_constexpr(first // 32, (first + width) // 32):
-        vals = tmem_ld("32x32b", 32, taddr + block * 32)
+        vals = load_tmem(cute.local_tile(state, (32, 32), (block, 0)))
         if row_valid:
             store_state_32(cute.local_tile(dst, (32,), (block,)), vals, align)
 
@@ -588,11 +588,9 @@ def stage_y(dst, y_lo, y_hi, two: cutlass.Constexpr[bool], dtype: cutlass.Conste
 
 
 @cute.jit
-def stage_u16(src, dst, dtype: cutlass.Constexpr, ready):
-    """Publish U in the input dtype for the state update."""
-    vals = tmem_ld("32x32b", B_T, src)
-    words = [fp32_to_fp16(vals[2 * i], vals[2 * i + 1], dtype=dtype) for i in range(8)]
-    tmem_st("32x32b", dst, words)
+def stage_u16(src: cute.Tensor, dst: cute.Tensor, dtype: cutlass.Constexpr, ready):
+    """Publish the FP32 U tile ``src`` in the input dtype (``dst``) for the state update."""
+    store_tmem(dst, pack_operand(load_tmem(src), dtype))
     cute.arch.fence_view_async_tmem_store()
     warp_arrive(ready)
 

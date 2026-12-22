@@ -174,6 +174,7 @@ from .ptx import (
     tmem_st,
 )
 from .ragged import make_ragged_tmas
+from .tmem_tiles import tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
 
 CG0_WARPS = [range(4), range(4, 8)]  # two round-robin compute-group-0 instances
@@ -797,7 +798,8 @@ class KdaRecompute(WarpSpecialized):
         cols = {name: tmem.cols(name) for name in ("state", "sin", "ks", "u", "yin", "uin")}
         ov_lo = box128(ov_row, value_base + ov_col)
         ov_hi = box128(ov_row, value_base + 16 + ov_col)
-        geo = (lane, lane_base, cols, ov_lo, ov_hi, value_dim, row_valid)
+        tiles = {"u": tmem_tile(tmem, "u", warp % 4, B_T), "uin": tmem_tile(tmem, "uin", warp % 4, B_T // 2, Int32)}
+        geo = (lane, lane_base, cols, ov_lo, ov_hi, value_dim, row_valid, tiles)
         # Completed waits on the KS and U accumulators and on the right-half state updates.
         n_ks = Int32(0)
         n_u = Int32(0)
@@ -877,7 +879,7 @@ class KdaRecompute(WarpSpecialized):
     ):
         """An item's first chunk: the seed of both state halves (or zeros) and the chunk-0
         checkpoint row, Y (carrying the seeded state), U."""
-        lane, lane_base, cols, ov_lo, ov_hi, _vd, _rv = geo
+        lane, lane_base, cols, ov_lo, ov_hi, _vd, _rv, _t = geo
         io = self.io_dtype
         # Without an initial state no seed loads TMEM before the next fenced wait.
         skip = None if self.use_initial_state else "after"
@@ -934,7 +936,7 @@ class KdaRecompute(WarpSpecialized):
         as it is stored), fp32 state decayed by the first chunk's exp2(g_last), and with
         ``with_row`` (the item writes chunk 0) the chunk-0 checkpoint row from the operand
         words."""
-        _l, lane_base, cols, _lo, _hi, value_dim, row_valid = geo
+        _l, lane_base, cols, _lo, _hi, value_dim, row_valid, _t = geo
         io = self.io_dtype
         if cutlass.const_expr(not self.entry_states):
             src = params.state_in[batch, head, value_dim, None]
@@ -989,7 +991,7 @@ class KdaRecompute(WarpSpecialized):
     @cute.jit
     def zero_row(self, params, ckpt, geo):
         """Chunk 0's checkpoint row with no initial state: zeros."""
-        _l, _lb, _c, _lo, _hi, value_dim, row_valid = geo
+        _l, _lb, _c, _lo, _hi, value_dim, row_valid, _t = geo
         ch = ckpt.acquire(skip_fence="after", reason=AFTER_FENCE_COVERED)
         ch.access(write=True, by="threads")
         zero = Int32(0)
@@ -1013,10 +1015,10 @@ class KdaRecompute(WarpSpecialized):
     @cute.jit
     def stage_u(self, tstate, n_u, geo):
         """Wait for U = T Y and publish its io copy as the state update's operand."""
-        _l, lane_base, cols, _lo, _hi, _vd, _rv = geo
+        _l, _lb, _c, _lo, _hi, _vd, _rv, tiles = geo
         with self.trace_region("u.wait"):
             spin_wait(tstate + U, n_u & 1)
-        stage_u16(lane_base + cols["u"], lane_base + cols["uin"], self.io_dtype, tstate + UIN)
+        stage_u16(tiles["u"], tiles["uin"], self.io_dtype, tstate + UIN)
         return n_u + 1
 
     @cute.jit
@@ -1038,7 +1040,7 @@ class KdaRecompute(WarpSpecialized):
         seqlen,
     ):
         """A chunk after the first: right state half (operand, decay, checkpoint), Y, U."""
-        lane, lane_base, cols, ov_lo, ov_hi, value_dim, row_valid = geo
+        lane, lane_base, cols, ov_lo, ov_hi, value_dim, row_valid, _t = geo
         io = self.io_dtype
         d_k = self.d_k
         half_blocks = d_k // 32
