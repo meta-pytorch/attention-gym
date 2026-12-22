@@ -207,15 +207,23 @@ class SysRing:
         _check_timeout(self.timeout_ns)
 
     def bind(
-        self, handle: _SymmetricMemory, peer: int, *, sender: bool
+        self, handle: _SymmetricMemory, peer: int, *, sender: bool, reset_pad: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Map (slots, local pad with cursor, remote signals) on a dedicated PyTorch handle.
 
-        Do not use PyTorch signal/barrier operations on this handle. Zero the returned
-        local pad on each rank, synchronize out of band and retain the handle and allocation.
+        Use reset_pad=True on each rank before first use, including pooled block reuse.
+        It zeros local signals and the cursor on the current stream. Quiesce prior users
+        first and synchronize out of band after zeroing, never reset on graph replay.
+        Retain the handle and allocation; do not use PyTorch signals or barriers on them.
         """
         import torch
 
+        if not self.aliased:
+            raise ValueError("PyTorch symm_mem maps peers without an address hint; bind requires aliased=True")
+        if getattr(handle, "offset", 0) != 0:
+            raise ValueError("SysRing needs a dedicated allocation at offset zero, not a split pool block")
+        if type(reset_pad) is not bool:
+            raise TypeError("reset_pad must be a boolean")
         if type(sender) is not bool:
             raise TypeError("sender must be a boolean")
         if type(peer) is not int or not 0 <= peer < handle.world_size or peer == handle.rank:
@@ -227,6 +235,8 @@ class SysRing:
         slots = handle.get_buffer(peer if sender else handle.rank, (self.depth * self.slot_bytes // 4,), torch.int32)
         local = handle.get_signal_pad(handle.rank, (self.depth + 1,), torch.int64)
         remote = handle.get_signal_pad(peer, (self.depth,), torch.int64)
+        if reset_pad:
+            local.zero_()
         return slots, local, remote
 
     def producer(self, slots: cute.Tensor, local: cute.Tensor, remote: cute.Tensor) -> SysProducer:

@@ -152,11 +152,12 @@ def test_exchange(tmp_path, payload, aliased):
         assert not ptx_check.check_sys_comm(late, aliased=aliased)
 
 
-def test_private_pad_binding():
+@pytest.fixture
+def handle():
     # CPU backing for the three rendezvous views; no distributed initialization.
     buffers = torch.zeros((2, 12), dtype=torch.int32)
     pads = torch.zeros((2, 4), dtype=torch.int64)
-    handle = SimpleNamespace(
+    return SimpleNamespace(
         rank=0,
         world_size=2,
         buffer_size=48,
@@ -164,6 +165,20 @@ def test_private_pad_binding():
         get_buffer=lambda rank, shape, dtype: buffers[rank].view(dtype).view(shape),
         get_signal_pad=lambda rank, shape, dtype: pads[rank].view(dtype)[: shape[0]],
     )
+
+
+def test_bind_requires_alias_fences(handle):
+    with pytest.raises(ValueError, match="aliased=True"):
+        SysRing(3, 16, aliased=False).bind(handle, 1, sender=True)
+
+
+def test_bind_rejects_split_pool(handle):
+    handle.offset = 16
+    with pytest.raises(ValueError, match="offset"):
+        SysRing(3, 16).bind(handle, 1, sender=True)
+
+
+def test_private_pad_binding(handle):
     ring = SysRing(3, 16)
     send, free, peer_ready = ring.bind(handle, 1, sender=True)
     handle.rank = 1
@@ -175,6 +190,12 @@ def test_private_pad_binding():
     assert recv[4] == 11
     assert free.tolist() == [0, 0, 6, 8] and ready.tolist() == [0, 5, 0, 7]
     assert len(peer_ready) == len(peer_free) == ring.depth
+    # Rebinding preserves credit. Reusing the block for a new stream resets only this end.
+    ring.bind(handle, 0, sender=False)
+    assert ready.tolist() == [0, 5, 0, 7]
+    ring.bind(handle, 0, sender=False, reset_pad=True)
+    assert ready.tolist() == [0, 0, 0, 0] and free.tolist() == [0, 0, 6, 8]
+    assert recv[4] == 11
     handle.signal_pad_size -= 8
     with pytest.raises(ValueError, match="signal pad"):
         ring.bind(handle, 0, sender=False)
