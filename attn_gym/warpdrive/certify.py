@@ -1,0 +1,772 @@
+"""Lean certificates for a traced kernel's channels.
+
+``certify(kernel)`` translates the trace the other checks use (``protocol.Event``) into data for
+``formal/warpdrive/Warpdrive/Cert``, and ``check_kernel(kernel)`` has Lean decide each channel::
+
+    trace events --(this module, trusted to be faithful)--> one View per channel --(Lean)--> verdicts
+
+One theorem, ``Cert.certContract``, covers every view, so nothing is proved by hand per kernel. A
+view holds one channel and what its roles do with it, so a channel that is refused or not covered
+takes nothing from the others. There is no verdict on a whole kernel: ``Report.boundaries`` names
+what no channel's theorem speaks about, and ``formal/warpdrive/CertContract.md`` the premises.
+
+Nothing here runs at compile time or launch. Call it on a kernel whose roles were traced in this
+process; a cached build has no trace.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Literal
+
+from attn_gym.warpdrive import alias, fences
+from attn_gym.warpdrive.channels import SIDES, Tma, Umma
+from attn_gym.warpdrive.protocol import ProtocolError
+
+PACKAGE = Path(__file__).resolve().parents[2] / "formal" / "warpdrive"
+LEAN_TIMEOUT_S = 60
+
+Status = Literal["proved", "conditional", "refused", "uncovered"]
+
+
+class CertificateError(ProtocolError):
+    """The certificate could not be produced or checked; no verdict was reached."""
+
+
+# Lean data
+
+
+@dataclass(frozen=True)
+class Effect:
+    """One kind of access to a stage, as ``Cert.Effect``."""
+
+    storage: str  # "smem" | "tmem"
+    agent: str  # "threads" | "tma" | "umma"
+    write: bool
+
+    def lean(self) -> str:
+        return f"⟨.{self.storage}, .{self.agent}, {str(self.write).lower()}⟩"
+
+    def describe(self) -> str:
+        return f"{self.storage} {'write' if self.write else 'read'} by {self.agent}"
+
+
+GENERIC_WRITE, GENERIC_READ = Effect("smem", "threads", True), Effect("smem", "threads", False)
+FILL, BULK_READ = Effect("smem", "tma", True), Effect("smem", "tma", False)
+MMA_READ = Effect("smem", "umma", False)
+TMEM_STORE, TMEM_LOAD = Effect("tmem", "threads", True), Effect("tmem", "threads", False)
+ACC_WRITE, ACC_READ = Effect("tmem", "umma", True), Effect("tmem", "umma", False)
+
+BULK_WAIT = "bulk_wait"
+_KIND = {"tmem_store": "tmemStore", "tmem_load": "tmemLoad", "smem_async": "smemAsync"}
+FENCES = {kind: f".run .{name}" for kind, name in _KIND.items()}
+
+# Completions a role can run without the trace showing it, by the kind a signal then owes.
+HAND_FENCES = {
+    "tmem_store": ("tcgen05.wait::st", (FENCES["tmem_store"],)),
+    "tmem_load": ("tcgen05.wait::ld", (FENCES["tmem_load"],)),
+    "smem_async": ("fence.proxy.async", (FENCES["smem_async"],)),
+    BULK_WAIT: ("a wait for its bulk stores' source reads", (".bulkCommit", ".bulkWait 0")),
+}
+
+
+@dataclass(eq=False)
+class Op:
+    """One operation of a role body on one channel; a ``fence`` may serve several (``view`` None)."""
+
+    kind: Literal["take", "close", "retire", "use", "fence"]
+    site: str
+    where: tuple  # enclosing dynamic regions, as protocol.Event.where
+    view: int | None = None
+    side: str = ""
+    handle: object = None  # None for the wait a peek makes
+    effect: Effect | None = None
+    fence: str = ""  # Lean text of a Cert.Fence
+    optional: bool = False  # some lanes of the role skip it
+    unseen: bool = False  # what fences it is not in the trace: an unannotated or unchecked use, a raw signal
+    lease: int = 0  # position among the lane's open leases, oldest first
+
+    def lean(self) -> str:
+        if self.kind == "fence":
+            text = f".op (.fence ({self.fence}))"
+        else:
+            args = [f".{self.side}"]
+            if self.kind != "take":
+                args.append(str(self.lease))
+            if self.kind == "use":
+                args.append(self.effect.lean())
+            text = f".op (.{self.kind} {' '.join(args)})"
+        return f".branch ({text}) .skip" if self.optional else text
+
+    def describe(self) -> str:
+        if self.kind == "fence":
+            return f"fence {self.fence}"
+        what = (
+            self.effect.describe()
+            if self.kind == "use"
+            else {"take": "wait", "close": "signal"}.get(self.kind, "retire")
+        )
+        return f"{self.side} {what}"
+
+
+@dataclass
+class Role:
+    """A role bound to the channel, with its operations on it in trace order."""
+
+    name: str
+    ranks: tuple[int, ...]
+    lanes: int
+    ops: list[Op]
+
+    def lean(self) -> str:
+        return f"⟨{list(self.ranks)}, {self.lanes}, {_block(self.ops, 0)}⟩"
+
+
+@dataclass
+class View:
+    """One channel, or one slot of a ``Slots`` channel, as ``Cert.View`` data.
+
+    ``premises`` names what ``roles`` are assumed to do beyond the trace.
+    """
+
+    channel: str
+    slot: int | None
+    chan: dict[str, str]  # Cert.Chan fields other than the effects, which follow from the uses
+    roles: list[Role]
+    storages: tuple[str, ...]
+    premises: tuple[str, ...] = ()
+
+    @property
+    def name(self) -> str:
+        slot = "" if self.slot is None else f"_{self.slot}"
+        return "ch_" + re.sub(r"\W", "_", self.channel) + slot
+
+    def effects(self, side: str) -> list[Effect]:
+        uses = (op.effect for role in self.roles for op in role.ops if op.kind == "use" and op.side == side)
+        return list(dict.fromkeys(uses))
+
+    def lean(self) -> str:
+        fields = {
+            **self.chan,
+            "writes": _list(e.lean() for e in self.effects("producer")),
+            "reads": _list(e.lean() for e in self.effects("consumer")),
+        }
+        chan = ", ".join(f"{k} := {v}" for k, v in fields.items())
+        roles = ",\n    ".join(r.lean() for r in self.roles)
+        return f"def {self.name}.view : View where\n  chan := {{ {chan} }}\n  roles := [\n    {roles}]\n"
+
+    def theorem(self) -> str:
+        return f"theorem {self.name} : Certified {self.name}.view := certContract _ (by decide +kernel)"
+
+
+@dataclass
+class Certificate:
+    """A kernel's channels as Lean data, before any verdict."""
+
+    kernel: str
+    views: list[View]
+    uncovered: dict[str, str]
+    boundaries: list[str]
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """One channel's outcome.
+
+    - ``proved``: Lean checked ``Certified`` for the traced channel.
+    - ``conditional``: it did under the premises in ``detail``, which the trace cannot show.
+    - ``refused``: the checker stopped at the operations in ``detail``, a possible bug.
+    - ``uncovered``: the model does not describe the channel, for the reason in ``detail``.
+
+    ``storages`` are the regions whose accesses under this channel's leases the theorem orders.
+    """
+
+    channel: str
+    status: Status
+    detail: tuple[str, ...] = ()
+    storages: tuple[str, ...] = ()
+
+    def describe(self) -> str:
+        over = f" [{', '.join(self.storages)}]" if self.storages else ""
+        return "\n".join([f"  {self.channel}{over}  {self.status}", *(f"      {d}" for d in self.detail)])
+
+
+@dataclass
+class Report:
+    kernel: str
+    verdicts: dict[str, Verdict]
+    boundaries: list[str]
+    lean: str  # a module proving exactly the proved and conditional channels
+
+    def channels(self, status: Status) -> list[str]:
+        return [name for name, v in self.verdicts.items() if v.status == status]
+
+    def describe(self) -> str:
+        lines = [f"{self.kernel}: channel certificates (none covers the whole kernel)"]
+        lines += [v.describe() for v in self.verdicts.values()]
+        if self.boundaries:
+            lines += ["In no channel's theorem:", *(f"  {b}" for b in self.boundaries)]
+        return "\n".join(lines)
+
+
+def _list(items) -> str:
+    return f"[{', '.join(items)}]"
+
+
+def _block(ops: list[Op], depth: int) -> str:
+    """Lean text of consecutive operations that share their first ``depth`` dynamic regions."""
+    parts, k = [], 0
+    while k < len(ops):
+        if len(ops[k].where) == depth:
+            parts.append(ops[k].lean())
+            k += 1
+            continue
+        end = _region_end(ops, k, depth)
+        body = _block(ops[k:end], depth + 1)
+        parts.append(f".branch ({body}) .skip" if ops[k].where[depth][1] == "if" else f".loop ({body})")
+        k = end
+    return f".block {_list(parts)}"
+
+
+def _region_end(ops: list[Op], k: int, depth: int) -> int:
+    """Where the region that encloses ``ops[k]`` at ``depth`` ends."""
+    region = ops[k].where[: depth + 1]
+    return next((j for j in range(k, len(ops)) if ops[j].where[: depth + 1] != region), len(ops))
+
+
+# Translation
+
+
+# Channel ops the views represent, or may drop: a tail only waits, and a TMA pointer is where the
+# fill is issued, which the certificate allows anywhere under the lease.
+_MODELED_OPS = {"acquire", "wait", "peek", "commit", "release", "retire", "tma pointer", "tail"}
+_RAW_SIGNALS = {"commit(raw signal)", "release(raw signal)"}
+
+
+def _unmodeled(kernel, chan) -> str | None:
+    """Why no view describes ``chan``, or None."""
+    if chan.external is not None:
+        return f"raw code drives its {chan.external} side (external={chan.external!r})"
+    if chan.named:
+        return "named-barrier channels are not modeled"
+    if chan.exclusive:
+        return "exclusive consumers skip epochs; only joined and rotating sides are modeled"
+    if chan.override:
+        return f"override={chan.override!r} replaces derived barrier values"
+    if raw := [ri.name for side in SIDES for ri, _ in chan.bound(side) if ri.raw]:
+        return f"raw role {raw[0]} drives it"
+    if chan.name in kernel._ws_raw_barriers:
+        return f"barrier_ptr({chan.name!r}) hands out its barriers at {kernel._ws_raw_barriers[chan.name]}"
+    for role in kernel._ws_role_events:
+        ops = [ev for ev in role.events if ev.kind == "op" and ev.data["chan"] == chan.name]
+        pointers = [ev for ev in ops if ev.data["op"] == "barrier pointer"]
+        # One pointer per raw signal is that signal's operand; any other could be a wait.
+        if len(pointers) > sum(ev.data["op"] in _RAW_SIGNALS for ev in ops):
+            return f"{role.name} takes a barrier pointer at {pointers[-1].site}, perhaps to wait outside a handle"
+        for ev in ops:
+            if ev.data["op"] not in {*_MODELED_OPS, *_RAW_SIGNALS, "barrier pointer"}:
+                return f"{role.name} uses {ev.data['op']} at {ev.site}"
+    return None
+
+
+def certify(kernel) -> Certificate:
+    """``kernel``'s channels as Lean data. Raises ``CertificateError`` without a trace."""
+    if not getattr(kernel, "_ws_role_events", None):
+        raise CertificateError(f"{type(kernel).__name__} was not traced in this process: compile it uncached first")
+    return _Translator(kernel).certificate()
+
+
+class _Translator:
+    def __init__(self, kernel):
+        self.kernel = kernel
+        events = {r.name: r for r in kernel._ws_role_events}
+        self.roles = [(ri, events[ri.name]) for ri in kernel._ws_roles]
+        self.uncovered = {name: why for name, ch in kernel._ws_chans.items() if (why := _unmodeled(kernel, ch))}
+        self.slots = [
+            (chan, slot)
+            for name, chan in kernel._ws_chans.items()
+            if name not in self.uncovered
+            for slot in (range(chan.n) if chan.fixed else [None])
+        ]
+        self.ids = {(chan.name, slot): i for i, (chan, slot) in enumerate(self.slots)}
+        self.accesses = {
+            (role.name, i): alias.Access.from_event(kernel, role, i)
+            for _, role in self.roles
+            for i, ev in enumerate(role.events)
+            if ev.kind == "access"
+        }
+        self.tmem, self.unleased = self._attribute_tmem()
+
+    def certificate(self) -> Certificate:
+        bodies = [(ri, [] if ri.raw else self._body(ri, role)) for ri, role in self.roles]
+        views = []
+        for v, (chan, _) in enumerate(self.slots):
+            if stray := next((site for _, ops in bodies if (site := _stray_peek(ops, v))), None):
+                self.uncovered[chan.name] = f"the wait after the peek at {stray} runs on different paths"
+            else:
+                views.append(self._view(v, bodies))
+        return Certificate(type(self.kernel).__name__, views, self.uncovered, self._boundaries(views))
+
+    def _id(self, chan, slot) -> int | None:
+        return self.ids.get((chan.name, slot if chan.fixed else None))
+
+    def _attribute_tmem(self) -> tuple[dict, list]:
+        """``{(role, event): view ids}`` of the TMEM accesses each channel hands over, and the
+        ``(view id, access)`` pairs that touch a channel's columns without holding it.
+
+        TMEM belongs to no channel, so a channel carries the columns that both of its sides touch
+        while holding it.
+        """
+        tmem = {k: a for k, a in self.accesses.items() if a.storage[0] == "tmem"}
+        held: dict[int, dict[str, list]] = {}
+        for key, access in tmem.items():
+            for h in access.open_handles:
+                if (v := self._id(h.chan, h.slot)) is not None:
+                    held.setdefault(v, {s: [] for s in SIDES})[_side(h)].append(key)
+
+        def clash(j, k):
+            return (tmem[j].write or tmem[k].write) and alias._conflicts(tmem[j], tmem[k])
+
+        handed: dict = {}
+        unleased = []
+        for v, sides in held.items():
+            pairs = [(j, k) for j in sides["producer"] for k in sides["consumer"] if clash(j, k)]
+            carried = {k for pair in pairs for k in pair}
+            for k in carried:
+                handed.setdefault(k, set()).add(v)
+            leased = {*sides["producer"], *sides["consumer"]}
+            unleased += [(v, tmem[k]) for k in tmem if k not in leased and any(clash(k, j) for j in carried)]
+        return handed, unleased
+
+    def _payload(self, v: int, side: str, ri) -> list[Effect]:
+        """Accesses a role may make until any lease of ``side`` closes, annotated or not.
+
+        A declared fence declares the accesses it orders, so each one is load-bearing in the
+        certificate. A channel that names no storage hands over what its mechanisms can: TMEM next
+        to an ``Umma`` side, generic SMEM otherwise.
+        """
+        chan, _ = self.slots[v]
+        mech = chan.mechanism(side, ri.role)
+        producer = side == "producer"
+        umma = any(Umma in chan.mechanisms(s) for s in SIDES)
+        annotated = any(v in ids for ids in self.tmem.values())
+        tmem = not annotated and (
+            not {"tmem_store", "tmem_load"}.isdisjoint({*chan.commit_fence, *chan.release_fence})
+            or (umma and not chan.buffers and "smem_async" not in chan.commit_fence)
+        )
+        smem = chan.buffers or not (tmem or annotated)
+        out = []
+        if isinstance(mech, Tma):
+            out.append(FILL)
+        elif mech is Umma:
+            if tmem:
+                out.append(ACC_WRITE if producer else ACC_READ)
+            if smem and not producer:
+                out.append(MMA_READ)
+        else:
+            if tmem and producer:
+                out.append(TMEM_STORE)
+            elif tmem:
+                out.append(TMEM_LOAD)
+                if "tmem_store" in chan.release_fence:
+                    out.append(TMEM_STORE)
+            if smem:
+                out.append(GENERIC_WRITE if producer else GENERIC_READ)
+            if not producer and "smem_async" in chan.commit_fence and Umma not in chan.mechanisms(side):
+                out.append(BULK_READ)
+        return out
+
+    def _body(self, ri, role) -> list[Op]:
+        """The role's operations on every modeled channel. A span waits before its loop and
+        signals after it; a peek takes the epoch that the next wait then adopts."""
+        annotated: dict[int, set[Effect]] = {}
+        raw: set[int] = set()
+        for ev in role.events:
+            if (h := ev.data.get("handle")) is not None:
+                if ev.kind == "access":
+                    annotated.setdefault(id(h), set()).update(_effects(ev))
+                elif ev.kind == "raw":
+                    raw.add(id(h))
+        ops: list[Op] = []
+        stores: dict[int, Op] = {}  # bulk stores annotated but not yet in a committed group, by view
+        spans: list[tuple[tuple, list[Op], bool]] = []  # (loop, operations, before it)
+        for i, ev in enumerate(role.events):
+            d, at = ev.data, {"site": ev.site, "where": ev.where}
+            if ev.kind == "op" and d["op"] == "peek":
+                if (v := self._id(self.kernel._ws_chans[d["chan"]], d["slot"])) is not None:
+                    ops.append(Op("take", view=v, side="consumer", **at))
+            elif ev.kind in ("open", "close"):
+                h = d["handle"]
+                if (v := self._id(h.chan, h.slot)) is None:
+                    continue
+                if ev.kind == "open":
+                    new, edge = [Op("take", view=v, side=_side(h), handle=h, **at)], d.get("once") == "first"
+                else:
+                    stores.pop(v, None)
+                    new = self._closing(ri, v, ev, annotated.get(id(h), set()), id(h) in raw)
+                    edge = d["once"] == "last"
+                if edge:
+                    spans.append((ev.where, [replace(op, where=ev.where[:-1]) for op in new], ev.kind == "open"))
+                else:
+                    ops += new
+            elif ev.kind == "access":
+                access = self.accesses[(role.name, i)]
+                handed = self.tmem.get((role.name, i), ())
+                for h in access.owning_handles:
+                    v = self._id(h.chan, h.slot)
+                    if v is None or (access.handle is None and v not in handed):
+                        continue
+                    for effect in _effects(ev):
+                        use = Op("use", view=v, side=_side(h), handle=h, effect=effect, **at)
+                        use.optional, use.unseen = bool(d.get("warps")), ev.opted_out
+                        if effect == BULK_READ:
+                            stores[v] = use
+                        ops.append(use)
+            elif ev.kind == "fence":
+                ops.append(Op("fence", fence=FENCES[d["kind"]], **at))
+            elif ev.kind == "bulk_commit":
+                # The annotation of a store precedes the branch that issues it. Its group is the
+                # next one committed: on every path, or in one of several branches.
+                for v, use in list(stores.items()):
+                    if use in ops:
+                        ops.remove(use)
+                    ops.append(replace(use, **at))
+                    if use.where[: len(ev.where)] == ev.where:
+                        del stores[v]
+                ops.append(Op("fence", fence=".bulkCommit", **at))
+            elif ev.kind == "bulk_wait":
+                ops.append(Op("fence", fence=f".bulkWait {d['n']}", **at))
+        for loop, new, before in spans:
+            inside = [k for k, op in enumerate(ops) if op.where[: len(loop)] == loop]
+            k = min(inside) if before else max(inside) + 1
+            ops[k:k] = new
+        return ops
+
+    def _closing(self, ri, v: int, ev, annotated: set[Effect], raw: bool) -> list[Op]:
+        """A close: what the role may still access, the signal's fences, then the signal."""
+        chan, _ = self.slots[v]
+        h, side = ev.data["handle"], _side(ev.data["handle"])
+        at = {"site": ev.site, "where": ev.where, "view": v}
+        if ev.data["retire"]:
+            return [Op("retire", side=side, handle=h, **at)]
+        payload = self._payload(v, side, ri)
+        generic = GENERIC_WRITE if side == "producer" else GENERIC_READ
+        if not raw and (annotated or not ev.data["fenced"]):  # annotated, or consumed unread
+            payload = [e for e in payload if e not in (generic, *annotated)]
+        emitted = chan.fences(side, ri.role) if ev.data["signal"] and ev.data["fenced"] else ()
+        return [
+            *(Op("use", side=side, handle=h, effect=e, unseen=True, **at) for e in payload),
+            *(Op("fence", fence=FENCES[k], **at) for k in emitted),
+            Op("close", side=side, handle=h, unseen=not ev.data["signal"], **at),
+        ]
+
+    def _view(self, v: int, bodies: list[tuple]) -> View | None:
+        chan, slot = self.slots[v]
+        cluster = self.kernel.cluster
+        bound = {id(ri) for side in SIDES for ri, s in chan.bound(side) if s in (None, slot)}
+        roles = [
+            Role(ri.name, cluster.ctas(ri.cta), ri.num_threads, _project(ops, v))
+            for ri, ops in bodies
+            if id(ri) in bound
+        ]
+        index = {r.name: i for i, r in enumerate(roles)}
+
+        def seats(side):
+            for ri, s in chan.bound(side):
+                if s in (None, slot):
+                    first, stride = chan.epoch_walk(side, ri)
+                    mech = alias.mech_name(chan.mechanism(side, ri.role)).lower()
+                    yield f"⟨{index[ri.name]}, {first}, {stride}, .{mech}⟩"
+
+        def table(targets):
+            return str([list(targets.get(r, ())) for r in range(cluster.size)])
+
+        fill, word = _landing(chan, cluster)
+        full = {r: tuple(sorted({word[d] for d in ds})) for r, ds in fill.items()}
+        data = {
+            "depth": str(1 if chan.fixed else chan.n),
+            "producers": _list(seats("producer")),
+            "consumers": _list(seats("consumer")),
+            "fullTo": table(full if isinstance(chan.producer, Tma) else chan.scope.full_targets),
+            "emptyTo": table(chan.scope.empty_targets),
+            "fill": table(fill),
+            "word": str(word),
+            "pair": table({r: cluster.group(r) for r in range(cluster.size)}),
+            "scope": {"cta": ".cta", "cluster": ".cluster", "cluster_smem": ".clusterSmem"}[chan.remote_scope],
+        }
+        tmem = {f"tmem {self.accesses[k].storage[1]}" for k, ids in self.tmem.items() if v in ids}
+        storages = (*(f"smem {b.name}" for b in chan.buffers.values()), *sorted(tmem))
+        if not storages:
+            storages = tuple(
+                sorted({f"unnamed {op.effect.storage}" for r in roles for op in r.ops if op.kind == "use"})
+            )
+        return View(chan.name, slot, data, roles, storages, self._raw_signals(chan, slot))
+
+    def _raw_signals(self, chan, slot) -> tuple[str, ...]:
+        """The premise that each signal a role issues itself stands where its handle closes."""
+        return tuple(
+            dict.fromkeys(
+                f"{role.name} signals {chan.name} itself, with the derived count, once its accesses complete at {ev.site}"
+                for _, role in self.roles
+                for ev in role.events
+                if ev.kind == "op" and ev.data["chan"] == chan.name and ev.data["op"] in _RAW_SIGNALS
+                if slot is None or ev.data["slot"] == slot
+            )
+        )
+
+    def _boundaries(self, views: list[View]) -> list[str]:
+        """Accesses that no channel's theorem speaks about."""
+        out = [f"raw role {ri.name}" for ri, _ in self.roles if ri.raw]
+        for v, a in self.unleased:
+            out.append(f"tmem {a.storage[1]}: {a.role.name} at {a.site} does not hold {self.slots[v][0].name}")
+        for kind, (a, b) in alias.declared_pairs(self.kernel):
+            if not any({f"{kind} {a}", f"{kind} {b}"} <= set(v.storages) for v in views):
+                out.append(f"{kind} {a} ~ {b}: order between accesses under different channels")
+        for ri, role in self.roles:
+            annotated = {ev.data["storage"] for ev in role.events if ev.kind == "access"}
+            for ev in role.events:
+                if ev.kind == "raw" and ev.data["storage"][0] == "tmem" and ev.data["storage"] not in annotated:
+                    out.append(f"tmem {ev.data['storage'][1]}: {ri.name} only takes raw views")
+                elif ev.kind == "unbound_buffer":
+                    out.append(f"smem {ev.data['buffer']}: {ri.name} at {ev.site} does not bind its channel")
+        return list(dict.fromkeys(out))
+
+
+def _landing(chan, cluster) -> tuple[dict[int, tuple[int, ...]], list[int]]:
+    """``(fill, word)``: the ranks whose copy of a stage a TMA producer in each rank writes, and the
+    rank whose FULL word counts the bytes landing in each copy (``cluster._tma_targets``)."""
+    ranks, scope = range(cluster.size), chan.scope
+    if not isinstance(chan.producer, Tma) or not scope.pair:
+        return {r: (r,) for r in ranks}, list(ranks)
+    if chan.internal:  # st.async into each peer, completing on that peer's word
+        return dict(scope.full_targets), list(ranks)
+    fill = {r: cluster.reach(r, chan.producer.multicast) for r in scope.empty_ctas}
+    if {d for ds in fill.values() for d in ds} <= set(scope.full_ctas):
+        return fill, list(ranks)
+    return fill, [r - r % cluster.pair_size for r in ranks]
+
+
+def _side(handle) -> str:
+    return "producer" if handle.producer else "consumer"
+
+
+def _effects(ev) -> list[Effect]:
+    d = ev.data
+    return [Effect(d["storage"][0], d["agent"], w) for w, used in ((False, d["read"]), (True, d["write"])) if used]
+
+
+def _stray_peek(ops: list[Op], v: int) -> str | None:
+    """Site of a peek in view ``v`` that some path leaves without the wait that adopts it, or
+    repeats. A region must leave a preview outstanding exactly when one was on entry."""
+    entered: list[tuple[tuple, str | None]] = [((), None)]  # (enclosing regions, preview's site on entry)
+    preview = None
+    for op in [*ops, Op("fence", site="", where=())]:
+        while op.where[: len(entered[-1][0])] != entered[-1][0]:
+            _, before = entered.pop()
+            if (before is None) != (preview is None):
+                return before or preview
+        while len(op.where) >= len(entered):
+            entered.append((op.where[: len(entered)], preview))
+        if op.kind == "take" and op.view == v:
+            if op.handle is None and preview is not None:
+                return op.site
+            preview = op.site if op.handle is None else None
+    return preview
+
+
+def _project(ops: list[Op], v: int) -> list[Op]:
+    """View ``v``'s operations, each handle resolved to its position among the lane's open leases.
+
+    A fence outside every lease completes nothing a signal owes, so it is dropped. An access after
+    its lease closed gets the first free position, which the checker refuses.
+    """
+    held: dict[str, list] = {s: [] for s in SIDES}
+    out = []
+    for op in ops:
+        if op.kind == "fence":
+            if op.view in (None, v) and any(held.values()):
+                out.append(op)
+            continue
+        if op.view != v:
+            continue
+        leases = held[op.side]
+        if op.kind == "take":
+            if op.handle is not None and None in leases:  # the wait a peek already made
+                leases[leases.index(None)] = op.handle
+                continue
+            leases.append(op.handle)
+        else:
+            known = op.handle if op.handle in leases else None
+            op.lease = leases.index(known) if known in leases else len(leases)
+            if op.kind != "use":
+                del leases[op.lease : op.lease + 1]
+        same = out and out[-1].kind == op.kind == "use" and (out[-1].where, out[-1].lean()) == (op.where, op.lean())
+        if not same:  # the next access of a run of equal ones adds no obligation
+            out.append(op)
+    return out
+
+
+def assume_hand_fences(view: View) -> View:
+    """``view`` with every completion its signals owe and the trace does not show, each named in
+    ``premises``.
+
+    ``tcgen05.wait`` and some bulk-store waits are plain instructions, so their absence from the
+    trace proves nothing. A proxy fence is the channel's to emit (``fences.Rule.visible``), so it is
+    assumed only where the trace does not show the access or the signal, or ``unchecked("fence")``
+    opts the access out.
+    """
+    everything = {e for side in SIDES for e in view.effects(side)}
+    premises: dict[str, None] = {}
+    roles = []
+    for role in view.roles:
+        ops: list[Op] = []
+        for op in role.ops:
+            if op.kind == "close":
+                since = [(k, o) for k, o in enumerate(ops) if o.kind == "use" and o.handle is op.handle]
+                for kind in _owed({o.effect for _, o in since}, everything):
+                    owing = [(k, o) for k, o in since if kind in _owed({o.effect}, everything)]
+                    if kind == "smem_async" and not (op.unseen or all(o.unseen for _, o in owing)):
+                        continue
+                    last = max(k for k, _ in owing)
+                    if not any(_completes(o, kind) for o in ops[last + 1 :]):
+                        what, texts = HAND_FENCES[kind]
+                        premises[f"{role.name} runs {what} before its signal at {op.site}"] = None
+                        ops += [Op("fence", site=op.site, where=op.where, fence=t) for t in texts]
+            ops.append(op)
+        roles.append(replace(role, ops=ops))
+    return replace(view, roles=roles, premises=(*view.premises, *premises))
+
+
+def _owed(mine: set[Effect], theirs: set[Effect]) -> list[str]:
+    """Completions owed before ``mine`` can be followed by ``theirs``, in ``FENCE_KINDS`` order."""
+
+    def on(effects, storage):
+        return [fences.Access(e.agent, e.write) for e in effects if e.storage == storage]
+
+    kinds = {
+        k for storage in ("smem", "tmem") for k in fences.required(storage, on(mine, storage), on(theirs, storage))
+    }
+    return [*(k for k in fences.FENCE_KINDS if k in kinds), *([BULK_WAIT] if BULK_READ in mine else [])]
+
+
+def _completes(op: Op, kind: str) -> bool:
+    if op.kind != "fence":
+        return False
+    if kind == BULK_WAIT:
+        return op.fence.startswith(".bulkWait")
+    # A wait::st may complete a load that a later store followed; the checker decides.
+    return op.fence == FENCES[kind] or (kind == "tmem_load" and op.fence == FENCES["tmem_store"])
+
+
+# Checking
+
+
+def check_kernel(kernel) -> Report:
+    """Have Lean decide every channel of ``kernel``."""
+    return check(certify(kernel))
+
+
+def check(cert: Certificate) -> Report:
+    """Have Lean decide every channel of ``cert``, with the hand fences it misses assumed."""
+    final = [assume_hand_fences(v) for v in cert.views]
+    failed = decide(final)
+    faults = explain([v for v in final if v.name in failed])
+    verdicts = {}
+    for name in dict.fromkeys(v.channel for v in final):
+        slots = [v for v in final if v.channel == name]
+        premises = [p for v in slots for p in v.premises]
+        status: Status = "conditional" if premises else "proved"
+        if any(v.name in failed for v in slots):
+            status, premises = "refused", [f for v in slots for f in faults.get(v.name, ())]
+        verdicts[name] = Verdict(name, status, tuple(dict.fromkeys(premises)), slots[0].storages)
+    kept = [v for v in final if verdicts[v.channel].status != "refused"]
+    verdicts |= {name: Verdict(name, "uncovered", (why,)) for name, why in cert.uncovered.items()}
+    return Report(cert.kernel, verdicts, cert.boundaries, _emit(cert, kept))
+
+
+def _emit(cert: Certificate, views: list[View]) -> str:
+    notes = [f"`{v.name}` is conditional: {'; '.join(v.premises)}." for v in views if v.premises]
+    notes += [f"Channel `{name}` is uncovered: {why}." for name, why in cert.uncovered.items()]
+    doc = "\n".join(
+        [f"/-! Channel certificates of `{cert.kernel}`, emitted by `attn_gym/warpdrive/certify.py`.", *notes]
+    )
+    return f"import Warpdrive.Cert.Proof\n\n{doc} -/\n{_module(views)}"
+
+
+def _module(views: list[View]) -> str:
+    body = "\n".join(f"{v.lean()}{v.theorem()}\n" for v in views)
+    return f"namespace Warpdrive.Cert.Traced\n\n{body}\nend Warpdrive.Cert.Traced\n"
+
+
+def decide(views: list[View]) -> set[str]:
+    """Names of the views whose theorem Lean refused."""
+    source = f"import Warpdrive.Cert.Proof\n{_module(views)}"
+    theorems = {n: v.name for v in views for n, line in enumerate(source.splitlines(), 1) if line == v.theorem()}
+    failed = set()
+    for msg in _lean(source):
+        if msg["severity"] == "error":
+            if (name := theorems.get(msg["pos"]["line"])) is None:
+                raise CertificateError(f"Lean rejected the certificate's data: {msg['data']}")
+            failed.add(name)
+    return failed
+
+
+def explain(views: list[View]) -> dict[str, list[str]]:
+    """What the checker refuses in each view, for messages only: Lean does not prove these."""
+    if not views:
+        return {}
+    data = "\n".join(v.lean() for v in views)
+    evals = "\n".join(f"#eval {v.name}.view.explain {i}" for i, v in enumerate(views))
+    source = (
+        f"import Warpdrive.Cert.Explain\nnamespace Warpdrive.Cert.Traced\n{data}{evals}\nend Warpdrive.Cert.Traced\n"
+    )
+    faults: dict[str, list[str]] = {v.name: [] for v in views}
+    for msg in _lean(source):
+        for line in re.findall(r'"((?:[^"\\]|\\.)*)"', msg["data"]):
+            i, role, op, text = line.split("|", 3)
+            faults[views[int(i)].name].append(_fault(views[int(i)], role, op, text))
+    return faults
+
+
+def _fault(view: View, role: str, op: str, text: str) -> str:
+    if role == "-":
+        return text
+    r = view.roles[int(role)]
+    if op == "-":
+        return f"{r.name}: {text}"
+    at = r.ops[int(op)]
+    owing = f", still owing {text}" if at.kind == "close" and text else ""
+    return f"{r.name}: {at.describe()} at {at.site}{owing}"
+
+
+@functools.cache
+def _lake() -> str:
+    """The ``lake`` to run, once the contract it will import is known to be built."""
+    if not (PACKAGE / "lakefile.toml").is_file():
+        raise CertificateError(f"no Lean package at {PACKAGE}: certificates need a source checkout")
+    lake = shutil.which("lake") or str(Path.home() / ".elan" / "bin" / "lake")
+    if not Path(lake).is_file():
+        raise CertificateError("lake is not installed (https://github.com/leanprover/elan)")
+    if _run([lake, "build", "--no-build", "+Warpdrive.Cert.Explain"]).returncode:
+        raise CertificateError("the Lean contract is missing or stale: run `lake build` in formal/warpdrive")
+    return lake
+
+
+def _run(command: list[str], source: str = "") -> subprocess.CompletedProcess:
+    return subprocess.run(
+        command, cwd=PACKAGE, input=source, text=True, capture_output=True, timeout=LEAN_TIMEOUT_S, check=False
+    )
+
+
+def _lean(source: str) -> list[dict]:
+    lean = _run([_lake(), "env", "lean", "--json", "--stdin"], source)
+    try:
+        return [json.loads(line) for line in lean.stdout.splitlines()]
+    except json.JSONDecodeError as exc:
+        raise CertificateError(f"unexpected Lean output: {lean.stdout[-2000:]}{lean.stderr[-2000:]}") from exc

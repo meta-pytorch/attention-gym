@@ -137,8 +137,9 @@ def _channels(kernel) -> dict[str, Channel]:
 
     if kernel.cluster.size != 1:
         raise Unsupported("cross-CTA placement")
-    if kernel._ws_raw_bars or kernel._ws_raw_barrier_access:
-        raise Unsupported(f"raw barriers: {kernel._ws_raw_barrier_access or list(kernel._ws_raw_bars)}")
+    if kernel._ws_raw_bars or kernel._ws_raw_barriers:
+        taken = [f"{name} at {site}" for name, site in kernel._ws_raw_barriers.items()]
+        raise Unsupported(f"raw barriers: {', '.join(taken) or list(kernel._ws_raw_bars)}")
     channels = {}
     for name, ch in kernel._ws_chans.items():
         sides = (("consumer", ch.consumers), ("producer", ch.producers))

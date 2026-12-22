@@ -178,7 +178,7 @@ def fixture_trace(events=(), peer_events=None, tma_verdict="verified", **changes
         cluster=SimpleNamespace(size=1),
         _ws_chans={"a": chan},
         _ws_raw_bars={},
-        _ws_raw_barrier_access="",
+        _ws_raw_barriers={},
         _ws_results=SimpleNamespace(tma={"a": SimpleNamespace(verdict=tma_verdict)}),
     )
     roles = [RoleEvents("p", (0,), False, list(events), None)]
