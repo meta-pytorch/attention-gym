@@ -14,11 +14,13 @@ from cuda.bindings import driver as cuda
 from cutlass import cute
 from kernel_ptx import compile_ptx
 
+from attn_gym._backends.arch import cutedsl_targets_rubin
 from attn_gym.warpdrive import (
     Barriers,
     Consumer,
     Local,
     Producer,
+    ProtocolError,
     Ring,
     SmemPlan,
     SysRing,
@@ -33,7 +35,9 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 class _Exchange(WarpSpecialized):
     """Send one tile per step and receive the peer's tile on a second directed link."""
 
-    def __init__(self, payload, aliased):
+    def __init__(self, payload, aliased, arch="sm_100a", misuse=None):
+        self.arch = arch
+        self.misuse = misuse
         depth = 2 if aliased else 1
         self.link = SysRing(depth, 128, payload=payload, aliased=aliased, timeout_ns=600_000_000_000 if aliased else 0)
         self.smem_plan = SmemPlan()
@@ -62,10 +66,16 @@ class _Exchange(WarpSpecialized):
             with src.consume() as h:
                 if me.tid == 0:
                     tx = self.link.producer(ctx.send, ctx.free, ctx.peer_ready)
-                    tx.acquire().commit(h.data.iterator)
+                    send = tx.acquire()
+                    if cutlass.const_expr(self.misuse == "wrong_side"):
+                        send.release(h.data.iterator)
+                    send.commit(h.data.iterator)
+                    if cutlass.const_expr(self.misuse == "double_commit"):
+                        send.commit(h.data.iterator)
             with dst.produce() as r:
                 if me.tid == 0:
-                    rx = self.link.consumer(ctx.recv, ctx.ready, ctx.peer_free, barrier=done)
+                    bar = None if cutlass.const_expr(self.misuse == "no_barrier") else done
+                    rx = self.link.consumer(ctx.recv, ctx.ready, ctx.peer_free, barrier=bar)
                     rx.wait().release(r.data.iterator)
         return src, dst
 
@@ -91,27 +101,38 @@ def _compile_exchange(op):
     def link():
         depth = op.link.depth
         return (
-            make_fake_compact_tensor(cutlass.Int32, (32 * depth,), assumed_align=16),
-            make_fake_compact_tensor(cutlass.Int64, (depth + 1,), assumed_align=8),
+            make_fake_compact_tensor(
+                cutlass.Float32 if op.misuse == "dtype" else cutlass.Int32,
+                (32 * depth,),
+                assumed_align=4 if op.misuse == "alignment" else 16,
+            ),
+            make_fake_compact_tensor(cutlass.Int64, (depth if op.misuse == "shape" else depth + 1,), assumed_align=8),
             make_fake_compact_tensor(cutlass.Int64, (depth,), assumed_align=8),
         )
 
     out = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(),), assumed_align=4)
-    return compile_tvm_ffi(op, *link(), *link(), out, cutlass.Int32(1), gpu_arch="sm_100a", name="sys_exchange")
+    return compile_tvm_ffi(op, *link(), *link(), out, cutlass.Int32(1), gpu_arch=op.arch, name="sys_exchange")
 
 
 @pytest.mark.parametrize("payload", ["bulk", "generic"])
 @pytest.mark.parametrize("aliased", [True, False])
-def test_exchange(tmp_path, payload, aliased):
-    ptx = compile_ptx(tmp_path, _compile_exchange, _Exchange(payload, aliased))
+@pytest.mark.parametrize("arch", ["sm_100a", "sm_103a", "sm_107a"])
+def test_exchange(tmp_path, payload, aliased, arch):
+    if arch == "sm_107a" and not cutedsl_targets_rubin():
+        pytest.skip("SM107 requires CuTeDSL 4.8+")
+    # Raw tensor ABI only: PyTorch rendezvous cannot guarantee identical virtual addresses.
+    ptx = compile_ptx(tmp_path, _compile_exchange, _Exchange(payload, aliased, arch))
+    assert f".target {arch}" in ptx
     if ptxas := shutil.which("ptxas"):
-        args = ["--gpu-name", "sm_100a", next(tmp_path.glob("*.ptx")), "-o", tmp_path / "toy.cubin"]
+        args = ["--gpu-name", arch, next(tmp_path.glob("*.ptx")), "-o", tmp_path / "toy.cubin"]
         result = subprocess.run([ptxas, *args], check=False, capture_output=True, text=True)
-        if result.returncode and "Unsupported .version" in result.stderr:
-            # CUDA 13.3 on PATH cannot parse NVVM 13.4 output. Never lower the PTX version.
+        if result.returncode and (
+            "Unsupported .version" in result.stderr or "not defined for option 'gpu-name'" in result.stderr
+        ):
+            # CUDA 13.3 on PATH knows neither SM107 nor NVVM 13.4's PTX version. Keep both unchanged.
             from triton.backends.nvidia.compiler import get_ptxas
 
-            subprocess.run([get_ptxas(100).path, *args], check=True)
+            subprocess.run([get_ptxas(int(arch[3:-1])).path, *args], check=True)
         else:
             assert result.returncode == 0, result.stderr
     assert ptx_check.check_bulk_copies(ptx) == []
@@ -150,6 +171,22 @@ def test_exchange(tmp_path, payload, aliased):
         late = relaxed.replace(proxy, "fence.acq_rel.sys;\n" + proxy)
         assert {f.rule for f in ptx_check.check_sys_comm(early, aliased=aliased)} == {"sys-proxy"}
         assert not ptx_check.check_sys_comm(late, aliased=aliased)
+
+
+@pytest.mark.parametrize(
+    "misuse, error, message",
+    [
+        ("shape", ValueError, "compact.*Int64"),
+        ("dtype", ValueError, "compact.*Int32"),
+        ("alignment", ValueError, "16-byte aligned global slots"),
+        ("no_barrier", ValueError, "one-arrival SMEM barrier"),
+        ("double_commit", ProtocolError, "exactly once"),
+        ("wrong_side", ProtocolError, "exactly once"),
+    ],
+)
+def test_rejects_invalid_exchange(misuse, error, message):
+    with pytest.raises(error, match=message):
+        _compile_exchange.__wrapped__(_Exchange("bulk", True, misuse=misuse))
 
 
 @pytest.fixture
