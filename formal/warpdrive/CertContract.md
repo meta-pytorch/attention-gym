@@ -220,7 +220,7 @@ PATH=$HOME/.elan/bin:$PATH pytest -n 6 test/warpdrive/test_formal_cert.py
 
 ## Changes since the review
 
-Each blocking item below, by number. **Not reviewed yet.**
+Each blocking item from the first review below, by number (re-reviewed; the `HB` narrowing fix is pending final sign-off).
 
 1. `Warps` seats: `Policy.electedLane`. Without it a `warps` close orders nothing, and the verdict names
    `elected_lane_sync`.

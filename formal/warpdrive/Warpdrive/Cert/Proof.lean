@@ -877,11 +877,11 @@ theorem close_signal {c : Chan} {f : Event} {s} (h : f.act = .close s) :
 
 /-- Program order out of a wait, a signal or a fence. -/
 theorem HB.next {V g tr e f} (em : e ∈ tr) (fm : f ∈ tr) (w : e.who = f.who) (t : e.time < f.time)
-    (a : ∀ s x, e.act ≠ .use s x) (b : P.asyncRelay = true ∨ V.chan.asyncSignal f = false) : HB P V g tr e f :=
-  .po em fm w t (b.imp id fun b => .inl ⟨act_sync a, b⟩)
+    (a : ∀ s x, e.act ≠ .use s x) (c : ∀ s, e.act ≠ .close s) (b : P.asyncRelay = true ∨ V.chan.asyncSignal f = false) : HB P V g tr e f :=
+  .po em fm w t (.inl ⟨act_sync a, not_signal c, b⟩)
 
 theorem HB.via {V g tr e f h} (x : HB P V g tr e f) (a : ∀ s x, f.act ≠ .use s x) (y : HB P V g tr f h) :
-    HB P V g tr e h := .trans x (.inr (act_sync a)) y
+    HB P V g tr e h := .trans x (act_sync a) y
 
 /-- A signal awaited by the logged wait `t`, with the edge between them. -/
 theorem granted {V s} (S : Seated P V) (i : Inv P V s) {g sd} {t : Event} (tm : t ∈ s.tr) (ta : t.act = .take sd.flip)
@@ -950,7 +950,7 @@ theorem walk {V s} (S : Seated P V) (i : Inv P V s) {g sd a b} (C : V.carries P 
         · exact ⟨m + V.chan.depth, rfl, by rw [← lag, Nat.succ_mul (k + 1)]; omega⟩
       obtain ⟨t0, tm0, ta0, tw0, te0, tt0⟩ := same_lane S i tm ta st e
       obtain ⟨x, xm, xa, xw, xe, hb⟩ := direct t0 tm0 ta0 (by rw [tw0, tb]) q m own qa (by rw [te0]; exact aw)
-      have hop : HB P V g s.tr t0 t := .next tm0 tm tw0 tt0 (by simp [ta0]) (.inr (not_signal (by simp [ta])))
+      have hop : HB P V g s.tr t0 t := .next tm0 tm tw0 tt0 (by simp [ta0]) (by simp [ta0]) (.inr (not_signal (by simp [ta])))
       exact ⟨x, xm, xa, xw, xe, hb.via (by simp [ta0]) hop, t0, tm0, ta0, by rw [tw0, tb], by rw [te0]; exact aw, .inr hop⟩
   have back := heard back
   induction k with
@@ -970,8 +970,8 @@ theorem walk {V s} (S : Seated P V) (i : Inv P V s) {g sd a b} (C : V.carries P 
     obtain ⟨x2, xm2, xa2, xw2, xe2, hb2⟩ := granted S i (g := g) tm1 ta1' (by rw [te1, xe1]; exact a2) own2
       (by rw [at1, qb2]; exact back)
     obtain ⟨t2, tm2, ta2, tw2, te2, tt2⟩ := i.closes x2 xm2 _ xa2
-    have hop1 : HB P V g s.tr t1 x1 := .next tm1 xm1 tw1 tt1 (by simp [ta1]) (by rw [close_signal xa1, xw1]; exact r1)
-    have hop2 : HB P V g s.tr t2 x2 := .next tm2 xm2 tw2 tt2 (by simp [ta2]) (by rw [close_signal xa2, xw2]; exact r2)
+    have hop1 : HB P V g s.tr t1 x1 := .next tm1 xm1 tw1 tt1 (by simp [ta1]) (by simp [ta1]) (by rw [close_signal xa1, xw1]; exact r1)
+    have hop2 : HB P V g s.tr t2 x2 := .next tm2 xm2 tw2 tt2 (by simp [ta2]) (by simp [ta2]) (by rw [close_signal xa2, xw2]; exact r2)
     have hop : HB P V g s.tr t2 t :=
       hop2.via (by simp [xa2]) (hb2.via (by simp [ta1]) (hop1.via (by simp [xa1]) hb1))
     obtain ⟨x, xm, xa, xw, xe, hb, t0, tm0, ta0, tb0, aw0, z⟩ :=
@@ -1013,10 +1013,10 @@ theorem protect {V s} (S : Seated P V) (i : Inv P V s) {u v x : Event} {r su sv 
   have pub := published y ym (yr.trans (by rw [tuw]))
   have sig : V.chan.asyncSignal x = y.mech.async := by
     rw [close_signal xa, xw, ← tuw, ← yr]; exact signals_seat S ym _
-  have after : ∀ {f : Event}, f ∈ s.tr → f.who = u.who → f.time < x.time → (∀ s x, f.act ≠ .use s x) →
+  have after : ∀ {f : Event}, f ∈ s.tr → f.who = u.who → f.time < x.time → (∀ s x, f.act ≠ .use s x) → (∀ s, f.act ≠ .close s) →
       eu.access.agent = .threads ∨ eu.isBulkRead = true → HB P V (eu.generic || ev.generic) s.tr f v := by
-    intro f fm fw ft fa mine
-    refine (HB.next fm xm (fw.trans xw.symm) ft fa (.inr (sig.trans ?_))).via (by simp [xa]) xv
+    intro f fm fw ft fa fc mine
+    refine (HB.next fm xm (fw.trans xw.symm) ft fa fc (.inr (sig.trans ?_))).via (by simp [xa]) xv
     rcases mine with h | h
     · simp only [publishes, h] at pub; revert pub; cases y.mech <;> decide
     · simp only [Effect.isBulkRead, beq_iff_eq] at h; subst h; revert pub; cases y.mech <;> decide
@@ -1025,10 +1025,10 @@ theorem protect {V s} (S : Seated P V) (i : Inv P V s) {u v x : Event} {r su sv 
     by_cases b : eu.isBulkRead = true
     · obtain ⟨f, fm, fu, fx⟩ := drain b
       have fa : ∀ s x, f.act ≠ .use s x := by obtain ⟨_, _, n, a, _⟩ := fu; simp [a]
-      exact (HB.po um fm fu.1.symm fu.2.1 (.inr (.inr (.inr ⟨⟨su, eu, ua, b⟩, fu⟩)))).via fa (after fm fu.1 fx fa (.inr b))
-    · refine (HB.po um xm xw.symm lt (.inr ?_)).via (by simp [xa]) xv
+      exact (HB.po um fm fu.1.symm fu.2.1 (.inr (.inr ⟨⟨su, eu, ua, b⟩, fu⟩))).via fa (after fm fu.1 fx fa (by obtain ⟨_, _, n, a, _⟩ := fu; simp [a]) (.inr b))
+    · refine (HB.po um xm xw.symm lt ?_).via (by simp [xa]) xv
       by_cases h : eu.access.agent = .threads
-      · refine .inl ⟨by simp [here, h], sig.trans ?_⟩
+      · refine .inl ⟨by simp [here, h], not_signal (by simp [ua]), .inr (sig.trans ?_)⟩
         simp only [publishes, h] at pub; revert pub; cases y.mech <;> decide
       · refine .inr (.inl ⟨by simp [here, h], sig.trans ?_, xe, su, eu, ua, xa⟩)
         rcases eu with ⟨st, ⟨ag, wr⟩⟩
@@ -1037,9 +1037,9 @@ theorem protect {V s} (S : Seated P V) (i : Inv P V s) {u v x : Event} {r su sv 
       simp only [Chan.asks, List.any_eq_true, Bool.and_eq_true]
       exact ⟨ev, mem_all adv.1, clash_iff.mpr cl, rk⟩
     obtain ⟨f, fm, fu, fx⟩ := fence k this
-    exact ⟨f, fm, fu, after fm fu.1 fx fu.act (.inl (asks_threads rk))⟩
+    exact ⟨f, fm, fu, after fm fu.1 fx fu.act (by rcases fu.2 with ⟨a, _⟩ | ⟨_, _, a, _⟩ <;> simp [a]) (.inl (asks_threads rk))⟩
   · obtain ⟨f, fm, fu, fx⟩ := drain b
-    exact ⟨f, fm, fu, after fm fu.1 fx (by obtain ⟨_, _, n, a, _⟩ := fu; simp [a]) (.inr b)⟩
+    exact ⟨f, fm, fu, after fm fu.1 fx (by obtain ⟨_, _, n, a, _⟩ := fu; simp [a]) (by obtain ⟨_, _, n, a, _⟩ := fu; simp [a]) (.inr b)⟩
 
 theorem opposite {V s} (S : Seated P V) (i : Inv P V s) {u v : Event} {r su eu ev k} (um : u ∈ s.tr) (vm : v ∈ s.tr)
     (ua : u.act = .use su eu) (va : v.act = .use su.flip ev) (cl : Clash eu ev)
@@ -1055,7 +1055,7 @@ theorem opposite {V s} (S : Seated P V) (i : Inv P V s) {u v : Event} {r su eu e
   obtain ⟨x, xm, xa, xw, xe, hb, t0, tm0, ta0, tb0, aw, z⟩ :=
     walk S i C k t tm ta (by rw [tw]) u.who u.epoch own rfl (by rw [te]; exact lag)
   have tv : HB P V (eu.generic || ev.generic) s.tr t v :=
-    .next tm vm tw tt (by simp [ta]) (.inr (not_signal (by simp [va])))
+    .next tm vm tw tt (by simp [ta]) (by simp [ta]) (.inr (not_signal (by simp [va])))
   refine protect S i um ua adv cl xm xa xw xe (hb.via (by simp [ta]) tv) (fun f => ?_)
     fun m => mma.resolve_right (by simp [m])
   obtain ⟨rfl, w⟩ := lands.resolve_left (by simp [f])
@@ -1083,8 +1083,8 @@ theorem joint {V s} (S : Seated P V) (i : Inv P V s) {u v : Event} {r su eu ev k
   obtain ⟨x, xm, xa, xw, xe, hb, t0, tm0, ta0, tb0, aw0, z⟩ :=
     walk S i C k ty tym tya (by rw [tyw, yw, qc]) u.who u.epoch own rfl (by rw [tye, ye]; exact lag)
   have tv : HB P V (eu.generic || ev.generic) s.tr ty v :=
-    (HB.next tym ym tyw tyt (by simp [tya]) (by rw [close_signal ya, yw]; exact rq)).via (by simp [ya])
-      (hby.via (by simp [ta]) (.next tm vm tw tt (by simp [ta]) (.inr (not_signal (by simp [va])))))
+    (HB.next tym ym tyw tyt (by simp [tya]) (by simp [tya]) (by rw [close_signal ya, yw]; exact rq)).via (by simp [ya])
+      (hby.via (by simp [ta]) (.next tm vm tw tt (by simp [ta]) (by simp [ta]) (.inr (not_signal (by simp [va])))))
   refine protect S i um ua adv cl xm xa xw xe (hb.via (by simp [tya]) tv) (fun f => ?_)
     fun m => mma.resolve_right (by simp [m])
   obtain ⟨rfl, w⟩ := lands.resolve_left (by simp [f])
