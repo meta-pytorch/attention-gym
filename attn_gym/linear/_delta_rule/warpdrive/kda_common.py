@@ -460,7 +460,7 @@ def load_gate_prefix(
 ):
     g = load_log_gate(s_gate, gate_offsets, dtype)
     if cutlass.const_expr(dtype is Float32):
-        # The exp2(g) stores below go in place over this raw gate stage, into slots that
+        # The caller may store exp2(g) in place over this raw gate stage, into slots that
         # only this warp read: the warp sync orders every lane's reads before them.
         cute.arch.sync_warp()
     ragged = exp_gate_prefix(g, chunk_start, seqlen, fastmath)
