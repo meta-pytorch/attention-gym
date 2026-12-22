@@ -53,15 +53,16 @@ def _signal_address(ptr: cute.Pointer, aliased: bool) -> Int64:
 
 
 @dsl_user_op
-def sys_signal_release(
-    ptr: cute.Pointer, epoch: int | Int64, *, aliased: bool = True, fenced: bool = False, loc=None, ip=None
-) -> None:
+def sys_signal_release(ptr: cute.Pointer, epoch: int | Int64, *, aliased: bool = True, loc=None, ip=None) -> None:
     """Publish a naturally aligned peer signal. Directional alias fences require PTX 9.4+."""
-    if type(fenced) is not bool:
-        raise TypeError("fenced must be a boolean")
     alias = "fence.proxy.alias.release.sys;\n" if aliased else ""
-    store = "fence.acq_rel.sys;\nst.relaxed.sys.global.u64" if fenced else "st.release.sys.global.u64"
-    _asm(f"{alias}{store} [$0], $1; // sys_comm:release\n", _signal_address(ptr, aliased), Int64(epoch), loc=loc, ip=ip)
+    _asm(
+        f"{alias}st.release.sys.global.u64 [$0], $1; // sys_comm:release\n",
+        _signal_address(ptr, aliased),
+        Int64(epoch),
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -329,6 +330,7 @@ class _SysHandle:
         if end.ring.payload == "generic":
             _generic_copy(slot, stage, size, put=put)
         else:
+            # Bulk payloads default to .weak: the system signals order ownership after full completion.
             fence_proxy_async_global()
             if isinstance(end, SysConsumer):
                 _bulk_get(slot, stage, size, end.barrier)
