@@ -7,20 +7,48 @@ fence site before its signal. See `FenceContract.md` for the boundary. -/
 namespace Warpdrive.Fence
 open FencePolicy
 
-/-- `Channel.__post_init__`: the default for remote arrivals and waits. Local operations
-need no scope upgrade. `multicast` represents nonempty `Tma.multicast`. -/
-def clusterDefault (c : Channel) (multicast : Bool) : Bool :=
-  !(derived c).1.isEmpty || (multicast && !(derived c).2.isEmpty)
+/-- Channel.__post_init__: scope requested for paired channels. -/
+inductive Scope where
+  | cta | cluster | cluster_smem
+  deriving DecidableEq
 
-/-- Channel.fences at the two actual signal sites of one producer/consumer pair. -/
+def commitOnly (c : Channel) : Bool := c.consumers.all (· == .umma)
+
+def remoteScope (c : Channel) (multicast : Bool) : Scope :=
+  let mmaOnly := (c.producer == .threads || c.producer == .warps) &&
+    !c.consumers.isEmpty && commitOnly c
+  if !(derived c).1.isEmpty then (if mmaOnly then .cluster_smem else .cluster)
+  else if multicast && !(derived c).2.isEmpty then .cluster else .cta
+
+/-- compat.mbarrier_arrive and mbarrier_try_wait. The two flags on the relaxed
+cluster pair are the restricted release *before* arrive and acquire *after* try_wait,
+not the lane-local proxy fences. -/
+inductive Full where
+  | cta | cluster | relaxedCluster (restrictedRelease restrictedAcquire : Bool)
+  deriving DecidableEq
+
+def Scope.full : Scope → Full
+  | .cta => .cta
+  | .cluster => .cluster
+  | .cluster_smem => .relaxedCluster true true
+
+/-- _End._wait_scope: only FULL publishes SMEM on a restricted channel. -/
+def Scope.empty : Scope → Scope
+  | .cluster_smem => .cta
+  | other => other
+
+/-- Channel.fences at both signal sites, plus the paired FULL and EMPTY plans.
+CTA-local channels ignore the remote plan. -/
 structure Plan where
   commit : Bool
   release : Bool
-  cluster : Bool
+  full : Full
+  empty : Scope
   deriving DecidableEq
 
 def select (c : Channel) (m : Mech) (multicast : Bool) : Plan :=
-  ⟨c.emits .producer c.producer, c.emits .consumer m, clusterDefault c multicast⟩
+  let scope := remoteScope c multicast
+  ⟨c.emits .producer c.producer, c.emits .consumer m, scope.full, scope.empty⟩
 
 def generic (m : Mech) : Prop := m = .threads ∨ m = .warps
 
@@ -40,22 +68,30 @@ structure ProxyLaws where
   commit orders its SMEM read before the subsequent generic overwrite. -/
   mmaReuse : ∀ f, ordered mma wr f true
 
-/-- PTX §9.7.15.16.19 example 4: a remote handoff needs cluster release/acquire.
-`pair` means a peer supplies an MMA operand. Only multicast TMA writes peer SMEM;
-explicit peer addressing outside a channel's bound storage is not inferred. -/
-def sufficient (p : Plan) (remote : Bool) : Bool := !remote || p.cluster
+/-- PTX §§8.8, 9.7.15.4: restricted fences cover only the signaller's own SMEM.
+GMEM, peer writes and channels with generic readers need the unrestricted form. -/
+def Full.sufficient (full : Full) (remote localSmemOnly : Bool) : Bool :=
+  !remote || match full with
+    | .cta => false
+    | .cluster => true
+    | .relaxedCluster rel acq => localSmemOnly && rel && acq
+
+/-- §9.7.18.12.1: a commit-only EMPTY observes completion on each target's own
+barrier. Only mmaReuse gives this observation its proxy-order interpretation. -/
+def emptySufficient (p : Plan) (remote onlyCommits : Bool) : Bool :=
+  !remote || p.empty == .cluster || (onlyCommits && p.empty == .cta)
 
 /-- Independent obligation table. Only the signalling side can supply its fence.
 An external signal and custom accesses are the caller's responsibility. -/
 structure Covers (l : ProxyLaws) (c : Channel) (m : Mech) (pair multicast : Bool) (p : Plan) : Prop where
   publish : c.smem = true → generic c.producer → m = .umma → c.external ≠ some .producer →
-    l.ordered wr mma p.commit (sufficient p pair)
+    l.ordered wr mma p.commit (p.full.sufficient pair (commitOnly c))
   reuse : c.smem = true → generic c.producer → m = .umma → c.external = none →
-    l.ordered mma wr p.release (sufficient p pair)
+    l.ordered mma wr p.release (emptySufficient p pair (commitOnly c))
   observe : c.producer = .tma → generic m → c.external = none →
-    l.ordered fill rd p.commit (sufficient p multicast)
+    l.ordered fill rd p.commit (p.full.sufficient multicast false)
   refill : c.producer = .tma → generic m → c.external ≠ some .consumer →
-    l.ordered rd fill p.release (sufficient p multicast)
+    l.ordered rd fill p.release (emptySufficient p multicast false)
 
 /-- All accepted declarations project into this domain. The theorem also permits
 repeated consumer mechanisms and placements the binder rejects. -/

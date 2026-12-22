@@ -6,7 +6,8 @@ the selector is a host plan. For every declaration and consumer mechanism in it,
 default plan discharges the following cross-proxy obligations under `ProxyLaws`. The proof
 uses [`FencePolicy.derived`, `mem_required` and `release_iff`](FencePolicy.md). No ban on
 TMA consumers is needed: one MMA reader suffices for publication. Source:
-`fences.py:derived_fences` and `channels.py:Channel.__post_init__`, `Channel.fences` at `b9aa2415`.
+`fences.py:derived_fences`, `channels.py:Channel.__post_init__`, `Channel.fences`, `_End._wait_scope`
+and `_End._thread_arrive` at `0d725a16` (including #1227).
 
 | Same-cell conflict | What orders the proxy crossing | PTX ISA 9.5 interpretation |
 | --- | --- | --- |
@@ -17,11 +18,39 @@ TMA consumers is needed: one MMA reader suffices for publication. Source:
 
 `Threads` and `Warps` are generic. MMA operands require bound SMEM. Mixed consumers are
 checked role by role; an MMA role does not inherit thread readers' release fences.
-`clusterDefault` selects cluster release/acquire for peer operand publication and multicast
-refill (§9.7.15.16.19 example 4). This is a **scope selection**, not evidence about emitted
-instructions. Local operations need no upgrade. Same-proxy and read/read pairs have no
-cross-proxy obligation. An external signal is raw; completion assumptions for the reverse
-direction are claimed only with both sides managed.
+Same-proxy and read/read pairs have no cross-proxy obligation. An external signal is raw;
+completion assumptions for the reverse direction are claimed only with both sides managed.
+
+## Paired channels
+
+`remoteScope` selects the default. `Full` describes FULL publication; `Plan.empty` describes
+what the producer waits for on EMPTY. CTA-local channels ignore the remote plan.
+This is a **scope selection**, not evidence about emitted instructions.
+
+- **`cluster_smem`**: buffered `Threads/Warps → Umma` with a derived commit fence and no
+  other consumer mechanism. Each writer still needs its own proxy fence. Both local and
+  remote FULL signallers execute `fence.release.sync_restrict::shared::cta.cluster` before
+  `mbarrier.arrive.relaxed.cluster`. The waiter executes
+  `fence.acquire.sync_restrict::shared::cluster.cluster` after
+  `mbarrier.try_wait.parity.relaxed.cluster`; only a successful probe observes the release
+  (`compat.py:mbarrier_arrive`, `mbarrier_try_wait`; PTX §§8.8, 9.7.15.4). This covers only
+  the signaller's **own** SMEM. On EMPTY, `tcgen05.commit` delivers completion to each
+  target CTA's own barrier (§9.7.18.12.1). A CTA-scope wait suffices **under `mmaReuse`**;
+  it does not order generic accesses between CTAs.
+- **`cluster`**: buffered generic writers with mixed MMA and generic readers, and multicast
+  TMA with a derived reader release fence. Remote arrivals use `.release.cluster` and waits
+  use `.acquire.cluster`. Local arrivals retain `.release.cta`. For mixed local/remote arrivals
+  this assumes a later local arrival preserves a peer release, not the mutually strong chain
+  of §9.7.15.16.19 example 4 (see [memory scope](../../docs/warpdrive/clusters.md#memory-scope)).
+  **GMEM and peer writes require this full form.** The selector cannot infer these custom
+  accesses; the caller must request it. The theorem does not certify those accesses.
+- **`cta`**: all other defaults. There is no implied cross-CTA publication.
+
+**Open assumption — elected lane.** For `Warps`, `_End._arrive` runs `sync_warp()` before
+one elected lane signals. We assume the other lanes' accesses and proxy fences are ordered
+before that signal. PTX ISA 9.5 §8.9.4 does **not** list `bar.warp.sync` as synchronizing.
+The model assumes this handoff; it neither derives it from that section nor treats the
+elected lane's proxy fence as a substitute for the other lanes' fences.
 
 **Boundary.** This is a static function, not an event trace. The profile presupposes the
 access modes above, lane participation and placement, coverage of the same bytes, completion,
@@ -33,10 +62,17 @@ access, explicit overrides, `skip_fence`, or `signal=False`. In particular, an a
 
 **Controls and fidelity.** [Controls](Warpdrive/Fence/Controls.lean) supplies a nontrivial
 interpretation and witnesses. `dropCommit`, `swapSides` and `ctaOnly` fail its obligations,
-not necessarily on hardware. External producers and consumers can omit the needed fence;
-`missingMmaReuse` shows X1a and X1b alone do not order reuse. [The CPU test](../../test/warpdrive/test_formal_fence_spec.py)
+not necessarily on hardware. `dropRestrictedRelease` removes just the restricted release;
+`gmemOrPeerWrite` distinguishes restricted from full publication outside local SMEM;
+`mixedNeedsCluster` rules out a local EMPTY wait for mixed consumers. External producers
+and consumers can omit the needed fence; `missingMmaReuse` shows X1a and X1b alone do not order reuse.
+
+[The CPU test](../../test/warpdrive/test_formal_fence_spec.py)
 checks 72 ordered access pairs, two all-pairs kind orders, 190 `Ring` declarations and 270
-role plans by Lean reduction. It separately checks 59,250 `Slots` replacement/scope cases
+role plans by Lean reduction. Of the declarations, 174 select CTA, 10 full cluster and 6
+restricted cluster. The test calls `derived_fences`, `Channel.fences` and both real wait
+selectors with a synthetic paired placement. It separately checks 60,830 accepted `Slots`
+replacement/scope settings (1,580 explicit `cluster_smem`), 170 rejected restricted scopes
 and the role/skip truth table in Python. Equivalent buffer names, sizes, placements, roles,
 wait modes and multicast modes collapse to the selector inputs; no GPU is involved.
 
@@ -46,6 +82,11 @@ PATH=$HOME/.elan/bin:$PATH .venv/bin/python -m pytest -n 6 test/warpdrive/test_f
 ```
 
 ## Review record
+
+**Not reviewed** for the #1227 scope revision. The following sign-off covers only the
+prior statement and source; see [SpecReview.md](SpecReview.md).
+
+### Historical review
 
 - **Verdict:** accepted for [default derived fences and scope of managed declarations, PTX 9.5
   interpretations X1a, X1b and the hardware assumption `mmaReuse`; grade H]. Independent
