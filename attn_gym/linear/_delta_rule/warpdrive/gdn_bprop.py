@@ -212,7 +212,7 @@ SIGNALS = (
     ("dyp_full", "cg1"),  # dY' over dU -> K term
     ("y_full", "cg1"),  # Y and 2^g KS (y, gks regions) -> U GEMM
     ("dstate_smem_full", "cg2"),  # sDstate written and dS read -> cg0 dot, cg1 rescale, dK inter
-    ("state_dot_done", "cg0"),  # cg0 read sDstate -> cg2 may rewrite it
+    ("state_dot_done", "cg0"),  # cg0 read sDstate (starts free) -> cg2 may rewrite it
     ("dbeta_cg1", "cg1"),  # cg1's dBeta V-term in the beta stage -> cg0
     ("dgate_cg1", "cg1"),  # cg1's dGate part folded -> cg2
     ("dgate_cg0", "cg0"),  # cg0's dGate part folded -> cg1
@@ -1071,7 +1071,8 @@ class GdnBprop(WarpSpecialized):
                 if have_dstate:
                     hdh_last_w = cumprod_total * self._state_dot(tid)
                 sh.release()
-            SIG.arrive(sig, "state_dot_done")
+            if have_dstate:
+                SIG.arrive(sig, "state_dot_done")
             # ---- dA epilogue -> sA (A's reader, dU intra, completed before da_acc_full) ------
             ph = SIG.wait(sig, ph, "da_acc_full")
             da_vec = tmem_ld("16x256b", 8, acc_b)
@@ -1669,7 +1670,7 @@ class GdnBprop(WarpSpecialized):
         tmem: Tmem,
         me: Local,
     ):
-        ph = SIG.phases("dstate_in_free")
+        ph = SIG.phases("dstate_in_free", "state_dot_done")
         while work.valid:
             _, _, unit = work.item
             total = params.count[0]
@@ -1794,6 +1795,7 @@ class GdnBprop(WarpSpecialized):
                     tmem_st("32x32b", lane0 + dsin_col + i * 8, pack)
                 cute.arch.fence_view_async_tmem_store()
                 SIG.before_sync_and_arrive(sig, "dstate_in_full")
+                ph = SIG.wait(sig, ph, "state_dot_done")
                 self._dstate_to_smem(lane0, dstate_col, state_row, row_valid)
                 SIG.before_sync_and_arrive(sig, "dstate_smem_full")
         for rev in cutlass.range(n, unroll=1):
@@ -1886,18 +1888,9 @@ class GdnBprop(WarpSpecialized):
                     tmem_st("32x32b", lane0 + dsin_col + i * 16, pack)
                 cute.arch.fence_view_async_tmem_store()
                 SIG.before_sync_and_arrive(sig, "dstate_in_full")
-            if chunk >= it.write_start + 1:
                 ph = SIG.wait(sig, ph, "state_dot_done")
                 self._dstate_to_smem(lane0, dstate_col, state_row, row_valid)
                 SIG.before_sync_and_arrive(sig, "dstate_smem_full")
-            else:
-                # cg0's last-chunk arrival goes unwaited; flipping the parity counts it. Its
-                # sDstate read still precedes this group's next write (the next item's seed or
-                # chunk): cg0 reads, then arrives dgate_cg0, which cg1 waits for before the
-                # dgate_cg1 this group waits for below. cg0 cannot lap a waited phase either:
-                # the arrival after one is for a later chunk of the same item, and cg0 waits
-                # first for the dstate_smem_full this group arrives after that wait.
-                ph = SIG.flip(ph, "state_dot_done")
             # ---- dGate fold ----------------------------------------------------------------------
             ph = SIG.wait(sig, ph, "dgate_cg1", fence=False)
             self.cg2_sync.sync(aligned=True, skip_fence="both", reason=BOTH_FENCES_COVERED)
