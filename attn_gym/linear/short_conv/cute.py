@@ -26,6 +26,7 @@ from typing import Any, NamedTuple
 import torch
 
 from attn_gym._backends.arch import get_device_properties
+from attn_gym._backends.autograd import apply_function
 from attn_gym._backends.cute.utils import (
     TMA_ALIGNMENT_BYTES,
     align_tensor_base,
@@ -1013,7 +1014,8 @@ def causal_conv1d_cuda(
         major = 9 if torch.compiler.is_compiling() else get_device_properties(x.device).major
         if not _supports_tma(input_grad, _input_tma_schedule(x.dtype, True), channels, weight.shape[1], major):
             raise ValueError("persistent TMA input gradients require the staged input-gradient specialization")
-    return _ShortConv.apply(
+    return apply_function(
+        _ShortConv,
         x,
         weight,
         cu_seqlens,

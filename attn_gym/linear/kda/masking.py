@@ -3,7 +3,7 @@
 Masking is bandwidth-critical under CUDA Graph over-capture: it runs on the
 physical capacity buffer every step. On the eligible eager CUDA path the row
 kernel never reads padding rows (it write-only zeros them) and the gradient
-barrier aliases ``x`` in the forward. Compiled graphs and unsupported layouts
+barrier aliases ``x`` in the forward. Compiled graphs, transforms and unsupported layouts
 keep the ``torch.where`` form so Inductor owns fusion.
 """
 
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import torch
 
+from attn_gym._backends.autograd import apply_function, transforms_active
 from attn_gym._cu_seqlens import validate_packed_offsets
 
 
@@ -31,41 +32,32 @@ class _MaskRows(torch.autograd.Function):
     """Row masking whose every derivative zeroes inactive tokens.
 
     ``preserve_values=True`` is the gradient barrier: a zero-copy identity in
-    the forward (the result aliases ``x``) that still masks cotangents and
-    tangents.
+    the forward (the result aliases ``x``) that still masks cotangents.
     """
 
-    generate_vmap_rule = True
-
     @staticmethod
-    def forward(x: torch.Tensor, active_mask: torch.Tensor, preserve_values: bool) -> torch.Tensor:
+    def forward(ctx, x: torch.Tensor, active_mask: torch.Tensor, preserve_values: bool) -> torch.Tensor:
+        ctx.save_for_backward(active_mask)
         return x if preserve_values else _mask_inactive_rows(x, active_mask)
-
-    @staticmethod
-    def setup_context(ctx, inputs, output):
-        ctx.save_for_backward(inputs[1])
-        ctx.save_for_forward(inputs[1])
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (active_mask,) = ctx.saved_tensors
-        return _MaskRows.apply(grad_output.contiguous(), active_mask, False), None, None
-
-    @staticmethod
-    def jvp(ctx, tangent: torch.Tensor, _mask_tangent, _preserve_tangent):
-        (active_mask,) = ctx.saved_for_forward
-        return _MaskRows.apply(tangent.contiguous(), active_mask, False)
+        # A transform may start after the forward, so choose the path again.
+        return mask_inactive_tokens(grad_output.contiguous(), active_mask), None, None
 
 
 def _use_row_kernel(x: torch.Tensor, active_mask: torch.Tensor) -> bool:
     """Gate the bandwidth-optimized path to layouts the row kernel supports.
 
     Compiled graphs keep the where-form so Inductor owns fusion and traced
-    autograd sees ordinary aten semantics; non-contiguous or CPU inputs fall
-    back to the where-form as well.
+    autograd sees ordinary aten semantics. ``torch.func`` transforms and forward-mode
+    AD, which ``_MaskRows`` does not implement, and non-contiguous or CPU inputs use
+    the where-form as well.
     """
     return (
         not torch.compiler.is_compiling()
+        and not transforms_active()
         and x.is_cuda
         and x.dtype in {torch.float16, torch.bfloat16, torch.float32}
         and x.is_contiguous()
@@ -113,7 +105,7 @@ def mask_inactive_tokens(
         return x
     _validate_packed_mask(x, active_mask)
     if _use_row_kernel(x, active_mask):
-        return _MaskRows.apply(x, active_mask, False)
+        return apply_function(_MaskRows, x, active_mask, False)
     mask = active_mask.reshape(1, -1, *((1,) * (x.ndim - 2)))
     return torch.where(mask, x, 0)
 
@@ -129,13 +121,14 @@ def mask_inactive_token_gradients(
     values pass through unchanged while cotangents and tangents are row-masked, so
     automatic-differentiation paths are zero on inactive tokens and subsequent
     derivatives inherit the same mask. On the eligible eager CUDA path the result
-    aliases ``x`` storage; compiled and fallback paths materialize ``torch.where``.
+    aliases ``x`` storage; compiled, transformed and fallback paths materialize ``torch.where``.
     Passing ``None`` returns ``x`` unchanged.
     """
     if active_mask is None:
         return x
     _validate_packed_mask(x, active_mask)
     if _use_row_kernel(x, active_mask):
+        # The result aliases ``x``. Only ``apply`` marks it as a view whose later tracked edits raise.
         return _MaskRows.apply(x, active_mask, True)
     mask = active_mask.reshape(1, -1, *((1,) * (x.ndim - 2)))
     return torch.where(mask, x, x.detach())

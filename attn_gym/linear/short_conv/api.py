@@ -12,6 +12,7 @@ from typing import Literal
 
 import torch
 
+from attn_gym._backends.autograd import apply_function
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.validation import require_inference_only, tracks_grad
 from attn_gym.linear.short_conv import ops as short_conv_ops
@@ -173,8 +174,8 @@ def causal_conv1d(
                 x, weight, activation=activation, cu_seqlens=cu_seqlens, initial_state=history
             )
         case "triton":
-            output = short_conv_ops.TritonShortConv.apply(
-                x, weight, cu_seqlens, history, activation, options["autotune"]
+            output = apply_function(
+                short_conv_ops.TritonShortConv, x, weight, cu_seqlens, history, activation, options["autotune"]
             )
         case "cutedsl":
             cute = _import_cutedsl("causal_conv1d")

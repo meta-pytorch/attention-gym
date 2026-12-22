@@ -22,6 +22,7 @@ from sys import float_info
 import torch
 import torch.nn.functional as F
 
+from attn_gym._backends.autograd import apply_function
 from attn_gym.linear.types import GateTransform, Impl, resolve_gate_transform, resolve_impl
 from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
 
@@ -226,7 +227,7 @@ def gate_transform(
         raise ValueError("gate_transform(impl='fused') requires CUDA FP16, BF16, or FP32 raw_gate")
     if min(raw_gate.shape) < 1:
         raise ValueError("gate_transform(impl='fused') requires nonzero raw_gate dimensions")
-    return _FusedGate.apply(raw_gate, A_log, dt_bias, kind.value, lower_bound, fastmath)
+    return apply_function(_FusedGate, raw_gate, A_log, dt_bias, kind.value, lower_bound, fastmath)
 
 
 __all__ = ["GateTransform", "gate_transform"]

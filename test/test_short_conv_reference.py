@@ -804,9 +804,7 @@ def _probe_backends(monkeypatch, calls):
 
     cute = SimpleNamespace(**{f"{name}_cuda": probe("cutedsl") for name in OPERATIONS})
     monkeypatch.setattr(short_conv, "cute", cute, raising=False)
-    monkeypatch.setattr(short_conv_ops, "TritonShortConv", SimpleNamespace(apply=probe("triton")))
-    # The pool updates call their operators.
-    for name in ("triton_short_conv_paged_forward_op", "triton_short_conv_decode_op"):
+    for name in ("triton_short_conv_forward_op", "triton_short_conv_paged_forward_op", "triton_short_conv_decode_op"):
         monkeypatch.setattr(short_conv_ops, name, probe("triton"))
     for name in ("short_conv_paged_forward_op", "short_conv_decode_op"):
         monkeypatch.setattr(short_conv_ops, name, probe("cutedsl"))

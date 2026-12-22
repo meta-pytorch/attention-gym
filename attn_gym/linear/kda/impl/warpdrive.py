@@ -8,6 +8,7 @@ from functools import partial
 
 import torch
 
+from attn_gym._backends.autograd import apply_function
 from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
@@ -236,7 +237,8 @@ def chunk_forward(
         initial_state = initial_state.float()
         if initial_state.stride(-1) != 1:
             initial_state = initial_state.contiguous()
-    result = ChunkKdaWarpdrive.apply(
+    result = apply_function(
+        ChunkKdaWarpdrive,
         q,
         k,
         value,

@@ -8,6 +8,7 @@ from functools import partial
 import torch
 
 from attn_gym._backends.arch import get_device_properties
+from attn_gym._backends.autograd import apply_function
 from attn_gym._backends.autotune import should_autotune
 from attn_gym.linear._delta_rule.chunk_ops import _plain_gate_scan_op
 from attn_gym.linear._delta_rule.chunk_schedule import prepare_ragged_chunk_metadata
@@ -514,7 +515,8 @@ def chunk_forward(
     metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], _CHUNK_SIZE) if cu_seqlens is not None else None
     chunk_offsets = None if metadata is None else metadata.chunk_offsets
     capacity = 0 if metadata is None else metadata.capacity
-    result = _ChunkGDN.apply(
+    result = apply_function(
+        _ChunkGDN,
         q,
         k,
         v,

@@ -665,10 +665,10 @@ output = mask_inactive_token_gradients(output, active_mask)  # Model boundary.
 
 `mask_inactive_token_gradients(x, active_mask)` preserves forward values while zeroing
 inactive automatic-differentiation paths. For contiguous packed CUDA tensors in eager
-mode its autograd path aliases `x` in the forward and row-masks tangents and
-cotangents; compiled graphs and unsupported layouts keep the
-`torch.where(mask, x, x.detach())` form (which materializes an elementwise result) so
-Inductor can own fusion. Automatic-differentiation paths are zero on inactive rows,
+mode its autograd path aliases `x` in the forward and row-masks cotangents. Compiled
+graphs, `torch.func` transforms, forward-mode AD and unsupported layouts use the
+`torch.where(mask, x, x.detach())` form, which materializes an elementwise result;
+Inductor can fuse it. Automatic-differentiation paths are zero on inactive rows,
 and subsequent derivatives inherit the same mask. Recurrent
 and convolution states have one row per logical sequence rather than one row per physical
 token, so token masks must not be applied to them.

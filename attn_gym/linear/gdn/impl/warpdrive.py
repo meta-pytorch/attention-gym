@@ -9,6 +9,7 @@ from functools import partial
 import torch
 from torch import Tensor
 
+from attn_gym._backends.autograd import apply_function
 from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
@@ -190,7 +191,8 @@ def chunk_forward(
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
         device_plan = False  # Equal rows in every replay: nothing to choose.
 
-    result = ChunkGdnWarpdrivePacked.apply(
+    result = apply_function(
+        ChunkGdnWarpdrivePacked,
         q,
         k,
         value,

@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.arch import get_device_properties
+from attn_gym._backends.autograd import apply_function
 from attn_gym._backends.autotune import should_autotune
 from attn_gym._backends.triton.utils import fixed_tree_sum, ptr_offset
 from attn_gym._cu_seqlens import validate_packed_offsets
@@ -308,7 +309,7 @@ def l2norm(
         if x.shape[0] != 1:
             raise ValueError("cu_seqlens require packed x with batch size one")
         validate_packed_offsets(cu_seqlens, x.device)
-    return _L2Norm.apply(x, eps, cu_seqlens, should_autotune(autotune))
+    return apply_function(_L2Norm, x, eps, cu_seqlens, should_autotune(autotune))
 
 
 __all__ = ["l2norm"]
