@@ -165,7 +165,9 @@ def short_conv_paged_history_kernel(
     Rows a sequence shorter than W - 1 cannot fill shift in from the old history, or from zeros
     when the sequence starts fresh.
     """
-    x_strides = offset_strides((x_batch_stride,) + x_strides, USE_INT64_OFFSETS)
+    # Convert before concatenating: Triton 3.7's tuple + unwraps a specialized stride of 1 to a bare int,
+    # which cannot be passed to a jitted helper.
+    x_strides = offset_strides((x_batch_stride,), USE_INT64_OFFSETS) + offset_strides(x_strides, USE_INT64_OFFSETS)
     state_strides = offset_strides(state_strides, USE_INT64_OFFSETS)
     sequence = tl.program_id(0)
     slot = tl.load(state_indices + sequence)
