@@ -353,6 +353,9 @@ What the layer supplies, checks and leaves to you:
     earlier trace.
     Kernels built inside compile functions restore no reports on a hit. Tests cover only the
     inputs and toolchain exercised.
+    For a source checkout, `certify.check_kernel(kernel)` has Lean decide each traced channel; its
+    [premises and gaps](https://github.com/meta-pytorch/attention-gym/blob/main/formal/warpdrive/CertContract.md)
+    are listed per channel, and it gives no verdict on a whole kernel.
     Protocol logs record trace sites; profiling plans and timings prove neither safety nor
     liveness. Inspect every unverified reason before relying on a result.
 

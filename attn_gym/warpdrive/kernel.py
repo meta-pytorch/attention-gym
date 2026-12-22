@@ -839,7 +839,7 @@ class WarpSpecialized(metaclass=_KernelType):
         # What a trace records for _finish_trace's checks.
         self._ws_role_events = []  # RoleEvents of every dispatched role
         self._ws_epoch_seqs = {}  # (owned-epoch channel, role) -> RoleTrace.epoch_sequence
-        self._ws_raw_barrier_access = ""
+        self._ws_raw_barriers = {}  # barriers handed out by barrier_ptr(): last site by name
 
     def _bind_stream(
         self, name: str, st: WorkStream, roles: list, chans: dict, cluster, scheduler_plan: SmemPlan
@@ -1453,7 +1453,7 @@ class WarpSpecialized(metaclass=_KernelType):
             raise ProtocolError(
                 f"channel {name}: barrier_ptr() is not supported with wait='reuse'"
             )
-        self._ws_raw_barrier_access = f"{name} at {user_site()}"
+        self._ws_raw_barriers[name] = user_site()
         return self._ws_bars[name]
 
     def launch_config(self, work=None, grid=None, min_blocks_per_mp: int | None = None) -> dict:
