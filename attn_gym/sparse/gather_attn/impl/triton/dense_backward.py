@@ -172,7 +172,7 @@ def _gather_attn_bwd_dq_dense(
     )
     if attention_sink_ptr is not None:
         sink = tl.load(attention_sink_ptr + heads, mask=row_mask, other=0.0)
-        sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
+        sink_probability = tl.where((lse == -float("inf")) | (lse == float("inf")), 0.0, tl.exp(sink - lse))
         tl.store(
             grad_sink_partials_ptr + ptr_offset((batch, heads, positions), GRAD_SINK_PARTIALS_STRIDES),
             -sink_probability * delta,

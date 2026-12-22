@@ -107,12 +107,18 @@ def _gather_attn_fwd(
     candidate_start = 0
     candidate_end = SPARSE_SEQ_LEN
     if HAS_CU_SEQLENS:
-        query_start, _, candidate_start, candidate_end = load_document_bounds(
+        query_start, query_end, candidate_start, candidate_end = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_m, num_documents, S, USE_INT64_OFFSETS
         )
+        live_q = query_mask & (query_start < S)
+        tile_min_start = tl.min(tl.where(live_q, query_start, S), axis=0)
+        tile_max_start = tl.max(tl.where(live_q, query_start, 0), axis=0)
+        tile_max_end = tl.max(tl.where(live_q, query_end, 0), axis=0)
 
     if attention_sink_ptr is not None:
         running_max = tl.full((BLOCK_M,), tl.load(attention_sink_ptr + head).to(tl.float32), tl.float32)
+        if HAS_CU_SEQLENS:
+            running_max = tl.where(query_start < S, running_max, -float("inf"))
     else:
         running_max = tl.full((BLOCK_M,), -float("inf"), tl.float32)
     running_sum = tl.full((BLOCK_M,), 1.0, tl.float32)
@@ -146,11 +152,12 @@ def _gather_attn_fwd(
         logit = tl.sum(query.to(tl.float32) * sparse_value.to(tl.float32), axis=1) * SCALE
         logit = tl.where(valid, logit, -float("inf"))
         new_max = tl.maximum(running_max, logit)
-        safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        alpha = tl.exp(running_max - safe_max)
-        probability = tl.exp(logit - safe_max)
+        posinf_max = new_max == float("inf")
+        safe_max = tl.where((new_max == -float("inf")) | posinf_max, 0.0, new_max)
+        alpha = tl.where(posinf_max, 0.0, tl.exp(running_max - safe_max))
+        probability = tl.where(posinf_max, 0.0, tl.exp(logit - safe_max))
         accumulator = accumulator * alpha[:, None] + probability[:, None] * sparse_value
-        running_sum = running_sum * alpha + probability
+        running_sum = tl.where(posinf_max, 1.0, running_sum * alpha + probability)
         running_max = new_max
 
     # The local window is processed in tensor-core-friendly tiles.
@@ -160,6 +167,8 @@ def _gather_attn_fwd(
         local_start = first_local_position + local_tile * BLOCK_N
         offsets_n = local_start + offsets_n_base
         local_mask = (offsets_n >= 0) & (offsets_n < S)
+        if HAS_CU_SEQLENS:
+            local_mask &= (offsets_n >= tile_min_start) & (offsets_n < tile_max_end)
         local_values = load_bhsd(
             local_kv_ptr,
             LOCAL_KV_STRIDES,
@@ -169,15 +178,33 @@ def _gather_attn_fwd(
             offsets_d,
             local_mask[:, None] & dimension_mask[None, :],
         )
-        logits = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
-        valid = causal_window_mask(offsets_m, offsets_n, query_mask, local_mask, WINDOW)
-        if HAS_CU_SEQLENS:
-            valid &= offsets_n[None, :] >= query_start[:, None]
-
-        logits = tl.where(valid, logits, -float("inf"))
-        accumulator, running_max, running_sum = online_softmax_update(
-            accumulator, running_max, running_sum, logits, local_values
-        )
+        if HAS_CU_SEQLENS and tile_min_start < tile_max_start:
+            # Tile straddles a document boundary: isolate each document so 0 * NaN never leaks across docs.
+            cur_start = tile_min_start
+            while cur_start <= tile_max_start:
+                in_doc = live_q & (query_start == cur_start)
+                cur_end = tl.max(tl.where(in_doc, query_end, 0), axis=0)
+                doc_k_mask = local_mask & (offsets_n >= cur_start) & (offsets_n < cur_end)
+                doc_vals = tl.where(doc_k_mask[:, None], local_values, 0.0)
+                doc_logits = tl.dot(query, tl.trans(doc_vals), input_precision="tf32x3") * SCALE
+                doc_valid = causal_window_mask(offsets_m, offsets_n, in_doc, doc_k_mask, WINDOW)
+                doc_logits = tl.where(doc_valid, doc_logits, -float("inf"))
+                new_acc, new_max, new_sum = online_softmax_update(
+                    accumulator, running_max, running_sum, doc_logits, doc_vals
+                )
+                accumulator = tl.where(in_doc[:, None], new_acc, accumulator)
+                running_max = tl.where(in_doc, new_max, running_max)
+                running_sum = tl.where(in_doc, new_sum, running_sum)
+                cur_start = tl.min(tl.where(live_q & (query_start > cur_start), query_start, S + 1), axis=0)
+        else:
+            logits = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
+            valid = causal_window_mask(offsets_m, offsets_n, query_mask, local_mask, WINDOW)
+            if HAS_CU_SEQLENS:
+                valid &= offsets_n[None, :] >= query_start[:, None]
+            logits = tl.where(valid, logits, -float("inf"))
+            accumulator, running_max, running_sum = online_softmax_update(
+                accumulator, running_max, running_sum, logits, local_values
+            )
 
     output = accumulator / tl.where(running_sum > 0, running_sum, 1.0)[:, None]
     store_bhsd(
@@ -377,6 +404,7 @@ def _gather_attn_fwd_shared(
         query_start, _, candidate_start, candidate_end = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, sequence, num_documents, S, USE_INT64_OFFSETS
         )
+        running_max = tl.where(query_start < S, running_max, -float("inf"))
 
     if TOPK and RESOLVED_INDICES:
         offsets_k = tl.arange(0, BLOCK_K)
@@ -648,11 +676,12 @@ def _gather_attn_fwd_dense(
         logits = tl.dot(query, tl.trans(keys)) * (SCALE * LOG2E)
         logits = tl.where(selected, logits, -float("inf"))
         new_max = tl.maximum(running_max, tl.max(logits, axis=1))
-        safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        alpha = tl.math.exp2(running_max - safe_max)
-        probabilities = tl.math.exp2(logits - safe_max[:, None])
+        posinf_max = new_max == float("inf")
+        safe_max = tl.where((new_max == -float("inf")) | posinf_max, 0.0, new_max)
+        alpha = tl.where(posinf_max, 0.0, tl.math.exp2(running_max - safe_max))
+        probabilities = tl.where(posinf_max[:, None], 0.0, tl.math.exp2(logits - safe_max[:, None]))
         accumulator = tl.dot(probabilities.to(values.dtype), values, accumulator * alpha[:, None])
-        running_sum = running_sum * alpha + tl.sum(probabilities, axis=1)
+        running_sum = tl.where(posinf_max, 1.0, running_sum * alpha + tl.sum(probabilities, axis=1))
         running_max = new_max
 
     tl.store(
@@ -723,12 +752,18 @@ def _gather_attn_fwd_tma(
     candidate_start = 0
     candidate_end = SPARSE_SEQ_LEN
     if HAS_CU_SEQLENS:
-        query_start, _, candidate_start, candidate_end = load_document_bounds(
+        query_start, query_end, candidate_start, candidate_end = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_m, num_documents, S, USE_INT64_OFFSETS
         )
+        live_q = query_mask & (query_start < S)
+        tile_min_start = tl.min(tl.where(live_q, query_start, S), axis=0)
+        tile_max_start = tl.max(tl.where(live_q, query_start, 0), axis=0)
+        tile_max_end = tl.max(tl.where(live_q, query_end, 0), axis=0)
 
     if attention_sink_ptr is not None:
         running_max = tl.full((BLOCK_M,), tl.load(attention_sink_ptr + head).to(tl.float32), tl.float32)
+        if HAS_CU_SEQLENS:
+            running_max = tl.where(query_start < S, running_max, -float("inf"))
     else:
         running_max = tl.full((BLOCK_M,), -float("inf"), tl.float32)
     running_sum = tl.full((BLOCK_M,), 1.0, tl.float32)
@@ -759,11 +794,12 @@ def _gather_attn_fwd_tma(
         logit = tl.sum(query.to(tl.float32) * sparse_value.to(tl.float32), axis=1) * SCALE
         logit = tl.where(valid, logit, -float("inf"))
         new_max = tl.maximum(running_max, logit)
-        safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        alpha = tl.exp(running_max - safe_max)
-        probability = tl.exp(logit - safe_max)
+        posinf_max = new_max == float("inf")
+        safe_max = tl.where((new_max == -float("inf")) | posinf_max, 0.0, new_max)
+        alpha = tl.where(posinf_max, 0.0, tl.exp(running_max - safe_max))
+        probability = tl.where(posinf_max, 0.0, tl.exp(logit - safe_max))
         accumulator = accumulator * alpha[:, None] + probability[:, None] * sparse_value
-        running_sum = running_sum * alpha + probability
+        running_sum = tl.where(posinf_max, 1.0, running_sum * alpha + probability)
         running_max = new_max
 
     first_local_position = query_block * BLOCK_M - WINDOW + 1
@@ -776,15 +812,36 @@ def _gather_attn_fwd_tma(
             local_desc.load([batch, head, local_start.to(tl.int32), 0]),
             (BLOCK_N, BLOCK_D),
         )
-        logits = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
-        valid = causal_window_mask(offsets_m, offsets_n, query_mask, local_mask, WINDOW)
         if HAS_CU_SEQLENS:
-            valid &= offsets_n[None, :] >= query_start[:, None]
-
-        logits = tl.where(valid, logits, -float("inf"))
-        accumulator, running_max, running_sum = online_softmax_update(
-            accumulator, running_max, running_sum, logits, local_values
-        )
+            # TMA clips to capacity, not live doc bounds. Zero times NaN would poison PV.
+            local_mask &= (offsets_n >= tile_min_start) & (offsets_n < tile_max_end)
+            local_values = tl.where(local_mask[:, None], local_values, 0.0)
+        if HAS_CU_SEQLENS and tile_min_start < tile_max_start:
+            cur_start = tile_min_start
+            while cur_start <= tile_max_start:
+                in_doc = live_q & (query_start == cur_start)
+                cur_end = tl.max(tl.where(in_doc, query_end, 0), axis=0)
+                doc_k_mask = local_mask & (offsets_n >= cur_start) & (offsets_n < cur_end)
+                doc_vals = tl.where(doc_k_mask[:, None], local_values, 0.0)
+                doc_logits = tl.dot(query, tl.trans(doc_vals), input_precision="tf32x3") * SCALE
+                doc_valid = causal_window_mask(offsets_m, offsets_n, in_doc, doc_k_mask, WINDOW)
+                doc_logits = tl.where(doc_valid, doc_logits, -float("inf"))
+                new_acc, new_max, new_sum = online_softmax_update(
+                    accumulator, running_max, running_sum, doc_logits, doc_vals
+                )
+                accumulator = tl.where(in_doc[:, None], new_acc, accumulator)
+                running_max = tl.where(in_doc, new_max, running_max)
+                running_sum = tl.where(in_doc, new_sum, running_sum)
+                cur_start = tl.min(tl.where(live_q & (query_start > cur_start), query_start, S + 1), axis=0)
+        else:
+            logits = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
+            valid = causal_window_mask(offsets_m, offsets_n, query_mask, local_mask, WINDOW)
+            if HAS_CU_SEQLENS:
+                valid &= offsets_n[None, :] >= query_start[:, None]
+            logits = tl.where(valid, logits, -float("inf"))
+            accumulator, running_max, running_sum = online_softmax_update(
+                accumulator, running_max, running_sum, logits, local_values
+            )
 
     output_desc.store(
         [batch, head, (query_block * BLOCK_M).to(tl.int32), 0],

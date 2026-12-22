@@ -133,7 +133,11 @@ def _assert_matches_reference(inputs, mode, *, grad_output=None, **options):
         if name == "attention_sink" and tensor.dtype != inputs["query"].dtype:
             # The bf16 output's rounding dominates an FP32 sink's gradient, so check it
             # against the kernel's own output instead of the generic bound.
-            assert_sink_gradient_fp32(tensor.detach(), actual[1], actual[0], grad_output, actual_grad)
+            # Inactive rows have no sink contribution; exp(sink - (-inf)) * 0 is undefined.
+            live = int(options["cu_seqlens"][-1]) if options.get("cu_seqlens") is not None else tokens
+            assert_sink_gradient_fp32(
+                tensor.detach(), actual[1][:, :, :live], actual[0][:, :, :live], grad_output[:, :, :live], actual_grad
+            )
             continue
         # dsink comes from rowsum(dO * O) over the saved, rounded output.
         assert_matches_low_precision_eager(

@@ -334,8 +334,9 @@ def _decode_fake(query, key_cache, value_cache, *args, batch_invariant=False, ba
 
 @torch.library.register_fake("attn_gym::paged_sparse_decode_with_lse")
 def _decode_with_lse_fake(query, *args, batch_invariant=False, backend=None) -> tuple[torch.Tensor, torch.Tensor]:
-    return _decode_fake(query, *args, batch_invariant=batch_invariant, backend=backend), query.new_empty(
-        query.shape[:2], dtype=torch.float32
+    return (
+        _decode_fake(query, *args, batch_invariant=batch_invariant, backend=backend),
+        query.new_empty(query.shape[:2], dtype=torch.float32),
     )
 
 

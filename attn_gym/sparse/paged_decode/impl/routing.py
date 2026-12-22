@@ -36,11 +36,17 @@ def triton_unsupported_reason(
     for name, dim in (("head_dim", head_dim), ("head_dim_v", head_dim_v)):
         if dim < 16 or dim & (dim - 1):
             return f"needs {name} to be a power of two of at least 16, got {dim}"
+    if kv_heads > 65535:
+        return f"requires kv_heads <= 65535 for CUDA grid Y/Z limits, got {kv_heads}"
     group = query.shape[1] // kv_heads
     width = max(head_dim, head_dim_v)
     if register_tile and max(16, 1 << (group - 1).bit_length()) * width > TRITON_TILE_ELEMENTS:
         return (
             f"keeps {group} query heads per KV head of width {width} in registers, which exceeds its 16K-element tile"
+        )
+    if not register_tile and kv_heads * ((group + 15) // 16) > 65535:
+        return (
+            f"requires at most 65535 batch-invariant head tiles for CUDA grid Z, got {kv_heads * ((group + 15) // 16)}"
         )
     return None
 

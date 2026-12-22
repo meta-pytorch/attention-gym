@@ -126,9 +126,13 @@ def _gather_attn_bwd_dq(
     candidate_start = 0
     candidate_end = SPARSE_SEQ_LEN
     if HAS_CU_SEQLENS:
-        query_start, _, candidate_start, candidate_end = load_document_bounds(
+        query_start, query_end, candidate_start, candidate_end = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_m, num_documents, S, USE_INT64_OFFSETS
         )
+        live_q = query_mask & (query_start < S)
+        tile_min_start = tl.min(tl.where(live_q, query_start, S), axis=0)
+        tile_max_start = tl.max(tl.where(live_q, query_start, 0), axis=0)
+        tile_max_end = tl.max(tl.where(live_q, query_end, 0), axis=0)
 
     for selected_slot in tl.range(0, tl.cast(TOPK, S.dtype)):
         selected_idx = tl.load(
@@ -165,6 +169,8 @@ def _gather_attn_bwd_dq(
             local_start = first_key + key_tile.to(S.dtype) * BLOCK_N
             offsets_n = local_start + offsets_n_base
             key_mask = (offsets_n >= 0) & (offsets_n < S)
+            if HAS_CU_SEQLENS:
+                key_mask &= (offsets_n >= tile_min_start) & (offsets_n < tile_max_end)
             local_values = load_bhsd(
                 local_kv_ptr,
                 LOCAL_KV_STRIDES,
@@ -174,16 +180,31 @@ def _gather_attn_bwd_dq(
                 offsets_d,
                 key_mask[:, None] & dimension_mask[None, :],
             )
-            scores = tl.dot(query, tl.trans(local_values), input_precision="ieee") * SCALE
-            valid = causal_window_mask(offsets_m, offsets_n, query_mask, key_mask, WINDOW)
-            if HAS_CU_SEQLENS:
-                valid &= offsets_n[None, :] >= query_start[:, None]
-
-            probabilities = tl.exp(scores - lse[:, None])
-            probabilities = tl.where(valid, probabilities, 0.0)
-            grad_probabilities = tl.dot(grad_output, tl.trans(local_values), input_precision="ieee")
-            grad_scores = probabilities * (grad_probabilities - delta[:, None])
-            grad_query += _weighted_grad_dot(grad_scores, local_values, "ieee") * SCALE
+            if HAS_CU_SEQLENS and tile_min_start < tile_max_start:
+                cur_start = tile_min_start
+                while cur_start <= tile_max_start:
+                    in_doc = live_q & (query_start == cur_start)
+                    cur_end = tl.max(tl.where(in_doc, query_end, 0), axis=0)
+                    doc_k_mask = key_mask & (offsets_n >= cur_start) & (offsets_n < cur_end)
+                    doc_vals = tl.where(doc_k_mask[:, None], local_values, 0.0)
+                    doc_scores = tl.dot(query, tl.trans(doc_vals), input_precision="ieee") * SCALE
+                    doc_valid = causal_window_mask(offsets_m, offsets_n, in_doc, doc_k_mask, WINDOW)
+                    doc_probs = tl.where(doc_valid, tl.exp(doc_scores - lse[:, None]), 0.0)
+                    doc_gp = tl.dot(grad_output, tl.trans(doc_vals), input_precision="ieee")
+                    doc_gs = tl.where(doc_valid, doc_probs * (doc_gp - delta[:, None]), 0.0)
+                    grad_query = tl.where(
+                        in_doc[:, None], grad_query + _weighted_grad_dot(doc_gs, doc_vals, "ieee") * SCALE, grad_query
+                    )
+                    cur_start = tl.min(tl.where(live_q & (query_start > cur_start), query_start, S + 1), axis=0)
+            else:
+                scores = tl.dot(query, tl.trans(local_values), input_precision="ieee") * SCALE
+                valid = causal_window_mask(offsets_m, offsets_n, query_mask, key_mask, WINDOW)
+                if HAS_CU_SEQLENS:
+                    valid &= offsets_n[None, :] >= query_start[:, None]
+                probabilities = tl.where(valid, tl.exp(scores - lse[:, None]), 0.0)
+                grad_probabilities = tl.dot(grad_output, tl.trans(local_values), input_precision="ieee")
+                grad_scores = tl.where(valid, probabilities * (grad_probabilities - delta[:, None]), 0.0)
+                grad_query += _weighted_grad_dot(grad_scores, local_values, "ieee") * SCALE
 
     store_bhsd(
         grad_query_ptr,
@@ -198,7 +219,9 @@ def _gather_attn_bwd_dq(
 
     if attention_sink_ptr is not None:
         sink = tl.load(attention_sink_ptr + head)
-        sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
+        sink_probability = tl.where((lse == -float("inf")) | (lse == float("inf")), 0.0, tl.exp(sink - lse))
+        if HAS_CU_SEQLENS:
+            query_mask &= query_start < S
         sink_gradient = tl.where(query_mask, -sink_probability * delta, 0.0)
         # Output-owned per-block partials, reduced afterwards in a fixed order, keep the
         # sink gradient deterministic; atomics across query blocks would not be.
@@ -322,10 +345,16 @@ def _gather_attn_bwd_dlocal_kv(
         )
         grad_rope = tl.zeros((BLOCK_N, ROPE_DIM), tl.float32)
 
+    # Zero-probability rows still participate in dK/dV dots: mask nonfinite Q/dO tails and adjacent docs.
+    live_queries = tl.load(cu_seqlens_ptr + num_documents) if HAS_CU_SEQLENS else S
     if HAS_CU_SEQLENS:
-        _, key_end, _, _ = load_document_bounds(
+        key_start, key_end, _, _ = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_n, num_documents, S, USE_INT64_OFFSETS
         )
+        live_k = key_mask & (key_start < S)
+        tile_min_start = tl.min(tl.where(live_k, key_start, S), axis=0)
+        tile_max_start = tl.max(tl.where(live_k, key_start, 0), axis=0)
+        tile_max_end = tl.max(tl.where(live_k, key_end, 0), axis=0)
 
     grad_values = tl.zeros((BLOCK_N, BLOCK_D), tl.float32)
     if not V_IS_K:
@@ -336,10 +365,11 @@ def _gather_attn_bwd_dlocal_kv(
     for query_tile in tl.range(0, NUM_QUERY_TILES):
         query_start = first_query + query_tile.to(S.dtype) * BLOCK_M
         offsets_m = query_start + offsets_m_base
-        query_mask = offsets_m < S
+        query_mask = offsets_m < live_queries
+        if HAS_CU_SEQLENS:
+            query_mask &= (offsets_m >= tile_min_start) & (offsets_m < tile_max_end)
         matrix_mask = query_mask[:, None] & dimension_mask[None, :]
         query = load_bhsd(query_ptr, QUERY_STRIDES, batch, head, offsets_m, offsets_d, matrix_mask)
-        scores = tl.dot(query, tl.trans(local_values), input_precision=DOT_PRECISION)
         if ROPE_DIM:
             query_rope = load_bhsd(
                 query_rope_ptr,
@@ -350,8 +380,6 @@ def _gather_attn_bwd_dlocal_kv(
                 offsets_rope,
                 query_mask[:, None],
             )
-            scores = tl.dot(query_rope, tl.trans(local_rope), acc=scores, input_precision=DOT_PRECISION)
-        scores *= SCALE
         output = load_bhsd(output_ptr, QUERY_STRIDES, batch, head, offsets_m, offsets_d, matrix_mask)
         grad_output = load_bhsd(grad_output_ptr, QUERY_STRIDES, batch, head, offsets_m, offsets_d, matrix_mask)
         lse = tl.load(
@@ -360,30 +388,62 @@ def _gather_attn_bwd_dlocal_kv(
             other=0.0,
         )
         delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
-        valid = causal_window_mask(offsets_m, offsets_n, query_mask, key_mask, WINDOW)
-        if HAS_CU_SEQLENS:
-            valid &= offsets_m[:, None] < key_end[None, :]
-
-        probabilities = tl.exp(scores - lse[:, None])
-        probabilities = tl.where(valid, probabilities, 0.0)
-        grad_probabilities = tl.dot(grad_output, tl.trans(local_v), input_precision=DOT_PRECISION)
-        # A masked query may have a nonfinite delta from another document.
-        grad_scores = tl.where(valid, probabilities * (grad_probabilities - delta[:, None]), 0.0)
-        grad_values += _weighted_grad_dot(tl.trans(probabilities), grad_output, DOT_PRECISION)
-        grad_key_tile = _weighted_grad_dot(tl.trans(grad_scores), query, DOT_PRECISION) * SCALE
-        if V_IS_K:
-            grad_values += grad_key_tile
+        if HAS_CU_SEQLENS and tile_min_start < tile_max_start:
+            cur_start = tile_min_start
+            while cur_start <= tile_max_start:
+                in_doc = live_k & (key_start == cur_start)
+                cur_end = tl.max(tl.where(in_doc, key_end, 0), axis=0)
+                doc_q_mask = query_mask & (offsets_m >= cur_start) & (offsets_m < cur_end)
+                doc_q = tl.where(doc_q_mask[:, None], query, 0.0)
+                doc_do = tl.where(doc_q_mask[:, None], grad_output, 0.0)
+                doc_scores = tl.dot(doc_q, tl.trans(local_values), input_precision=DOT_PRECISION)
+                if ROPE_DIM:
+                    doc_qr = tl.where(doc_q_mask[:, None], query_rope, 0.0)
+                    doc_scores = tl.dot(doc_qr, tl.trans(local_rope), acc=doc_scores, input_precision=DOT_PRECISION)
+                doc_scores *= SCALE
+                doc_valid = causal_window_mask(offsets_m, offsets_n, doc_q_mask, in_doc, WINDOW)
+                doc_probs = tl.where(doc_valid, tl.exp(doc_scores - lse[:, None]), 0.0)
+                doc_gp = tl.dot(doc_do, tl.trans(local_v), input_precision=DOT_PRECISION)
+                doc_gs = tl.where(doc_valid, doc_probs * (doc_gp - delta[:, None]), 0.0)
+                dv_tile = _weighted_grad_dot(tl.trans(doc_probs), doc_do, DOT_PRECISION)
+                dk_tile = _weighted_grad_dot(tl.trans(doc_gs), doc_q, DOT_PRECISION) * SCALE
+                if V_IS_K:
+                    grad_values = tl.where(in_doc[:, None], grad_values + dv_tile + dk_tile, grad_values)
+                else:
+                    grad_values = tl.where(in_doc[:, None], grad_values + dv_tile, grad_values)
+                    grad_keys = tl.where(in_doc[:, None], grad_keys + dk_tile, grad_keys)
+                if ROPE_DIM:
+                    dr_tile = (
+                        tl.dot(tl.trans(doc_gs.to(query_rope.dtype)), doc_qr, input_precision=DOT_PRECISION) * SCALE
+                    )
+                    grad_rope = tl.where(in_doc[:, None], grad_rope + dr_tile, grad_rope)
+                cur_start = tl.min(tl.where(live_k & (key_start > cur_start), key_start, S + 1), axis=0)
         else:
-            grad_keys += grad_key_tile
-        if ROPE_DIM:
-            grad_rope += (
-                tl.dot(
-                    tl.trans(grad_scores.to(query_rope.dtype)),
-                    query_rope,
-                    input_precision=DOT_PRECISION,
+            scores = tl.dot(query, tl.trans(local_values), input_precision=DOT_PRECISION)
+            if ROPE_DIM:
+                scores = tl.dot(query_rope, tl.trans(local_rope), acc=scores, input_precision=DOT_PRECISION)
+            scores *= SCALE
+            valid = causal_window_mask(offsets_m, offsets_n, query_mask, key_mask, WINDOW)
+            if HAS_CU_SEQLENS:
+                valid &= offsets_m[:, None] < key_end[None, :]
+            probabilities = tl.where(valid, tl.exp(scores - lse[:, None]), 0.0)
+            grad_probabilities = tl.dot(grad_output, tl.trans(local_v), input_precision=DOT_PRECISION)
+            grad_scores = tl.where(valid, probabilities * (grad_probabilities - delta[:, None]), 0.0)
+            grad_values += _weighted_grad_dot(tl.trans(probabilities), grad_output, DOT_PRECISION)
+            grad_key_tile = _weighted_grad_dot(tl.trans(grad_scores), query, DOT_PRECISION) * SCALE
+            if V_IS_K:
+                grad_values += grad_key_tile
+            else:
+                grad_keys += grad_key_tile
+            if ROPE_DIM:
+                grad_rope += (
+                    tl.dot(
+                        tl.trans(grad_scores.to(query_rope.dtype)),
+                        query_rope,
+                        input_precision=DOT_PRECISION,
+                    )
+                    * SCALE
                 )
-                * SCALE
-            )
 
     store_bhsd(
         grad_local_kv_ptr,
@@ -459,10 +519,16 @@ def _gather_attn_bwd_dlocal_kv_tma(
         (BLOCK_N, BLOCK_D),
     )
 
+    # Zero-probability rows still participate in dK/dV dots: mask nonfinite Q/dO tails and adjacent docs.
+    live_queries = tl.load(cu_seqlens_ptr + num_documents) if HAS_CU_SEQLENS else S
     if HAS_CU_SEQLENS:
-        _, key_end, _, _ = load_document_bounds(
+        key_start, key_end, _, _ = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_n, num_documents, S, USE_INT64_OFFSETS
         )
+        live_k = key_mask & (key_start < S)
+        tile_min_start = tl.min(tl.where(live_k, key_start, S), axis=0)
+        tile_max_start = tl.max(tl.where(live_k, key_start, 0), axis=0)
+        tile_max_end = tl.max(tl.where(live_k, key_end, 0), axis=0)
 
     grad_values = tl.zeros((BLOCK_N, BLOCK_D), tl.float32)
     first_query = key_block * BLOCK_N
@@ -471,7 +537,9 @@ def _gather_attn_bwd_dlocal_kv_tma(
     for query_tile in tl.range(0, NUM_QUERY_TILES):
         query_start = first_query + query_tile.to(S.dtype) * BLOCK_M
         offsets_m = query_start + offsets_m_base
-        query_mask = offsets_m < S
+        query_mask = offsets_m < live_queries
+        if HAS_CU_SEQLENS:
+            query_mask &= (offsets_m >= tile_min_start) & (offsets_m < tile_max_end)
         # Tensor map coordinates are int32; element offsets into LSE use the selected width.
         desc_start = query_start.to(tl.int32)
         query = tl.reshape(
@@ -486,23 +554,42 @@ def _gather_attn_bwd_dlocal_kv_tma(
             grad_output_desc.load([batch, head, desc_start, 0]),
             (BLOCK_M, BLOCK_D),
         )
+        if HAS_CU_SEQLENS:
+            query = tl.where(query_mask[:, None], query, 0.0)
+            grad_output = tl.where(query_mask[:, None], grad_output, 0.0)
         lse = tl.load(
             lse_ptr + batch * LSE_STRIDES[0] + head * LSE_STRIDES[1] + offsets_m * LSE_STRIDES[2],
             mask=query_mask,
             other=0.0,
         )
         delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
-        valid = causal_window_mask(offsets_m, offsets_n, query_mask, key_mask, WINDOW)
-        if HAS_CU_SEQLENS:
-            valid &= offsets_m[:, None] < key_end[None, :]
-
-        scores = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
-        probabilities = tl.where(valid, tl.exp(scores - lse[:, None]), 0.0)
-        grad_probabilities = tl.dot(grad_output, tl.trans(local_values), input_precision="tf32x3")
-        # A masked query may have a nonfinite delta from another document.
-        grad_scores = tl.where(valid, probabilities * (grad_probabilities - delta[:, None]), 0.0)
-        grad_values += _weighted_grad_dot(tl.trans(probabilities), grad_output, "tf32x3")
-        grad_values += _weighted_grad_dot(tl.trans(grad_scores), query, "tf32x3") * SCALE
+        if HAS_CU_SEQLENS and tile_min_start < tile_max_start:
+            cur_start = tile_min_start
+            while cur_start <= tile_max_start:
+                in_doc = live_k & (key_start == cur_start)
+                cur_end = tl.max(tl.where(in_doc, key_end, 0), axis=0)
+                doc_q_mask = query_mask & (offsets_m >= cur_start) & (offsets_m < cur_end)
+                doc_q = tl.where(doc_q_mask[:, None], query, 0.0)
+                doc_do = tl.where(doc_q_mask[:, None], grad_output, 0.0)
+                doc_scores = tl.dot(doc_q, tl.trans(local_values), input_precision="tf32x3") * SCALE
+                doc_valid = causal_window_mask(offsets_m, offsets_n, doc_q_mask, in_doc, WINDOW)
+                doc_probs = tl.where(doc_valid, tl.exp(doc_scores - lse[:, None]), 0.0)
+                doc_gp = tl.dot(doc_do, tl.trans(local_values), input_precision="tf32x3")
+                doc_gs = tl.where(doc_valid, doc_probs * (doc_gp - delta[:, None]), 0.0)
+                dv_tile = _weighted_grad_dot(tl.trans(doc_probs), doc_do, "tf32x3")
+                dk_tile = _weighted_grad_dot(tl.trans(doc_gs), doc_q, "tf32x3") * SCALE
+                grad_values = tl.where(in_doc[:, None], grad_values + dv_tile + dk_tile, grad_values)
+                cur_start = tl.min(tl.where(live_k & (key_start > cur_start), key_start, S + 1), axis=0)
+        else:
+            valid = causal_window_mask(offsets_m, offsets_n, query_mask, key_mask, WINDOW)
+            if HAS_CU_SEQLENS:
+                valid &= offsets_m[:, None] < key_end[None, :]
+            scores = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
+            probabilities = tl.where(valid, tl.exp(scores - lse[:, None]), 0.0)
+            grad_probabilities = tl.dot(grad_output, tl.trans(local_values), input_precision="tf32x3")
+            grad_scores = tl.where(valid, probabilities * (grad_probabilities - delta[:, None]), 0.0)
+            grad_values += _weighted_grad_dot(tl.trans(probabilities), grad_output, "tf32x3")
+            grad_values += _weighted_grad_dot(tl.trans(grad_scores), query, "tf32x3") * SCALE
 
     grad_local_desc.store(
         [batch, head, (key_block * BLOCK_N).to(tl.int32), 0],

@@ -437,11 +437,12 @@ def _merge_splits_kernel(
     if HAS_SINK:
         sink = tl.load(Sink + head).to(tl.float32) * 1.4426950408889634
         m = tl.maximum(m, sink)
-    m_safe = tl.where(m == float("-inf"), 0.0, m)
-    weights = tl.math.exp2(maxima - m_safe)
+    posinf = m == float("inf")
+    m_safe = tl.where((m == float("-inf")) | posinf, 0.0, m)
+    weights = tl.where(posinf, 0.0, tl.math.exp2(maxima - m_safe))
     denominator = tl.sum(weights * sums, axis=0)
     if HAS_SINK:
-        denominator += tl.math.exp2(sink - m_safe)
+        denominator = tl.where(posinf, 1.0, denominator + tl.math.exp2(sink - m_safe))
     partial = tl.load(
         PartialOut + partial_row[:, None] * HEAD_DIM_V + dims[None, :],
         mask=(splits < num_splits)[:, None],
@@ -455,7 +456,7 @@ def _merge_splits_kernel(
     )
     # All value tiles compute the same denominator; only tile zero may write the shared LSE.
     if RETURN_LSE and tl.program_id(2) == 0:
-        lse = natural_lse(m_safe, denominator)
+        lse = tl.where(posinf, float("inf"), natural_lse(m_safe, denominator))
         tl.store(Lse + row.to(tl.int64) * NUM_HEADS + head, lse)
 
 
@@ -579,6 +580,9 @@ def paged_sparse_decode(
         num_splits = num_tiles if single_tile else min(num_tiles, 128)
     else:
         num_splits = _choose_splits(num_programs, num_tiles, _cta_slots(query.device.index, smem_per_cta))
+    if num_heads > 65535:
+        # _merge_splits_kernel binds num_heads to CUDA grid Y (<= 65535).
+        num_splits = 1
     use_pdl = num_splits > 1 and get_device_properties(query.device.index).major >= 9
     if num_splits > 1:
         partial_out = torch.empty(num_splits, num_rows, num_heads, head_dim_v, dtype=torch.float32, device=query.device)

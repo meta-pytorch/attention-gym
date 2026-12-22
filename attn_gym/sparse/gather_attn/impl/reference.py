@@ -4,15 +4,25 @@ import torch
 from torch import Tensor
 
 
-def _softmax_with_sink(logits: Tensor, attention_sink: Tensor) -> tuple[Tensor, Tensor]:
+def _softmax_with_sink(
+    logits: Tensor, attention_sink: Tensor, live_positions: Tensor | None = None
+) -> tuple[Tensor, Tensor]:
     """Return real-key probabilities and sink-inclusive LSE, including empty rows."""
-    sink = attention_sink.to(logits.dtype)[None, :, None, None]
-    logits = torch.cat((logits, sink.expand(*logits.shape[:-1], 1)), dim=-1)
+    sink = attention_sink.to(logits.dtype)[None, :, None, None].expand(*logits.shape[:-1], 1)
+    if live_positions is not None:
+        sink = torch.where(live_positions[None, None, :, None], sink, float("-inf"))
+    logits = torch.cat((logits, sink), dim=-1)
     empty = torch.isneginf(logits).all(dim=-1, keepdim=True)
-    # Avoid the undefined derivative of logsumexp(all -inf), even with zero dLSE.
-    safe_logits = torch.where(empty, 0, logits)
-    probabilities = torch.where(empty, 0, torch.softmax(safe_logits, dim=-1)[..., :-1])
-    lse = torch.where(empty.squeeze(-1), float("-inf"), torch.logsumexp(safe_logits, dim=-1))
+    dom_sink = torch.isposinf(sink)
+    # Avoid undefined derivatives of logsumexp(all -inf) and inf - inf for dominating +inf sinks.
+    special = empty | dom_sink
+    safe_logits = torch.where(special, 0, logits)
+    probabilities = torch.where(special, 0, torch.softmax(safe_logits, dim=-1)[..., :-1])
+    lse = torch.where(
+        dom_sink.squeeze(-1),
+        float("inf"),
+        torch.where(empty.squeeze(-1), float("-inf"), torch.logsumexp(safe_logits, dim=-1)),
+    )
     return probabilities, lse
 
 
@@ -51,7 +61,8 @@ def gather_attn(
         sparse_indices = torch.where(sparse_valid, kv_indices, 0) + offset
     else:
         documents = torch.searchsorted(cu_seqlens[1:], positions, right=True)
-        starts = cu_seqlens[documents]
+        live_positions = documents < cu_seqlens.shape[0] - 1
+        starts = torch.where(live_positions, cu_seqlens[documents], tokens)
         local_valid = local_valid & (local_indices >= starts[None, :, None])
         sparse_starts = cu_seqlens_k[documents][None, :, None]
         sparse_ends = cu_seqlens_k[(documents + 1).clamp(max=cu_seqlens_k.shape[0] - 1)][None, :, None]
@@ -89,7 +100,7 @@ def gather_attn(
         logits = logits + torch.matmul(grouped_q(query_rope), rope_slots.transpose(-2, -1))
     logits = (logits * scale).permute(0, 1, 3, 2, 4).reshape(batch, heads, tokens, indices.shape[-1])
     logits = logits.masked_fill(~valid.squeeze(-1), float("-inf"))
-    probabilities, lse = _softmax_with_sink(logits, attention_sink)
+    probabilities, lse = _softmax_with_sink(logits, attention_sink, None if cu_seqlens is None else live_positions)
     grouped_probabilities = (
         probabilities.to(query.dtype)
         .reshape(batch, kv_heads, heads // kv_heads, tokens, indices.shape[-1])

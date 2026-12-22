@@ -390,8 +390,10 @@ def _gather_attn_bwd_dq_shared(
 
     if attention_sink_ptr is not None:
         sink = tl.load(attention_sink_ptr + offsets_h, mask=head_mask, other=0.0)
-        sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
+        sink_probability = tl.where((lse == -float("inf")) | (lse == float("inf")), 0.0, tl.exp(sink - lse))
         sink_gradient = -sink_probability * delta
+        if HAS_CU_SEQLENS:
+            sink_gradient = tl.where(query_start < S, sink_gradient, 0.0)
         tl.store(
             grad_sink_partials_ptr + ptr_offset((batch, offsets_h, sequence), GRAD_SINK_PARTIALS_STRIDES),
             sink_gradient,

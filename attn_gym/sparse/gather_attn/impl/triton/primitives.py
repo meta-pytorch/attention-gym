@@ -174,10 +174,11 @@ def load_document_bounds(
     document = _document_ids(cu_seqlens_ptr, positions, num_documents, USE_INT64_OFFSETS)
     offset = document.to(tl.int64) if USE_INT64_OFFSETS else document
     # The right-sided search skips empty documents and returns N for tail/padded positions.
-    start = tl.load(cu_seqlens_ptr + offset)
+    live = document < num_documents
+    start = tl.where(live, tl.load(cu_seqlens_ptr + offset), sequence_length)
     end = tl.load(
         cu_seqlens_ptr + offset + 1,
-        mask=document < num_documents,
+        mask=live,
         other=sequence_length,
     )
     candidate_start = tl.load(cu_seqlens_k_ptr + offset)
@@ -232,9 +233,10 @@ def online_softmax_update(accumulator, running_max, running_sum, logits, values,
     new_max = tl.maximum(running_max, tile_max)
     # An empty prefix with no sink has max=-inf. Keep that state for later tiles,
     # but avoid -inf - -inf while computing this tile's zero contribution.
-    safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-    alpha = tl.exp(running_max - safe_max)
-    probabilities = tl.exp(logits - safe_max[:, None])
+    posinf_max = new_max == float("inf")
+    safe_max = tl.where((new_max == -float("inf")) | posinf_max, 0.0, new_max)
+    alpha = tl.where(posinf_max, 0.0, tl.exp(running_max - safe_max))
+    probabilities = tl.where(posinf_max[:, None], 0.0, tl.exp(logits - safe_max[:, None]))
     accumulator *= alpha[:, None]
     if WIDE_FP16_PV and values.dtype == tl.float16:
         # A weight smaller than FP16's exponent range can still have a representable
@@ -242,7 +244,7 @@ def online_softmax_update(accumulator, running_max, running_sum, logits, values,
         accumulator += tl.dot(probabilities, values.to(tl.float32), input_precision="bf16x3")
     else:
         accumulator += tl.dot(probabilities.to(values.dtype), values, input_precision="tf32x3")
-    running_sum = running_sum * alpha + tl.sum(probabilities, axis=1)
+    running_sum = tl.where(posinf_max, 1.0, running_sum * alpha + tl.sum(probabilities, axis=1))
     return accumulator, new_max, running_sum
 
 
