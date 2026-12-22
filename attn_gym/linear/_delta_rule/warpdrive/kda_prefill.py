@@ -74,7 +74,6 @@ from attn_gym.warpdrive import (
     PdlWait,
     Producer,
     Ring,
-    RoleConfig,
     RoundRobin,
     Sharing,
     SmemPlan,
@@ -370,19 +369,6 @@ class KdaPrefill(WarpSpecialized):
         # and TMEM operands for the .kind::tf32 U and A U MMAs.
         self.tf32_solve = precision.solve_dtype == "tf32"
         self.solve_type = solve_t = solve_type(precision)
-        # The loader warpgroup also builds odd-chunk inverses and spills at 56 registers. Moving 8
-        # registers from each other group to it removes the spills with d_k=128 and TF32 decay
-        # (SM107 keeps 16 bytes in some variants); BF16 decay and default-precision d_k=64 ran
-        # about 1% slower with it.
-        if self.inverse_load_ahead and d_k == 128 and self.tf32_decay:
-            self.roles = {
-                "prepare_qk": RoleConfig([range(4), range(4, 8)], regs=152, shared_body=True),
-                "stage_state": RoleConfig(range(8, 12), regs=128),
-                "invert_chunk": RoleConfig(12, regs=80),
-                "recurrent_mma": RoleConfig(13, regs=80),
-                "load_inputs": RoleConfig(14, regs=80),
-                "score_and_store": RoleConfig(15, regs=80),
-            }
         self.raw_stages = TF32_RAW_STAGES if self.tf32_decay else RAW_STAGES
         # An fp32 gate is exchanged in place (exp2 prefixes over the raw gate stage); a 16-bit
         # gate exchanges through its own 4-stage fp32 buffer.
@@ -658,7 +644,7 @@ class KdaPrefill(WarpSpecialized):
 
     # ---- load_inputs (warp 14): beta one chunk ahead, Q/K/Gate/V TMA, next item -----------------
 
-    @role(warps=14, regs=56)
+    @role(warps=14, regs=96)
     @cute.jit
     def load_inputs(
         self,
@@ -803,7 +789,7 @@ class KdaPrefill(WarpSpecialized):
 
     # ---- prepare_qk (warps 0-7): gate scan, decay operands, left state half --------
 
-    @role(warps=[range(4), range(4, 8)], regs=160, shared_body=True)
+    @role(warps=[range(4), range(4, 8)], regs=144, shared_body=True)
     @cute.jit
     def prepare_qk(
         self,
@@ -1044,7 +1030,7 @@ class KdaPrefill(WarpSpecialized):
 
     # ---- stage_state (warps 8-11): seed, right state half, O drain, Y / U staging ----
 
-    @role(warps=range(8, 12), regs=136)
+    @role(warps=range(8, 12), regs=128)
     @cute.jit
     def stage_state(
         self,
@@ -1518,7 +1504,7 @@ class KdaPrefill(WarpSpecialized):
         beta_hi_off = opaque_i32(4 * row_hi)
         return kd_offs, ki_offs, row_lo, beta_lo_off, beta_hi_off
 
-    @role(warps=12, regs=56)
+    @role(warps=12, regs=96)
     @cute.jit
     def invert_chunk(
         self,
@@ -1598,7 +1584,7 @@ class KdaPrefill(WarpSpecialized):
 
     # ---- score_and_store (warp 15): A = lower(Q_decay K_inv^T), O stores -----------------
 
-    @role(warps=15, regs=56)
+    @role(warps=15, regs=96)
     @cute.jit
     def score_and_store(
         self,
@@ -1697,7 +1683,7 @@ class KdaPrefill(WarpSpecialized):
 
     # ---- recurrent_mma (warp 13) ------------------------------------------------------------
 
-    @role(warps=13, regs=56)
+    @role(warps=13, regs=96)
     @cute.jit
     def recurrent_mma(
         self,
@@ -2073,7 +2059,7 @@ class KdaLoadPairPrefill(KdaPrefill):
 
     inverse_load_ahead = INVERSE_LOAD_AHEAD
 
-    @role(warps=14, regs=56)
+    @role(warps=14, regs=96)
     @cute.jit
     def load_inputs(
         self,
