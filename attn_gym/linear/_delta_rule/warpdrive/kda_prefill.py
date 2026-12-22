@@ -74,6 +74,7 @@ from attn_gym.warpdrive import (
     PdlWait,
     Producer,
     Ring,
+    RoleConfig,
     RoundRobin,
     Sharing,
     SmemPlan,
@@ -357,6 +358,19 @@ class KdaPrefill(WarpSpecialized):
         # and TMEM operands for the .kind::tf32 U and A U MMAs.
         self.tf32_solve = precision.solve_dtype == "tf32"
         self.solve_type = solve_t = solve_type(precision)
+        # The loader warpgroup also builds odd-chunk inverses and spills at 56 registers. Moving 8
+        # registers from each other group to it removes the spills with d_k=128 and TF32 decay
+        # (SM107 keeps 16 bytes in some variants); BF16 decay and default-precision d_k=64 ran
+        # about 1% slower with it.
+        if self.inverse_load_ahead and d_k == 128 and self.tf32_decay:
+            self.roles = {
+                "prepare_qk": RoleConfig([range(4), range(4, 8)], regs=152, shared_body=True),
+                "stage_state": RoleConfig(range(8, 12), regs=128),
+                "invert_chunk": RoleConfig(12, regs=80),
+                "recurrent_mma": RoleConfig(13, regs=80),
+                "load_inputs": RoleConfig(14, regs=80),
+                "score_and_store": RoleConfig(15, regs=80),
+            }
         self.raw_stages = TF32_RAW_STAGES if self.tf32_decay else RAW_STAGES
         # An fp32 gate is exchanged in place (exp2 prefixes over the raw gate stage); a 16-bit
         # gate exchanges through its own 4-stage fp32 buffer.
