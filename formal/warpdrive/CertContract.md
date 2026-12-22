@@ -1,13 +1,13 @@
 # The channel certificate: one theorem, instantiated by every compile
 
-**[Grade M](Verified.md), instantiated from each kernel's trace. Review: [changes required](#review-record).**
+**[Grade M](Verified.md), instantiated from each kernel's trace. Review: [changes required](#review-record) at `5007f0c3`; [fixed since](#changes-since-the-review), re-review pending.**
 [Statement](Warpdrive/Cert/Spec.lean) · [Checker](Warpdrive/Cert/Check.lean) · [Proof](Warpdrive/Cert/Proof.lean) ·
 [Grant rule](Warpdrive/Cert/Grant.lean) · [Controls](Warpdrive/Cert/Controls.lean) ·
 [Emitter](../../attn_gym/warpdrive/certify.py) · [Tests](../../test/warpdrive/test_formal_cert.py)
 
 `Warpdrive.Cert.certContract : CertContract View.check` says: if the checker accepts a **view**, one
-channel and what its roles do with it, then in every interleaving, for all loop trip counts and all
-branch outcomes,
+channel and what its roles do with it, under a **policy**, the hardware assumptions it may use, then in
+every interleaving, for all loop trip counts and all branch outcomes,
 
 - `RaceFree`: two conflicting accesses to one slot, in different epochs or on opposite sides, are ordered.
   The earlier one is also complete: its `tcgen05` waits, proxy fence, bulk-store wait or byte count come first.
@@ -29,16 +29,16 @@ compile time or on a cache hit.
 
 | Status | Meaning |
 | --- | --- |
-| `proved` | `Certified` holds for the traced channel, under the premises below. |
-| `conditional` | It holds if the roles also do what the verdict names, e.g. `epilogue runs tcgen05.wait::ld before its signal at gemm.py:162`. The trace cannot show it. |
+| `proved` | `Certified {}` holds for the traced channel: no hardware assumption of `Policy`, only the [premises of every channel](#premises-of-every-channel). |
+| `conditional` | It holds if what the verdict names is also true: a [hardware assumption](#premises-a-verdict-names), which the theorem states as its policy, or something the trace cannot show, e.g. `epilogue runs tcgen05.wait::ld before its signal at gemm.py:162`. |
 | `refused` | The checker stopped at the operation named, with its role and source line. Either a bug or a shape the checker cannot follow, such as the same fence written in both arms of an `if`. |
 | `uncovered` | The model does not describe the channel; the verdict says why. |
 
 There is **no verdict for a kernel**. A view holds one channel, so a skipped channel neither weakens nor
 strengthens another's theorem. `Report.boundaries` lists what no theorem speaks about: raw roles, TMEM
-accesses that no channel hands over or that are only raw views, unbound buffers, storage shared by several
-channels, and fills whose barrier the TMA check could not verify. **Read it with the verdicts**: two rings
-over one buffer can both be `proved` while nothing orders one against the other.
+accesses that no channel hands over or that are only raw views, unbound buffers, and storage shared by
+several channels. **Read it with the verdicts**: two rings over one buffer can both be `proved` while
+nothing orders one against the other.
 
 ## What is modeled
 
@@ -52,14 +52,62 @@ over one buffer can both be `proved` while nothing orders one against the other.
 
 ## Premises
 
+### Premises a verdict names
+
+A channel that rests on one of these is `conditional`, and its verdict carries the name. The first four are
+flags of `Policy` in [Spec.lean](Warpdrive/Cert/Spec.lean). The default policy `{}` has none of them, and the
+emitted theorem states the ones it uses: `Certified {asyncRelay := true, mmaReuse := true} ch_ab.view`.
+The emitter turns on only flags the checker refuses the channel without. Counts are of the 149 proved or
+conditional channels [below](#coverage).
+
+| Premise | Status | Channels |
+| --- | --- | ---: |
+| `async_relay`: an asynchronous signal (a TMA byte count, `tcgen05.commit`) also carries what its issuer had observed. | **Hardware assumption that PTX contradicts for a byte count.** §8.9.1.1: a complete-tx "is ordered only with respect to the memory operations performed by the same asynchronous instruction, and in particular it does not transitively establish ordering with respect to prior instructions from the issuing thread" ([OrderAudit.md](OrderAudit.md), X2). That sentence is not about `tcgen05.commit`, but we know of none that gives the relay for it either. | 65 |
+| `elected_lane_sync`: `bar.warp.sync` orders the accesses and fences of a warp's lanes before the arrival of its one elected lane. | Assumption, for every channel with a `Warps` side. The view gives each lane its own signal, but `_End._arrive` runs `sync_warp()` and one lane arrives. PTX ISA 9.5 §8.9.4 does **not** list `bar.warp.sync` as synchronizing ([FenceContract.md](FenceContract.md), elected lane). [WarpReturn.md](WarpReturn.md) proves the return only under `Ptx94.Laws`, which assumes it too. | 49 |
+| `mma_reuse`: MMA completion orders its SMEM reads before a later write, generic or TMA, and a completed fill is visible to an MMA. | Hardware assumption, wider than in [FenceContract.md](FenceContract.md), which has only the generic write. | 64 |
+| `wait_st`: `tcgen05.wait::st` completes an earlier load of the same lane if a store came between them. | Hardware assumption, the one [`alias.py`](../../attn_gym/warpdrive/alias.py) makes. FA4's score slots need it. | 6 |
+| `tma_fill_unverified`: a copy fills each stage and completes its FULL barrier with the declared bytes. | Named unless the TMA check verified every fill of the channel. The check does not run on the layer's own cluster and CLC rings. A producer that issues no copy lands here. | 28 |
+| `raw_buffer`: a tensor from `self.buffer()` is used only as the accesses under the channel's handles say. | Named when a role that binds the channel, or the kernel before its roles run, takes the tensor of a buffer that may overlap the channel's. The author's. | 81 |
+| The others name a role and what it must do, e.g. that it only loads from a stage it does not annotate, that an MMA role passes raw views only to MMAs, or that a TMEM slot is the one of the stage held. | The author. | 56 |
+
+**What strict PTX leaves.** Without `async_relay`, happens-before (`HB`) has no path through an asynchronous
+effect: only a fill's own bytes precede its count, and only an MMA's own accesses precede its commit. So the
+checker orders two accesses of one side that conflict across laps only if some lane of the other side returns
+the stage with an ordinary arrival. (Two thread accesses of one lane need no such return. The checker asks for
+it anyway, since every role has at least a warp.) That fails for:
+
+- the stores of two lanes in `Threads → Umma` (`async_relay_operands`), and FA4's score slots, which two reader
+  lanes overwrite (`async_relay`);
+- every `Tma → Umma` ring, even with one lane per side: a refill follows the *completion* of the previous fill
+  only through the MMA role's wait, which its commit does not carry (`async_relay_refill`).
+
+These channels are not known to be broken. PTX does not justify them.
+
+### Premises of every channel
+
+These hold behind `proved` too, and no verdict repeats them.
+
 | Premise | Discharged by |
 | --- | --- |
-| `Grant`: a wait that passes has observed the close of every lane it awaits. | `grant_of_words` proves it from `Paid` and `Passed`, two facts about each barrier word. In the model of [`phaseContract`](PhaseContract.md) they are `phase_paid` and `phase_passed`; for the cursors of [`ringContract`](RingContract.md), `ring_full_passed` and `ring_empty_passed`. For a ring with one lane per side nothing is left to assume (`ring_grant_single`). **Open:** that a kernel's words are instances of those models, with the arrival counts of [`arrivalContract`](ArrivalContract.md) and, for a fill, its byte count. |
-| The view is what the kernel does. | The emitter, **trusted**. `test_models` checks it on small kernels, broken ones included; no proof covers it. |
-| Annotations are true: an annotated access has the declared direction, agent and columns, and an unannotated or raw view is used only while its handle is open. | The author. Where a role annotates nothing, the emitter assumes the accesses its mechanism and declared fences allow. What it rules out is a named premise: that a thread role does not bulk-store a stage filled by threads, that an MMA role passes raw views only to MMAs, and that a TMEM slot is the one of the stage held. |
-| `asyncRelay`: an asynchronous signal (a byte count, `tcgen05.commit`) also carries what its issuer had observed. | Hardware assumption. PTX §8.9.1.1 does **not** give it ([OrderAudit.md](OrderAudit.md), X2). It is needed where a fill or an MMA stands between two conflicting thread accesses, as in FA4's score slots. |
-| `mmaReuse`: MMA completion orders its SMEM reads before a later write, generic or TMA, and a completed fill is visible to an MMA. | Hardware assumption, wider than in [FenceContract.md](FenceContract.md), which has only the generic write. |
-| `tcgen05.wait::st` completes an earlier load of the same lane if a store came between them. | Hardware assumption, the one [`alias.py`](../../attn_gym/warpdrive/alias.py) makes. FA4's score slots need it. |
+| `Grant`: a wait that passes has observed the close of every lane it awaits. | **Open for every channel**; see [below](#grant). |
+| The view is what the kernel does. | The emitter, **trusted**. `test_models` checks it on small kernels, broken ones included; no proof covers it. It writes each lane of a TMA or MMA role as issuing and signalling, where one elected lane does. |
+| Annotations are true: an annotated access has the declared direction, agent and columns. | The author. Where a role annotates nothing, the emitter assumes the accesses its mechanism and declared fences allow. |
+| **No view outlives its handle.** `h.data` or `h.view()` kept past the `with` block, or a pointer taken from it, is used only while the handle is open. | The author. This is a limit of any trace: once Python has handed the tensor out, a later load or store through it leaves no event. A reader that keeps `h.view(read=True)`, releases, and then writes through it is `proved`. Only a check of the emitted PTX, where every access is an instruction, can close it. |
+| A verified fill writes the stage its handle holds. | The author. The TMA check reads barriers and byte counts, not destinations. |
+
+### Grant
+
+`Step.take` assumes `Grant`. [Grant.lean](Warpdrive/Cert/Grant.lean) reduces it but does not discharge it:
+
+- `grant_of_words` proves `Grant` from `Paid` and `Passed`, two facts about each barrier word. `phase_paid` and
+  `phase_passed` are those facts for one word in the model of [`phaseContract`](PhaseContract.md);
+  `ring_full_passed` and `ring_empty_passed` are `Passed` for the cursors of [`ringContract`](RingContract.md).
+- `ring_grant_single` proves `Grant` for the counter-indexed trace `counted who s`: the closes that the counters of
+  a ring with one lane per side imply. It is not a statement about the trace of a run.
+
+**Open, for every channel:** binding a run in `Cert.Reach` to one in `RingFifo.Reachable` or `Phase.Reachable`, so
+that `Paid` and `Passed` hold of the kernel's words, with the arrival counts of
+[`arrivalContract`](ArrivalContract.md) and, for a fill, its byte count. No instance of `Paid` or `Passed` exists yet.
 
 ## Not claimed
 
@@ -82,44 +130,47 @@ They appear under `Report.boundaries`, so reverting the PR would **not** be refu
 
 ## Coverage
 
-One configuration per kernel, traced on CPU. `test_shipped_kernels` pins every channel's status.
+One configuration per kernel, traced on CPU. `test_shipped_kernels` pins every channel's status and
+whether it needs `async_relay`, and checks that no channel assumes a flag it does not need. Before the
+assumptions were named, 93 of these channels were `proved`; 10 still are.
 
-| Kernel | Channels | Proved | Conditional | Uncovered | Lean (s) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `gemm` | 2 | 0 | 2 | 0 | 0.29 |
-| `pgemm_clc_pair` | 5 | 3 | 2 | 0 | 0.41 |
-| `fa4_fwd` | 6 | 5 | 1 | 0 | 0.58 |
-| `fa4_fwd_clc_pair` | 9 | 7 | 2 | 0 | 0.81 |
-| `fa4_bwd` | 11 | 11 | 0 | 0 | 0.63 |
-| `fa4_bwd_2cta` | 13 | 12 | 0 | 1 | 0.77 |
-| `sparse_mla` | 13 | 8 | 3 | 2 | 0.71 |
-| `gdn_bprop` | 16 | 6 | 7 | 3 | 0.77 |
-| `gdn_bprop_summary` | 11 | 10 | 1 | 0 | 0.70 |
-| `gdn_prefill` | 16 | 2 | 6 | 8 | 0.75 |
-| `gdn_recompute` | 6 | 4 | 2 | 0 | 0.46 |
-| `gdn_summary` | 6 | 5 | 1 | 0 | 0.48 |
-| `gdn_tinv` | 4 | 2 | 2 | 0 | 0.33 |
-| `kda_bprop` | 19 | 9 | 7 | 3 | 0.94 |
-| `kda_bprop_summary` | 9 | 8 | 1 | 0 | 0.62 |
-| `kda_prefill` | 10 | 0 | 7 | 3 | 0.53 |
-| `kda_prep_prefill` | 5 | 1 | 4 | 0 | 0.37 |
-| `kda_recompute` | 8 | 0 | 4 | 4 | 0.37 |
-| `kda_summary` | 7 | 0 | 4 | 3 | 0.38 |
-| **Total** | **176** | **93** | **56** | **27** | |
+| Kernel | Channels | Proved | Conditional | … on `async_relay` | Uncovered | Lean (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `gemm` | 2 | 0 | 2 | 1 | 0 | 0.38 |
+| `pgemm_clc_pair` | 5 | 2 | 3 | 1 | 0 | 0.67 |
+| `fa4_fwd` | 6 | 1 | 5 | 3 | 0 | 0.99 |
+| `fa4_fwd_clc_pair` | 9 | 2 | 7 | 3 | 0 | 1.34 |
+| `fa4_bwd` | 11 | 0 | 11 | 7 | 0 | 1.06 |
+| `fa4_bwd_2cta` | 13 | 0 | 12 | 8 | 1 | 1.24 |
+| `sparse_mla` | 13 | 3 | 8 | 4 | 2 | 1.18 |
+| `gdn_bprop` | 16 | 0 | 13 | 5 | 3 | 1.26 |
+| `gdn_bprop_summary` | 11 | 1 | 10 | 8 | 0 | 1.14 |
+| `gdn_prefill` | 16 | 0 | 8 | 2 | 8 | 1.00 |
+| `gdn_recompute` | 6 | 0 | 6 | 2 | 0 | 0.67 |
+| `gdn_summary` | 6 | 0 | 6 | 4 | 0 | 0.77 |
+| `gdn_tinv` | 4 | 0 | 4 | 1 | 0 | 0.56 |
+| `kda_bprop` | 19 | 1 | 15 | 4 | 3 | 1.51 |
+| `kda_bprop_summary` | 9 | 0 | 9 | 5 | 0 | 0.95 |
+| `kda_prefill` | 10 | 0 | 7 | 2 | 3 | 0.92 |
+| `kda_prep_prefill` | 5 | 0 | 5 | 1 | 0 | 0.69 |
+| `kda_recompute` | 8 | 0 | 4 | 2 | 4 | 0.62 |
+| `kda_summary` | 7 | 0 | 4 | 2 | 3 | 0.69 |
+| **Total** | **176** | **10** | **139** | **65** | **27** | |
 
 Of the uncovered channels, most hand out a barrier pointer that could be used to wait. The rest have
 overridden counts, an `external=` side, or a `peek` whose wait runs on different paths. The most common
-premise, that a role "only loads from the stages it does not annotate", goes away once the role calls
+premise about a role, that it "only loads from the stages it does not annotate", goes away once the role calls
 `h.access(read=True)`. `kda_prep` needs a CUDA context to trace and is not in the table.
 
 A wider sweep, not in the tests, ran 129 configurations: every GDN and KDA one in `test_wd_sync.KERNELS`, plus
-the other GEMM and FA4 schedules, the decode kernels and the Qwen megakernel. Of 1,341 channels, 448 were proved,
-552 conditional, 341 uncovered and none refused.
+the other GEMM and FA4 schedules, the decode kernels and the Qwen megakernel. Of 1,341 channels, 1,000 were
+accepted, 341 uncovered and none refused. It ran before the assumptions were named and was not repeated, so
+its split into proved and conditional no longer applies.
 
 ## Mutations
 
 Every wait, return and fence of every proved or conditional channel is dropped in turn, and an access is
-added after every return.
+added after every return. The checker gets every assumption, so a refusal does not rest on a missing one.
 
 | Mutation | Must refuse | Refused | Redundant, still accepted |
 | --- | ---: | ---: | ---: |
@@ -139,10 +190,16 @@ These edit the view, so they test the checker and not the emitter. `test_models`
 with a missing fence, a read before the wait, a load after the release, shared TMEM columns and so on.
 
 [Controls.lean](Warpdrive/Cert/Controls.lean) shows the statement itself can fail. Each mutant there reaches a
-race or a stray access from the initial state: `dropped_wait`, `late_access`, `dropped_proxy_fence`,
+race or a stray access from the initial state, even with every assumption: `dropped_wait`, `late_access`, `dropped_proxy_fence`,
 `dropped_load_wait`, `dropped_store_wait`, `dropped_bulk_wait`, `ownership_hole`, `narrow_scope` (issue 1227),
-`wrong_target`, `wrong_word` and `elected_commit`. `contract_discriminates` refutes the contract for a
-checker that skips the fences. `held_twice` reaches a second lap with two leases held and returned out of order.
+`wrong_target`, `wrong_word`, `elected_commit`, `store_then_load`, `older_group_open` and `newer_group_open`.
+`contract_discriminates` refutes the contract for a
+checker that skips the fences. `held_twice` reaches a second lap with two leases held and returned out of order, and
+`detours_reached` a retired lease, both arms of a branch and a bulk wait.
+
+Each flag of `Policy` has a control on one fixed view, which checks with the flag and reaches a race without it:
+`async_relay`, `async_relay_operands`, `async_relay_refill`, `elected_lane`, `mma_reuse`, and `wait_st` with
+`load_then_store`.
 
 ## Run
 
@@ -151,14 +208,31 @@ cd formal/warpdrive && PATH=$HOME/.elan/bin:$PATH lake build && cd ../..
 PATH=$HOME/.elan/bin:$PATH pytest -n 6 test/warpdrive/test_formal_cert.py
 ```
 
-`certContract` uses only `propext`, `Classical.choice` and `Quot.sound`; `test_contract_axioms` checks this.
+`certContract`, the grant lemmas and every control use only `propext`, `Classical.choice` and `Quot.sound`;
+`test_contract_axioms` checks this. The FA4 rows need `flash_attn`, which the `tests` extra omits on aarch64.
 
 ## Review this first
 
-1. `HB`, `Protects` and `Conflict` in [Spec.lean](Warpdrive/Cert/Spec.lean): are these the races that matter, and is
-   `asyncRelay` acceptable?
-2. `_payload` and `_body` in the emitter: a missed access is the way to a false `proved`.
+1. `Policy`, `Follows`, `HB` and `Protects` in [Spec.lean](Warpdrive/Cert/Spec.lean): are these the races that matter,
+   and does `HB` under `{}` claim nothing beyond §8.9.1.1 and X2?
+2. `_payload`, `_body`, `_fills` and `_raw_buffers` in the emitter: a missed access is the way to a false `proved`.
 3. `_unmodeled`: anything it lets through must be modeled.
+
+## Changes since the review
+
+Each blocking item below, by number. **Not reviewed yet.**
+
+1. `Warps` seats: `Policy.electedLane`. Without it a `warps` close orders nothing, and the verdict names
+   `elected_lane_sync`.
+2. `asyncRelay`: `HB` takes a `Policy`, and without the flag no path crosses an asynchronous effect. The review
+   counted 45 of 112 channels with a cross-lane clash; 65 of 149 need the flag, because `Tma → Umma` refills need it
+   on one lane too. `mmaReuse` and the `wait::st` rule are flags as well.
+3. Unverified fills: `tma_fill_unverified` is a premise, so `RefilledRing(None)` is `conditional`.
+4. `self.buffer()`: `kernel.buffer` records calls by a role that binds the channel, and calls before the roles run;
+   both name `raw_buffer`. A view kept past its `with` block stays invisible and is listed above.
+5. `Grant`: open for every channel, as stated above.
+
+Also: `test_contract_axioms` covers every control, and controls reach `retire`, both arms of a branch and a bulk wait.
 
 ## Review record
 

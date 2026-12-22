@@ -13,9 +13,11 @@ one mbarrier word's completed phases. `grant_of_words` proves `Grant` from two f
 * `Passed`: a wait for epoch `n` passes only after its lap completed. `phase_passed` is that fact for one
   word; `ring_full_passed` and `ring_empty_passed` are it for the cursors of `RingFifo.ringContract`.
 
-The **binding** stays a premise: that a kernel's words are instances of those models, so that these
-facts are `Paid` and `Passed` of its view. For a ring with one lane per side nothing is left:
-`ring_grant` takes the binding as `Mirrors`, and `ring_grant_single` constructs it. -/
+The **binding** stays a premise for every channel: that the words of a run in `Cert.Reach` are
+instances of those models, so that these facts are `Paid` and `Passed` of its view. No theorem here
+relates `Cert.Reach` to `RingFifo.Reachable` or `Phase.Reachable`. `ring_grant` takes the binding as
+`Mirrors`. `ring_grant_single` constructs `Mirrors` only for `counted`, a trace built from the ring's own
+counters, not for the trace of a run. -/
 namespace Warpdrive.Cert
 open FencePolicy (Side)
 
@@ -135,13 +137,14 @@ theorem ring_grant {V : View} {tr p} (pos : 0 < d) (assumed : Assumes B low) (ru
     have := started_writing fifo held free
     simp only [abstract] at this; omega
 
-/-- The closes a ring with one lane per side has counted, as events of the view. -/
+/-- The closes a ring with one lane per side has counted, as events of the view. Built from the
+counters; that a run of the view logs these events is not proved. -/
 def counted (who : Side → Part) (s : RingFifo.State) : List Event :=
   (List.range s.produced).map (fun m => ⟨m, who .producer, .close .producer, m⟩) ++
     (List.range s.consumed).map fun m => ⟨m, who .consumer, .close .consumer, m⟩
 
-/-- **No premise is left for a single-word ring with one lane per side**: its own counters say which
-closes happened, and every wait that passes has observed what `Grant` says. -/
+/-- **`Grant` for the counter-indexed trace** of a single-word ring with one lane per side: every wait
+that passes has observed what `Grant` says of `counted who s`. -/
 theorem ring_grant_single {V : View} {who : Side → Part} (depth : V.chan.depth = d)
     (single : ∀ s q m, V.owns s q m → q = who s) (pos : 0 < d) (assumed : Assumes B low)
     (run : RingFifo.Reachable d B low s) (step : RingFifo.Step d B low s t) :
