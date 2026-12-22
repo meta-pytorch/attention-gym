@@ -1,6 +1,6 @@
 # The channel certificate: one theorem, instantiated by every compile
 
-**[Grade M](Verified.md), instantiated from each kernel's trace. Review: not reviewed.**
+**[Grade M](Verified.md), instantiated from each kernel's trace. Review: [changes required](#review-record).**
 [Statement](Warpdrive/Cert/Spec.lean) · [Checker](Warpdrive/Cert/Check.lean) · [Proof](Warpdrive/Cert/Proof.lean) ·
 [Grant rule](Warpdrive/Cert/Grant.lean) · [Controls](Warpdrive/Cert/Controls.lean) ·
 [Emitter](../../attn_gym/warpdrive/certify.py) · [Tests](../../test/warpdrive/test_formal_cert.py)
@@ -159,3 +159,72 @@ PATH=$HOME/.elan/bin:$PATH pytest -n 6 test/warpdrive/test_formal_cert.py
    `asyncRelay` acceptable?
 2. `_payload` and `_body` in the emitter: a missed access is the way to a false `proved`.
 3. `_unmodeled`: anything it lets through must be modeled.
+
+## Review record
+
+- **Verdict:** changes required. The Lean statement is closed and reads as this page says. The premise
+  inventory and two verdict labels do not match it yet (blocking list below).
+- **Statement revision:** `1ee76594` (`Spec.lean`), checker `edd359b2`, emitter `fd430c44`; Lean 4.19.0.
+- **Reviewer:** an independent agent, not the proof author, following [SpecReview.md](SpecReview.md).
+- **Sources:** `channels.py:_End._arrive`, `_signal`, `Handle._close`; `kernel.py:WarpSpecialized.buffer`;
+  `protocol.py:Event`; [OrderAudit.md](OrderAudit.md) X2; [FenceContract.md](FenceContract.md), elected lane;
+  [ArrivalContract.md](ArrivalContract.md), counts per mechanism.
+- **Checked, no finding:**
+  - `certContract : ∀ V, View.check V = true → Certified V` has no other hypothesis. `Local` gives every trip
+    count and branch outcome, `Step` every interleaving, with `Grant` as the guard of `take`.
+  - `#print axioms` on `certContract`, `ring_grant`, `ring_grant_single`, the phase and ring lemmas and all
+    controls: at most `propext`, `Classical.choice`, `Quot.sound` (`grant_of_words` without choice). An emitted
+    module (`gemm`) too. No `sorry`, `native_decide`, `axiom` or `implemented_by` under `Cert/`.
+  - **Controls.** Nine reach `¬ RaceFree` and two `¬ Leased` from `V.init` through `play_reach`, with
+    `Protects` refuted in both directions. Each is one change from an accepted view; the baselines the file
+    omits (`elected` with a `threads` seat, `unwaited` with `bulkWait 0`, one-take `pairwise`) check in scratch.
+  - **Emitter probes**, toy kernels traced on CPU:
+    - `refused`: a read after the last proxy fence, a fence in a branch or in a loop, a read in a loop after
+      the fence, a pair ring with `remote_scope="cta"` (issue 1227), a missing commit fence before an MMA or
+      bulk-store reader.
+    - `conditional`, premise named: a raw signal before the access or issued twice, `unchecked("fence")` with
+      no declared fence, missing TMEM waits.
+    - `proved` with a boundary line: two rings over one buffer or over declared-overlapping buffers, TMEM
+      written by a role that does not bind the ring.
+  - `lake build` passes. `pytest -n 8 test/warpdrive/test_formal_cert.py`: 58 passed, 4 skipped.
+- **Blocking:**
+  1. **`Warps` seats rest on a premise this page omits.** `_End._arrive` runs `sync_warp()` and one elected
+     lane arrives. The view gives each of the role's lanes its own `close`, `publishes` treats `.warps` as
+     `.threads`, and `Grant` and `HB.sync` use every lane's close. That is the elected-lane assumption
+     (`bar.warp.sync` as memory ordering), open in FenceContract.md and proved in
+     [WarpReturn.md](WarpReturn.md) only under `Ptx94.Laws`. Add it to Premises. 35 of the 112 proved or
+     conditional views of the 15 kernels traced here (all but FA4) have such a seat.
+  2. **`asyncRelay` is not isolated, and is understated.** It is no hypothesis of `certContract`: it is
+     `HB.sync` and `HB.trans` applied to the close of a `tma` or `umma` seat, so it is part of what
+     "ordered" means. §8.9.1.1 does more than omit it: a complete-tx "does not transitively establish
+     ordering with respect to prior instructions from the issuing thread", and X2 says not to build such
+     edges. No control varies it. In scratch, with an asynchronous signal ordering only its own payload:
+     `scores` with two reader lanes and a two-lane `Threads → Umma` operand ring both pass `check` and
+     leave conflicts unordered (6 of 29, 2 of 12); `pairwise returns` and `turns 1` leave none. By a
+     structural count, 45 of the 112 emitted views (36 of 59 proved) have a cross-lane clash whose only
+     return path is such a signal. Required: quote the ISA text, name the rule in Lean or add the control
+     both ways, and state how many channels depend on it. `mmaReuse` (the consumer arm of `Chan.wide`) and
+     the `wait::st` rule (the second arm of `Fenced`) are built in the same way and have static controls
+     only.
+  3. **`proved` with a fill that the TMA check could not verify.** The channel stays `proved` and gets a
+     boundary line. But `Protects.landed` and `Grant` on FULL are premises of that channel's own theorem,
+     not something "no theorem speaks about". `RefilledRing(None)`, whose producer issues no copy, is the
+     first `proved` row of `test_models`; 17 of the 59 proved views are in this state. Make it
+     `conditional` with the premise named.
+  4. **`self.buffer()` in a role that binds the channel leaves no event.** A consumer that releases and then
+     writes `self.buffer("X")` is `proved` with no boundary line; so is one that keeps `h.data` past its
+     `with` block. The page says boundaries list unbound buffers, but `kernel.buffer` records one only
+     for a role that does not bind the channel. Record the call as a boundary or a premise, or name both
+     cases under Premises and "Review this first".
+  5. **`ring_grant_single` does not leave "nothing to assume".** It proves `Grant` for `counted who s`, a
+     trace built from the ring's counters. Nothing couples `Cert.Reach` to `RingFifo.Reachable`, and no
+     instance of `Paid` or `Passed` exists, so `grant_of_words` has no user. Say the binding is open for every
+     channel.
+- **Not blocking, recommended:**
+  - Reach `retire`, a `branch` and `bulkWait` in an accepted view (all three play in scratch), and a race
+    behind `bulk_groups` and `load_then_store`, which show refusals only.
+  - Have `test_contract_axioms` check every control, and fail instead of skipping without `flash_attn`.
+  - A conditional channel's emitted theorem is about the view with the assumed fences inserted; the
+    premise is only in the module comment.
+- **Not reproduced:** the four FA4 rows (skipped here, no `flash_attn`) and therefore the totals of the
+  coverage and mutation tables; the 129-configuration sweep; `kda_prep`.
