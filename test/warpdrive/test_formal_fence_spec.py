@@ -10,8 +10,8 @@ pytest.importorskip("cutlass.cute")
 
 import cutlass
 
-from attn_gym.warpdrive import Ring, Slots, SmemPlan, Threads, Tma, Umma, Warps, protocol, thread_sync
-from attn_gym.warpdrive.fences import FENCE_KINDS, Access, required
+from attn_gym.warpdrive import Ring, Slots, SmemPlan, Threads, Tma, Umma, Warps, channels, protocol, thread_sync
+from attn_gym.warpdrive.fences import FENCE_KINDS, Access, derived_fences, required
 from formal.warpdrive.experiments.lean_certificate import PACKAGE, check_module
 
 MODEL = "Warpdrive.Fence.Spec"
@@ -65,14 +65,21 @@ def test_fence_policy_matches_lean():
         consumers = ", ".join(MECHS[m] for m in roles.values())
         external = f"some .{c.external}" if c.external else "none"
         claims.append(f"def ch{i} : Channel := ⟨{producer}, [{consumers}], {boolean(c.buffers)}, {external}⟩")
-        claims.append(
-            f"example : derived ch{i} = ({kinds(c.derived_commit_fence)}, {kinds(c.derived_release_fence)}) := rfl"
-        )
+        commit_kinds, release_kinds = derived_fences(c)
+        assert (commit_kinds, release_kinds) == (c.derived_commit_fence, c.derived_release_fence)
+        claims.append(f"example : derived ch{i} = ({kinds(commit_kinds)}, {kinds(release_kinds)}) := rfl")
+        claims.append(f"example : remoteScope ch{i} {multicast} = .{c.remote_scope} := rfl")
+        # Exercise the real wait selector without binding placements or issuing device operations.
+        c.scope = SimpleNamespace(pair=True)
+        full = channels.ConsumerEnd(c, 0, {}, None, None, None)._wait_scope()
+        empty = channels.ProducerEnd(c, 0, {}, None, None, None)._wait_scope()
         for role, m in roles.items():
             commit = boolean("smem_async" in c.fences("producer", "writer"))
             release = boolean("smem_async" in c.fences("consumer", role))
-            scope = boolean(c.remote_scope == "cluster")
-            claims.append(f"example : select ch{i} {MECHS[m]} {multicast} = ⟨{commit}, {release}, {scope}⟩ := rfl")
+            claims.append(
+                f"example : select ch{i} {MECHS[m]} {multicast} = "
+                f"⟨{commit}, {release}, Scope.{full}.full, .{empty}⟩ := rfl"
+            )
     check_module("\n".join(claims), (MODEL,), None)
 
 
@@ -84,8 +91,14 @@ def test_replacements_do_not_change_derivation():
         roles = base.consumer if base.per_role else {"reader": base.consumer}
         no_commit = isinstance(base.producer, Tma) or base.external == "producer"
         no_release = base.external == "consumer" or (base.per_role and set(roles.values()) == {Umma})
+        scopes = [None, "cta", "cluster"]
+        if base.producer in (Threads, Warps) and set(roles.values()) == {Umma}:
+            scopes.append("cluster_smem")
+        else:
+            with pytest.raises(ValueError, match="cluster_smem.*requires Threads/Warps -> Umma"):
+                Slots(2, **kwargs, remote_scope="cluster_smem")
         for commit, release, scope in itertools.product(
-            choices[:2] if no_commit else choices, choices[:2] if no_release else choices, (None, "cta", "cluster")
+            choices[:2] if no_commit else choices, choices[:2] if no_release else choices, scopes
         ):
             c = Slots(2, **kwargs, commit_fence=commit, release_fence=release, remote_scope=scope)
             assert c.derived_commit_fence == base.commit_fence and c.derived_release_fence == base.release_fence
