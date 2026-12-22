@@ -37,6 +37,12 @@ CACHE_MAX_AGE_SECONDS = 24 * 60 * 60
 # cold run: a timed-out container never saves its compile cache, so the next run is cold again.
 PYTEST_WORKERS = 12
 SUITE_TIMEOUT_SECONDS = 45 * 60
+# The warpdrive suite runs these and the main suite the rest, about half of a cold run each.
+WARPDRIVE_TESTS = [
+    "test/gdn",
+    "test/kda",
+    *sorted(str(path.relative_to(ROOT_PATH)) for path in ROOT_PATH.glob("test/test_wd_*.py")),
+]
 CACHE_ENV = {
     "WARPDRIVE_CACHE_DIR": f"{COMPILE_CACHE_PATH}/attn_gym_cute",
     "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR": f"{COMPILE_CACHE_PATH}/flash_attn_cute",
@@ -167,7 +173,7 @@ def execute_pytest(
             "-vra",
             "--tb=short",
             "--instafail",
-            "--maxfail=5",
+            "--maxfail=50",
             "--durations=60",
             f"--junitxml={report_path}",
         ],
@@ -272,7 +278,7 @@ def persistent_compile_cache(suite: str) -> Iterator[None]:
     volumes={CACHE_VOLUME_PATH: CACHE_VOLUME},
 )
 def run_pytest() -> tuple[int, str]:
-    """Check FA4 sink support before running the ordinary repository suite."""
+    """Check FA4 sink support, then run every test the warpdrive suite does not."""
     with persistent_compile_cache("main"):
         return_code, preflight_summary = execute_pytest(
             ["test/test_gather_attn_cute.py::test_cute_dependency_smoke[forced-sink]"],
@@ -283,7 +289,11 @@ def run_pytest() -> tuple[int, str]:
         )
         if return_code:
             return return_code, preflight_summary
-        return_code, summary = execute_pytest(["test"], Path("/tmp/pytest-report.xml"), "B200 pytest summary")
+        return_code, summary = execute_pytest(
+            ["test", *(f"--ignore={path}" for path in WARPDRIVE_TESTS)],
+            Path("/tmp/pytest-report.xml"),
+            "B200 pytest summary",
+        )
     return return_code, f"{preflight_summary}\n{summary}"
 
 
@@ -299,7 +309,7 @@ def run_warpdrive_pytest() -> tuple[int, str]:
     # The [linear] image resolves its own CuTeDSL, not FA4's, so it keeps a separate archive.
     with persistent_compile_cache("warpdrive"):
         return execute_pytest(
-            ["test/gdn/wd", "test/kda/wd"],
+            WARPDRIVE_TESTS,
             Path("/tmp/warpdrive-pytest-report.xml"),
             "B200 warpdrive pytest summary",
         )

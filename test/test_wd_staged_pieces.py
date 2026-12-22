@@ -3,13 +3,13 @@ against FP64, independence from call order and bounds, and inactive gate rows.""
 
 from __future__ import annotations
 
-import itertools
 from functools import partial
 from typing import NamedTuple
 
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.nn.utils.rnn import pad_sequence
 
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
@@ -104,31 +104,26 @@ def _staged(variant, inputs, d_output, initial_state, d_final_state, *, split, b
 
 def _fp64(variant, inputs, d_output, initial_state, d_final_state):
     """Output, final state and gradients of the token recurrence ``S <- S D_t (I - beta k k^T) +
-    beta v k^T`` (V-major state, ``o_t = scale * S_t q_t``) in FP64."""
+    beta v k^T`` (V-major state, ``o_t = scale * S_t q_t``) in FP64.
+
+    All sequences step together: a zero row (no decay, beta 0) past a sequence's end keeps its state."""
     leaves = [t.double().requires_grad_() for t in (*inputs, initial_state)]
-    q, k, v, gate, beta = (t[0] for t in leaves[:5])
-    entry = leaves[5]
+    q, k, v, gate, beta = (pad_sequence(t[0, : sum(LENGTHS)].split(LENGTHS)) for t in leaves[:5])
     groups = HEADS // variant.key_heads
-    q, k = (t.repeat_interleave(groups, dim=1) for t in (q, k))
-    do = d_output[0].double()
-    outputs, finals = torch.zeros_like(do), []
-    cu = cumulative_sequence_offsets(LENGTHS).tolist()
-    for index, (start, stop) in enumerate(itertools.pairwise(cu)):
-        state = entry[index]
-        rows = []
-        for t in range(start, stop):
-            kt, bt, decay = k[t], beta[t][:, None, None], gate[t].exp()
-            state = state * (decay[:, None, :] if variant.channel_gate else decay[:, None, None])
-            state = state + bt * (v[t][:, :, None] - state @ kt[:, :, None]) * kt[:, None, :]
-            rows.append(SCALE * (state @ q[t][:, :, None])[..., 0])
-        if rows:
-            tokens = torch.arange(start, stop, device="cuda")
-            outputs = outputs.index_put((tokens,), torch.stack(rows))
-        finals.append(state)
-    final = torch.stack(finals)
-    loss = (outputs * do).sum() + (final * d_final_state.double()).sum()
+    q, k = (t.repeat_interleave(groups, dim=2) for t in (q, k))
+    decay = gate.exp()[..., None, :] if variant.channel_gate else gate.exp()[..., None, None]
+    state = leaves[5]
+    rows = []
+    for qt, kt, vt, decay_t, bt in zip(q, k, v, decay, beta[..., None, None], strict=True):
+        state = state * decay_t
+        state = state + bt * (vt[..., None] - state @ kt[..., None]) * kt[..., None, :]
+        rows.append(SCALE * (state @ qt[..., None])[..., 0])
+    rows = torch.stack(rows, dim=1)
+    active = torch.cat([rows[index, :length] for index, length in enumerate(LENGTHS)])
+    outputs = F.pad(active, (0, 0, 0, 0, 0, INACTIVE))
+    loss = (outputs * d_output[0].double()).sum() + (state * d_final_state.double()).sum()
     grads = torch.autograd.grad(loss, leaves)
-    return (outputs[None].detach(), final.detach(), *grads)
+    return (outputs[None].detach(), state.detach(), *grads)
 
 
 def _assert_same_results(actual, expected) -> None:

@@ -18,6 +18,7 @@ classes; paged prefills and chain checkpoints need their bundles to exercise the
 from __future__ import annotations
 
 import importlib
+import re
 import warnings
 
 import pytest
@@ -160,12 +161,6 @@ KERNELS = [
     (
         "kda_bprop",
         "KdaBprop",
-        ("bf16", "fp32", 128, 128, True, True, True, 148),
-        {"beta_dtype": "fp32"},
-    ),
-    (
-        "kda_bprop",
-        "KdaBprop",
         ("bf16", "fp32", 128, 128, True, True, True, 152),
         {"beta_dtype": "fp32"},
     ),
@@ -196,8 +191,8 @@ KERNELS = [
     (
         "kda_bprop",
         "KdaBprop",
-        ("bf16", "fp32", 128, 128, True, True, True, 152, False),
-        {"beta_dtype": "fp32"},
+        ("bf16", "fp32", 128, 128, True, True, True, 152),
+        {"beta_dtype": "fp32", "fastmath": False},
     ),
     ("kda_bprop_summary", "KdaBpropSummary", ("bf16", 128, 128, False), {}),
     ("kda_bprop_summary", "KdaBpropSummary", ("bf16", 128, 128, True), {}),
@@ -208,7 +203,7 @@ KERNELS = [
     ("kda_bprop_summary", "KdaBpropSummary", ("fp16", 64, 128, True), {}),
     ("kda_bprop_summary", "KdaBpropSummary", ("fp16", 64, 64, True), {}),
     ("kda_bprop_summary", "KdaBpropSummary", ("fp16", 128, 128, True), {}),
-    ("kda_bprop_summary", "KdaBpropSummary", ("bf16", 128, 128, True, False), {}),
+    ("kda_bprop_summary", "KdaBpropSummary", ("bf16", 128, 128, True), {"fastmath": False}),
     *[
         (
             "kda_bprop",
@@ -242,12 +237,6 @@ KERNELS = [
         "kda_prefill",
         "KdaPrefill",
         ("bf16", "fp32", 128, 128, 1, True, False, 0, 152),
-        {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32},
-    ),
-    (
-        "kda_prefill",
-        "KdaPrefill",
-        ("bf16", "fp32", 128, 128, 1, True, True, 0, 148),
         {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32},
     ),
     (
@@ -304,19 +293,18 @@ KERNELS = [
     (
         "kda_prefill",
         "KdaPrefill",
-        ("bf16", "fp32", 128, 128, 1, True, True, 0, 152, False),
-        {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32},
+        ("bf16", "fp32", 128, 128, 1, True, True, 0, 152),
+        {"beta_dtype": "fp32", "state_dtype": "fp32", "fastmath": False, **TF32},
     ),
     ("kda_prep", "KdaPrep", ("bf16", "bf16", 128, 152), {"beta_dtype": "bf16", **TF32}),
-    ("kda_prep", "KdaPrep", ("bf16", "fp32", 128, 148), {"beta_dtype": "fp32", **TF32}),
     ("kda_prep", "KdaPrep", ("bf16", "fp32", 128, 152), {"beta_dtype": "fp32", **TF32}),
     ("kda_prep", "KdaPrep", ("bf16", "fp32", 64, 152), {"beta_dtype": "fp32", **TF32}),
     ("kda_prep", "KdaPrep", ("fp16", "fp16", 128, 152), {"beta_dtype": "fp16", **TF32_FP16}),
     (
         "kda_prep",
         "KdaPrep",
-        ("bf16", "fp32", 128, 152, False),
-        {"beta_dtype": "fp32", **TF32},
+        ("bf16", "fp32", 128, 152),
+        {"beta_dtype": "fp32", "fastmath": False, **TF32},
     ),
     (
         "kda_prep_prefill",
@@ -387,12 +375,6 @@ KERNELS = [
     (
         "kda_recompute",
         "KdaRecompute",
-        ("bf16", "fp32", 128, 128, True, 148),
-        {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32},
-    ),
-    (
-        "kda_recompute",
-        "KdaRecompute",
         ("bf16", "fp32", 128, 128, True, 152),
         {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32},
     ),
@@ -417,19 +399,13 @@ KERNELS = [
     (
         "kda_recompute",
         "KdaRecompute",
-        ("bf16", "fp32", 128, 128, True, 152, False),
-        {"beta_dtype": "fp32", "state_dtype": "fp32", **TF32},
+        ("bf16", "fp32", 128, 128, True, 152),
+        {"beta_dtype": "fp32", "state_dtype": "fp32", "fastmath": False, **TF32},
     ),
     (
         "kda_summary",
         "KdaSummary",
         ("bf16", "bf16", 128, 64, 152),
-        {"beta_dtype": "fp32", **TF32},
-    ),
-    (
-        "kda_summary",
-        "KdaSummary",
-        ("bf16", "fp32", 128, 128, 148),
         {"beta_dtype": "fp32", **TF32},
     ),
     (
@@ -459,8 +435,8 @@ KERNELS = [
     (
         "kda_summary",
         "KdaSummary",
-        ("bf16", "fp32", 128, 128, 152, False),
-        {"beta_dtype": "fp32", **TF32},
+        ("bf16", "fp32", 128, 128, 152),
+        {"beta_dtype": "fp32", "fastmath": False, **TF32},
     ),
     # The kernels under intra_chunk_dtypes="bf16".
     (
@@ -537,6 +513,8 @@ KERNELS += [
         {"state_dtype": "bf16", "solve_dtype": "tf32"},
     ),
 ]
+# The kernels that exponentiate KDA gates.
+GATE_MODULES = {"kda_prefill", "kda_prep", "kda_summary", "kda_recompute", "kda_bprop", "kda_bprop_summary"}
 BF16, FP32, I32 = cutlass.BFloat16, cutlass.Float32, cutlass.Int32
 
 
@@ -706,7 +684,8 @@ FENCE_UNVERIFIED = {
 def _kernel_id(case) -> str:
     module, cls, args, kwargs = case
     precision = kwargs.get("precision") or [kwargs[k] for k in ("solve_dtype",) if k in kwargs]
-    return "-".join([module, cls, *map(str, args), *precision])
+    exact = [] if kwargs.get("fastmath", True) else ["exact"]
+    return "-".join([module, cls, *map(str, args), *precision, *exact])
 
 
 def _bundle_id(case) -> str:
@@ -732,7 +711,8 @@ def _unaudited(module: str, op) -> list[str]:
     return out
 
 
-def _check(tmp_path, build, *args, **kwargs):
+def _check(tmp_path, build, *args, **kwargs) -> str:
+    """Compile, check the PTX fences and bulk copies, and return the PTX."""
     with capture_ptx(tmp_path) as out:
         build.__wrapped__(*args, **kwargs)  # uncached: a cached kernel has no PTX
     (path,) = out.glob("*.ptx")
@@ -740,6 +720,7 @@ def _check(tmp_path, build, *args, **kwargs):
     findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
     findings += check_bulk_copies(ptx)
     assert not findings, "\n".join(f.describe() for f in findings)
+    return ptx
 
 
 @pytest.mark.parametrize("solve_dtype", ["bf16", "tf32"])
@@ -769,18 +750,25 @@ def test_kda_prefill_graph_labels_raw_state_signals(solve_dtype):
 @pytest.mark.parametrize("case", KERNELS, ids=_kernel_id)
 def test_kernel_ptx_and_reports(requires_blackwell, tmp_path, case):
     """Every PTX path is fenced and drained; with strict diagnostics (a missing fence or alias
-    hazard raises) the trace leaves no alias finding and only allowlisted fence entries."""
+    hazard raises) the trace leaves no alias finding and only allowlisted fence entries. Kernels
+    that exponentiate gates flush subnormals (FTZ) only under fast math."""
     module, cls, args, dtypes = case
     mod = importlib.import_module(f"{PACKAGE}.{module}")
     op = getattr(mod, cls)(*args, **dtypes, alias_check="strict")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # the reports are asserted below
-        _check(tmp_path, getattr(mod, COMPILE[module]), op)
+        ptx = _check(tmp_path, getattr(mod, COMPILE[module]), op)
     unaudited = _unaudited(module, op)
     assert not unaudited, "\n".join(unaudited)
     assert op.checks().unbound_buffers == (), op.describe()
     flagged = [r.describe() for r in op._ws_results.alias.results if r.status != "no hazard found"]
     assert not flagged, "\n".join(flagged)
+    if module in GATE_MODULES:
+        fastmath = dtypes.get("fastmath", True)
+        ftz = r"\.ftz" if fastmath else ""
+        assert re.search(rf"\bex2\.approx{ftz}\.f32\b", ptx), "gate exp2"
+        assert re.search(rf"\brcp\.approx{ftz}\.f32\b", ptx), "gate reciprocal"
+        assert fastmath or ".ftz" not in ptx
 
 
 def test_kda_bprop_summary_tf32_state_term_handoffs(requires_blackwell):

@@ -112,7 +112,7 @@ def test_pytest_failure_budget_and_missing_report(runner: ModuleType, monkeypatc
     assert "exited with code -9 before writing a report" in summary
     assert not report.exists()
     command = run.call_args.args[0]
-    assert "--maxfail=5" in command
+    assert "--maxfail=50" in command
     assert "--instafail" in command
     assert "-vra" in command
     assert not any(option.startswith("--dist") for option in command)
@@ -138,6 +138,21 @@ def test_dependency_preflight_gates_full_suite(
     assert execute.call_count == (1 if preflight_code else 2)
     if not preflight_code:
         assert "suite" in summary
+
+
+def test_suites_split_the_tests_without_overlap(runner: ModuleType, monkeypatch: pytest.MonkeyPatch):
+    """The main suite ignores exactly the paths that the warpdrive suite runs."""
+    execute = Mock(return_value=(0, "suite"))
+    monkeypatch.setattr(runner, "execute_pytest", execute)
+    monkeypatch.setattr(runner, "persistent_compile_cache", lambda suite: contextlib.nullcontext())
+
+    runner.run_warpdrive_pytest.local()
+    runner.run_pytest.local()
+
+    warpdrive, _, main = (call.args[0] for call in execute.call_args_list)
+    assert main == ["test", *(f"--ignore={path}" for path in warpdrive)]
+    assert {"test/gdn", "test/kda", "test/test_wd_sync.py"} <= set(warpdrive)
+    assert all((runner.ROOT_PATH / path).exists() for path in warpdrive)
 
 
 @pytest.mark.parametrize("testcase", ["<testcase/>", "<testcase><skipped/></testcase>", ""])
