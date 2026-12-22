@@ -338,11 +338,12 @@ def causal_conv1d_decode(
             Non-positive checkpoint slots, and tokens past column ``K - 1``, save nothing. A
             non-positive read slot produces zero output and saves nothing; empty rows are
             untouched. Output rows outside ``[cu_seqlens[0], cu_seqlens[-1])``, such as CUDA
-            Graph padding, are zero. ``state`` may also be a sliding view whose slots are one
-            row apart (strides ``(C, C, 1)``), such as vLLM's ``[num_blocks, W - 1 + k, C]``
-            buffer viewed as overlapping slots (see :class:`SpecDecodeCheckpoints`): where a
-            row's checkpoint slots overlap, the later token's history wins, and a checkpoint
-            in the slot right after the previous token's writes only its newest row. The
+            Graph padding, are zero. ``state`` may also be a sliding view whose slots are a
+            divisor ``S`` of a row apart (strides ``(S, C, 1)``), such as vLLM's
+            ``[num_blocks, W - 1 + k, C]`` buffer viewed as overlapping slots (see
+            :class:`SpecDecodeCheckpoints`): where a row's checkpoint slots overlap, the later
+            token's history wins, and a checkpoint one row after the previous token's writes
+            only its newest row. The
             caller guarantees ``0 <= cu_seqlens[0] <= ... <= cu_seqlens[N] <= T`` and that no
             pool row one row writes is read or written by another; these device values are
             not checked. ``has_initial_state`` is not supported. Runs on CuTeDSL and

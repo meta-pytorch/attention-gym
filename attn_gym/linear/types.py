@@ -73,9 +73,9 @@ class SpecDecodeCheckpoints(NamedTuple):
     For a short convolution of width ``W`` and ``k`` drafts per row (``K = k + 1``), checkpoints
     are ``[W - 1, C]`` slots of the same pool layout. Its histories after consecutive tokens
     share ``W - 2`` rows, so ``causal_conv1d_decode`` also takes a sliding view of a vLLM-style
-    ``[num_blocks, L, C]`` buffer (``L = W - 1 + k``, contiguous) whose slots are one row apart,
-    and writes one row per checkpoint after the first when consecutive tokens' slots are
-    consecutive. Rows of block ``b`` are slots ``b * L .. b * L + L - W + 1``; with ``block =
+    ``[num_blocks, L, C]`` buffer (``L = W - 1 + k``, rows contiguous) whose slots are one row
+    apart, and writes one row per checkpoint after the first when consecutive tokens' slots are
+    consecutive rows. Rows of block ``b`` are slots ``b * L .. b * L + L - W + 1``; with ``block =
     state_table[:, 0]`` and null block zero, build both index tensors once per step, before the
     layer loop::
 
@@ -84,6 +84,12 @@ class SpecDecodeCheckpoints(NamedTuple):
         state_indices = torch.where(live[:, 0], block * L + num_accepted_tokens - 1, 0)
         steps = torch.arange(k + 1, device=block.device, dtype=torch.int32)
         checkpoint_slots = torch.where(live, block[:, None] * L + steps, 0)
+
+    Blocks a page of ``P`` elements apart, where ``P`` is not a whole number of rows (vLLM pads
+    a hybrid model's state page to its attention page), take slots ``S = gcd(P, C)`` elements
+    apart: block ``b`` row ``j`` is slot ``(b * P + j * C) // S``, and the view is
+    ``conv_buffer.as_strided(((num_blocks - 1) * P // S + (L - W + 1) * C // S + 1, W - 1, C),
+    (S, C, 1))``.
 
     Sequences' blocks must be distinct, so no two rows touch the same pool rows.
     """

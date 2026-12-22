@@ -3696,14 +3696,22 @@ def _spec_reference(x, weight, state, state_indices, spec_decode, activation):
 
 
 def _sliding_inputs(
-    *, dtype: torch.dtype, width: int, num_drafts: int, sequences: int = 8, channels: int = 80, seed: int = 0
+    *,
+    dtype: torch.dtype,
+    width: int,
+    num_drafts: int,
+    sequences: int = 8,
+    channels: int = 80,
+    seed: int = 0,
+    page_padding: int = 0,
 ):
     """Verify rows over a vLLM-style ``[num_blocks, L, C]`` buffer and its sliding slot view.
 
     Row 1 has the null block, rows take every accepted count, row 4 holds two tokens more than
     a block saves, and the last row is empty. Returns the buffer, the blocks and accepted counts
     for ``_sliding_reference``, and the view and index tensors ``causal_conv1d_decode`` takes,
-    built as in the ``SpecDecodeCheckpoints`` docstring.
+    built as in the ``SpecDecodeCheckpoints`` docstring. ``page_padding`` elements after each
+    block make its page not a whole number of rows, as vLLM's padded hybrid pages are.
     """
     generator = torch.Generator(device="cpu").manual_seed(seed)
     rows = width - 1 + num_drafts
@@ -3718,13 +3726,18 @@ def _sliding_inputs(
     x = torch.randn(int(cu_seqlens[-1]) + 2, channels, generator=generator).to("cuda", dtype)
     weight = (torch.randn(channels, width, generator=generator) * 0.5).to("cuda", dtype)
     num_blocks = sequences + 4
-    buffer = torch.randn(num_blocks, rows, channels, generator=generator).to("cuda", dtype)
+    page = rows * channels + page_padding
+    pages = torch.randn(num_blocks, page, generator=generator).to("cuda", dtype)
+    buffer = pages[:, : rows * channels].unflatten(1, (rows, channels))
     blocks, accepted, cu_seqlens = blocks.cuda(), accepted.cuda(), cu_seqlens.cuda()
-    state = buffer.as_strided((num_blocks * rows - (width - 2), width - 1, channels), (channels, channels, 1))
+    slot = math.gcd(page, channels)
+    num_slots = ((num_blocks - 1) * page + (rows - width + 1) * channels) // slot + 1
+    state = buffer.as_strided((num_slots, width - 1, channels), (slot, channels, 1))
     live = (blocks > 0)[:, None]
-    state_indices = torch.where(live[:, 0], blocks * rows + accepted - 1, 0)
-    steps = torch.arange(num_drafts + 1, device="cuda", dtype=torch.int32)
-    checkpoint_slots = torch.where(live, blocks[:, None] * rows + steps, 0)
+    first = blocks * (page // slot)
+    state_indices = torch.where(live[:, 0], first + (accepted - 1) * (channels // slot), 0)
+    steps = torch.arange(num_drafts + 1, device="cuda", dtype=torch.int32) * (channels // slot)
+    checkpoint_slots = torch.where(live, first[:, None] + steps, 0)
     return (
         x,
         weight,
@@ -3810,12 +3823,14 @@ def test_short_conv_spec_decode_matches_reference(
     torch.testing.assert_close(storage[:, state_elements:], initial_storage[:, state_elements:], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("page_padding", [0, 40])
 @pytest.mark.parametrize(("dtype", "width", "num_drafts", "activation"), _spec_cases((torch.bfloat16, torch.float32)))
-def test_short_conv_spec_decode_sliding_view_matches_vllm_layout(dtype, width, num_drafts, activation):
+def test_short_conv_spec_decode_sliding_view_matches_vllm_layout(dtype, width, num_drafts, activation, page_padding):
     """Over a sliding view of a vLLM-style buffer, rows resume after any accepted prefix and
-    leave every block exactly as vLLM's sliding-history update does."""
+    leave every block exactly as vLLM's sliding-history update does, also with pages that are
+    not a whole number of rows (slots half a row apart)."""
     x, weight, buffer, blocks, accepted, state, state_indices, spec_decode = _sliding_inputs(
-        dtype=dtype, width=width, num_drafts=num_drafts
+        dtype=dtype, width=width, num_drafts=num_drafts, page_padding=page_padding
     )
     expected, expected_buffer = _sliding_reference(
         x, weight, buffer, blocks, accepted, spec_decode.cu_seqlens, activation

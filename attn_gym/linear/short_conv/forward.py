@@ -766,10 +766,10 @@ class CausalConv1dSpecDecode(ShortConvKernel):
     Each CTA also zeroes every ``N``-th output row outside ``[cu_seqlens[0], cu_seqlens[-1])``
     for its channels.
 
-    In a sliding pool (slot stride ``C``) slot ``s + 1`` shares ``W - 2`` rows with slot ``s``.
-    When a token's checkpoint slot follows the previous token's, the thread just wrote those
-    rows with the same values, so it writes only the new last row: a row of ``k + 1`` tokens
-    over consecutive slots stores ``W - 1 + k`` rows.
+    In a sliding pool (slot stride ``S`` dividing ``C``) slot ``s + C / S`` shares ``W - 2`` rows
+    with slot ``s``. When a token's checkpoint slot is one row after the previous token's, the
+    thread just wrote those rows with the same values, so it writes only the new last row: a row
+    of ``k + 1`` tokens over consecutive rows stores ``W - 1 + k`` rows.
 
     The caller owns ``0 <= cu_seqlens[0] <= ... <= cu_seqlens[N] <= T``; the kernel only clamps
     the row ends and the leading padding to ``T``. Token, row, slot and table counts and the
@@ -840,7 +840,9 @@ class CausalConv1dSpecDecode(ShortConvKernel):
                 window = cute.make_rmem_tensor((cpt, W - 1 + chunk_tokens), self.dtype.cute_type)
                 for column in cutlass.range_constexpr(W - 1):
                     window[(None, column)].store(state[((0, 0, None), (read_slot, column, group))].load())
-                sliding = params.state.layout.stride[0] == self.channels
+                slot_stride = params.state.layout.stride[0]
+                sliding = (slot_stride <= self.channels) & (self.channels % slot_stride == 0)
+                slots_per_row = self.channels // slot_stride
                 length = eos - bos
                 table = params.checkpoint_slots[row, None]
                 table_width = Int32(cute.size(table))
@@ -865,7 +867,7 @@ class CausalConv1dSpecDecode(ShortConvKernel):
                             )
                             slot = slots[index]
                             if slot > 0:
-                                if sliding & (previous_slot > 0) & (slot == previous_slot + 1):
+                                if sliding & (previous_slot > 0) & (slot == previous_slot + slots_per_row):
                                     state[((0, 0, None), (slot, W - 2, group))].store(
                                         window[(None, W - 1 + index)].load()
                                     )

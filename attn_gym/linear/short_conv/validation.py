@@ -69,13 +69,15 @@ def validate_initial_state(
 def _validate_state_pool(x: torch.Tensor, state: torch.Tensor, *, sliding: bool = False) -> None:
     """Validate a mutable history pool whose elements occupy distinct memory, in any layout.
 
-    ``sliding`` also accepts slots one row apart (strides ``(C, C, 1)``), whose overlapping
-    rows speculative decode writes consistently. The CuTeDSL kernels also need compact slots
-    (``validate_compact_slots``).
+    ``sliding`` also accepts slots a divisor of a row apart (strides ``(S, C, 1)`` with ``S``
+    dividing ``C``), whose overlapping rows speculative decode writes consistently. The CuTeDSL
+    kernels also need compact slots (``validate_compact_slots``).
     """
     if state.dtype != x.dtype or state.device != x.device:
         raise ValueError("state must match x dtype and be on x.device")
-    if sliding and state.stride() == (state.shape[2], state.shape[2], 1):
+    channels = state.shape[2]
+    slot_stride = state.stride(0)
+    if sliding and state.stride()[1:] == (channels, 1) and 0 < slot_stride <= channels and channels % slot_stride == 0:
         return
     # A contiguous pool, the common case, cannot overlap; skip the stride walk.
     if not state.is_contiguous() and layout_overlaps(state.shape, state.stride()):
@@ -160,7 +162,7 @@ def validate_spec_decode_inputs(
     """Validate the speculative verify-row decode tensor contract.
 
     ``state_indices`` and ``checkpoint_slots`` may be strided. ``state`` may be a sliding view
-    whose slots are one row apart. Backend implementations pass ``reject_aliasing=True`` to
+    whose slots are a divisor of a row apart. Backend implementations pass ``reject_aliasing=True`` to
     reject a pool overlapping a read-only input.
     """
     _validate_decode_operands(x, weight, "tokens")
