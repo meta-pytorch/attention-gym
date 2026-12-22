@@ -44,6 +44,7 @@ import triton.language as tl
 
 from attn_gym._backends.arch import get_device_properties
 from attn_gym._backends.triton.utils import fixed_tree_sum, launch_addressed, offset_strides, ptr_offset
+from attn_gym.linear._delta_rule.paged_state import overlaps_any
 from attn_gym.linear._delta_rule.recurrent import GateKind
 from attn_gym.linear._delta_rule.triton.paged_state import resolve_paged_state
 
@@ -531,9 +532,9 @@ def launch_recurrent_delta_rule_decode(
     read_only_inputs = (packed_qkv, raw_gate, raw_beta, A_log, dt_bias, state_indices)
     if has_initial_state is not None:
         read_only_inputs += (has_initial_state,)
-    if any(torch._C._overlaps(output, tensor) for tensor in (*read_only_inputs, state_cache)):
+    if overlaps_any(output, (*read_only_inputs, state_cache)):
         raise ValueError(f"out must not alias any {op_name} input")
-    if any(torch._C._overlaps(state_cache, tensor) for tensor in read_only_inputs):
+    if overlaps_any(state_cache, read_only_inputs):
         raise ValueError(f"state_cache must not alias {op_name} read-only inputs")
 
     batch = packed_qkv.shape[0]
@@ -617,9 +618,9 @@ def launch_recurrent_delta_rule_spec_decode(
         cu_seqlens,
         checkpoint_slots,
     )
-    if any(torch._C._overlaps(output, tensor) for tensor in (*read_only_inputs, state_cache)):
+    if overlaps_any(output, (*read_only_inputs, state_cache)):
         raise ValueError(f"out must not alias any {op_name} input")
-    if any(torch._C._overlaps(state_cache, tensor) for tensor in read_only_inputs):
+    if overlaps_any(state_cache, read_only_inputs):
         raise ValueError(f"state_cache must not alias {op_name} read-only inputs")
 
     num_sequences, table_width = checkpoint_slots.shape
