@@ -4,7 +4,7 @@
 # Derived from cudnn-frontend v1.30.0 (python/cudnn/linear_attention/frost/kernel/gdn_*_f16.py
 # gate loads), moved by Attention Gym in 2026 out of the warpdrive GDN kernels into one helper.
 
-"""The GDN kernels' per-chunk gate scan: a 64-token cumulative log2 gate over one warp.
+"""The GDN kernels' 64-token gate scan and zero-filling beta copy, each over one warp.
 
 Each lane owns tokens ``lane`` and ``lane + 32`` of the chunk. The natural-log gates move to the
 log2 domain through one packed multiply (the opaque zero keeps ``RCP_LN2`` a register operand
@@ -44,3 +44,16 @@ def chunk_log2_cumsum(gate: cute.Tensor, head, start, end, lane):
     zero = Float32(0.0)
     g = [raw[i].to(Float32) if valid[i] else zero for i in range(2)]
     return log2_cumsum(g[0], g[1], lane)
+
+
+@cute.jit
+def copy_beta(stage: cute.Tensor, beta: cute.Tensor, head, lane, tokens, valid):
+    """Copy this lane's two FP32 beta scalars, zero-filling the tail of the stage.
+    The caller attaches completion to the stage's full barrier."""
+    atom = cute.make_copy_atom(cute.nvgpu.cpasync.CopyG2SOp(), Float32, num_bits_per_copy=32)
+    pred = cute.make_rmem_tensor((1,), cutlass.Boolean)
+    for col in cutlass.range_constexpr(2):
+        src = cute.local_tile(beta[None, head], (1,), (tokens[col],))
+        dst = cute.local_tile(stage, (1,), (lane + 32 * col,))
+        pred[0] = valid[col]
+        cute.copy(atom, src, dst, pred=pred)
