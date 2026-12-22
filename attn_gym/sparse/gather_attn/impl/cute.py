@@ -147,6 +147,12 @@ def _ensure_mla_aligned(tensor: torch.Tensor | None) -> torch.Tensor | None:
     return None if tensor is None else normalize_tma_tensor(tensor)
 
 
+def _raw_indices(kv_indices: torch.Tensor, packed: bool) -> torch.Tensor:
+    """Normalize caller indices for direct CuTe MLA consumption."""
+    indices = _fwd_launcher()._ensure_unit_inner_stride(kv_indices)
+    return indices[0] if packed else indices
+
+
 def _prepare_inputs(
     query: torch.Tensor,
     local_kv: torch.Tensor | None,
@@ -156,8 +162,19 @@ def _prepare_inputs(
     cu_seqlens_k: torch.Tensor | None,
     sliding_window_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    index_kernels, packed_kv = _window_launchers()
     sliding_window_size = min(sliding_window_size, query.shape[2])
+    if local_kv is None and sliding_window_size == 0:
+        if max(query.shape[2], sparse_kv.shape[2]) >= 2**31:
+            raise ValueError("Query and combined KV capacity must fit in int32 CuTe MLA lengths.")
+        packed = cu_seqlens is not None
+        return (
+            _sequence_major(query, packed),
+            _sequence_major(sparse_kv, packed),
+            _raw_indices(kv_indices, packed),
+            None if not packed else cu_seqlens.contiguous(),
+            None if not packed else cu_seqlens_k.contiguous(),
+        )
+    index_kernels, packed_kv = _window_launchers()
     indices = index_kernels.build_gather_indices(
         kv_indices,
         cu_seqlens,
@@ -216,6 +233,7 @@ def _launch_forward(
     if (violation := _metadata_violation(query, share_kv, query_rope, report_heads=True)) is not None:
         raise violation
     warpdrive_mla_fwd = _fwd_launcher()
+    no_window = local_kv is None and sliding_window_size == 0
     q, kv, indices, cu_q, cu_kv = _prepare_inputs(
         query, local_kv, sparse_kv, kv_indices, cu_seqlens, cu_seqlens_k, sliding_window_size
     )
@@ -240,7 +258,22 @@ def _launch_forward(
             lse.fill_(float("-inf"))
         else:
             lse.copy_(untracked(attention_sink)[None, :, None])
-        return out, lse, (None, indices, cu_q, cu_kv, None, None, None, None, None, None)
+        return (
+            out,
+            lse,
+            (
+                None,
+                None if no_window else indices,
+                None if no_window else cu_q,
+                None if no_window else cu_kv,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
 
     q_in = _ensure_mla_aligned(untracked(q))
     kv_in = _ensure_mla_aligned(untracked(kv))
@@ -291,9 +324,9 @@ def _launch_forward(
         lse.permute(0, 2, 1).detach(),
         (
             None if local_kv is None else kv,
-            indices,
-            cu_q,
-            cu_kv,
+            None if no_window else indices,
+            None if no_window else cu_q,
+            None if no_window else cu_kv,
             p,
             row_max,
             o_lo,
@@ -308,6 +341,7 @@ def _launch_backward(
     query: torch.Tensor,
     local_kv: torch.Tensor | None,
     sparse_kv: torch.Tensor,
+    kv_indices: torch.Tensor,
     attention_sink: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_k: torch.Tensor | None,
@@ -346,8 +380,13 @@ def _launch_backward(
     warpdrive_mla_bwd = _bwd_launcher()
     kv, indices, cu_q, cu_kv, p, row_max, o_lo, kv_rope, bwd_max, bwd_inv_sum = state
     if local_kv is None:
-        kv = _sequence_major(sparse_kv, cu_seqlens is not None)
-        kv_rope = _sequence_major(sparse_rope, cu_seqlens is not None)
+        packed = cu_seqlens is not None
+        kv = _sequence_major(sparse_kv, packed)
+        kv_rope = _sequence_major(sparse_rope, packed)
+        if indices is None:
+            indices = _raw_indices(kv_indices, packed)
+            cu_q = None if not packed else cu_seqlens.contiguous()
+            cu_kv = None if not packed else cu_seqlens_k.contiguous()
     q = _sequence_major(query, cu_seqlens is not None)
     out = _sequence_major(output, cu_seqlens is not None)
     dout = _sequence_major(grad_output, cu_seqlens is not None)

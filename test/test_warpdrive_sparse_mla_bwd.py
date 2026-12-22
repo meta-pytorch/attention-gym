@@ -1742,13 +1742,13 @@ def test_occurrence_output_contract():
     misaligned = torch.zeros(Sk * DV + 1, device="cuda", dtype=torch.float32)[1:].view(B, Sk, 1, DV)
     with pytest.raises(ValueError, match="16-byte aligned"):
         sparse_mla_bwd(dout, out, qv, v, lse, idx, q=q, k=k, deterministic=True, dv=misaligned)
-    with pytest.raises(ValueError, match="int32"):
-        sparse_mla_bwd(dout, out, qv, v, lse, idx.long(), q=q, k=k, deterministic=True)
+    with pytest.raises(ValueError, match="int32 or int64"):
+        sparse_mla_bwd(dout, out, qv, v, lse, idx.short(), q=q, k=k, deterministic=True)
 
     inv = invert_indices(idx, Sk)
     partials = torch.zeros((K, D), device="cuda", dtype=torch.float32)
-    with pytest.raises(ValueError, match="int32"):
-        invert_indices(idx.long(), Sk)
+    with pytest.raises(ValueError, match="int32 or int64"):
+        invert_indices(idx.short(), Sk)
     with pytest.raises(ValueError, match="width mismatch"):
         reduce_occurrences(
             partials, inv, torch.zeros((Sk, DV), device="cuda", dtype=torch.float32), accumulate=False, checked=False
@@ -2593,3 +2593,97 @@ def test_auto_ds_chunking_varlen_validation_occurrence_lifetime_and_cuda_graph(m
         torch.cuda.synchronize()
         for a, b in zip(cap[:4], ref[:4], strict=True):
             assert torch.equal(a, b), f"CUDA Graph mismatch for {case_name}"
+
+
+@requires_blackwell
+@pytest.mark.parametrize("mode", ["token", "batch_tail", "varlen"])
+def test_auto_ds_chunking_partial_topk_int64(monkeypatch, mode):
+    """Auto dS chunking handles K=129 (padded_k=256 != top_k) with strided int64 indices and saved P."""
+    import importlib
+
+    bwd_mod = importlib.import_module("attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd")
+    torch.manual_seed(777)
+    H, K, padded_k, D = 64, 129, 256, 64
+    scale = (D + DV) ** -0.5
+    if mode == "token":
+        B, Sq, Sk = 1, 24, 40
+        qv = torch.randn(B, Sq, H, DV, device="cuda", dtype=BF16) * 0.25
+        v = torch.randn(B, Sk, 1, DV, device="cuda", dtype=BF16) * 0.25
+        q = torch.randn(B, Sq, H, D, device="cuda", dtype=BF16) * 0.25
+        k = torch.randn(B, Sk, 1, D, device="cuda", dtype=BF16) * 0.25
+        dout = torch.randn(B, Sq, H, DV, device="cuda", dtype=BF16) * 0.25
+        idx = torch.randint(-1, Sk + 2, (B, Sq, K + 3), device="cuda", dtype=torch.int64)[..., :K]
+        cu_q = cu_k = None
+        budget = 8 * H * padded_k * 2
+    elif mode == "batch_tail":
+        B, Sq, Sk = 3, 6, 40
+        qv = torch.randn(B, Sq, H, DV, device="cuda", dtype=BF16) * 0.25
+        v = torch.randn(B, Sk, 1, DV, device="cuda", dtype=BF16) * 0.25
+        q = torch.randn(B, Sq, H, D, device="cuda", dtype=BF16) * 0.25
+        k = torch.randn(B, Sk, 1, D, device="cuda", dtype=BF16) * 0.25
+        dout = torch.randn(B, Sq, H, DV, device="cuda", dtype=BF16) * 0.25
+        idx = torch.randint(-1, Sk + 2, (Sq, B, K), device="cuda", dtype=torch.int64).transpose(0, 1)
+        cu_q = cu_k = None
+        budget = 12 * H * padded_k * 2
+    else:
+        cu_q = torch.tensor([0, 9, 21], device="cuda", dtype=torch.int32)
+        cu_k = torch.tensor([0, 17, 40], device="cuda", dtype=torch.int32)
+        total_q, total_k = 21, 40
+        qv = torch.randn(total_q, H, DV, device="cuda", dtype=BF16) * 0.25
+        v = torch.randn(total_k, 1, DV, device="cuda", dtype=BF16) * 0.25
+        q = torch.randn(total_q, H, D, device="cuda", dtype=BF16) * 0.25
+        k = torch.randn(total_k, 1, D, device="cuda", dtype=BF16) * 0.25
+        dout = torch.randn(total_q, H, DV, device="cuda", dtype=BF16) * 0.25
+        idx = torch.randint(-1, 20, (total_q, K + 3), device="cuda", dtype=torch.int64)[:, :K]
+        budget = 8 * H * padded_k * 2
+    assert not idx.is_contiguous() and idx.stride(-1) == 1
+    idx[..., 0] = (1 << 32) + 1
+    out, lse, p_buf, rm, o_lo = sparse_mla_fwd(
+        qv,
+        v,
+        idx,
+        q_rope=q,
+        k_rope=k,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        softmax_scale=scale,
+        bwd_recompute_p=False,
+        save_o_lo=True,
+    )
+    assert p_buf.shape[-1] == padded_k
+    kw = {
+        "q": q,
+        "k": k,
+        "p": p_buf,
+        "row_max": rm,
+        "o_lo": o_lo,
+        "cu_seqlens_q": cu_q,
+        "cu_seqlens_k": cu_k,
+        "softmax_scale": scale,
+        "recompute_p": False,
+        "deterministic": True,
+    }
+    ref = sparse_mla_bwd(dout, out, qv, v, lse, idx, **kw)
+    seen_ds: list[tuple[int, ...]] = []
+    orig_main = bwd_mod.compile_main_bwd
+
+    def _spy(op):
+        fn = orig_main(op)
+
+        def _w(*args, **kwargs):
+            seen_ds.append(tuple(args[5].shape))
+            return fn(*args, **kwargs)
+
+        return _w
+
+    monkeypatch.setattr(bwd_mod, "DEFAULT_DS_BUDGET_BYTES", budget)
+    monkeypatch.setattr(bwd_mod, "compile_main_bwd", _spy)
+    got = sparse_mla_bwd(dout, out, qv, v, lse, idx, **kw)
+    got2 = sparse_mla_bwd(dout, out, qv, v, lse, idx, **kw)
+    assert len(seen_ds) >= 4 and all(shape[-1] == padded_k for shape in seen_ds), seen_ds
+    for g, g2, r in zip(got, got2, ref, strict=True):
+        if r is None:
+            assert g is None and g2 is None
+        else:
+            torch.testing.assert_close(g, g2, atol=0, rtol=0)
+            torch.testing.assert_close(g, r, atol=1e-5, rtol=1e-4)

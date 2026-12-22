@@ -11,6 +11,7 @@ from cutlass import Boolean, Float32, Int32, Int64, Uint32, const_expr, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
 
+from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd import _load_clamped_index as load_index_clamped
 from attn_gym.warpdrive.primitives.gather_copy import (
     DUP_NEXT_SHIFT,
     DUP_OWNER_MASK,
@@ -484,10 +485,14 @@ class CpAsyncGather2Cta:
                 + (self.thread_idx % self.gmem_threads_per_row) * (self.num_threads // self.gmem_threads_per_row)
                 + (self.thread_idx // self.gmem_threads_per_row)
             )
-            self.rTopkHalf[i] = self.mIndexTopk[n_block_group * self.tile_n + row]
+            self.rTopkHalf[i] = load_index_clamped(
+                self.mIndexTopk, n_block_group * self.tile_n + row, self.seqlen_k_limit
+            )
             if const_expr(self.emit_bitmask):
                 row_ni = i * self.num_threads + self.thread_idx
-                self.rTopk_NonInterleaved[i] = self.mIndexTopk[n_block_group * self.tile_n + row_ni]
+                self.rTopk_NonInterleaved[i] = load_index_clamped(
+                    self.mIndexTopk, n_block_group * self.tile_n + row_ni, self.seqlen_k_limit
+                )
 
     @cute.jit
     def warp_bitmask(self) -> Uint32:
@@ -616,7 +621,7 @@ class CpAsyncGatherWholeRow:
         row_groups = self.tile_n // rows_per_copy
         lane_in_group = self.thread_idx % self.gmem_threads_per_row
         row = (lane_in_group % row_groups) * rows_per_copy + self.thread_idx // self.gmem_threads_per_row
-        self.rTopk[buf] = self.mIndexTopk[n_block * self.tile_n + row]
+        self.rTopk[buf] = load_index_clamped(self.mIndexTopk, n_block * self.tile_n + row, self.seqlen_k_limit)
 
     @cute.jit
     def load_tile(
@@ -662,14 +667,21 @@ def live_groups(ids: cute.Tensor, trim: cutlass.Constexpr[bool]):
     agrees on the exact number of epochs. Interior holes and nonnegative masked keys still use
     the usual masking path. dS beyond this prefix is dead in all three kernels.
     """
-    groups = ids.shape[0] // Int32(128)
+    top_k = ids.shape[0]
+    groups = (top_k + Int32(127)) // Int32(128)
     if const_expr(trim):
         scanning = Boolean(True)
         while (groups > 1) & scanning:
-            ids4 = cute.make_rmem_tensor((4,), Int32)
-            vec = (groups - 1) * 32 + cute.arch.lane_idx()
-            cute.autovec_copy(cute.local_tile(ids, (4,), (vec,)), ids4)
-            active = (ids4[0] & ids4[1] & ids4[2] & ids4[3]) >= 0
+            base = (groups - Int32(1)) * Int32(128) + cute.arch.lane_idx() * Int32(4)
+            active = Boolean(False)
+            for j in cutlass.range_constexpr(4):
+                slot = base + Int32(j)
+                if slot < top_k:
+                    raw = ids[slot]
+                    if const_expr(ids.element_type is Int64):
+                        active = active | (raw >= Int64(0))
+                    else:
+                        active = active | (raw >= Int32(0))
             scanning = cute.arch.vote_ballot_sync(active) == 0
             groups = groups - 1 if scanning else groups
     return groups

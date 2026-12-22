@@ -6,7 +6,7 @@ Computes ``dK_rope += scatter(dS^T @ Q_rope, I)`` in ``SingleCta()`` mode with:
 - ``ClusterLaunchControl(stages=1)`` when ``deterministic=False``.
 - ``TilePersistent("x")`` + per-CTA private FP32 worker slices + ``build_smem_dup_chain`` +
   ``fence_acq_rel_cta()`` when ``deterministic=True``.
-- Runtime ``top_k`` (multiples of 128) with ``unroll=1`` (zero recompiles across ``top_k``).
+- Arbitrary runtime ``top_k >= 1`` with ``unroll=1`` (zero recompiles across ``top_k``).
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.gather import (
     elem_pointer,
     group_bs_modes,
     live_groups,
+    load_index_clamped,
     make_compact_fake,
     make_strided_fake,
     red_add_f32x4,
@@ -142,11 +143,14 @@ class SparseMlaBwdDkKernel(WarpSpecialized):
         deterministic: bool,
         is_causal: bool = False,
         store_occurrences: bool = False,
+        index_dtype: type = Int32,
     ):
         assert dim == 64, f"SparseMlaBwdDkKernel supports dim=64, got {dim}"
         assert dtype_cute.width == 16
+        assert index_dtype in (Int32, Int64), f"expected Int32 or Int64 index_dtype, got {index_dtype}"
 
         self.dtype_cute = dtype_cute
+        self.index_dtype = index_dtype
         self.dtype_bits = dtype_cute.width
         self.nheads = nheads
         self.dim = dim
@@ -207,7 +211,7 @@ class SparseMlaBwdDkKernel(WarpSpecialized):
     @cute.jit
     def __call__(
         self,
-        dS: cute.Tensor,  # (b, s_q, h, topk) or (total_q, h, topk)
+        dS: cute.Tensor,  # (b, s_q, h, padded_k) or (total_q, h, padded_k)
         I: cute.Tensor,  # (b, s_q, topk) or (total_q, topk)
         Q: cute.Tensor,  # (b, s_q, h, dim) or (total_q, h, dim)
         dKaccum: cute.Tensor,  # (b, s_k, dim) or (total_k, dim), or (W, ...) when deterministic
@@ -507,13 +511,7 @@ class SparseMlaBwdDkKernel(WarpSpecialized):
         rows_per_thread = cute.size(tSR_sC.shape[1])
         col_in_subtile = tSR_cC[0, 0, 0][1]
 
-        # cp.async index loader: 128 threads x 1 Int32 = 128 keys per tile
-        copy_atom_I = cute.make_copy_atom(cpasync.CopyG2SOp(), Int32, num_bits_per_copy=32)
-        tiled_copy_I = cute.make_tiled_copy_tv(copy_atom_I, cute.make_layout((128,)), cute.make_layout((1,)))
-        thr_copy_I = tiled_copy_I.get_slice(tidx)
-        gI_ml = cute.local_tile(params.mI_ml, (self.tile_m,), (None, None))
-        tIgI = thr_copy_I.partition_S(gI_ml)
-        tIsI = thr_copy_I.partition_D(params.sI)
+        sI_stage = Int32(0)
 
         mdK_base = params.mdK_kdb
         if const_expr(self.deterministic):
@@ -559,29 +557,14 @@ class SparseMlaBwdDkKernel(WarpSpecialized):
                 else mdK_base[None, None, batch]
             )
 
-            m_tile_cnt = live_groups(params.mI_ml[None, token], self.is_causal or self.varlen)
-            if const_expr(not self.store_occurrences):
-                # Prefetch m_tile 0 indices via cp.async
-                self.i_bar.sync()
-                cute.copy(tiled_copy_I, tIgI[None, None, 0, token], tIsI[None, None, 0])
-                cute.arch.cp_async_commit_group()
-                sI_read = Int32(0)
-                sI_write = Int32(1)
+            mI_tok = params.mI_ml[None, token]
+            m_tile_cnt = live_groups(mI_tok, self.is_causal or self.varlen)
 
             for m_tile in cutlass.range(m_tile_cnt, unroll=1):
                 if const_expr(not self.store_occurrences):
-                    if m_tile + Int32(1) < m_tile_cnt:
-                        cute.copy(
-                            tiled_copy_I,
-                            tIgI[None, None, m_tile + Int32(1), token],
-                            tIsI[None, None, sI_write],
-                        )
-                    cute.arch.cp_async_commit_group()
-                    sI_write = sI_write ^ Int32(1)
-                    cute.arch.cp_async_wait_group(self.num_i_stages - 1)
+                    sI_tile = params.sI[None, sI_stage]
+                    sI_tile[tidx] = load_index_clamped(mI_tok, m_tile * Int32(self.tile_m) + tidx, seqlen_k_limit)
                     self.i_bar.sync()
-
-                    sI_tile = params.sI[None, sI_read]
                     rIdx = cute.make_rmem_tensor((rows_per_thread,), Int32)
                     rDupInfo = cute.make_rmem_tensor((rows_per_thread,), Int32)
                     cta_has_dup = Int32(0)
@@ -623,11 +606,13 @@ class SparseMlaBwdDkKernel(WarpSpecialized):
                     col_offset = Int32(sub * self.epi_tile_width) + col_in_subtile
 
                     if const_expr(self.store_occurrences):
-                        first = token * params.mI_ml.shape[0] + m_tile * self.tile_m
+                        top_k = params.mI_ml.shape[0]
                         for r in cutlass.range_constexpr(rows_per_thread):
-                            row = first + tSR_cC[0, r, 0][0]
-                            dst = cute.local_tile(mdK_cur[Int64(row), None], (4,), (col_offset // 4,))
-                            cute.autovec_copy(tSR_rC[None, r, 0], dst)
+                            slot = m_tile * self.tile_m + tSR_cC[0, r, 0][0]
+                            if slot < top_k:
+                                row = token * top_k + slot
+                                dst = cute.local_tile(mdK_cur[Int64(row), None], (4,), (col_offset // 4,))
+                                cute.autovec_copy(tSR_rC[None, r, 0], dst)
                     elif const_expr(self.deterministic):
                         if cta_has_dup != Int32(0):
                             for r in cutlass.range_constexpr(rows_per_thread):
@@ -664,10 +649,8 @@ class SparseMlaBwdDkKernel(WarpSpecialized):
                     self.epi_bar.sync()
 
                 if const_expr(not self.store_occurrences):
-                    sI_read = sI_read ^ Int32(1)
+                    sI_stage = sI_stage ^ Int32(1)
 
-            if const_expr(not self.store_occurrences):
-                cute.arch.cp_async_wait_group(0)
             work.advance()
         return acc, work
 
@@ -676,15 +659,15 @@ class SparseMlaBwdDkKernel(WarpSpecialized):
 def compile_dk_bwd(op: SparseMlaBwdDkKernel):
     """Compile ``SparseMlaBwdDkKernel`` with TVM-FFI and dynamic sequence/top_k shapes."""
     sym = cute.sym_int
-    b, b_plus_1, s_q, s_k, top_k, det_w = sym(), sym(), sym(), sym(), sym(), sym()
+    b, b_plus_1, s_q, s_k, padded_k, top_k, det_w = sym(), sym(), sym(), sym(), sym(), sym(), sym()
     q_lead = (sym(),) if op.varlen else (b, s_q)
     k_lead = (sym(),) if op.varlen else (b, s_k)
     dtype_cute = op.dtype_cute
     div16 = 128 // dtype_cute.width
     div32 = 4
 
-    mdS = make_compact_fake(dtype_cute, (*q_lead, op.nheads, top_k), div16)
-    mI = make_compact_fake(Int32, (*q_lead, top_k), div32)
+    mdS = make_compact_fake(dtype_cute, (*q_lead, op.nheads, padded_k), div16)
+    mI = make_strided_fake(op.index_dtype, (*q_lead, top_k), 1)
     mQ = make_compact_fake(dtype_cute, (*q_lead, op.nheads, op.dim), div16)
     dk_shape = (det_w, *k_lead, op.dim) if op.deterministic else (*k_lead, op.dim)
     mdK = (

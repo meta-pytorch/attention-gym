@@ -4,7 +4,7 @@ Supports both non-deterministic (``ClusterLaunchControl(stages=1)``) and bitwise
 (``TilePersistent("x")`` + per-CTA private FP32 accumulator slices + ``build_smem_dup_chain`` +
 ``fence_acq_rel_cta()``) execution, recompute-P and load-P modes, ``D_rope in {0, 64}``,
 ``H in [1, 128]`` (with automatic Q-head padding and fused ``dK_rope`` for ``H <= 64 & recompute_p
-& D_rope=64``), varlen and batched layouts, and runtime ``top_k`` (multiples of 128).
+& D_rope=64``), varlen and batched layouts, and arbitrary runtime ``top_k >= 1``.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.gather import (
     LOG2_E,
     CpAsyncGather2Cta,
     live_groups,
+    load_index_clamped,
     make_compact_fake,
     make_strided_fake,
     pack_gqa_layout,
@@ -181,12 +182,15 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
         deterministic: bool,
         has_bwd_stats: bool = False,
         store_occurrences: bool = False,
+        index_dtype: type = Int32,
     ):
         assert hdim in (0, 64), f"expected hdim in (0, 64), got {hdim}"
         assert hdimv == 512, f"expected hdimv == 512, got {hdimv}"
         assert dtype_cute.width == 16, f"expected 16-bit dtype, got {dtype_cute}"
+        assert index_dtype in (Int32, Int64), f"expected Int32 or Int64 index_dtype, got {index_dtype}"
 
         self.dtype_cute = dtype_cute
+        self.index_dtype = index_dtype
         self.dtype_bits = dtype_cute.width
         self.nheads = nheads
         self.hdim = hdim
@@ -355,12 +359,12 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
         mdO: cute.Tensor,  # (b, s_q, h, dv) or (total_q, h, dv)
         mV: cute.Tensor,  # (b, s_k, 1, dv) or (total_k, 1, dv)
         mQv: cute.Tensor,  # == mdO
-        mP: cute.Tensor | None,  # (b, s_q, h, topk) or (total_q, h, topk); load-P only
+        mP: cute.Tensor | None,  # (b, s_q, h, padded_k) or (total_q, h, padded_k); load-P only
         mdV: cute.Tensor,  # mV shape, private worker slices, or (1, s_q * topk, 1, dv)
-        mdS: cute.Tensor,  # (b, s_q, h, topk) or (total_q, h, topk)
+        mdS: cute.Tensor,  # (b, s_q, h, padded_k) or (total_q, h, padded_k)
         mIndexTopk: cute.Tensor,  # (b, s_q, topk) or (total_q, topk)
         softmax_scale: Float32,
-        mScaleP: cute.Tensor | None,  # (b, s_q, topk//128, tile_m) or (total_q, topk//128, tile_m)
+        mScaleP: cute.Tensor | None,  # (b, s_q, padded_k//128, tile_m) or (total_q, padded_k//128, tile_m)
         mdPsum: cute.Tensor,  # (b, s_q, tile_m) or (total_q, tile_m)
         mQ: cute.Tensor | None,  # (b, s_q, h, d) or (total_q, h, d); recompute-P + rope
         mK: cute.Tensor | None,  # (b, s_k, 1, d) or (total_k, 1, d); recompute-P + rope
@@ -1734,15 +1738,15 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
             for n_block_group in cutlass.range(num_groups, unroll=1):
                 n_block = Int32(2) * n_block_group + cta_rank
 
-                if const_expr(self.store_occurrences):
-                    row_base = m_block * params.topk_length + n_block * self.tile_n
-                else:
+                if const_expr(not self.store_occurrences):
                     rIdxTopK = cute.make_rmem_tensor((rows_per_thread,), Int32)
                     rDupInfo = cute.make_rmem_tensor((rows_per_thread,), Int32)
                     cta_has_dup = Int32(0)
                     if const_expr(self.deterministic):
                         if tidx < Int32(self.tile_n):
-                            params.sEpiIdx[tidx] = mIndexTopk_cur[n_block * Int32(self.tile_n) + tidx]
+                            params.sEpiIdx[tidx] = load_index_clamped(
+                                mIndexTopk_cur, n_block * Int32(self.tile_n) + tidx, seqlen_k
+                            )
                         self.epi_bar.sync()
                         cta_has_dup = build_smem_dup_chain(
                             params.sEpiIdx,
@@ -1760,7 +1764,9 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
                             rDupInfo[j] = params.sEpiDupInfo[r_self]
                     else:
                         for j in cutlass.range_constexpr(rows_per_thread):
-                            rIdxTopK[j] = mIndexTopk_cur[n_block * Int32(self.tile_n) + tdVcdV[0, j, 0][0]]
+                            rIdxTopK[j] = load_index_clamped(
+                                mIndexTopk_cur, n_block * Int32(self.tile_n) + tdVcdV[0, j, 0][0], seqlen_k
+                            )
 
                 for split in cutlass.range_constexpr(self.num_hdimv_splits):
                     with dv.consume() as h_dv:
@@ -1785,12 +1791,14 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
                             if const_expr(self.store_occurrences):
                                 # The reduction resolves duplicate and invalid positions, not the scatter warp.
                                 for j in cutlass.range_constexpr(rows_per_thread):
-                                    row = row_base + tdVcdV[0, j, 0][0]
-                                    col = tdVcdV[0, j, 0][1] + (self.hdimv // 2) * split + 32 * i
-                                    for w in cutlass.range_constexpr(2):
-                                        vec = (col + (self.hdimv // 4) * w) // 4
-                                        tgt = cute.local_tile(mdV_cur[Int64(row), None], (4,), (vec,))
-                                        cute.autovec_copy(tSR_rdV[None, j, 0, w], tgt)
+                                    slot = n_block * self.tile_n + tdVcdV[0, j, 0][0]
+                                    if slot < params.topk_length:
+                                        row = m_block * params.topk_length + slot
+                                        col = tdVcdV[0, j, 0][1] + (self.hdimv // 2) * split + 32 * i
+                                        for w in cutlass.range_constexpr(2):
+                                            vec = (col + (self.hdimv // 4) * w) // 4
+                                            tgt = cute.local_tile(mdV_cur[Int64(row), None], (4,), (vec,))
+                                            cute.autovec_copy(tSR_rdV[None, j, 0, w], tgt)
                             else:
                                 scatter_fp32x4_2half(
                                     mdV_cur,
@@ -1875,7 +1883,7 @@ def compile_main_bwd(op: SparseMlaBwdMainKernel):
     fuse_dk = op.fuse_dk_rope
 
     sym = cute.sym_int
-    b, b_plus_1, s_q, s_k, top_k = sym(), sym(), sym(), sym(), sym()
+    b, b_plus_1, s_q, s_k, padded_k, top_k = sym(), sym(), sym(), sym(), sym(), sym()
     num_groups = sym()
     det_slices = sym()
     q_lead = (sym(),) if varlen else (b, s_q)
@@ -1887,13 +1895,13 @@ def compile_main_bwd(op: SparseMlaBwdMainKernel):
     mdO = make_compact_fake(dtype_cute, (*q_lead, nheads, hdimv), div16)
     mV = make_strided_fake(dtype_cute, (*k_lead, 1, hdimv), div16)
     mQv = make_compact_fake(dtype_cute, (*q_lead, nheads, hdimv), div16)
-    mP = make_compact_fake(dtype_cute, (*q_lead, nheads, top_k), div16) if not recompute_p else None
+    mP = make_compact_fake(dtype_cute, (*q_lead, nheads, padded_k), div16) if not recompute_p else None
     dv_shape = (det_slices, *k_lead, 1, hdimv) if deterministic else (*k_lead, 1, hdimv)
     if op.store_occurrences:
         dv_shape = (b, sym(), 1, hdimv)
     mdV = make_strided_fake(Float32, dv_shape, div32)
-    mdS = make_compact_fake(dtype_cute, (*q_lead, nheads, top_k), div16)
-    mIndexTopk = make_compact_fake(Int32, (*q_lead, top_k), div32)
+    mdS = make_compact_fake(dtype_cute, (*q_lead, nheads, padded_k), div16)
+    mIndexTopk = make_strided_fake(op.index_dtype, (*q_lead, top_k), 1)
     mScaleP = make_compact_fake(Float32, (*q_lead, num_groups, tile_m), div32) if not recompute_p else None
     mdPsum = make_compact_fake(Float32, (*q_lead, tile_m), div32)
     mQ = make_compact_fake(dtype_cute, (*q_lead, nheads, hdim), div16) if has_rope else None

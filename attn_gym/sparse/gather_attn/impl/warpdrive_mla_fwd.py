@@ -72,6 +72,29 @@ def _umma(tiled_mma, acc, a, b, accumulate):
         cute.gemm(atom, acc, a[None, None, k], b[None, None, k], acc)
 
 
+def _ensure_unit_inner_stride(kv_indices: torch.Tensor) -> torch.Tensor:
+    """Keep caller strides zero-copy whenever index rows have unit inner stride."""
+    if kv_indices.stride(-1) == 1:
+        return kv_indices
+    if kv_indices.shape[-1] == 1:
+        return kv_indices.as_strided(kv_indices.shape, (*kv_indices.stride()[:-1], 1))
+    return kv_indices.contiguous()
+
+
+@cute.jit
+def _load_clamped_index(ids: cute.Tensor, slot, limit: Int32) -> Int32:
+    """Load ``ids[slot]`` as ``Int32``, returning ``-1`` past ``top_k`` or outside ``[0, limit)``."""
+    result = Int32(-1)
+    bound = Int64(ids.shape[0]) if const_expr(isinstance(slot, Int64)) else ids.shape[0]
+    if slot < bound:
+        raw = ids[slot]
+        if const_expr(ids.element_type is Int64):
+            result = cutlass.select_((raw >= Int64(0)) & (raw < Int64(limit)), Int32(raw), Int32(-1))
+        else:
+            result = cutlass.select_((raw >= Int32(0)) & (raw < limit), raw, Int32(-1))
+    return result
+
+
 @dataclass(frozen=True)
 class CpAsyncGather2Cta:
     """Gather a pair's score operands by key, but its PV operand by feature."""
@@ -82,11 +105,10 @@ class CpAsyncGather2Cta:
     limit: Int32
 
     @cute.jit
-    def key(self, block: Int32):
+    def key(self, block: Int32) -> Int32:
         """Load one coalesced key index per thread (16 consecutive keys per half-warp)."""
-        slot = cute.make_layout((16, 2, 4), stride=(1, 64, 16))(self.tid)
-        key = self.indices[128 * block + slot]
-        return cutlass.select_((key >= 0) & (key < self.limit), key, Int32(-1))
+        slot = Int64(128) * Int64(block) + Int64(cute.make_layout((16, 2, 4), stride=(1, 64, 16))(self.tid))
+        return _load_clamped_index(self.indices, slot, self.limit)
 
     @cute.jit
     def copy(
@@ -183,9 +205,12 @@ class SparseMlaFwdKernel(WarpSpecialized):
         sink_dtype: type | None,
         use_ldred_rowmax: bool = False,
         store_bwd_stats: bool = False,
+        index_dtype: type = Int32,
     ):
         if not 1 <= nheads <= 128:
             raise ValueError(f"expected 1 <= H <= 128, got {nheads}")
+        if index_dtype not in (Int32, Int64):
+            raise ValueError(f"expected Int32 or Int64 index_dtype, got {index_dtype}")
         self.nheads = nheads
         self.has_rope, self.causal, self.varlen = has_rope, causal, varlen
         self.store_p, self.store_o_lo = store_p, store_o_lo
@@ -193,6 +218,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
         self.has_sink = self.sink_dtype is not None
         self.use_ldred_rowmax = bool(use_ldred_rowmax)
         self.store_bwd_stats = bool(store_bwd_stats)
+        self.index_dtype = index_dtype
         self.cluster = CtaPair()
         self.work = WorkStream(mapping=Raster(), schedule=ClusterLaunchControl(stages=1), scheduler_warp=10)
         self.softmax_bar = NamedBarrier(128)
@@ -358,7 +384,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
             Vt=StageView(p.pv_mma.make_fragment_B(self.buffer("Vt")), axis=3),
         )
         p_ready = p_ready.views(P=StageView(p.pv_mma.make_fragment_A(self.buffer("P")), axis=3))
-        blocks = p.indices.shape[2] // 128
+        blocks = (p.indices.shape[2] + 127) // 128
         while work.valid:
             qh = q.wait() if const_expr(self.has_rope) else None
             h0 = qv.wait()
@@ -457,7 +483,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
         The copy warps already waited on each pair-scoped empty stage and fenced their
         completed ``cp.async`` writes; acquiring the stage here publishes it to ``mma``.
         """
-        blocks = p.indices.shape[2] // 128
+        blocks = (p.indices.shape[2] + 127) // 128
         while work.valid:
             if const_expr(self.has_rope):
                 with k.produce() as h:
@@ -573,7 +599,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
         """
         v_empty = self.barrier_ptr("v") + 4
         k_empty = self.barrier_ptr("k") + 1
-        blocks = p.indices.shape[2] // 128
+        blocks = (p.indices.shape[2] + 127) // 128
         # Raw Ring empty barriers start at phase 0, so waiting on phase 1 succeeds on the first pass.
         # k has 1 stage (k_phase flips every score). v has 4 stages: each block uses (0, 1) then
         # (2, 3), so v_phase flips once per full 4-stage wrap before reusing stages (0, 1).
@@ -584,7 +610,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
             k_off, limit = resolve_kv_span(
                 p.cu_q, p.cu_k, token, me.lane, p.indices.shape[1], p.v.shape[1], varlen=self.varlen, causal=self.causal
             )
-            gather = CpAsyncGather2Cta(p.indices[batch, token, None], me.tid, self.cluster.rank(), limit)
+            gather = CpAsyncGather2Cta(p.indices[Int64(batch), Int64(token), None], me.tid, self.cluster.rank(), limit)
             v = cute.domain_offset((k_off, 0), p.v[batch, None, 0, None])
             k = cute.domain_offset((k_off, 0), p.k[batch, None, 0, None]) if const_expr(self.has_rope) else None
             # Stage order: score(last); [score(next), PV(previous)]*; PV(0).
@@ -672,7 +698,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
         smem_p = cute.composition(self.buffer("P"), cute.make_ordered_layout((64, 128, 1), order=(0, 1, 2)))
         tP = st.partition_D(smem_p)
         scratch = self.buffer("row_reduce")
-        blocks = p.indices.shape[2] // 128
+        blocks = (p.indices.shape[2] + 127) // 128
         scale_log2 = p.scale * math.log2(math.e)
         tmem.skip_teardown_drain("store", reason="softmax only loads score accumulators")
 
@@ -782,7 +808,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
             work,
             tmem,
             me,
-            epochs=p.indices.shape[2] // 128,
+            epochs=(p.indices.shape[2] + 127) // 128,
             head_offset=self.cluster.rank() * 64,
             nheads=self.nheads,
             has_sink=self.has_sink,
@@ -1052,7 +1078,6 @@ def _validate_and_allocate_mla_fwd(
     bwd_max: torch.Tensor | None,
     bwd_inv_sum: torch.Tensor | None,
     max_heads: int,
-    allow_int64_indices: bool,
     fn_name: str,
 ) -> tuple[
     tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None],
@@ -1084,10 +1109,13 @@ def _validate_and_allocate_mla_fwd(
     ):
         raise ValueError("RoPE tensors must match their latent operand, with width 64")
     top_k = kv_indices.shape[-1]
-    allowed_idx_dtypes = (torch.int32, torch.int64) if allow_int64_indices else (torch.int32,)
-    if top_k < 128 or top_k % 128 or kv_indices.dtype not in allowed_idx_dtypes or kv_indices.stride(-1) != 1:
-        dtype_desc = "int32/int64" if allow_int64_indices else "int32"
-        raise ValueError(f"expected contiguous {dtype_desc} index rows of positive length divisible by 128")
+    if (
+        top_k <= 0
+        or top_k > 2**31 - 128
+        or kv_indices.dtype not in (torch.int32, torch.int64)
+        or kv_indices.stride(-1) != 1
+    ):
+        raise ValueError("expected contiguous int32/int64 index rows of length in [1, 2**31 - 128]")
     device = q_latent.device
     operands = (q_latent, kv_latent, q_rope, k_rope)
     if any(
@@ -1137,10 +1165,11 @@ def _validate_and_allocate_mla_fwd(
     scale = _effective_scale(q_rope is not None, softmax_scale)
     save = return_p or not bwd_recompute_p
     low = _saves_o_lo(save_o_lo, save, operands, attention_sink)
+    padded_k = ((top_k + 127) // 128) * 128
     out = q_latent.new_empty(q_latent.shape)
     lse = q_latent.new_empty(lse_shape, dtype=torch.float32)
-    p = q_latent.new_empty((*prefix, h, top_k)) if save else None
-    maxima = lse.new_empty((*prefix, top_k // 128, h)) if save else None
+    p = q_latent.new_empty((*prefix, h, padded_k)) if save else None
+    maxima = lse.new_empty((*prefix, padded_k // 128, h)) if save else None
     o_lo = torch.empty_like(out) if low else None
     result = (out, lse, p, maxima, o_lo)
     if not out.numel():
@@ -1163,8 +1192,8 @@ def _validate_and_allocate_mla_fwd(
 
 def _compile_mla_fwd_tvm_ffi(op, *, index_dtype, name: str, opt_level: int, target, extra_args: tuple = ()):
     """Build symbolic TVM-FFI fake arguments shared by the sparse MLA forward compilers."""
-    b, sq, sk = cute.sym_int(), cute.sym_int(), cute.sym_int()
-    top_k = cute.sym_int(divisibility=128)
+    b, sq, sk, top_k = cute.sym_int(), cute.sym_int(), cute.sym_int(), cute.sym_int()
+    p_width = cute.sym_int(divisibility=128)
     h = op.nheads
 
     def aligned(shape):
@@ -1184,7 +1213,7 @@ def _compile_mla_fwd_tvm_ffi(op, *, index_dtype, name: str, opt_level: int, targ
         make_fake_strided_tensor(op.sink_dtype, (h,), contiguous_dim=None) if op.has_sink else None,
         aligned(qo),
         make_fake_strided_tensor(Float32, (b, sq, h)),
-        aligned((b, sq, h, top_k)) if op.store_p else None,
+        aligned((b, sq, h, p_width)) if op.store_p else None,
         make_fake_strided_tensor(Float32, (b, sq, cute.sym_int(), h)) if op.store_p else None,
         aligned(qo) if op.store_o_lo else None,
         make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
@@ -1246,7 +1275,7 @@ def compile_sparse_mla_fwd(op: SparseMlaFwdKernel):
     target = get_compile_target()
     if op.use_ldred_rowmax and target.effective_capability is not None and not _supports_ldred_rowmax(target):
         raise ValueError(f"use_ldred_rowmax requires an SM103-family target, got {target.gpu_arch}")
-    return _compile_mla_fwd_tvm_ffi(op, index_dtype=Int32, name="sparse_mla_fwd", opt_level=2, target=target)
+    return _compile_mla_fwd_tvm_ffi(op, index_dtype=op.index_dtype, name="sparse_mla_fwd", opt_level=2, target=target)
 
 
 def _sparse_mla_fwd_2cta(
@@ -1285,7 +1314,6 @@ def _sparse_mla_fwd_2cta(
         bwd_max=bwd_max,
         bwd_inv_sum=bwd_inv_sum,
         max_heads=128,
-        allow_int64_indices=False,
         fn_name="sparse_mla_fwd",
     )
     if empty:
@@ -1295,6 +1323,8 @@ def _sparse_mla_fwd_2cta(
     build_kwargs = {"use_ldred_rowmax": _supports_ldred_rowmax(target), "checked": checked}
     if bwd_max is not None:
         build_kwargs["store_bwd_stats"] = True
+    if kv_indices.dtype == torch.int64:
+        build_kwargs["index_dtype"] = Int64
     op = SparseMlaFwdKernel.get_or_build(h, q_rope is not None, causal, varlen, save, low, sink_type, **build_kwargs)
     with compile_target_scope(target):
         kernel = compile_sparse_mla_fwd(op)
@@ -1340,15 +1370,18 @@ def sparse_mla_fwd(
 
     Uses one CTA for ``1 <= H <= 64`` except in recompute-P training. For
     ``65 <= H <= 128``, saved-P training and delayed-rescale inference with
-    aligned index rows and uniform KV pitch use a gather4 CTA pair. Set
-    ``rescale_threshold=0.0`` for exact per-block rescaling in inference (the
-    1-CTA kernel for ``1 <= H <= 64``; the sequential pair for ``65 <= H <= 128``).
-    Recompute-P training uses the sequential pair across all ``1 <= H <= 128``.
+    unit-stride index rows and uniform KV pitch use a gather4 CTA pair
+    (vectorized for 32-byte-aligned int32 multiples of 128, bounded scalar
+    otherwise). Set ``rescale_threshold=0.0`` for exact per-block rescaling
+    in inference (the 1-CTA kernel for ``1 <= H <= 64``; the sequential pair
+    for ``65 <= H <= 128``). Recompute-P training uses the sequential pair
+    across all ``1 <= H <= 128``.
     Both single-gather kernels sum two partial dot products, which can round
     differently from the sequential reduction used by recompute-P backward.
 
-    Q is BF16 ``(B,Sq,H,512)``, KV is ``(B,Sk,1,512)``, and indices are int32
-    ``(B,Sq,K)`` (K a positive multiple of 128). With paired cumulative lengths,
+    Q is BF16 ``(B,Sq,H,512)``, KV is ``(B,Sk,1,512)``, and indices are int32 or int64
+    ``(B,Sq,K)`` (``K >= 1``; saved ``P`` and ``row_max`` are padded to multiples of 128).
+    With paired cumulative lengths,
     omit the batch axis and use document-local indices. Invalid indices contribute
     nothing; causal masking is bottom-right aligned per document. The optional
     64-wide RoPE operands contribute only to the scores. LSE is natural-log,

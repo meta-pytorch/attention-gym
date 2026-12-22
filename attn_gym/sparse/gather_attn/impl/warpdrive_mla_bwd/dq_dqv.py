@@ -7,7 +7,7 @@ A single parameterized ``WarpSpecialized`` kernel covering both regimes:
   each CTA gathering its own 256-dim half of ``V`` (and CTA 0 also computing ``dQ``).
 
 Both modes share 64-key whole-row ``cp.async`` gather with 2-block-ahead index prefetch,
-``ClusterLaunchControl(stages=1)``, runtime ``top_k`` (multiples of 128), and ``sdQ`` aliasing
+``ClusterLaunchControl(stages=1)``, arbitrary runtime ``top_k >= 1`` (with 128-padded ``dS``), and ``sdQ`` aliasing
 ``sdQv`` in SMEM.
 """
 
@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.utils.blackwell_helpers as sm100_utils
-from cutlass import Float32, Int32, const_expr, cute
+from cutlass import Float32, Int32, Int64, const_expr, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd.gather import (
@@ -119,12 +119,15 @@ class SparseMlaBwdDqDqvKernel(WarpSpecialized):
         head_dim_v: int,
         varlen: bool,
         is_causal: bool = False,
+        index_dtype: type = Int32,
     ):
         assert head_dim_k in (0, 64), f"expected head_dim_k in (0, 64), got {head_dim_k}"
         assert head_dim_v == 512, f"expected head_dim_v == 512, got {head_dim_v}"
         assert dtype_cute.width == 16
+        assert index_dtype in (Int32, Int64), f"expected Int32 or Int64 index_dtype, got {index_dtype}"
 
         self.dtype_cute = dtype_cute
+        self.index_dtype = index_dtype
         self.dtype_bits = dtype_cute.width
         self.nheads = nheads
         self.head_dim_k = head_dim_k
@@ -513,7 +516,7 @@ class SparseMlaBwdDqDqvKernel(WarpSpecialized):
                 params.mV.element_type,
             )
 
-            # Prefetch 2 blocks ahead (top_k is always a multiple of 128 -> k_tile_cnt >= 2 & even)
+            # Prefetch 2 blocks ahead (live_groups >= 1 -> k_tile_cnt >= 2 & even)
             gather.load_index_topk(Int32(0), 0)
             gather.load_index_topk(Int32(1), 1)
             for it in cutlass.range(k_tile_cnt // Int32(2), unroll=1):
@@ -794,19 +797,18 @@ class SparseMlaBwdDqDqvKernel(WarpSpecialized):
 def compile_dq_dqv_bwd(op: SparseMlaBwdDqDqvKernel):
     """Compile unified ``SparseMlaBwdDqDqvKernel`` with TVM-FFI and dynamic sequence/top_k shapes."""
     sym = cute.sym_int
-    b, b_plus_1, s_q, s_k, top_k = sym(), sym(), sym(), sym(), sym()
+    b, b_plus_1, s_q, s_k, padded_k, top_k = sym(), sym(), sym(), sym(), sym(), sym()
     q_lead = (sym(),) if op.varlen else (b, s_q)
     k_lead = (sym(),) if op.varlen else (b, s_k)
     dtype_cute = op.dtype_cute
     div16 = 128 // dtype_cute.width  # 8
-    div32 = 4
 
-    mdS = make_compact_fake(dtype_cute, (*q_lead, op.nheads, top_k), div16)
+    mdS = make_compact_fake(dtype_cute, (*q_lead, op.nheads, padded_k), div16)
     mK = make_strided_fake(dtype_cute, (*k_lead, op.head_dim_k), div16) if op.head_dim_k > 0 else None
     mV = make_strided_fake(dtype_cute, (*k_lead, op.head_dim_v), div16)
     mdQ = make_compact_fake(dtype_cute, (*q_lead, op.nheads, op.head_dim_k), div16) if op.head_dim_k > 0 else None
     mdQv = make_compact_fake(dtype_cute, (*q_lead, op.nheads, op.head_dim_v), div16)
-    mIdxTopK = make_compact_fake(Int32, (*q_lead, top_k), div32)
+    mIdxTopK = make_strided_fake(op.index_dtype, (*q_lead, top_k), 1)
     mCuQ = make_compact_fake(Int32, (b_plus_1,), 1) if op.varlen else None
     mCuK = make_compact_fake(Int32, (b_plus_1,), 1) if op.varlen else None
 

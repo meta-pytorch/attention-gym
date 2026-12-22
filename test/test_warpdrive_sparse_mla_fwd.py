@@ -109,9 +109,15 @@ def _assert_doc(q, kv, idx, qr, kr, sink, causal, scale, result, *, bwd_stats=No
     if p is None:
         assert row_max is None
         return
-    assert p.shape == (s, h, top_k) and p.dtype == BF16
-    assert row_max.shape == (s, top_k // 128, h) and row_max.dtype == torch.float32
-    groups = scores.unflatten(-1, (-1, 128))
+    padded_k = ((top_k + 127) // 128) * 128
+    assert p.shape == (s, h, padded_k) and p.dtype == BF16
+    assert row_max.shape == (s, padded_k // 128, h) and row_max.dtype == torch.float32
+    padded_scores = (
+        scores
+        if padded_k == top_k
+        else torch.cat([scores, scores.new_full((s, h, padded_k - top_k), -torch.inf)], dim=-1)
+    )
+    groups = padded_scores.unflatten(-1, (-1, 128))
     # Blocks are visited in descending order. The tape stores the *unscaled running maximum*,
     # not a block-local max, and uses a safe zero before the first valid key.
     running = groups.amax(-1).flip([-1]).cummax(-1).values.flip([-1])
@@ -122,7 +128,7 @@ def _assert_doc(q, kv, idx, qr, kr, sink, causal, scale, result, *, bwd_stats=No
     # Reconstruct the pre-rounding PV with the *actual* BF16 weights the backward pass saves.
     # Only FP32 accumulation/normalization and the final residual rounding may differ.
     weights = p.double().unflatten(-1, (-1, 128)) * (safe * scale - log_norm[..., None]).exp()[..., None]
-    pre_round = weights.flatten(-2) @ values
+    pre_round = weights.flatten(-2)[..., :top_k] @ values
     err = (out.double() + o_lo.double() - pre_round).abs()
     budget = 3e-5 * abs_pv + u**2 * pre_round.abs()
     torch.testing.assert_close((err - budget).clamp_min(0), torch.zeros_like(ref), atol=0, rtol=0)
@@ -510,12 +516,12 @@ def test_gather4_requires_int32_coordinates(packed):
     assert not supports_gather4_mla_fwd(kv, None, idx, varlen=packed)
     kv = kv[..., :-1, :, :]
     assert supports_gather4_mla_fwd(kv, None, idx, varlen=packed)
-    assert not supports_gather4_mla_fwd(kv, None, idx.long(), varlen=packed)
+    assert supports_gather4_mla_fwd(kv, None, idx.long(), varlen=packed)
     assert not supports_gather4_mla_fwd(kv, None, idx[..., ::2], varlen=packed)
 
 
 @pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
-@pytest.mark.parametrize("layout", ["latent_pitch", "rope_pitch", "index_offset", "index_pitch"])
+@pytest.mark.parametrize("layout", ["latent_pitch", "rope_pitch"])
 def test_gather4_falls_back_to_sequential_pair(layout):
     b, sq, sk, h = 2, 3, 17, 65
     q, qr = _operands(b, sq, h, True)
@@ -524,12 +530,8 @@ def test_gather4_falls_back_to_sequential_pair(layout):
     assert supports_gather4_mla_fwd(kv, kr, idx, varlen=False)
     if layout == "latent_pitch":
         kv = _operands(b, sk + 1, 1, False)[0][:, :sk]
-    elif layout == "rope_pitch":
-        kr = _operands(b, sk + 1, 1, True)[1][:, :sk]
-    elif layout == "index_offset":
-        idx = idx.new_empty(idx.numel() + 1)[1:].view_as(idx).copy_(idx)
     else:
-        idx = idx.new_empty((b, sq, 129))[..., :128].copy_(idx)
+        kr = _operands(b, sk + 1, 1, True)[1][:, :sk]
     assert not supports_gather4_mla_fwd(kv, kr, idx, varlen=False)
     compile_sparse_mla_fwd.cache_clear()
     result = sparse_mla_fwd(q, kv, idx, q_rope=qr, k_rope=kr, bwd_recompute_p=False)
@@ -570,6 +572,35 @@ def test_bwd_stats_oracle(launcher, with_sink):
         ref_inv = torch.where(has_keys, 1.0 / denom, torch.zeros_like(denom))
     torch.testing.assert_close(bwd_max[0].double(), ref_max, atol=0, rtol=0)
     torch.testing.assert_close(bwd_inv_sum[0].double(), ref_inv, atol=2e-6, rtol=1e-6)
+
+
+@pytest.mark.skipif(not GATHER4_AVAILABLE, reason="gather4 requires CuTeDSL 4.8+")
+@pytest.mark.parametrize("layout", ["index_offset", "index_pitch", "int64_partial", "causal_partial"])
+def test_gather4_handles_unaligned_and_int64_indices(layout):
+    b, sq, sk, h = 2, 3, 17, 65
+    q, qr = _operands(b, sq, h, True)
+    kv, kr = _operands(b, sk, 1, True)
+    idx = torch.stack([_indices(sq, sk, 128) for _ in range(b)])
+    causal = False
+    if layout == "index_offset":
+        idx = idx.new_empty(idx.numel() + 1)[1:].view_as(idx).copy_(idx)
+    elif layout == "index_pitch":
+        idx = idx.new_empty((b, sq, 129))[..., :128].copy_(idx)
+    elif layout == "int64_partial":
+        idx = idx[..., :65].long()
+        idx[..., 0] = (1 << 32) + 1  # int64 OOB must not wrap into valid int32
+    else:
+        idx = torch.stack([_indices(sq, sk, 256) for _ in range(b)])[..., :129].long()
+        idx[:, 0, 64:] = -1  # all-negative second group triggers _prefix_blocks trim & _clear_skipped_groups
+        idx[:, 1, 64:128] = -1
+        idx[:, 1, 128] = 0  # isolated valid key at slot 128 keeps second group live
+        causal = True
+    assert supports_gather4_mla_fwd(kv, kr, idx, varlen=False)
+    compile_sparse_mla_fwd_gather4.cache_clear()
+    result = sparse_mla_fwd(q, kv, idx, q_rope=qr, k_rope=kr, causal=causal, bwd_recompute_p=False)
+    assert compile_sparse_mla_fwd_gather4.cache_info().currsize == 1
+    for i in range(b):
+        _assert_doc(q[i], kv[i], idx[i], qr[i], kr[i], None, causal, 576**-0.5, [t[i] for t in result])
 
 
 def test_bwd_stats_rejects_expanded_and_padded_aliasing():
@@ -625,7 +656,7 @@ def test_rejects_invalid_tma_layout(strides, offset):
         sparse_mla_fwd(q, kv, idx)
 
 
-@pytest.mark.parametrize("h,top_k", [(0, 128), (129, 128), (64, 0), (64, 129)])
+@pytest.mark.parametrize("h,top_k", [(0, 128), (129, 128), (64, 0)])
 def test_rejects_out_of_domain_head_counts_and_gather_sizes(h, top_k):
     q, _ = _operands(1, 1, h, False)
     kv, _ = _operands(1, 1, 1, False)
@@ -855,6 +886,28 @@ def test_1cta_delayed_rescale_parity_and_runtime_overflow(h, rope):
         kv_ov[0, 0, 1, 0] = 7
         assert run().isfinite().all()
         assert run(rescale_threshold=8.0)[..., 3].isposinf().all()
+        # Odd-block tail (blocks=3, top_k=192): rising key lands on block 0 (the odd tail).
+        idx_odd = torch.full((1, 1, 192), -1, device="cuda", dtype=torch.int32)
+        idx_odd[..., -1], idx_odd[..., 0] = 0, 1
+        kv_ov[0, 0, 1, 0] = 6
+        assert (
+            gather_attn(q_ov, None, kv_ov, idx_odd, sliding_window_size=0, scale=math.log(2))[..., 2:4].isposinf().all()
+        )
+        kv_ov[0, 0, 1, 0] = 7
+        assert gather_attn(q_ov, None, kv_ov, idx_odd, sliding_window_size=0, scale=math.log(2)).isfinite().all()
+        assert (
+            gather_attn(
+                q_ov,
+                None,
+                kv_ov,
+                idx_odd,
+                sliding_window_size=0,
+                scale=math.log(2),
+                kernel_options={"rescale_threshold": 8.0},
+            )[..., 3]
+            .isposinf()
+            .all()
+        )
         # Exact (T=0) and delayed (T=6/8) compile at most two kernels (delayed T=6 and T=8 share one).
         assert compile_sparse_mla_fwd_1cta.cache_info().currsize == 2
 
