@@ -47,6 +47,25 @@ Do not use `ghstack` here. Stack commits with `stack-pr` or `gh stack`.
   Leave out a section that does not apply. [Releasing](docs/developers/releasing.md) says what
   each contains.
 
+## Check Inputs Once
+
+Host checks run on every eager call, so each requirement has one owner:
+
+- **Registered forward operator:** operand shapes, dtypes, devices and option conflicts, in one
+  metadata-only function that its CUDA implementation and its fake both call. Raw `torch.ops`
+  callers and traced graphs then get the public errors.
+- **Public function:** what the operator cannot see or what must hold before dispatch: Python
+  types, `kernel_options` keys and types, and the shapes that backend selection reads. It runs the
+  full operand check only when no operator will, as for `impl="reference"`.
+- **Launchers, drivers and backward operators:** trust those checks. Add only what that function
+  cannot decide: one backend's limits, real storage (alignment, aliasing), or a mode that can
+  change after the forward. Repeat a check only before changing caller state that a later error
+  would leave half-updated.
+
+Copy a read-only operand only when the kernel cannot address its layout; reject a written one, since
+a copy would drop the write. When a change moves or removes a check, test the error through both the
+public call and the raw operator.
+
 ## Capture-Safe Launch Paths
 
 Launch paths run every step and under CUDA Graph capture:
