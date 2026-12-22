@@ -22,15 +22,17 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass, replace
+from itertools import combinations
 from pathlib import Path
 from typing import Literal
 
 from attn_gym.warpdrive import alias, fences
-from attn_gym.warpdrive.channels import SIDES, Tma, Umma
+from attn_gym.warpdrive.channels import SIDES, Threads, Tma, Umma, Warps
 from attn_gym.warpdrive.protocol import ProtocolError
 
 PACKAGE = Path(__file__).resolve().parents[2] / "formal" / "warpdrive"
 LEAN_TIMEOUT_S = 60
+_END = "end of certificate"
 
 Status = Literal["proved", "conditional", "refused", "uncovered"]
 
@@ -78,7 +80,8 @@ HAND_FENCES = {
 
 @dataclass(eq=False)
 class Op:
-    """One operation of a role body on one channel; a ``fence`` may serve several (``view`` None)."""
+    """One operation of a role body on one channel. A ``fence`` belongs to none (``view`` None): it
+    completes what its lane did under any lease."""
 
     kind: Literal["take", "close", "retire", "use", "fence"]
     site: str
@@ -144,7 +147,7 @@ class View:
 
     @property
     def name(self) -> str:
-        slot = "" if self.slot is None else f"_{self.slot}"
+        slot = "" if self.slot is None else f"'{self.slot}"  # no Python name has a prime
         return "ch_" + re.sub(r"\W", "_", self.channel) + slot
 
     def effects(self, side: str) -> list[Effect]:
@@ -301,6 +304,8 @@ class _Translator:
             for i, ev in enumerate(role.events)
             if ev.kind == "access"
         }
+        self.work_rings = {st._channel_name(name, "ring") for name, st in kernel._ws_streams.items()}
+        self.assumed: dict[int, dict[str, None]] = {v: {} for v in range(len(self.slots))}  # premises, by view
         self.tmem, self.unleased = self._attribute_tmem()
 
     def certificate(self) -> Certificate:
@@ -309,19 +314,21 @@ class _Translator:
         for v, (chan, _) in enumerate(self.slots):
             if stray := next((site for _, ops in bodies if (site := _stray_peek(ops, v))), None):
                 self.uncovered[chan.name] = f"the wait after the peek at {stray} runs on different paths"
-            else:
-                views.append(self._view(v, bodies))
+            if why := self._skewed(chan):
+                self.uncovered[chan.name] = why
+            views.append(self._view(v, bodies))
+        views = [view for view in views if view.channel not in self.uncovered]
         return Certificate(type(self.kernel).__name__, views, self.uncovered, self._boundaries(views))
 
     def _id(self, chan, slot) -> int | None:
         return self.ids.get((chan.name, slot if chan.fixed else None))
 
     def _attribute_tmem(self) -> tuple[dict, list]:
-        """``{(role, event): view ids}`` of the TMEM accesses each channel hands over, and the
-        ``(view id, access)`` pairs that touch a channel's columns without holding it.
+        """``{(role, event): view ids}`` of the TMEM accesses each channel hands over, and a line for
+        each access that no channel orders.
 
         TMEM belongs to no channel, so a channel carries the columns that both of its sides touch
-        while holding it.
+        while holding it. Its stages must then own separate columns.
         """
         tmem = {k: a for k, a in self.accesses.items() if a.storage[0] == "tmem"}
         held: dict[int, dict[str, list]] = {}
@@ -333,16 +340,62 @@ class _Translator:
         def clash(j, k):
             return (tmem[j].write or tmem[k].write) and alias._conflicts(tmem[j], tmem[k])
 
+        carried = {
+            v: {k for j in sides["producer"] for i in sides["consumer"] if clash(j, i) for k in (j, i)}
+            for v, sides in held.items()
+        }
         handed: dict = {}
-        unleased = []
-        for v, sides in held.items():
-            pairs = [(j, k) for j in sides["producer"] for k in sides["consumer"] if clash(j, k)]
-            carried = {k for pair in pairs for k in pair}
-            for k in carried:
+        for v, keys in carried.items():
+            for k in keys:
                 handed.setdefault(k, set()).add(v)
-            leased = {*sides["producer"], *sides["consumer"]}
-            unleased += [(v, tmem[k]) for k in tmem if k not in leased and any(clash(k, j) for j in carried)]
+        unleased = []
+        for k, a in tmem.items():
+            where = f"tmem {a.storage[1]}: {a.role.name} at {a.site}"
+            if k not in handed:
+                unleased.append(f"{where} is under no channel that hands it over")
+            for v, keys in carried.items():
+                if k not in (*held[v]["producer"], *held[v]["consumer"]) and any(clash(k, j) for j in keys):
+                    unleased.append(f"{where} does not hold {self.slots[v][0].name}")
+        for v, (chan, slot) in enumerate(self.slots):
+            keys = carried.get(v, set())
+            for name in sorted({tmem[k].storage[1] for k in keys}):
+                if not chan.fixed and (n := self.kernel.tmem_plan.regions[name].slots) != chan.n:
+                    self.uncovered[chan.name] = f"TMEM {name} has {n} slots for its {chan.n} stages"
+            for w, others in carried.items():
+                if w != v and self.slots[w][0] is chan and any(clash(j, k) for j in keys for k in others):
+                    self.uncovered[chan.name] = f"slots {slot} and {self.slots[w][1]} hand over the same TMEM columns"
+            if keys or not self._tmem_payload(v):
+                continue
+            # The columns it hands over are not annotated under it. An access outside it may be to them.
+            bound = {ri.name for side in SIDES for ri, _ in chan.bound(side)}
+            leased = {k for keys in held.get(v, {}).values() for k in keys}
+            stray = (a for k, a in tmem.items() if a.role.name in bound and k not in handed and k not in leased)
+            if a := next(stray, None):
+                self.uncovered[chan.name] = f"{a.role.name} touches TMEM {a.storage[1]} at {a.site} without holding it"
         return handed, unleased
+
+    def _tmem_payload(self, v: int) -> bool:
+        """Whether view ``v`` hands over TMEM columns that no access under it names."""
+        chan, _ = self.slots[v]
+        return not {"tmem_store", "tmem_load"}.isdisjoint({*chan.commit_fence, *chan.release_fence}) or (
+            any(Umma in chan.mechanisms(s) for s in SIDES)
+            and not chan.buffers
+            and "smem_async" not in chan.commit_fence
+        )
+
+    def _skewed(self, chan) -> str | None:
+        """Two buffers of ``chan`` whose overlap crosses stages, which its leases do not order."""
+        smem = self.kernel._ws_results.smem
+        for x, y in combinations([b.name for b in chan.buffers.values()], 2):
+            if chan.n == 1 or not alias.smem_overlap(self.kernel, x, y):
+                continue
+            spans = [[smem[name].stage_span(s) for s in range(chan.n)] for name in (x, y)]
+            if None in (*spans[0], *spans[1]):
+                return f"{x} and {y} overlap by an unknown amount"
+            for i, (lo, hi) in enumerate(spans[0]):
+                if j := next((j for j, (a, b) in enumerate(spans[1]) if j != i and a < hi and lo < b), None):
+                    return f"stage {i} of {x} overlaps stage {j} of {y}"
+        return None
 
     def _payload(self, v: int, side: str, ri) -> list[Effect]:
         """Accesses a role may make until any lease of ``side`` closes, annotated or not.
@@ -354,12 +407,8 @@ class _Translator:
         chan, _ = self.slots[v]
         mech = chan.mechanism(side, ri.role)
         producer = side == "producer"
-        umma = any(Umma in chan.mechanisms(s) for s in SIDES)
         annotated = any(v in ids for ids in self.tmem.values())
-        tmem = not annotated and (
-            not {"tmem_store", "tmem_load"}.isdisjoint({*chan.commit_fence, *chan.release_fence})
-            or (umma and not chan.buffers and "smem_async" not in chan.commit_fence)
-        )
+        tmem = not annotated and self._tmem_payload(v)
         smem = chan.buffers or not (tmem or annotated)
         out = []
         if isinstance(mech, Tma):
@@ -395,7 +444,7 @@ class _Translator:
                     raw.add(id(h))
         ops: list[Op] = []
         stores: dict[int, Op] = {}  # bulk stores annotated but not yet in a committed group, by view
-        spans: list[tuple[tuple, list[Op], bool]] = []  # (loop, operations, before it)
+        edges: list[tuple[list[Op], bool]] = []  # a span's wait or signal, and whether it is the wait
         for i, ev in enumerate(role.events):
             d, at = ev.data, {"site": ev.site, "where": ev.where}
             if ev.kind == "op" and d["op"] == "peek":
@@ -411,10 +460,9 @@ class _Translator:
                     stores.pop(v, None)
                     new = self._closing(ri, v, ev, annotated.get(id(h), set()), id(h) in raw)
                     edge = d["once"] == "last"
+                ops += new
                 if edge:
-                    spans.append((ev.where, [replace(op, where=ev.where[:-1]) for op in new], ev.kind == "open"))
-                else:
-                    ops += new
+                    edges.append((new, ev.kind == "open"))
             elif ev.kind == "access":
                 access = self.accesses[(role.name, i)]
                 handed = self.tmem.get((role.name, i), ())
@@ -423,6 +471,10 @@ class _Translator:
                     if v is None or (access.handle is None and v not in handed):
                         continue
                     for effect in _effects(ev):
+                        if effect.agent == "threads" and h.chan.mechanism(_side(h), ri.role) is Umma:
+                            self.uncovered[h.chan.name] = (
+                                f"{ri.name} loads or stores at {ev.site} but signals with one elected tcgen05.commit"
+                            )
                         use = Op("use", view=v, side=_side(h), handle=h, effect=effect, **at)
                         use.optional, use.unseen = bool(d.get("warps")), ev.opted_out
                         if effect == BULK_READ:
@@ -439,13 +491,15 @@ class _Translator:
                     ops.append(replace(use, **at))
                     if use.where[: len(ev.where)] == ev.where:
                         del stores[v]
+                    else:
+                        self.assumed[v][
+                            f"{ri.name} issues its bulk store at {use.site} only on paths that commit it"
+                        ] = None
                 ops.append(Op("fence", fence=".bulkCommit", **at))
             elif ev.kind == "bulk_wait":
                 ops.append(Op("fence", fence=f".bulkWait {d['n']}", **at))
-        for loop, new, before in spans:
-            inside = [k for k, op in enumerate(ops) if op.where[: len(loop)] == loop]
-            k = min(inside) if before else max(inside) + 1
-            ops[k:k] = new
+        for new, opens in edges:
+            _hoist(ops, new, opens)
         return ops
 
     def _closing(self, ri, v: int, ev, annotated: set[Effect], raw: bool) -> list[Op]:
@@ -459,14 +513,18 @@ class _Translator:
         generic = GENERIC_WRITE if side == "producer" else GENERIC_READ
         if not raw and (annotated or not ev.data["fenced"]):  # annotated, or consumed unread
             payload = [e for e in payload if e not in (generic, *annotated)]
+        owned = chan.internal or chan.name in self.work_rings  # the layer's own loads
+        generic_fill = any(m in (Threads, Warps) for m in chan.mechanisms("producer"))
+        if GENERIC_READ in payload and BULK_READ not in payload and generic_fill and not owned:
+            self.assumed[v][f"{ri.name} only loads from the stages it does not annotate"] = None
         emitted = chan.fences(side, ri.role) if ev.data["signal"] and ev.data["fenced"] else ()
         return [
             *(Op("use", side=side, handle=h, effect=e, unseen=True, **at) for e in payload),
-            *(Op("fence", fence=FENCES[k], **at) for k in emitted),
+            *(Op("fence", fence=FENCES[k], site=ev.site, where=ev.where) for k in emitted),
             Op("close", side=side, handle=h, unseen=not ev.data["signal"], **at),
         ]
 
-    def _view(self, v: int, bodies: list[tuple]) -> View | None:
+    def _view(self, v: int, bodies: list[tuple]) -> View:
         chan, slot = self.slots[v]
         cluster = self.kernel.cluster
         bound = {id(ri) for side in SIDES for ri, s in chan.bound(side) if s in (None, slot)}
@@ -506,7 +564,8 @@ class _Translator:
             storages = tuple(
                 sorted({f"unnamed {op.effect.storage}" for r in roles for op in r.ops if op.kind == "use"})
             )
-        return View(chan.name, slot, data, roles, storages, self._raw_signals(chan, slot))
+        premises = (*self._raw_signals(chan, slot), *self.assumed[v])
+        return View(chan.name, slot, data, roles, storages, premises)
 
     def _raw_signals(self, chan, slot) -> tuple[str, ...]:
         """The premise that each signal a role issues itself stands where its handle closes."""
@@ -523,10 +582,14 @@ class _Translator:
     def _boundaries(self, views: list[View]) -> list[str]:
         """Accesses that no channel's theorem speaks about."""
         out = [f"raw role {ri.name}" for ri, _ in self.roles if ri.raw]
-        for v, a in self.unleased:
-            out.append(f"tmem {a.storage[1]}: {a.role.name} at {a.site} does not hold {self.slots[v][0].name}")
+        out += [
+            f"{view.channel}: the TMA check cannot tell that its fills land on its FULL barrier"
+            for view in views
+            if (tma := self.kernel._ws_results.tma.get(view.channel)) and tma.verdict != "verified"
+        ]
+        out += self.unleased
         for kind, (a, b) in alias.declared_pairs(self.kernel):
-            if not any({f"{kind} {a}", f"{kind} {b}"} <= set(v.storages) for v in views):
+            if a == b or not any({f"{kind} {a}", f"{kind} {b}"} <= set(v.storages) for v in views):
                 out.append(f"{kind} {a} ~ {b}: order between accesses under different channels")
         for ri, role in self.roles:
             annotated = {ev.data["storage"] for ev in role.events if ev.kind == "access"}
@@ -536,6 +599,20 @@ class _Translator:
                 elif ev.kind == "unbound_buffer":
                     out.append(f"smem {ev.data['buffer']}: {ri.name} at {ev.site} does not bind its channel")
         return list(dict.fromkeys(out))
+
+
+def _hoist(ops: list[Op], edge: list[Op], opens: bool) -> None:
+    """Move a span's first wait before its loop, or its last signal after it. A wait stays in the loop
+    if an access of the span precedes it, and the checker refuses that access."""
+    loop, k = edge[0].where, ops.index(edge[0])
+    inside = [i for i, op in enumerate(ops) if op.where[: len(loop)] == loop]
+    if opens and any(ops[i].kind == "use" and ops[i].handle is edge[0].handle for i in inside if i < k):
+        return
+    del ops[k : k + len(edge)]
+    k = inside[0] if opens else inside[-1] + 1 - len(edge)
+    ops[k:k] = edge
+    for op in edge:
+        op.where = loop[:-1]
 
 
 def _landing(chan, cluster) -> tuple[dict[int, tuple[int, ...]], list[int]]:
@@ -590,7 +667,7 @@ def _project(ops: list[Op], v: int) -> list[Op]:
     out = []
     for op in ops:
         if op.kind == "fence":
-            if op.view in (None, v) and any(held.values()):
+            if any(held.values()):
                 out.append(op)
             continue
         if op.view != v:
@@ -684,7 +761,8 @@ def check(cert: Certificate) -> Report:
         status: Status = "conditional" if premises else "proved"
         if any(v.name in failed for v in slots):
             status, premises = "refused", [f for v in slots for f in faults.get(v.name, ())]
-        verdicts[name] = Verdict(name, status, tuple(dict.fromkeys(premises)), slots[0].storages)
+        storages = dict.fromkeys(s for v in slots for s in v.storages)
+        verdicts[name] = Verdict(name, status, tuple(dict.fromkeys(premises)), tuple(storages))
     kept = [v for v in final if verdicts[v.channel].status != "refused"]
     verdicts |= {name: Verdict(name, "uncovered", (why,)) for name, why in cert.uncovered.items()}
     return Report(cert.kernel, verdicts, cert.boundaries, _emit(cert, kept))
@@ -711,7 +789,8 @@ def decide(views: list[View]) -> set[str]:
     failed = set()
     for msg in _lean(source):
         if msg["severity"] == "error":
-            if (name := theorems.get(msg["pos"]["line"])) is None:
+            name = theorems.get(msg["pos"]["line"])
+            if name is None or "is false" not in msg["data"]:  # e.g. a resource limit
                 raise CertificateError(f"Lean rejected the certificate's data: {msg['data']}")
             failed.add(name)
     return failed
@@ -759,14 +838,21 @@ def _lake() -> str:
 
 
 def _run(command: list[str], source: str = "") -> subprocess.CompletedProcess:
-    return subprocess.run(
-        command, cwd=PACKAGE, input=source, text=True, capture_output=True, timeout=LEAN_TIMEOUT_S, check=False
-    )
+    try:
+        return subprocess.run(
+            command, cwd=PACKAGE, input=source, text=True, capture_output=True, timeout=LEAN_TIMEOUT_S, check=False
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise CertificateError(f"{' '.join(command)} ran for more than {LEAN_TIMEOUT_S} s") from exc
 
 
 def _lean(source: str) -> list[dict]:
-    lean = _run([_lake(), "env", "lean", "--json", "--stdin"], source)
+    """Lean's messages about ``source``. Silence means proved, so a last command shows it read it all."""
+    lean = _run([_lake(), "env", "lean", "--json", "--stdin"], f'{source}\n#eval "{_END}"\n')
     try:
-        return [json.loads(line) for line in lean.stdout.splitlines()]
+        messages = [json.loads(line) for line in lean.stdout.splitlines()]
     except json.JSONDecodeError as exc:
         raise CertificateError(f"unexpected Lean output: {lean.stdout[-2000:]}{lean.stderr[-2000:]}") from exc
+    if not messages or messages.pop()["data"] != f'"{_END}"':
+        raise CertificateError(f"Lean stopped early (status {lean.returncode}): {lean.stderr[-2000:]}")
+    return messages
