@@ -28,12 +28,14 @@ from attn_gym.warpdrive import (
     Slots,
     SmemPlan,
     Threads,
+    Tma,
     Tmem,
     TmemPlan,
     Umma,
     bulk_commit_group,
     bulk_wait_group,
     certify,
+    fence_async_shared,
     fences,
     role,
 )
@@ -72,20 +74,20 @@ for name, cls, args, dtypes in delta_rule.KERNELS:
 # Proved, conditional and uncovered channels. A channel that moves left is progress; one that moves
 # right, or a refusal, means a kernel or the emitter changed what the trace shows.
 CHANNELS = {
-    "gemm": ("ab", "acc", ""),
-    "pgemm_clc_pair": ("ab acc work_ring work_clc", "work_cluster", ""),
+    "gemm": ("", "ab acc", ""),
+    "pgemm_clc_pair": ("acc work_ring work_clc", "ab work_cluster", ""),
     "fa4_fwd": ("q kv s p_last epi", "stats", ""),
     "fa4_fwd_clc_pair": ("q kv s p_last epi work_ring work_clc", "stats work_cluster", ""),
     "fa4_bwd": ("k v q do lse dpsum s dp ds dq dkv", "", ""),
     "fa4_bwd_2cta": ("k kt v q qt do lse dpsum s dp dq dkv", "", "ds"),
-    "sparse_mla": ("q qv bitmask s p_ready o final_stats work_ring work_clc", "stats work_cluster", "k v"),
+    "sparse_mla": ("q qv bitmask p_ready o final_stats work_ring work_clc", "s stats work_cluster", "k v"),
     "gdn_bprop": ("k a tinv dm u z", "sched q v do dq dk dv", "gate beta state"),
     "gdn_bprop_summary": ("q k dout tinv a_acc do_prime a_tile trip dstate dstate_in", "gate", ""),
-    "gdn_prefill": ("tinv a cg0", "ticket v gate beta o", "kq state cg1 qs qs_scaled state_in slot0 slot1"),
+    "gdn_prefill": ("tinv a", "ticket v gate beta cg0 o", "kq state cg1 qs qs_scaled state_in slot0 slot1"),
     "gdn_recompute": ("k tinv v ckpt", "sched gate", ""),
     "gdn_summary": ("k tinv v trip_m trip_h", "gate", ""),
-    "gdn_tinv": ("k acc tile", "gate", ""),
-    "kda_bprop": ("raw state decay qk_raw state_in tinv a da dm dqk dstate", "da_diag dq dk dgate sched", "do beta dv"),
+    "gdn_tinv": ("k tile", "acc gate", ""),
+    "kda_bprop": ("raw state decay tinv a da dm dqk dstate", "qk_raw state_in da_diag dq dk dgate sched", "do beta dv"),
     "kda_bprop_summary": ("raw dout beta kk qk tinv a trip", "dscale", ""),
     "kda_prefill": (
         "",
@@ -241,16 +243,16 @@ def test_shipped_kernels(name, record_property):
 
 
 class SmemReader(Model):
-    """A thread or MMA role stores the stage; another role uses it as ``mode`` says."""
+    """A role stores the stage; another uses it as ``mode`` says."""
 
-    def __init__(self, mode, producer=Threads):
+    def __init__(self, mode, producer=Threads, consumer=Threads):
         self.mode = mode
         self.smem_plan = SmemPlan()
         x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
         y = self.smem_plan.buffer("Y", cutlass.Int32, align=128, overlaps=x)
         buffer = {"x": x, "y": y} if mode == "skewed" else x
         self.ring = Ring(
-            2, producer, Threads, buffer=buffer, commit_fence="smem_async" if mode == "bulk_branch" else None
+            2, producer, consumer, buffer=buffer, commit_fence="smem_async" if mode == "bulk_branch" else None
         )
 
     def layouts(self):
@@ -269,6 +271,8 @@ class SmemReader(Model):
     def read(self, ctx, *, ring: Consumer):
         for _ in cutlass.range(ctx.n, unroll=1):
             if cutlass.const_expr("span" in self.mode):
+                if cutlass.const_expr(self.mode == "peek_then_span"):
+                    ring.peek()
                 h = ring.span()
                 for i in cutlass.range(2):
                     if cutlass.const_expr(self.mode == "read_before_span"):
@@ -277,6 +281,8 @@ class SmemReader(Model):
                     if cutlass.const_expr(self.mode == "read_in_span"):
                         h.access(read=True)
                     h.release(i)
+                    if cutlass.const_expr(self.mode == "fence_after_span"):
+                        fence_async_shared()
             else:
                 with ring.consume() as h:
                     if cutlass.const_expr(self.mode == "bulk_branch"):
@@ -286,6 +292,8 @@ class SmemReader(Model):
                             bulk_wait_group(0)
                     elif cutlass.const_expr(self.mode == "skewed"):
                         h.access("y", read=True)
+                    elif cutlass.const_expr(self.mode == "raw"):
+                        h.view()
                     else:
                         h.access(read=True)
         return ring
@@ -294,10 +302,10 @@ class SmemReader(Model):
 class TmemReader(Model):
     """An MMA writes P under ``ring``; threads load it under the same lease, or ``late``."""
 
-    def __init__(self, ring, late: bool = False):
+    def __init__(self, ring, late: bool = False, slots: int = 1):
         self.ring = ring
         self.late = late
-        self.tmem_plan = TmemPlan().region("P", 64)
+        self.tmem_plan = TmemPlan().region("P", 64, slots)
 
     def layouts(self):
         return {}
@@ -354,6 +362,52 @@ class TwoRings(Model):
         return a, b
 
 
+class RetiredFill(RefilledRing):
+    """The producer retires its stage, whose bytes complete FULL all the same."""
+
+    @role(warps=0)
+    @cute.jit
+    def load(self, ctx, *, ring: Producer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            ring.acquire().retire()
+        return ring
+
+
+class TwoSpans(Model):
+    """One loop returns two spans. Only ``other``'s signal has a fence, and ``ring`` needs one."""
+
+    def __init__(self, fence_first: bool):
+        self.fence_first = fence_first
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
+        self.ring = Ring(2, Tma(128), Threads, buffer=x, release_fence=())
+        self.other = Ring(2, Tma(128), Threads)
+
+    @role(warps=0)
+    @cute.jit
+    def load(self, ctx, *, ring: Producer, other: Producer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.produce(), other.produce():
+                pass
+        return ring, other
+
+    @role(warps=1)
+    @cute.jit
+    def read(self, ctx, *, ring: Consumer, other: Consumer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            h, o = ring.span(), other.span()
+            for i in cutlass.range(2):
+                h.begin(i)
+                o.begin(i)
+                h.access(read=True)
+                if cutlass.const_expr(self.fence_first):
+                    o.release(i)
+                h.release(i)
+                if cutlass.const_expr(not self.fence_first):
+                    o.release(i)
+        return ring, other
+
+
 def accumulator(kind=Ring, depth=1):
     return kind(depth, Umma, Threads, release_fence="tmem_load")
 
@@ -397,11 +451,18 @@ def accumulator(kind=Ring, depth=1):
         (lambda: SmemReader("read_in_span"), "proved", ""),
         (lambda: SmemReader("empty_span"), "conditional", "read only loads from the stages"),
         (lambda: SmemReader("read_before_span"), "refused", "read: consumer smem read by threads"),
+        (lambda: SmemReader("fence_after_span"), "uncovered", "read goes on in the loop of its span after the last"),
+        (lambda: SmemReader("peek_then_span"), "uncovered", "read peeks before the first wait of its span"),
+        (lambda: TwoSpans(fence_first=True), "proved", ""),
+        (lambda: TwoSpans(fence_first=False), "refused", "read: consumer signal at .*still owing smem_async"),
+        (lambda: RetiredFill(()), "refused", "compute: consumer signal at .*still owing smem_async"),
+        (lambda: SmemReader("raw", consumer=Umma), "conditional", "read passes the raw views it takes only to MMAs"),
         (lambda: SmemReader("skewed"), "uncovered", "stage 0 of X overlaps stage 1 of Y"),
         (lambda: SmemReader("read", producer=Umma), "uncovered", "store loads or stores .* one elected tcgen05.commit"),
         (lambda: TmemReader(accumulator()), "proved", ""),
         (lambda: TmemReader(accumulator(), late=True), "uncovered", "load touches TMEM P at .* without holding it"),
         (lambda: TmemReader(accumulator(depth=2)), "uncovered", "TMEM P has 1 slots for its 2 stages"),
+        (lambda: TmemReader(accumulator(depth=2), slots=2), "conditional", "use the slot of TMEM P that belongs to"),
         (lambda: TmemReader(accumulator(Slots, 2)), "uncovered", "slots .* hand over the same TMEM columns"),
     ],
 )
@@ -459,7 +520,13 @@ def test_an_untraced_kernel_has_no_certificate():
 
 
 def test_contract_axioms():
-    names = ["certContract", "grant_of_words", "ring_grant_single", "Controls.held_twice", "Controls.dropped_proxy_fence"]
+    names = [
+        "certContract",
+        "grant_of_words",
+        "ring_grant_single",
+        "Controls.held_twice",
+        "Controls.dropped_proxy_fence",
+    ]
     names += ["Controls.dropped_load_wait", "Controls.narrow_scope", "Controls.contract_discriminates"]
     source = "import Warpdrive.Cert.Controls\n" + "\n".join(f"#print axioms Warpdrive.Cert.{n}" for n in names)
     messages = certify._lean(source)
