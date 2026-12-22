@@ -19,9 +19,9 @@ from .routing import query_map_offset_dtype, require_grouped_schedule, uses_grou
 
 # Inductor's on-disk cache keys a graph by operator name, not by what the fake returns, so changing
 # an output's dtype or layout needs a new name. v2 returns CuTe's LSE as a token-major view;
-# v3 adds native CuTe centered extreme-logit stats to the tape and token-major query-gradient strides.
+# v3 adds native CuTe centered stats and token-major dQ strides; v4 omits saved index/cu_seqlens when unwindowed.
 torch.library.define(
-    "attn_gym::_gather_attn_fwd_v3",
+    "attn_gym::_gather_attn_fwd_v4",
     "(Tensor query, Tensor sparse_kv, Tensor? local_kv, Tensor kv_indices, "
     "Tensor? attention_sink, Tensor? cu_seqlens, Tensor? cu_seqlens_k, "
     "int sliding_window_size, bool share_kv, float scale, bool needs_backward, "
@@ -31,7 +31,7 @@ torch.library.define(
     "-> (Tensor, Tensor, Tensor?[])",
 )
 torch.library.define(
-    "attn_gym::_gather_attn_bwd_v2",
+    "attn_gym::_gather_attn_bwd_v3",
     "(Tensor query, Tensor sparse_kv, Tensor? local_kv, Tensor kv_indices, "
     "Tensor?[] state, Tensor? attention_sink, "
     "Tensor? cu_seqlens, Tensor? cu_seqlens_k, Tensor output, Tensor lse, "
@@ -510,6 +510,7 @@ def _gather_attn_bwd_cuda(
                 query,
                 local_kv,
                 sparse_kv,
+                kv_indices,
                 attention_sink,
                 cu_seqlens,
                 cu_seqlens_k,
@@ -581,8 +582,8 @@ def _gather_attn_bwd_cuda(
         )
 
 
-torch.library.impl("attn_gym::_gather_attn_fwd_v3", "CUDA", _gather_attn_fwd_cuda)
-torch.library.impl("attn_gym::_gather_attn_bwd_v2", "CUDA", _gather_attn_bwd_cuda)
+torch.library.impl("attn_gym::_gather_attn_fwd_v4", "CUDA", _gather_attn_fwd_cuda)
+torch.library.impl("attn_gym::_gather_attn_bwd_v3", "CUDA", _gather_attn_bwd_cuda)
 
 
 def _gather_attn_fwd_metadata(
@@ -657,11 +658,12 @@ def _gather_attn_fwd_metadata(
                 else:
                     kv_rope = query.new_empty((tokens + sparse_tokens, 1, query_rope.shape[-1]))
             empty_pool = local_kv is None and sparse_tokens == 0
+            no_window = local_kv is None and sliding_window_size == 0
             state = [
                 kv,
-                kv_indices.new_empty((*prefix, width), dtype=torch.int32),
-                cu_q,
-                cu_kv,
+                None if no_window else kv_indices.new_empty((*prefix, width), dtype=torch.int32),
+                None if no_window else cu_q,
+                None if no_window else cu_kv,
                 None if bwd_recompute_p or empty_pool else query.new_empty((*prefix, heads, width)),
                 None
                 if bwd_recompute_p or empty_pool
@@ -674,13 +676,13 @@ def _gather_attn_fwd_metadata(
     return output, _lse_buffer(query, backend), state
 
 
-@torch.library.register_fake("attn_gym::_gather_attn_fwd_v3")
+@torch.library.register_fake("attn_gym::_gather_attn_fwd_v4")
 def _gather_attn_fwd_fake(*args, **kwargs) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     _check_forward_operands(*args, **kwargs)
     return _gather_attn_fwd_metadata(*args, **kwargs)
 
 
-@torch.library.register_fake("attn_gym::_gather_attn_bwd_v2")
+@torch.library.register_fake("attn_gym::_gather_attn_bwd_v3")
 def _gather_attn_bwd_fake(
     query: Tensor,
     sparse_kv: Tensor,
@@ -732,5 +734,5 @@ def _gather_attn_bwd_fake(
     )
 
 
-_gather_attn_fwd_op = torch.ops.attn_gym._gather_attn_fwd_v3.default
-_gather_attn_bwd_op = torch.ops.attn_gym._gather_attn_bwd_v2.default
+_gather_attn_fwd_op = torch.ops.attn_gym._gather_attn_fwd_v4.default
+_gather_attn_bwd_op = torch.ops.attn_gym._gather_attn_bwd_v3.default

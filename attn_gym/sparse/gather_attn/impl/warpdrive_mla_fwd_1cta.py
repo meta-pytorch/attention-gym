@@ -34,6 +34,7 @@ from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd import (
     _compile_mla_fwd_tvm_ffi,
     _exp_and_store_p,
     _launch_mla_fwd,
+    _load_clamped_index,
     _run_mla_correction,
     _store_final_stats,
     _update_running_max,
@@ -110,12 +111,17 @@ class CpAsyncGather1Cta:
         return group, first_row, g_col, k_half, col_half * Int32(8)
 
     @cute.jit
-    def key(self, block: Int32) -> Int32:
+    def key(self, block: Int32, *, check_bounds: cutlass.Constexpr[bool] = True) -> Int32:
         """Load one coalesced key index per lane (each warp owns 16 consecutive keys)."""
         lane_key, _, warp = cute.idx2crd(self.tid, (16, 2, 4))
         key_in_block = cute.crd2idx((lane_key, warp), cute.make_layout((16, 4), stride=(1, 16)))
         slot = Int64(64) * Int64(block) + Int64(key_in_block)
-        raw = self.indices[slot]
+        if const_expr(check_bounds):
+            return _load_clamped_index(self.indices, slot, self.limit)
+        # Interior blocks satisfy slot < top_k; branchlessly clamp dummy trailing prefetch
+        # (pref < 0 -> block 0) into [0, top_k - 1] so even top_k < 64 never loads OOB.
+        safe_slot = cutlass.select_(slot < Int64(self.indices.shape[0]), slot, Int64(0))
+        raw = self.indices[safe_slot]
         if const_expr(self.indices.element_type is Int64):
             valid = (raw >= Int64(0)) & (raw < Int64(self.limit))
             return cutlass.select_(valid, Int32(raw), Int32(-1))
@@ -453,6 +459,9 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
                 halves[gather.tid // 32] = Uint16(mask)
         return kv, k, bitmask
 
+    def _block_count(self, top_k):
+        return 2 * ((top_k + 127) // 128) if const_expr(self.store_p) else (top_k + 63) // 64
+
     @role(range(12, 16), regs=80)
     @cute.jit
     def cpasync_load(
@@ -467,7 +476,7 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
         me: Local,
     ):
         """Gather role: stage Q pseudo-block then 64-key KV blocks with 2-block-ahead prefetch."""
-        blocks = p.indices.shape[2] // 64
+        blocks = self._block_count(p.indices.shape[2])
         while work.valid:
             token, _, batch = work.item
             k_off, limit = resolve_kv_span(
@@ -484,16 +493,18 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
 
             kv, k = self._stage_q(gather, gqv, gq, kv, k, kv_part)
             n_block = blocks - 1
-            key0 = gather.key(n_block)
-            key1 = gather.key(n_block - 1)
+            key0 = gather.key(n_block, check_bounds=True)
+            key1 = gather.key(n_block - 1, check_bounds=self.store_p) if n_block >= 1 else Int32(-1)
             for _ in cutlass.range(blocks // 2, unroll=1):
                 kv, k, bitmask = self._gather_block(gather, key0, v, k_src, kv, k, kv_part, bitmask, me.lane)
                 pref0 = n_block - 2
-                key0 = gather.key(pref0 if pref0 >= 0 else Int32(0))
+                key0 = gather.key(pref0 if pref0 >= 0 else Int32(0), check_bounds=False)
                 kv, k, bitmask = self._gather_block(gather, key1, v, k_src, kv, k, kv_part, bitmask, me.lane)
                 pref1 = n_block - 3
-                key1 = gather.key(pref1 if pref1 >= 0 else Int32(0))
+                key1 = gather.key(pref1 if pref1 >= 0 else Int32(0), check_bounds=False)
                 n_block -= 2
+            if (blocks & 1) != 0:
+                kv, k, bitmask = self._gather_block(gather, key0, v, k_src, kv, k, kv_part, bitmask, me.lane)
             work.advance()
         return kv, k, bitmask, work
 
@@ -621,7 +632,7 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
 
         kv_s = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, stages=3)
         utccp_phase = Int32(0)
-        blocks = p.indices.shape[2] // 64
+        blocks = self._block_count(p.indices.shape[2])
         groups = blocks // 2
 
         while work.valid:
@@ -657,7 +668,9 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
                     o, p_ready, kv = self._pv_step(
                         p, o, p_ready, kv, tmem, s_p, tOrP, s_vt0, tOrVt0, s_vt1, tOrVt1, i != 0
                     )
-                o, p_ready, kv = self._pv_step(p, o, p_ready, kv, tmem, s_p, tOrP, s_vt0, tOrVt0, s_vt1, tOrVt1, True)
+                o, p_ready, kv = self._pv_step(
+                    p, o, p_ready, kv, tmem, s_p, tOrP, s_vt0, tOrVt0, s_vt1, tOrVt1, blocks != 1
+                )
             else:
                 # Paired-64 store_p mainloop: both 64-key halves of a 128-key group share one
                 # running max and one O-rescale epoch, holding O0/O1 across PV(hi) and PV(lo).
@@ -715,6 +728,83 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
                 r[j] = r[j] if ((mask >> j) & 1) != 0 else -Float32.inf
         return s, bitmask, r
 
+    @cute.jit
+    def _softmax_step_64(
+        self,
+        p,
+        s,
+        bitmask,
+        p_ready,
+        stats,
+        tmem,
+        ld,
+        tS0,
+        tS1,
+        r_shape,
+        st,
+        tP,
+        exchange,
+        row_max_buf,
+        pair_idx,
+        tid,
+        row,
+        half,
+        head,
+        b64,
+        t64,
+        scale_log2,
+        running_max,
+        running_sum,
+        xcol: cutlass.Constexpr[int],
+        block_64: Int32,
+    ):
+        """Run one 64-key online-softmax block: load/mask scores, update running max/sum, emit P."""
+        stat = stats.acquire(skip_fence="both", reason=BOTH_FENCES_COVERED)
+        s, bitmask, r = self._load_and_mask_scores(
+            s, bitmask, tmem, ld, tS0, tS1, r_shape, exchange, pair_idx, tid, half
+        )
+        local_max = (
+            cute.make_tensor(r.iterator, cute.make_layout(32)).load().reduce(cute.ReductionOp.MAX, running_max, 0)
+        )
+        row_max_buf[row, xcol + half] = local_max
+        self.pair_bar[pair_idx].sync(skip_fence="both", reason=BOTH_FENCES_COVERED)
+        if const_expr(self.delayed_rescale):
+            new_max = cute.arch.fmax(row_max_buf[row, xcol], row_max_buf[row, xcol + 1])
+            update = (new_max - running_max) * scale_log2 > p.rescale_threshold
+            rescale = cute.arch.vote_ballot_sync(update) != 0
+            new_max = new_max if rescale else running_max
+            safe_max = new_max if new_max != -Float32.inf else Float32(0.0)
+            acc_scale = cute.math.exp2((running_max - safe_max) * scale_log2) if rescale else Float32(1.0)
+            running_max = new_max
+        else:
+            running_max, safe_max, acc_scale = _update_running_max(
+                row_max_buf[row, xcol], row_max_buf[row, xcol + 1], running_max, scale_log2
+            )
+        if half == 0:
+            stat.view(write=True)[row] = acc_scale
+        stat.commit()
+        p_ready = _exp_and_store_p(
+            p,
+            r,
+            safe_max,
+            scale_log2,
+            p_ready,
+            st,
+            tP,
+            b64,
+            t64,
+            Int64(head),
+            half,
+            block_64,
+            n=32,
+            nheads=self.nheads,
+            store_p=self.store_p,
+            skip_fence="both",
+            reason=BOTH_FENCES_COVERED,
+        )
+        running_sum = _accumulate_row_sum(r, running_sum * acc_scale, 32)
+        return s, bitmask, p_ready, stats, running_max, running_sum
+
     @role(range(4), regs=192)
     @cute.jit
     def softmax(
@@ -752,7 +842,7 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
 
         exchange = self.buffer("exchange")
         row_max_buf = self.buffer("row_max")
-        blocks = p.indices.shape[2] // 64
+        blocks = self._block_count(p.indices.shape[2])
         groups = blocks // 2
         scale_log2 = p.scale * math.log2(math.e)
         tmem.skip_teardown_drain("store", reason="softmax only loads score accumulators")
@@ -766,56 +856,63 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
             if const_expr(not self.store_p):
                 for step in cutlass.range(blocks // 2, unroll=1):
                     for parity in cutlass.range_constexpr(2):
-                        stat = stats.acquire(skip_fence="both", reason=BOTH_FENCES_COVERED)
-                        s, bitmask, r = self._load_and_mask_scores(
-                            s, bitmask, tmem, ld, tS0, tS1, r_shape, exchange, pair_idx, tid, half
-                        )
-                        local_max = (
-                            cute.make_tensor(r.iterator, cute.make_layout(32))
-                            .load()
-                            .reduce(cute.ReductionOp.MAX, running_max, 0)
-                        )
-                        xcol = 2 * parity
-                        row_max_buf[row, xcol + half] = local_max
-                        self.pair_bar[pair_idx].sync(skip_fence="both", reason=BOTH_FENCES_COVERED)
-                        if const_expr(self.delayed_rescale):
-                            new_max = cute.arch.fmax(row_max_buf[row, xcol], row_max_buf[row, xcol + 1])
-                            update = (new_max - running_max) * scale_log2 > p.rescale_threshold
-                            rescale = cute.arch.vote_ballot_sync(update) != 0
-                            new_max = new_max if rescale else running_max
-                            safe_max = new_max if new_max != -Float32.inf else Float32(0.0)
-                            acc_scale = (
-                                cute.math.exp2((running_max - safe_max) * scale_log2) if rescale else Float32(1.0)
-                            )
-                            running_max = new_max
-                        else:
-                            running_max, safe_max, acc_scale = _update_running_max(
-                                row_max_buf[row, xcol], row_max_buf[row, xcol + 1], running_max, scale_log2
-                            )
-                        if half == 0:
-                            stat.view(write=True)[row] = acc_scale
-                        stat.commit()
-                        block_64 = blocks - 1 - (2 * step + parity)
-                        p_ready = _exp_and_store_p(
+                        s, bitmask, p_ready, stats, running_max, running_sum = self._softmax_step_64(
                             p,
-                            r,
-                            safe_max,
-                            scale_log2,
+                            s,
+                            bitmask,
                             p_ready,
+                            stats,
+                            tmem,
+                            ld,
+                            tS0,
+                            tS1,
+                            r_shape,
                             st,
                             tP,
+                            exchange,
+                            row_max_buf,
+                            pair_idx,
+                            tid,
+                            row,
+                            half,
+                            head,
                             b64,
                             t64,
-                            Int64(head),
-                            half,
-                            block_64,
-                            n=32,
-                            nheads=self.nheads,
-                            store_p=self.store_p,
-                            skip_fence="both",
-                            reason=BOTH_FENCES_COVERED,
+                            scale_log2,
+                            running_max,
+                            running_sum,
+                            2 * parity,
+                            blocks - 1 - (2 * step + parity),
                         )
-                        running_sum = _accumulate_row_sum(r, running_sum * acc_scale, 32)
+                if blocks & Int32(1):
+                    s, bitmask, p_ready, stats, running_max, running_sum = self._softmax_step_64(
+                        p,
+                        s,
+                        bitmask,
+                        p_ready,
+                        stats,
+                        tmem,
+                        ld,
+                        tS0,
+                        tS1,
+                        r_shape,
+                        st,
+                        tP,
+                        exchange,
+                        row_max_buf,
+                        pair_idx,
+                        tid,
+                        row,
+                        half,
+                        head,
+                        b64,
+                        t64,
+                        scale_log2,
+                        running_max,
+                        running_sum,
+                        0,
+                        Int32(0),
+                    )
             else:
                 for step in cutlass.range(groups, unroll=1):
                     group = groups - 1 - step
@@ -921,7 +1018,9 @@ class SparseMlaFwd1CtaKernel(WarpSpecialized):
         me: Local,
     ):
         """Correction/epilogue role: rescale TMEM ``O``, merge sink into ``LSE``, store ``O``/``O_lo``."""
-        epochs = p.indices.shape[2] // 128 if const_expr(self.store_p) else p.indices.shape[2] // 64
+        epochs = (
+            (p.indices.shape[2] + 127) // 128 if const_expr(self.store_p) else self._block_count(p.indices.shape[2])
+        )
         return _run_mla_correction(
             p,
             stats,
@@ -976,8 +1075,8 @@ def sparse_mla_fwd_1cta(
 ) -> MlaFwdOutputs:
     """Return ``(O, LSE, P, row_max, O_lo)`` for 1-CTA shared-KV sparse MLA (``1 <= H <= 64``).
 
-    Matches the :func:`sparse_mla_fwd` API contract, additionally accepting ``int32`` or ``int64``
-    ``kv_indices``. See :class:`SparseMlaFwd1CtaKernel` for the 64-key single-gather protocol.
+    Matches the :func:`sparse_mla_fwd` API contract.
+    See :class:`SparseMlaFwd1CtaKernel` for the 64-key single-gather protocol.
     """
     result, scale, save, low, varlen, h, empty = _validate_and_allocate_mla_fwd(
         q_latent,
@@ -995,7 +1094,6 @@ def sparse_mla_fwd_1cta(
         bwd_max=bwd_max,
         bwd_inv_sum=bwd_inv_sum,
         max_heads=64,
-        allow_int64_indices=True,
         fn_name="sparse_mla_fwd_1cta",
     )
     if empty:
