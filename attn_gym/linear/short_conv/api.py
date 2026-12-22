@@ -45,7 +45,7 @@ def _validate_invariant_activation(batch_invariant: bool, activation: str | None
 
 
 def _select_backend(
-    impl: Impl, backend: str, x: torch.Tensor, op_name: str, *, batch_invariant: bool
+    impl: Impl, backend: str, device: torch.device, op_name: str, *, batch_invariant: bool
 ) -> Literal["reference", "triton", "cutedsl"]:
     """Select the implementation running ``op_name``.
 
@@ -53,8 +53,8 @@ def _select_backend(
     """
     if impl is Impl.REFERENCE:
         return "reference"
-    if not x.is_cuda:
-        raise ValueError(f"{op_name}(impl='fused') requires a CUDA tensor; use impl='reference' on {x.device.type}")
+    if device.type != "cuda":
+        raise ValueError(f"{op_name}(impl='fused') requires a CUDA tensor; use impl='reference' on {device.type}")
     rocm = torch.version.hip is not None
     if backend == "fused" or (backend == "auto" and rocm):
         if batch_invariant:
@@ -157,7 +157,7 @@ def causal_conv1d(
     selected_impl = resolve_impl(impl)
     options = resolve_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="causal_conv1d")
     backend = _select_backend(
-        selected_impl, options["backend"], x, "causal_conv1d", batch_invariant=options["batch_invariant"]
+        selected_impl, options["backend"], x.device, "causal_conv1d", batch_invariant=options["batch_invariant"]
     )
     if backend == "reference" or x.ndim != 3 or weight.ndim != 2:
         # Otherwise the registered forward operators check the tensors; the shapes read before
@@ -261,7 +261,7 @@ def paged_causal_conv1d(
     require_inference_only((x, weight, state_cache), _inference_only_message("paged_causal_conv1d"))
     # The registered operators check the tensor contract.
     match _select_backend(
-        selected_impl, options["backend"], x, "paged_causal_conv1d", batch_invariant=options["batch_invariant"]
+        selected_impl, options["backend"], x.device, "paged_causal_conv1d", batch_invariant=options["batch_invariant"]
     ):
         case "triton":
             return short_conv_ops.triton_short_conv_paged_forward_op(
@@ -353,7 +353,7 @@ def causal_conv1d_decode(
     require_inference_only((x, weight, state), _inference_only_message("causal_conv1d_decode"))
     # The registered operators check the tensor contract and the schedule.
     match _select_backend(
-        selected_impl, options["backend"], x, "causal_conv1d_decode", batch_invariant=options["batch_invariant"]
+        selected_impl, options["backend"], x.device, "causal_conv1d_decode", batch_invariant=options["batch_invariant"]
     ):
         case "triton":
             return short_conv_ops.triton_short_conv_decode_op(
@@ -387,4 +387,43 @@ def causal_conv1d_decode(
     )
 
 
-__all__ = ["causal_conv1d", "causal_conv1d_decode", "paged_causal_conv1d"]
+def is_causal_conv1d_available(device: torch.device | str = "cuda") -> bool:
+    """Return whether the default backend of :func:`causal_conv1d` can be imported for ``device``.
+
+    A model can call this when it is built, instead of failing in its first forward. The answer also
+    holds for :func:`paged_causal_conv1d` and :func:`causal_conv1d_decode`, which share the backend.
+
+    Example::
+
+        NVIDIA, device="cuda", CuTeDSL installed (attn-gym[linear])  ->  True
+        NVIDIA, device="cuda", CuTeDSL missing                       ->  False
+        ROCm,   device="cuda", Triton installed                      ->  True
+        ROCm,   device="cuda", Triton missing                        ->  False
+        any,    device="cpu"                                         ->  False (needs impl="reference")
+
+    True means the backend imports. It does not mean that a GPU is present or that the backend
+    supports that GPU.
+
+    Args:
+        device: Device the model will run on, even if its parameters are still on ``meta``. Only its
+            type is read.
+
+    Raises:
+        RuntimeError: CuTeDSL is installed but cannot load, e.g. the CUDA driver is too old for it.
+            The first forward raises the same error.
+    """
+    device = torch.device(device)
+    if device.type != "cuda":
+        return False
+    backend = _select_backend(Impl.FUSED, "auto", device, "causal_conv1d", batch_invariant=False)
+    try:
+        if backend == "triton":
+            from attn_gym.linear.short_conv import fused  # noqa: F401
+        else:
+            _import_cutedsl("causal_conv1d")
+    except ImportError:
+        return False
+    return True
+
+
+__all__ = ["causal_conv1d", "causal_conv1d_decode", "is_causal_conv1d_available", "paged_causal_conv1d"]
