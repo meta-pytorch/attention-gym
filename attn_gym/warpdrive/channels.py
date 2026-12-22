@@ -317,6 +317,7 @@ class Channel:
     fixed: bool = field(default=False, init=False)
     producers: list = field(default_factory=list, init=False)  # (RoleInstance, slot | None)
     consumers: list = field(default_factory=list, init=False)
+    owner: object = field(default=None, init=False, repr=False, compare=False)
     # Derived by the layer from the kernel's cluster and role placement (cluster.derive_scope);
     # ``scope`` has the overrides applied, ``derived_scope`` does not.
     scope: object = field(default=None, init=False, repr=False)
@@ -657,6 +658,7 @@ class Turnstile:
     enabled: bool = True
     name: str = field(default="", init=False)
     parties: list = field(default_factory=list, init=False)
+    owner: object = field(default=None, init=False, repr=False, compare=False)
 
 
 @dataclass

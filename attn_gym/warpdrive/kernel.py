@@ -670,6 +670,13 @@ class WarpSpecialized(metaclass=_KernelType):
 
     # ---- host-side analysis ------------------------------------------------ #
 
+    def _check_owner(self, name: str, obj) -> None:
+        if obj.owner is not None and obj.owner is not self:
+            raise ProtocolError(
+                f"{type(self).__name__}.{name}: this {type(obj).__name__} now belongs to a "
+                f"{type(obj.owner).__name__}; create each declaration in __init__"
+            )
+
     def _collect(self):
         if self._ws_roles is not None:
             return
@@ -701,16 +708,10 @@ class WarpSpecialized(metaclass=_KernelType):
             seen[id(obj)] = name
         cluster = self.cluster
         scheduler_plan = SmemPlan()
+        for name, obj in (*chans.items(), *turns.items(), *streams.items()):
+            self._check_owner(name, obj)
         for name, st in streams.items():
             st.name = name
-            if st.owner is not None and st.owner is not self:
-                # The stream sizes its work unit from its owner's cluster and looks its problem
-                # up there, so a second kernel would read this one's.
-                raise ProtocolError(
-                    f"{type(self).__name__}.{name}: this WorkStream now belongs to a "
-                    f"{type(st.owner).__name__}; a stream belongs to one kernel (create it in "
-                    "__init__)"
-                )
             st.owner = self
             st._peer_placement = None
         for name, group in groups.items():  # consecutive IDs: declared as consecutive barriers
@@ -823,6 +824,8 @@ class WarpSpecialized(metaclass=_KernelType):
                     f"NamedBarrier {name} counts {nb.threads} threads, but the kernel launches "
                     f"{self._ws_num_warps * WARP_SIZE}; it can never complete"
                 )
+        for obj in (*chans.values(), *turns.values()):
+            obj.owner = self
         self._ws_chans, self._ws_turns, self._ws_roles = chans, turns, roles
         self._ws_raw_bars = raw_bars
         self._ws_named_bars = named_bars
@@ -879,6 +882,7 @@ class WarpSpecialized(metaclass=_KernelType):
             if k in vars(self):
                 raise ProtocolError(f"WorkStream {name}: attribute {k!r} is reserved for its scheduler")
         for k, ch in generated.items():
+            self._check_owner(k, ch)
             ch.name = k
             chans[k] = ch
         owned = {w for r in roles for w in r.warps}
