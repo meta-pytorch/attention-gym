@@ -359,7 +359,10 @@ class _Translator:
         for v, (chan, slot) in enumerate(self.slots):
             keys = carried.get(v, set())
             for name in sorted({tmem[k].storage[1] for k in keys}):
-                if not chan.fixed and (n := self.kernel.tmem_plan.regions[name].slots) != chan.n:
+                if chan.fixed or chan.n == 1:
+                    continue
+                self.assumed[v][f"its roles use the slot of TMEM {name} that belongs to the stage they hold"] = None
+                if (n := self.kernel.tmem_plan.regions[name].slots) != chan.n:
                     self.uncovered[chan.name] = f"TMEM {name} has {n} slots for its {chan.n} stages"
             for w, others in carried.items():
                 if w != v and self.slots[w][0] is chan and any(clash(j, k) for j in keys for k in others):
@@ -444,25 +447,31 @@ class _Translator:
                     raw.add(id(h))
         ops: list[Op] = []
         stores: dict[int, Op] = {}  # bulk stores annotated but not yet in a committed group, by view
-        edges: list[tuple[list[Op], bool]] = []  # a span's wait or signal, and whether it is the wait
+        edges: dict[str, list[tuple[int, list[Op]]]] = {"open": [], "close": []}  # spans' waits and signals, by view
+        previewed: set[int] = set()  # views with a peek that no wait has adopted
         for i, ev in enumerate(role.events):
             d, at = ev.data, {"site": ev.site, "where": ev.where}
             if ev.kind == "op" and d["op"] == "peek":
                 if (v := self._id(self.kernel._ws_chans[d["chan"]], d["slot"])) is not None:
                     ops.append(Op("take", view=v, side="consumer", **at))
+                    previewed.add(v)
             elif ev.kind in ("open", "close"):
                 h = d["handle"]
                 if (v := self._id(h.chan, h.slot)) is None:
                     continue
                 if ev.kind == "open":
                     new, edge = [Op("take", view=v, side=_side(h), handle=h, **at)], d.get("once") == "first"
+                    if edge and v in previewed:  # the span may have claimed its epoch before the peek
+                        self.uncovered[h.chan.name] = f"{ri.name} peeks before the first wait of its span at {ev.site}"
+                    if _side(h) == "consumer":
+                        previewed.discard(v)
                 else:
                     stores.pop(v, None)
                     new = self._closing(ri, v, ev, annotated.get(id(h), set()), id(h) in raw)
                     edge = d["once"] == "last"
                 ops += new
                 if edge:
-                    edges.append((new, ev.kind == "open"))
+                    edges[ev.kind].append((v, new))
             elif ev.kind == "access":
                 access = self.accesses[(role.name, i)]
                 handed = self.tmem.get((role.name, i), ())
@@ -498,8 +507,14 @@ class _Translator:
                 ops.append(Op("fence", fence=".bulkCommit", **at))
             elif ev.kind == "bulk_wait":
                 ops.append(Op("fence", fence=f".bulkWait {d['n']}", **at))
-        for new, opens in edges:
-            _hoist(ops, new, opens)
+        for _, wait in edges["open"]:
+            _hoist_wait(ops, wait)
+        last = [op for _, signal in edges["close"] for op in signal]
+        for v, signal in reversed(edges["close"]):
+            if not _hoist_signal(ops, signal, v, last):
+                self.uncovered[self.slots[v][0].name] = (
+                    f"{ri.name} goes on in the loop of its span after the last signal at {signal[-1].site}"
+                )
         return ops
 
     def _closing(self, ri, v: int, ev, annotated: set[Effect], raw: bool) -> list[Op]:
@@ -507,8 +522,11 @@ class _Translator:
         chan, _ = self.slots[v]
         h, side = ev.data["handle"], _side(ev.data["handle"])
         at = {"site": ev.site, "where": ev.where, "view": v}
-        if ev.data["retire"]:
+        mech = chan.mechanism(side, ri.role)
+        if ev.data["retire"] and not isinstance(mech, Tma):  # a fill completes its armed stage by itself
             return [Op("retire", side=side, handle=h, **at)]
+        if raw and mech is Umma:
+            self.assumed[v][f"{ri.name} passes the raw views it takes only to MMAs"] = None
         payload = self._payload(v, side, ri)
         generic = GENERIC_WRITE if side == "producer" else GENERIC_READ
         if not raw and (annotated or not ev.data["fenced"]):  # annotated, or consumed unread
@@ -585,7 +603,7 @@ class _Translator:
         out += [
             f"{view.channel}: the TMA check cannot tell that its fills land on its FULL barrier"
             for view in views
-            if (tma := self.kernel._ws_results.tma.get(view.channel)) and tma.verdict != "verified"
+            if (tma := self.kernel._ws_results.tma.get(view.channel)) and (tma.verdict != "verified" or tma.opted_out)
         ]
         out += self.unleased
         for kind, (a, b) in alias.declared_pairs(self.kernel):
@@ -601,18 +619,29 @@ class _Translator:
         return list(dict.fromkeys(out))
 
 
-def _hoist(ops: list[Op], edge: list[Op], opens: bool) -> None:
-    """Move a span's first wait before its loop, or its last signal after it. A wait stays in the loop
-    if an access of the span precedes it, and the checker refuses that access."""
-    loop, k = edge[0].where, ops.index(edge[0])
-    inside = [i for i, op in enumerate(ops) if op.where[: len(loop)] == loop]
-    if opens and any(ops[i].kind == "use" and ops[i].handle is edge[0].handle for i in inside if i < k):
-        return
-    del ops[k : k + len(edge)]
-    k = inside[0] if opens else inside[-1] + 1 - len(edge)
-    ops[k:k] = edge
-    for op in edge:
+def _hoist_wait(ops: list[Op], wait: list[Op]) -> None:
+    """Move a span's first wait before its loop. It stays if an access of the span precedes it, and the
+    checker refuses that access."""
+    (take,) = wait
+    loop, k = take.where, ops.index(take)
+    start = next(i for i, op in enumerate(ops) if op.where[: len(loop)] == loop)
+    if not any(op.kind == "use" and op.handle is take.handle for op in ops[start:k]):
+        ops.insert(start, ops.pop(k))
+        take.where = loop[:-1]
+
+
+def _hoist_signal(ops: list[Op], signal: list[Op], v: int, last: list[Op]) -> bool:
+    """Move a span's last signal, and what precedes it for the signal's sake, after its loop. False if
+    the last trip still did something after it that this order would misplace; its fences then go,
+    since they serve every view. ``last`` holds the signals that leave the loop too."""
+    loop, k = signal[0].where, ops.index(signal[0])
+    end = k + next((i for i, op in enumerate(ops[k:]) if op.where[: len(loop)] != loop), len(ops) - k)
+    after = [op for op in ops[k:end] if op not in last]
+    clean = not any(op.kind in ("use", "fence") or op.view == v for op in after)
+    ops[k:end] = ops[k + len(signal) : end] + [op for op in signal if clean or op.kind != "fence"]
+    for op in signal:
         op.where = loop[:-1]
+    return clean
 
 
 def _landing(chan, cluster) -> tuple[dict[int, tuple[int, ...]], list[int]]:
@@ -683,7 +712,11 @@ def _project(ops: list[Op], v: int) -> list[Op]:
             op.lease = leases.index(known) if known in leases else len(leases)
             if op.kind != "use":
                 del leases[op.lease : op.lease + 1]
-        same = out and out[-1].kind == op.kind == "use" and (out[-1].where, out[-1].lean()) == (op.where, op.lean())
+        same = (
+            out
+            and out[-1].kind == op.kind == "use"
+            and all(f(out[-1]) == f(op) for f in (Op.lean, lambda o: (o.where, o.unseen)))
+        )
         if not same:  # the next access of a run of equal ones adds no obligation
             out.append(op)
     return out

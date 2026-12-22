@@ -56,7 +56,7 @@ over one buffer can both be `proved` while nothing orders one against the other.
 | --- | --- |
 | `Grant`: a wait that passes has observed the close of every lane it awaits. | `grant_of_words` proves it from `Paid` and `Passed`, two facts about each barrier word. In the model of [`phaseContract`](PhaseContract.md) they are `phase_paid` and `phase_passed`; for the cursors of [`ringContract`](RingContract.md), `ring_full_passed` and `ring_empty_passed`. For a ring with one lane per side nothing is left to assume (`ring_grant_single`). **Open:** that a kernel's words are instances of those models, with the arrival counts of [`arrivalContract`](ArrivalContract.md) and, for a fill, its byte count. |
 | The view is what the kernel does. | The emitter, **trusted**. `test_models` checks it on small kernels, broken ones included; no proof covers it. |
-| Annotations are true: an annotated access has the declared direction, agent, slot and columns, and an unannotated or raw view is used only while its handle is open. | The author. Where a role annotates nothing, the emitter assumes the accesses its mechanism and declared fences allow. That it does not bulk-store a stage filled by threads is a named premise. |
+| Annotations are true: an annotated access has the declared direction, agent and columns, and an unannotated or raw view is used only while its handle is open. | The author. Where a role annotates nothing, the emitter assumes the accesses its mechanism and declared fences allow. What it rules out is a named premise: that a thread role does not bulk-store a stage filled by threads, that an MMA role passes raw views only to MMAs, and that a TMEM slot is the one of the stage held. |
 | `asyncRelay`: an asynchronous signal (a byte count, `tcgen05.commit`) also carries what its issuer had observed. | Hardware assumption. PTX §8.9.1.1 does **not** give it ([OrderAudit.md](OrderAudit.md), X2). It is needed where a fill or an MMA stands between two conflicting thread accesses, as in FA4's score slots. |
 | `mmaReuse`: MMA completion orders its SMEM reads before a later write, generic or TMA, and a completed fill is visible to an MMA. | Hardware assumption, wider than in [FenceContract.md](FenceContract.md), which has only the generic write. |
 | `tcgen05.wait::st` completes an earlier load of the same lane if a store came between them. | Hardware assumption, the one [`alias.py`](../../attn_gym/warpdrive/alias.py) makes. FA4's score slots need it. |
@@ -64,12 +64,13 @@ over one buffer can both be `proved` while nothing orders one against the other.
 ## Not claimed
 
 - Liveness. A dropped return hangs and does not race. The checker still refuses it when the loop leaks a lease;
-  a `retire` in its place is accepted.
+  a producer's `retire` in its place, which signals nothing, is accepted.
 - Order between accesses of **one side in one epoch**: joined roles, the lanes of a role, or one lane that stores a
   stage and then bulk-stores from it. A fence missing there is not refused.
 - Loads and stores by a role that signals with `tcgen05.commit`. One elected lane commits, so they are `uncovered`.
 - `tcgen05` `before`/`after_thread_sync` fences, which `ptx_check.check_tcgen05_sync` checks on the PTX.
-- TMEM regions with fewer slots than their ring has stages, and buffers of one channel whose stages overlap crosswise.
+- TMEM regions with fewer slots than their ring has stages, buffers of one channel whose stages overlap crosswise,
+  and spans whose loop goes on after the last signal.
 - Named barriers, exclusive consumers, `external=` sides, overridden counts, and channels whose barrier
   pointer leaves the layer. These, and the line above, are `uncovered`.
 - Payload values, bounds and lowering to PTX.
@@ -85,26 +86,26 @@ One configuration per kernel, traced on CPU. `test_shipped_kernels` pins every c
 
 | Kernel | Channels | Proved | Conditional | Uncovered | Lean (s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `gemm` | 2 | 1 | 1 | 0 | 0.21 |
-| `pgemm_clc_pair` | 5 | 4 | 1 | 0 | 0.35 |
-| `fa4_fwd` | 6 | 5 | 1 | 0 | 0.55 |
-| `fa4_fwd_clc_pair` | 9 | 7 | 2 | 0 | 0.80 |
-| `fa4_bwd` | 11 | 11 | 0 | 0 | 0.62 |
-| `fa4_bwd_2cta` | 13 | 12 | 0 | 1 | 0.78 |
-| `sparse_mla` | 13 | 9 | 2 | 2 | 0.70 |
-| `gdn_bprop` | 16 | 6 | 7 | 3 | 0.73 |
-| `gdn_bprop_summary` | 11 | 10 | 1 | 0 | 0.68 |
-| `gdn_prefill` | 16 | 3 | 5 | 8 | 0.57 |
-| `gdn_recompute` | 6 | 4 | 2 | 0 | 0.38 |
-| `gdn_summary` | 6 | 5 | 1 | 0 | 0.45 |
-| `gdn_tinv` | 4 | 3 | 1 | 0 | 0.30 |
-| `kda_bprop` | 19 | 11 | 5 | 3 | 0.90 |
-| `kda_bprop_summary` | 9 | 8 | 1 | 0 | 0.56 |
-| `kda_prefill` | 10 | 0 | 7 | 3 | 0.50 |
-| `kda_prep_prefill` | 5 | 1 | 4 | 0 | 0.35 |
-| `kda_recompute` | 8 | 0 | 4 | 4 | 0.35 |
-| `kda_summary` | 7 | 0 | 4 | 3 | 0.37 |
-| **Total** | **176** | **100** | **49** | **27** | |
+| `gemm` | 2 | 0 | 2 | 0 | 0.29 |
+| `pgemm_clc_pair` | 5 | 3 | 2 | 0 | 0.41 |
+| `fa4_fwd` | 6 | 5 | 1 | 0 | 0.58 |
+| `fa4_fwd_clc_pair` | 9 | 7 | 2 | 0 | 0.81 |
+| `fa4_bwd` | 11 | 11 | 0 | 0 | 0.63 |
+| `fa4_bwd_2cta` | 13 | 12 | 0 | 1 | 0.77 |
+| `sparse_mla` | 13 | 8 | 3 | 2 | 0.71 |
+| `gdn_bprop` | 16 | 6 | 7 | 3 | 0.77 |
+| `gdn_bprop_summary` | 11 | 10 | 1 | 0 | 0.70 |
+| `gdn_prefill` | 16 | 2 | 6 | 8 | 0.75 |
+| `gdn_recompute` | 6 | 4 | 2 | 0 | 0.46 |
+| `gdn_summary` | 6 | 5 | 1 | 0 | 0.48 |
+| `gdn_tinv` | 4 | 2 | 2 | 0 | 0.33 |
+| `kda_bprop` | 19 | 9 | 7 | 3 | 0.94 |
+| `kda_bprop_summary` | 9 | 8 | 1 | 0 | 0.62 |
+| `kda_prefill` | 10 | 0 | 7 | 3 | 0.53 |
+| `kda_prep_prefill` | 5 | 1 | 4 | 0 | 0.37 |
+| `kda_recompute` | 8 | 0 | 4 | 4 | 0.37 |
+| `kda_summary` | 7 | 0 | 4 | 3 | 0.38 |
+| **Total** | **176** | **93** | **56** | **27** | |
 
 Of the uncovered channels, most hand out a barrier pointer that could be used to wait. The rest have
 overridden counts, an `external=` side, or a `peek` whose wait runs on different paths. The most common
@@ -112,8 +113,8 @@ premise, that a role "only loads from the stages it does not annotate", goes awa
 `h.access(read=True)`. `kda_prep` needs a CUDA context to trace and is not in the table.
 
 A wider sweep, not in the tests, ran 129 configurations: every GDN and KDA one in `test_wd_sync.KERNELS`, plus
-the other GEMM and FA4 schedules, the decode kernels and the Qwen megakernel. Of 1,341 channels, 514 were proved,
-486 conditional, 341 uncovered and none refused.
+the other GEMM and FA4 schedules, the decode kernels and the Qwen megakernel. Of 1,341 channels, 448 were proved,
+552 conditional, 341 uncovered and none refused.
 
 ## Mutations
 
