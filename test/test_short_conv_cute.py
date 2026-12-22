@@ -2165,9 +2165,15 @@ def _check_paged_prefill_layout(lengths: list[int], width: int, times_per_block:
         torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("width", [2, 4, 5])
-@pytest.mark.parametrize("times_per_block", [1, 4, 8, 16])
+# Tile ownership does not depend on the dtype: alternate it so that every tile size and width runs both.
+@pytest.mark.parametrize(
+    ("times_per_block", "width", "dtype"),
+    [
+        (times_per_block, width, (torch.bfloat16, torch.float32)[(row + column) % 2])
+        for row, times_per_block in enumerate((1, 4, 8, 16))
+        for column, width in enumerate((2, 4, 5))
+    ],
+)
 def test_paged_short_conv_prefill_owns_sequences_at_every_tile_offset(times_per_block: int, width: int, dtype):
     """Start sequences at every offset of a time tile, so early outputs of sequences starting in
     the last W - 2 positions spill into the next tile, and end with empty sequences at a tile
@@ -2176,6 +2182,7 @@ def test_paged_short_conv_prefill_owns_sequences_at_every_tile_offset(times_per_
     period = times_per_block + width + 1
     lengths = [(7 * index + 3) % period for index in range(4 * period)]
     lengths[-1] += -sum(lengths) % times_per_block  # The active endpoint is a tile boundary.
+    lengths += [1] * (2 * times_per_block)  # Reach the offsets the pattern above misses.
     _check_paged_prefill_layout([*lengths, 0, 0], width, times_per_block, dtype)
 
 

@@ -1,11 +1,11 @@
-"""warpdrive KDA with ``fastmath=False``: non-flushing gate exponentials in every kernel."""
+"""warpdrive KDA with ``fastmath=False``: gate exponentials keep subnormal decays.
+
+test_wd_sync.py checks the gate instructions in each kernel's PTX.
+"""
 
 from __future__ import annotations
 
-import importlib
 import math
-import re
-import warnings
 from dataclasses import replace
 
 import pytest
@@ -15,10 +15,8 @@ pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeD
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_kda
-from attn_gym.linear._delta_rule.warpdrive.kda_common import OperandDtypes
 from attn_gym.linear.kda.stages import chunk_kda_prepare, chunk_kda_prepare_backward
 from attn_gym.testing.kda import cumulative_sequence_offsets, make_kda_test_inputs
-from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
 
 pytestmark = pytest.mark.skipif(
     not cuda_runs_sm100_kernels(),
@@ -194,55 +192,3 @@ def test_unsplit_summaries_match_across_fastmath_bitwise(monkeypatch) -> None:
         results.append((prepared.state_summaries(bounds), backward.state_grad_summaries(bounds)))
     for fast, exact in zip(*results, strict=True):
         torch.testing.assert_close(exact, fast, rtol=0, atol=0)
-
-
-PACKAGE = "attn_gym.linear._delta_rule.warpdrive"
-PRECISION = {"precision": OperandDtypes("tf32", "tf32")}  # "tf32"
-# (module, class, constructor arguments, compile function, its arguments after the op)
-GATE_KERNELS = [
-    (
-        "kda_prefill",
-        "KdaPrefill",
-        ("bf16", "fp32", 128, 128, 1, True, True, 0, 152),
-        {"beta_dtype": "fp32", "state_dtype": "fp32", **PRECISION},
-    ),
-    ("kda_prep", "KdaPrep", ("bf16", "fp32", 128, 152), {"beta_dtype": "fp32", **PRECISION}),
-    (
-        "kda_summary",
-        "KdaSummary",
-        ("bf16", "fp32", 128, 128, 152),
-        {"beta_dtype": "fp32", **PRECISION},
-    ),
-    (
-        "kda_recompute",
-        "KdaRecompute",
-        ("bf16", "fp32", 128, 128, True, 152),
-        {"beta_dtype": "fp32", "state_dtype": "fp32", **PRECISION},
-    ),
-    (
-        "kda_bprop",
-        "KdaBprop",
-        ("bf16", "fp32", 128, 128, True, True, True, 152),
-        {"beta_dtype": "fp32"},
-    ),
-    ("kda_bprop_summary", "KdaBpropSummary", ("bf16", 128, 128, True), {}),
-]
-
-
-@pytest.mark.parametrize("fastmath", [False, True])
-@pytest.mark.parametrize("case", GATE_KERNELS, ids=lambda case: case[0])
-def test_fastmath_selects_the_gate_math(requires_blackwell, tmp_path, case, fastmath) -> None:
-    """Every kernel that exponentiates gates emits non-FTZ ``ex2``/``rcp`` and no FTZ op with
-    ``fastmath=False``, and keeps the flushing forms by default."""
-    module, cls, args, dtypes = case
-    mod = importlib.import_module(f"{PACKAGE}.{module}")
-    with capture_ptx(tmp_path) as out, warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        getattr(mod, f"compile_{module}").__wrapped__(getattr(mod, cls)(*args, fastmath=fastmath, **dtypes))
-    (path,) = out.glob("*.ptx")
-    ptx = read_ptx(path)
-    ftz = r"\.ftz" if fastmath else ""
-    assert re.search(rf"\bex2\.approx{ftz}\.f32\b", ptx), "gate exp2"
-    assert re.search(rf"\brcp\.approx{ftz}\.f32\b", ptx), "gate reciprocal"
-    if not fastmath:
-        assert ".ftz" not in ptx

@@ -65,6 +65,9 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     """Configure worker budgets and reject imports from another checkout."""
     _configure_worker_parallelism(config)
+    # Some tests drop CuTeDSL modules in reference cycles; freeing one during a CUDA-graph capture
+    # invalidates the capture, so collect them before each capture starts.
+    torch.compiler.config.force_cudagraph_gc = True
     forced = config.getoption("--force-int64-offsets")
     if forced and not (forced.startswith("attn_gym") and Path(forced).exists()):
         # `--force-int64-offsets test` would take the test path as SOURCE_PATH.
@@ -84,6 +87,13 @@ def pytest_configure(config: pytest.Config) -> None:
         "a sibling checkout; follow .agents/skills/worktree-env-setup/SKILL.md to create this "
         "worktree's own .venv."
     )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Spread neighboring cases across the run, so workers don't wait on the same cold compile."""
+    if hasattr(config, "workerinput"):
+        stride = 4 * config.workerinput["workercount"]
+        items[:] = [item for start in range(stride) for item in items[start::stride]]
 
 
 @pytest.fixture(autouse=True)

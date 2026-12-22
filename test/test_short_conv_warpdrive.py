@@ -57,13 +57,16 @@ def _offsets(lengths):
     return torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device="cuda", dtype=torch.int32)
 
 
-def _run_forward_cases():
+_DTYPES = (torch.bfloat16, torch.float32)
+
+
+def _run_forward_cases(dtypes=_DTYPES):
     """Dense partial and full final tiles with history, and packed sequences that are empty,
     shorter than the width, span tiles, or end before the physical capacity."""
     torch.manual_seed(0)
     results = []
     with torch.no_grad():
-        for dtype in (torch.bfloat16, torch.float32):
+        for dtype in dtypes:
             x = torch.randn(2, 37, 256, device="cuda", dtype=dtype)
             weight = torch.randn(256, 4, device="cuda", dtype=dtype)
             state = torch.randn(2, 3, 256, device="cuda", dtype=dtype)
@@ -85,7 +88,7 @@ def _run_forward_cases():
 _BACKWARD_CASES = ((([5, 0, 2, 60, 33], 128), True), (None, False), (None, True))
 
 
-def _run_backward_cases(kernel_options, cases=_BACKWARD_CASES, dtypes=(torch.bfloat16, torch.float32)):
+def _run_backward_cases(kernel_options, cases=_BACKWARD_CASES, dtypes=_DTYPES):
     """Gradients of dense batches whose final time tile is partial and of packed sequences
     that are empty, shorter than the width or span several time tiles, with and without
     history."""
@@ -123,15 +126,15 @@ def _run_backward_cases(kernel_options, cases=_BACKWARD_CASES, dtypes=(torch.bfl
 _PORTABLE = ShortConvConfig(64, 2, 8)
 
 
-def _run_portable_backward_cases():
+def _run_portable_backward_cases(dtypes=_DTYPES):
     return _run_backward_cases(
-        {"backend": "warpdrive", "input_grad_config": _PORTABLE, "weight_grad_config": _PORTABLE}
+        {"backend": "warpdrive", "input_grad_config": _PORTABLE, "weight_grad_config": _PORTABLE}, dtypes=dtypes
     )
 
 
-def _run_staged_backward_cases():
+def _run_staged_backward_cases(dtypes=_DTYPES):
     """The default schedules, which stage tiles through TMA on SM90 and newer."""
-    return _run_backward_cases(None)
+    return _run_backward_cases(None, dtypes=dtypes)
 
 
 def _run_persistent_backward_cases():
@@ -149,12 +152,12 @@ def _run_persistent_backward_cases():
     return persistent + _run_backward_cases(None, cases[2:], dtypes=(torch.bfloat16,))
 
 
-def _run_inference_cases():
+def _run_inference_cases(dtypes=_DTYPES):
     torch.manual_seed(1)
     results = []
     channels, width = 512, 4
     with torch.no_grad():
-        for dtype in (torch.bfloat16, torch.float32):
+        for dtype in dtypes:
             weight = torch.randn(channels, width, device="cuda", dtype=dtype)
             state = torch.randn(12, width - 1, channels, device="cuda", dtype=dtype)
             slots = torch.tensor([3, -1, 7, 1, 0, 9], device="cuda", dtype=torch.int32)
@@ -203,20 +206,24 @@ _PORTABLE_BACKWARD_TYPES = {
     backward.CausalConv1dSiluWeightGradientPartials,
     backward.CausalConv1dSiluInitialStateGradient,
 }
-# Dense FP32 has no staged input-gradient schedule, so it keeps the portable dX.
-_STAGED_BACKWARD_TYPES = (
-    _PORTABLE_BACKWARD_TYPES
-    | {
-        backward.CausalConv1dSiluInputGradientTma,
-        backward.CausalConv1dSiluWeightGradientPartialsTma,
-    }
-) - {backward.CausalConv1dSiluWeightGradientPartials}
-_CASES = [
+_TMA_BACKWARD_TYPES = {
+    forward.CausalConv1dSiluForward,
+    backward.CausalConv1dSiluInputGradientTma,
+    backward.CausalConv1dSiluWeightGradientPartialsTma,
+    backward.CausalConv1dSiluInitialStateGradient,
+}
+_STAGED_BACKWARD_TYPES = _TMA_BACKWARD_TYPES if TMA else _PORTABLE_BACKWARD_TYPES
+_COMMON_CASES = [
     (_run_forward_cases, _FORWARD_TYPES),
     (_run_inference_cases, _INFERENCE_TYPES),
     (_run_portable_backward_cases, _PORTABLE_BACKWARD_TYPES),
-    (_run_staged_backward_cases, _STAGED_BACKWARD_TYPES if TMA else _PORTABLE_BACKWARD_TYPES),
 ]
+# Dense FP32 has no staged input-gradient schedule, so it keeps the portable dX.
+_CASES = [
+    *_COMMON_CASES,
+    (_run_staged_backward_cases, _STAGED_BACKWARD_TYPES | {backward.CausalConv1dSiluInputGradient}),
+]
+_BF16_CASES = [*_COMMON_CASES, (_run_staged_backward_cases, _STAGED_BACKWARD_TYPES)]
 
 
 @pytest.mark.parametrize(("cases", "types"), _CASES)
@@ -226,11 +233,12 @@ def test_short_conv_checked_builds_match_production(monkeypatch, cases, types):
     _check_builds(monkeypatch, cases, types)
 
 
-@pytest.mark.parametrize(("cases", "types"), _CASES)
+@pytest.mark.parametrize(("cases", "types"), _BF16_CASES)
 def test_short_conv_checked_folded_grid_builds_match_production(monkeypatch, cases, types):
-    """The folded grid a dense batch past 65535 rows launches, forced on the same cases."""
+    """The folded grid a dense batch past 65535 rows launches, forced on the BF16 cases: the work
+    stream recovers the batch the same way for every dtype."""
     monkeypatch.setattr(cute_backend, "_time_grid", lambda *args: "2d")
-    built = _check_builds(monkeypatch, cases, types)
+    built = _check_builds(monkeypatch, lambda: cases(dtypes=(torch.bfloat16,)), types)
     assert all(op.work.schedule.grid == "2d" for op in built if op.time_tiled), built
 
 
@@ -239,13 +247,7 @@ def test_short_conv_checked_persistent_input_gradient_matches_production(monkeyp
     """Checked persistent TMA input gradients, with a worker that runs more tiles than the
     other and one that stays idle, reproduce the production bits."""
     monkeypatch.setattr(cute_backend, "_persistent_tma_dx_workers", lambda *args: 2)
-    types = {
-        forward.CausalConv1dSiluForward,
-        backward.CausalConv1dSiluInputGradientTma,
-        backward.CausalConv1dSiluWeightGradientPartialsTma,
-        backward.CausalConv1dSiluInitialStateGradient,
-    }
-    built = _check_builds(monkeypatch, _run_persistent_backward_cases, types)
+    built = _check_builds(monkeypatch, _run_persistent_backward_cases, _TMA_BACKWARD_TYPES)
     assert any(type(op) is backward.CausalConv1dSiluInputGradientTma and op.time_workers == 2 for op in built), built
 
 
