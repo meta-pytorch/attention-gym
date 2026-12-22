@@ -7,6 +7,8 @@ then walks backwards from the later access, lap by lap, through the passing wait
 namespace Warpdrive.Cert
 open FencePolicy (Agent Access Storage Kind Mech Side pairRequires)
 
+variable {P : Policy}
+
 @[simp] theorem flip_flip (s : Side) : s.flip.flip = s := by cases s <;> rfl
 theorem flip_ne (s : Side) : s.flip ≠ s := by cases s <;> decide
 
@@ -58,11 +60,11 @@ theorem Held.le_trans {h k l : Held} (a : h.le k = true) (b : k.le l = true) : h
   exact Lease.le_trans (w1 i x _ hx (List.getElem?_eq_getElem this)) (w2 i _ z (List.getElem?_eq_getElem this) hz)
 
 /-- A continuation the checker accepts from held leases `h`. -/
-inductive Ok (c : Chan) (r : Nat) : Held → List Stmt → Prop
-  | nil {h} : Ok c r h []
-  | cons {h h0 h1 s k} : h.le h0 = true → Held.run c r s h0 = some h1 → Ok c r h1 k → Ok c r h (s :: k)
+inductive Ok (P : Policy) (c : Chan) (r : Nat) : Held → List Stmt → Prop
+  | nil {h} : Ok P c r h []
+  | cons {h h0 h1 s k} : h.le h0 = true → Held.run P c r s h0 = some h1 → Ok P c r h1 k → Ok P c r h (s :: k)
 
-theorem Ok.weaken {c r h h' k} (l : h.le h' = true) : Ok c r h' k → Ok c r h k
+theorem Ok.weaken {c r h h' k} (l : h.le h' = true) : Ok P c r h' k → Ok P c r h k
   | .nil => .nil
   | .cons a b d => .cons (Held.le_trans l a) b d
 
@@ -70,7 +72,7 @@ theorem settles_iff {f h j} : settles f h j = true ↔ h.le j = true ∧ ∃ k, 
   simp only [settles, Bool.and_eq_true]
   cases f j <;> simp
 
-theorem run_loop {c r b h j} (ck : Held.run c r (.loop b) h = some j) : settles (Held.run c r b) h j = true := by
+theorem run_loop {c r b h j} (ck : Held.run P c r (.loop b) h = some j) : settles (Held.run P c r b) h j = true := by
   simp only [Held.run] at ck
   split at ck
   · rename_i g; cases ck; exact g
@@ -80,8 +82,8 @@ theorem run_loop {c r b h j} (ck : Held.run c r (.loop b) h = some j) : settles 
       · rename_i g; cases ck; exact g
       · cases ck
 
-theorem run_branch {c r a b h j} (ck : Held.run c r (.branch a b) h = some j) :
-    (∃ x, Held.run c r a h = some x ∧ x.le j = true) ∧ ∃ y, Held.run c r b h = some y ∧ y.le j = true := by
+theorem run_branch {c r a b h j} (ck : Held.run P c r (.branch a b) h = some j) :
+    (∃ x, Held.run P c r a h = some x ∧ x.le j = true) ∧ ∃ y, Held.run P c r b h = some y ∧ y.le j = true := by
   simp only [Held.run] at ck
   split at ck
   · rename_i x y ca cb
@@ -91,7 +93,7 @@ theorem run_branch {c r a b h j} (ck : Held.run c r (.branch a b) h = some j) :
     · cases ck
   · cases ck
 
-theorem Ok.tau {c r h k k'} (o : Ok c r h k) (l : Local k none k') : ∃ h', h.le h' = true ∧ Ok c r h' k' := by
+theorem Ok.tau {c r h k k'} (o : Ok P c r h k) (l : Local k none k') : ∃ h', h.le h' = true ∧ Ok P c r h' k' := by
   cases l with
   | skip => cases o with | cons l0 ck rest => cases ck; exact ⟨_, l0, rest⟩
   | seq => cases o with
@@ -115,8 +117,8 @@ theorem Ok.tau {c r h k k'} (o : Ok c r h k) (l : Local k none k') : ∃ h', h.l
     | cons l0 ck rest => obtain ⟨_, ⟨x, w, l⟩⟩ := run_branch ck
                          exact ⟨_, l0, .cons (Held.le_refl _) w (rest.weaken l)⟩
 
-theorem Ok.op {c r h k k' o} (g : Ok c r h k) (l : Local k (some o) k') :
-    ∃ h0 h1, h.le h0 = true ∧ h0.op c r o = some h1 ∧ Ok c r h1 k' := by
+theorem Ok.op {c r h k k' o} (g : Ok P c r h k) (l : Local k (some o) k') :
+    ∃ h0 h1, h.le h0 = true ∧ h0.op P c r o = some h1 ∧ Ok P c r h1 k' := by
   cases l; cases g with | cons l0 ck rest => exact ⟨_, _, l0, by simpa [Held.run] using ck, rest⟩
 
 @[simp] theorem at_set (h : Held) (s t : Side) (l : List Lease) :
@@ -143,9 +145,9 @@ theorem groups_mono {tr tr' : List Event} {u : Event} {t t' : Nat} (l : t ≤ t'
   · refine Nat.le_trans base ?_
     simp only [groups, ← List.countP_eq_length_filter, List.countP_cons]; omega
 
-theorem Fenced.mono {tr k u f} (a : Event) : Fenced tr k u f → Fenced (a :: tr) k u f
+theorem Fenced.mono {tr k u f} (a : Event) : Fenced P tr k u f → Fenced P (a :: tr) k u f
   | ⟨w, .inl h⟩ => ⟨w, .inl h⟩
-  | ⟨w, .inr ⟨e, g, x, m, r⟩⟩ => ⟨w, .inr ⟨e, g, x, .tail _ m, r⟩⟩
+  | ⟨w, .inr ⟨z, e, g, x, m, r⟩⟩ => ⟨w, .inr ⟨z, e, g, x, .tail _ m, r⟩⟩
 
 theorem Drained.mono {tr u f} (a : Event) : Drained tr u f → Drained (a :: tr) u f
   | ⟨w, t, n, e, g⟩ => ⟨w, t, n, e, Nat.lt_of_lt_of_le g (groups_mono (Nat.le_refl _) (.inr ⟨a, rfl⟩))⟩
@@ -153,25 +155,25 @@ theorem Drained.mono {tr u f} (a : Event) : Drained tr u f → Drained (a :: tr)
 def Stores (tr : List Event) (u : Event) : Prop :=
   ∃ w ∈ tr, w.who = u.who ∧ (∃ s, w.act = .use s ⟨.tmem, .threads, true⟩) ∧ u.time < w.time
 
-def Owes (tr : List Event) (l : Lease) (u : Event) : Kind → Prop
+def Owes (P : Policy) (tr : List Event) (l : Lease) (u : Event) : Kind → Prop
   | .smemAsync => l.async = true
   | .tmemStore => l.store = true
-  | .tmemLoad => 2 ≤ l.load ∨ (l.load = 1 ∧ Stores tr u)
+  | .tmemLoad => 2 ≤ l.load ∨ (l.load = 1 ∧ P.waitSt = true ∧ Stores tr u)
 
-theorem Owes.mono {tr l u k} (a : Event) (o : Owes tr l u k) : Owes (a :: tr) l u k := by
+theorem Owes.mono {tr l u k} (a : Event) (o : Owes P tr l u k) : Owes P (a :: tr) l u k := by
   cases k with
-  | tmemLoad => exact o.imp id fun ⟨x, w, m, r⟩ => ⟨x, w, .tail _ m, r⟩
+  | tmemLoad => exact o.imp id fun ⟨x, z, w, m, r⟩ => ⟨x, z, w, .tail _ m, r⟩
   | _ => exact o
 
 /-- Every use of epoch `n` by `p` is complete, or `l` still owes its completion. -/
-structure Covers (V : View) (tr : List Event) (p : Part) (sd : Side) (n : Nat) (l : Lease) : Prop where
+structure Covers (P : Policy) (V : View) (tr : List Event) (p : Part) (sd : Side) (n : Nat) (l : Lease) : Prop where
   kinds : ∀ u ∈ tr, u.who = p → ∀ e, u.act = .use sd e → u.epoch = n → ∀ k, V.chan.asks e k = true →
-    Owes tr l u k ∨ ∃ f ∈ tr, Fenced tr k u f
+    Owes P tr l u k ∨ ∃ f ∈ tr, Fenced P tr k u f
   bulk : ∀ u ∈ tr, u.who = p → ∀ e, u.act = .use sd e → u.epoch = n → e.isBulkRead = true →
     (∃ g, l.bulk = some g ∧ g ≤ groups tr u tr.length) ∨ ∃ f ∈ tr, Drained tr u f
 
-theorem Covers.weaken {V tr p sd n} {a c' : Lease} (c : Covers V tr p sd n a) (l : a.le c' = true) :
-    Covers V tr p sd n c' := by
+theorem Covers.weaken {V tr p sd n} {a c' : Lease} (c : Covers P V tr p sd n a) (l : a.le c' = true) :
+    Covers P V tr p sd n c' := by
   simp only [Lease.le, Bool.and_eq_true, decide_eq_true_eq] at l
   obtain ⟨⟨⟨l1, l2⟩, l3⟩, l4⟩ := l
   refine ⟨fun u um uw e ue un k ak => (c.kinds u um uw e ue un k ak).imp ?_ id,
@@ -194,8 +196,8 @@ theorem Covers.weaken {V tr p sd n} {a c' : Lease} (c : Covers V tr p sd n a) (l
     | some y => simp only [h, decide_eq_true_eq] at l4; exact ⟨y, rfl, Nat.le_trans l4 le⟩
 
 /-- A logged event other than a use of this lease leaves its debts unchanged. -/
-theorem Covers.log {V tr p sd n l} (c : Covers V tr p sd n l) (a : Event)
-    (other : a.who = p → a.epoch = n → ∀ e, a.act ≠ .use sd e) : Covers V (a :: tr) p sd n l := by
+theorem Covers.log {V tr p sd n l} (c : Covers P V tr p sd n l) (a : Event)
+    (other : a.who = p → a.epoch = n → ∀ e, a.act ≠ .use sd e) : Covers P V (a :: tr) p sd n l := by
   constructor
   · intro u um uw e ue un k ak
     rcases List.mem_cons.mp um with rfl | um
@@ -207,8 +209,8 @@ theorem Covers.log {V tr p sd n l} (c : Covers V tr p sd n l) (a : Event)
     · refine (c.bulk u um uw e ue un b).imp (fun ⟨g, x, le⟩ => ⟨g, x, ?_⟩) fun ⟨f, m, w⟩ => ⟨f, .tail _ m, w.mono a⟩
       exact Nat.le_trans le (groups_mono (by simp) (.inr ⟨a, rfl⟩))
 
-theorem Covers.fence {V tr p sd n l} (c : Covers V tr p sd n l) (tm : ∀ e ∈ tr, e.time < tr.length) (f : Fence) :
-    Covers V (⟨tr.length, p, .fence f, 0⟩ :: tr) p sd n (l.fence f) := by
+theorem Covers.fence {V tr p sd n l} (c : Covers P V tr p sd n l) (tm : ∀ e ∈ tr, e.time < tr.length) (f : Fence) :
+    Covers P V (⟨tr.length, p, .fence f, 0⟩ :: tr) p sd n (l.fence f) := by
   have base := c.log ⟨tr.length, p, .fence f, 0⟩ (by simp)
   constructor
   · intro u um uw e ue un k ak
@@ -216,7 +218,7 @@ theorem Covers.fence {V tr p sd n l} (c : Covers V tr p sd n l) (tm : ∀ e ∈ 
     · simp at ue
     have lt := tm u um'
     have here : ∀ k', f = .run k' → k = k' → ∃ f' ∈ (⟨tr.length, p, .fence f, 0⟩ :: tr : List Event),
-        Fenced (⟨tr.length, p, .fence f, 0⟩ :: tr) k u f' := by
+        Fenced P (⟨tr.length, p, .fence f, 0⟩ :: tr) k u f' := by
       rintro k' rfl rfl; exact ⟨_, .head _, uw.symm, .inl ⟨rfl, lt⟩⟩
     rcases base.kinds u um uw e ue un k ak with o | d
     · cases f with
@@ -227,11 +229,11 @@ theorem Covers.fence {V tr p sd n l} (c : Covers V tr p sd n l) (tm : ∀ e ∈ 
             | exact absurd rfl kk
             | exact .inl o
             | (simp only [Owes, Lease.fence] at o ⊢
-               rcases o with o | ⟨o, w, wm, ww, ws, wt⟩
+               rcases o with o | ⟨o, z, w, wm, ww, ws, wt⟩
                · exact .inl (.inl (by rw [if_neg (by omega)]; exact o))
                · rcases List.mem_cons.mp wm with rfl | wm'
                  · obtain ⟨_, ws⟩ := ws; simp at ws
-                 · exact .inr ⟨_, .head _, uw.symm, .inr ⟨rfl, rfl, w, wm, ww, ws, wt, tm w wm'⟩⟩)
+                 · exact .inr ⟨_, .head _, uw.symm, .inr ⟨z, rfl, rfl, w, wm, ww, ws, wt, tm w wm'⟩⟩)
       | bulkCommit => exact .inl (by cases k <;> exact o)
       | bulkWait m => exact .inl (by cases k <;> exact o)
     · exact .inr d
@@ -259,12 +261,12 @@ theorem Covers.fence {V tr p sd n l} (c : Covers V tr p sd n l) (tm : ∀ e ∈ 
           simp only; omega
     · exact .inr ⟨f', .tail _ m, w.mono _⟩
 
-theorem Covers.stored {V tr p sd n l} (c : Covers V tr p sd n l) (tm : ∀ e ∈ tr, e.time < tr.length)
+theorem Covers.stored {V tr p sd n l} (c : Covers P V tr p sd n l) (tm : ∀ e ∈ tr, e.time < tr.length)
     (sd' : Side) (e' : Effect) (m : Nat) (other : m = n → sd' ≠ sd) :
-    Covers V (⟨tr.length, p, .use sd' e', m⟩ :: tr) p sd n (l.stored e') := by
+    Covers P V (⟨tr.length, p, .use sd' e', m⟩ :: tr) p sd n (l.stored P e') := by
   have base := c.log ⟨tr.length, p, .use sd' e', m⟩ (fun _ x e z => by simp at z; exact other x z.1)
-  by_cases h : e' = ⟨.tmem, .threads, true⟩
-  · simp only [Lease.stored, h, if_true] at base ⊢
+  by_cases h : P.waitSt = true ∧ e' = ⟨.tmem, .threads, true⟩
+  · simp only [Lease.stored, if_pos h] at base ⊢
     refine ⟨fun u um uw e ue un k ak => ?_, base.bulk⟩
     rcases List.mem_cons.mp um with rfl | um'
     · simp only [Act.use.injEq] at ue; exact absurd ue.1 (other un)
@@ -272,26 +274,26 @@ theorem Covers.stored {V tr p sd n l} (c : Covers V tr p sd n l) (tm : ∀ e ∈
     cases k with
     | tmemLoad =>
       have : 1 ≤ l.load := by simp only [Owes] at o; omega
-      exact .inr ⟨by simp only; omega, _, .head _, uw.symm, ⟨_, rfl⟩, tm u um'⟩
+      exact .inr ⟨by simp only; omega, h.1, _, .head _, uw.symm, ⟨_, by rw [h.2]⟩, tm u um'⟩
     | _ => exact o
-  · simpa only [Lease.stored, h, if_false] using base
+  · simpa only [Lease.stored, if_neg h] using base
 
-theorem Covers.add {V tr p sd n l} (c : Covers V tr p sd n l) (tm : ∀ e ∈ tr, e.time < tr.length) (e' : Effect) :
-    Covers V (⟨tr.length, p, .use sd e', n⟩ :: tr) p sd n ((l.stored e').add V.chan e') := by
+theorem Covers.add {V tr p sd n l} (c : Covers P V tr p sd n l) (tm : ∀ e ∈ tr, e.time < tr.length) (e' : Effect) :
+    Covers P V (⟨tr.length, p, .use sd e', n⟩ :: tr) p sd n ((l.stored P e').add V.chan e') := by
   -- debts of the earlier uses, as if the new event were a use of some other lease
   have old : ∀ u ∈ tr, u.who = p → ∀ e, u.act = .use sd e → u.epoch = n → ∀ k, V.chan.asks e k = true →
-      Owes (⟨tr.length, p, .use sd e', n⟩ :: tr) (l.stored e') u k ∨
-        ∃ f ∈ (⟨tr.length, p, .use sd e', n⟩ :: tr : List Event), Fenced (⟨tr.length, p, .use sd e', n⟩ :: tr) k u f := by
+      Owes P (⟨tr.length, p, .use sd e', n⟩ :: tr) (l.stored P e') u k ∨
+        ∃ f ∈ (⟨tr.length, p, .use sd e', n⟩ :: tr : List Event), Fenced P (⟨tr.length, p, .use sd e', n⟩ :: tr) k u f := by
     intro u um uw e ue un k ak
     refine (c.kinds u um uw e ue un k ak).imp (fun o => ?_) fun ⟨f, m, w⟩ => ⟨f, .tail _ m, w.mono _⟩
-    by_cases h : e' = ⟨.tmem, .threads, true⟩
+    by_cases h : P.waitSt = true ∧ e' = ⟨.tmem, .threads, true⟩
     · cases k with
       | tmemLoad =>
         simp only [Owes] at o
-        exact .inr ⟨by simp only [Lease.stored, h, if_true]; omega, _, .head _, uw.symm,
-          ⟨sd, by simp [h]⟩, tm u um⟩
-      | _ => simpa only [Lease.stored, h, if_true] using o
-    · simpa only [Lease.stored, h, if_false] using o.mono _
+        exact .inr ⟨by simp only [Lease.stored, if_pos h]; omega, h.1, _, .head _, uw.symm,
+          ⟨sd, by simp [h.2]⟩, tm u um⟩
+      | _ => simpa only [Lease.stored, if_pos h] using o
+    · simpa only [Lease.stored, if_neg h] using o.mono _
   constructor
   · intro u um uw e ue un k ak
     rcases List.mem_cons.mp um with rfl | um'
@@ -316,18 +318,18 @@ theorem Covers.add {V tr p sd n l} (c : Covers V tr p sd n l) (tm : ∀ e ∈ tr
       by_cases z : e'.isBulkRead = true
       · exact ⟨0, by simp [Lease.add, z], Nat.zero_le _⟩
       · refine ⟨g, ?_, le'⟩
-        have : ((l.stored e').add V.chan e').bulk = l.bulk := by
+        have : ((l.stored P e').add V.chan e').bulk = l.bulk := by
           simp only [Lease.add, z, Lease.stored]; repeat' split
           all_goals first | rfl | contradiction
         rw [this]; exact x
 
 /-! ## The global invariant -/
 
-structure Rel (V : View) (s : State) (p : Part) (h : Held) : Prop where
+structure Rel (P : Policy) (V : View) (s : State) (p : Part) (h : Held) : Prop where
   size : ∀ sd, (s.held sd p).length = (h.at sd).length
-  owed : ∀ (sd : Side) (i n : Nat) (l : Lease), (s.held sd p)[i]? = some n → (h.at sd)[i]? = some l → Covers V s.tr p sd n l
+  owed : ∀ (sd : Side) (i n : Nat) (l : Lease), (s.held sd p)[i]? = some n → (h.at sd)[i]? = some l → Covers P V s.tr p sd n l
 
-theorem Rel.weaken {V s p h k} (r : Rel V s p h) (l : h.le k = true) : Rel V s p k := by
+theorem Rel.weaken {V s p h k} (r : Rel P V s p h) (l : h.le k = true) : Rel P V s p k := by
   rw [Held.le_iff] at l
   refine ⟨fun sd => (r.size sd).trans (lesl_iff.mp (l sd)).1, fun sd i n b hn hb => ?_⟩
   obtain ⟨len, w⟩ := lesl_iff.mp (l sd)
@@ -337,7 +339,7 @@ theorem Rel.weaken {V s p h k} (r : Rel V s p h) (l : h.le k = true) : Rel V s p
 def Taken (tr : List Event) (sd : Side) (p : Part) (n t : Nat) : Prop :=
   ∃ e ∈ tr, e.act = .take sd ∧ e.who = p ∧ e.epoch = n ∧ e.time < t
 
-structure Inv (V : View) (s : State) : Prop where
+structure Inv (P : Policy) (V : View) (s : State) : Prop where
   time : ∀ e ∈ s.tr, e.time < s.tr.length
   takes : ∀ t ∈ s.tr, ∀ sd, t.act = .take sd → V.owns sd t.who t.epoch ∧ Grant V s.tr sd t.who t.epoch ∧
     ∀ seat ∈ V.chan.seats sd, seat.role = t.who.role →
@@ -349,10 +351,14 @@ structure Inv (V : View) (s : State) : Prop where
   uses : ∀ u ∈ s.tr, ∀ sd e, u.act = .use sd e → V.chan.admits u.who.role sd e = true ∧
     Taken s.tr sd u.who u.epoch u.time ∧
     ∀ x ∈ s.tr, x.act = .close sd → x.who = u.who → x.epoch = u.epoch → u.time < x.time ∧
-      (∀ k, V.chan.asks e k = true → ∃ f ∈ s.tr, Fenced s.tr k u f ∧ f.time < x.time) ∧
+      (∀ k, V.chan.asks e k = true → ∃ f ∈ s.tr, Fenced P s.tr k u f ∧ f.time < x.time) ∧
       (e.isBulkRead = true → ∃ f ∈ s.tr, Drained s.tr u f ∧ f.time < x.time)
+  past : ∀ sd p, ∀ seat ∈ V.chan.seats sd, seat.role = p.role → ∀ i, i < s.taken sd p →
+    Taken s.tr sd p (seat.first + seat.stride * i) s.tr.length
+  order : ∀ t ∈ s.tr, ∀ sd, t.act = .take sd → ∀ seat ∈ V.chan.seats sd, seat.role = t.who.role → ∀ i j,
+    t.epoch = seat.first + seat.stride * j → i < j → Taken s.tr sd t.who (seat.first + seat.stride * i) t.time
   idle : ∀ p, ¬ V.live p → s.cont p = []
-  code : ∀ p, ∃ h, Ok V.chan p.role h (s.cont p) ∧ Rel V s p h
+  code : ∀ p, ∃ h, Ok P V.chan p.role h (s.cont p) ∧ Rel P V s p h
 
 theorem Taken.mono {tr sd p n t t'} (a : Event) (l : t ≤ t') : Taken tr sd p n t → Taken (a :: tr) sd p n t'
   | ⟨e, m, x, y, z, w⟩ => ⟨e, .tail _ m, x, y, z, Nat.lt_of_lt_of_le w l⟩
@@ -372,20 +378,23 @@ theorem distinct_eq {l : List Seat} (d : distinct l = true) : ∀ x ∈ l, ∀ y
     · exact absurd e (d.1 x ‹_›)
     · exact ih d.2 x hx y hy e
 
-structure Seated (V : View) : Prop where
+structure Seated (P : Policy) (V : View) : Prop where
   depth : 0 < V.chan.depth
   same : ∀ s, ∀ x ∈ V.chan.seats s, ∀ y ∈ V.chan.seats s, x.role = y.role → x = y
   phase : ∀ s, ∀ x ∈ V.chan.seats s, 0 < x.stride ∧ x.first < x.stride
+  elect : ∀ s, ∀ x ∈ V.chan.seats s, x.mech = .warps → P.electedLane = true
 
-theorem seated {V : View} (c : V.seated = true) : Seated V := by
+theorem seated {V : View} (c : V.seated P = true) : Seated P V := by
   simp only [View.seated, sides, List.all_cons, List.all_nil, Bool.and_eq_true, decide_eq_true_eq,
-    List.all_eq_true, Bool.and_true] at c
+    List.all_eq_true, Bool.and_true, Bool.or_eq_true, bne_iff_ne] at c
   exact ⟨c.1, fun | .producer => distinct_eq c.2.1.1 | .consumer => distinct_eq c.2.2.1,
-    fun | .producer => c.2.1.2 | .consumer => c.2.2.2⟩
+    fun | .producer => fun x m => (c.2.1.2 x m).1 | .consumer => fun x m => (c.2.2.2 x m).1,
+    fun | .producer => fun x m w => (c.2.1.2 x m).2.resolve_right (· w)
+        | .consumer => fun x m w => (c.2.2.2 x m).2.resolve_right (· w)⟩
 
-theorem init {V : View} (ok : V.check = true) : Inv V V.init := by
+theorem init {V : View} (ok : V.check P = true) : Inv P V V.init := by
   refine ⟨by simp [View.init], by simp [View.init], by simp [View.init], by simp [View.init], by simp [View.init],
-    by simp [View.init], fun p d => by simp [View.init, d], fun p => ⟨{}, ?_, fun s => by cases s <;> rfl, by simp [View.init]⟩⟩
+    by simp [View.init], by simp [View.init], by simp [View.init], fun p d => by simp [View.init, d], fun p => ⟨{}, ?_, fun s => by cases s <;> rfl, by simp [View.init]⟩⟩
   simp only [View.init]
   split
   · rename_i live
@@ -399,11 +408,11 @@ theorem init {V : View} (ok : V.check = true) : Inv V V.init := by
   · exact .nil
 
 /-- One step that logs at most one event and touches only `p`'s leases of side `sd`. -/
-theorem others {V s} (i : Inv V s) (p : Part) (k : List Stmt) (tk : Side → Part → Nat) (hd : Side → Part → List Nat)
+theorem others {V s} (i : Inv P V s) (p : Part) (k : List Stmt) (tk : Side → Part → Nat) (hd : Side → Part → List Nat)
     (tr : List Event) (same : ∀ sd q, q ≠ p → hd sd q = s.held sd q)
     (grow : tr = s.tr ∨ ∃ a, tr = a :: s.tr ∧ a.who = p)
-    (me : ∃ h, Ok V.chan p.role h k ∧ Rel V ⟨(s.goto p k).cont, tk, hd, tr⟩ p h) :
-    ∀ q, ∃ h, Ok V.chan q.role h ((s.goto p k).cont q) ∧ Rel V ⟨(s.goto p k).cont, tk, hd, tr⟩ q h := by
+    (me : ∃ h, Ok P V.chan p.role h k ∧ Rel P V ⟨(s.goto p k).cont, tk, hd, tr⟩ p h) :
+    ∀ q, ∃ h, Ok P V.chan q.role h ((s.goto p k).cont q) ∧ Rel P V ⟨(s.goto p k).cont, tk, hd, tr⟩ q h := by
   intro q
   by_cases e : q = p
   · subst e; simpa [State.goto] using me
@@ -415,7 +424,7 @@ theorem others {V s} (i : Inv V s) (p : Part) (k : List Stmt) (tk : Side → Par
     · exact c
     · exact c.log a fun w => absurd (w.symm.trans aw) e
 
-theorem idle {V s} (i : Inv V s) {p k o k'} (l : Local (s.cont p) o k') (_ : k = k') :
+theorem idle {V s} (i : Inv P V s) {p k o k'} (l : Local (s.cont p) o k') (_ : k = k') :
     ∀ q, ¬ V.live q → (s.goto p k).cont q = [] := by
   intro q d
   by_cases h : q = p
@@ -423,14 +432,15 @@ theorem idle {V s} (i : Inv V s) {p k o k'} (l : Local (s.cont p) o k') (_ : k =
   · simpa [State.goto, h] using i.idle q d
 
 /-- Logging a fence or an access of an open lease preserves everything but `code`. -/
-theorem quiet {V s} (i : Inv V s) (p : Part) (k : List Stmt) (a : Act) (n : Nat) (nt : ∀ sd, a ≠ .take sd)
+theorem quiet {V s} (i : Inv P V s) (p : Part) (k : List Stmt) (a : Act) (n : Nat) (nt : ∀ sd, a ≠ .take sd)
     (nc : ∀ sd, a ≠ .close sd)
     (use : ∀ sd e, a = .use sd e → V.chan.admits p.role sd e = true ∧ ∃ j : Nat, (s.held sd p)[j]? = some n)
     (idle : ∀ q, ¬ V.live q → (s.goto p k).cont q = [])
-    (code : ∀ q, ∃ h, Ok V.chan q.role h ((s.goto p k).cont q) ∧ Rel V ((s.goto p k).log p a n) q h) :
-    Inv V ((s.goto p k).log p a n) := by
+    (code : ∀ q, ∃ h, Ok P V.chan q.role h ((s.goto p k).cont q) ∧ Rel P V ((s.goto p k).log p a n) q h) :
+    Inv P V ((s.goto p k).log p a n) := by
   have tm := i.time
-  refine ⟨?_, ?_, ?_, i.nodup, ?_, ?_, idle, code⟩ <;> simp only [State.log, State.goto]
+  refine ⟨?_, ?_, ?_, i.nodup, ?_, ?_, fun sd q x xm xr j lt => (i.past sd q x xm xr j lt).mono _ (Nat.le_succ _),
+    ?_, idle, code⟩ <;> simp only [State.log, State.goto]
   · intro e m; rcases List.mem_cons.mp m with rfl | m
     · simp
     · exact Nat.lt_succ_of_lt (tm e m)
@@ -458,6 +468,9 @@ theorem quiet {V s} (i : Inv V s) (p : Part) (k : List Stmt) (a : Act) (n : Nat)
       · obtain ⟨a, b, c⟩ := w x xm xc xw xe
         exact ⟨a, fun k ak => (b k ak).imp fun f ⟨m, x, y⟩ => ⟨.tail _ m, x.mono _, y⟩,
           fun bk => (c bk).imp fun f ⟨m, x, y⟩ => ⟨.tail _ m, x.mono _, y⟩⟩
+  · intro t m sd z x xm xr j j' e lt; rcases List.mem_cons.mp m with rfl | m
+    · exact absurd z (nt sd)
+    · exact (i.order t m sd z x xm xr j j' e lt).mono _ (Nat.le_refl _)
 
 theorem erase_get {l : List Nat} {i j n : Nat} (h : (l.eraseIdx i)[j]? = some n) :
     ∃ j', l[j']? = some n ∧ j' ≠ i ∧ (∀ m : List Lease, m.length = l.length → (m.eraseIdx i)[j]? = m[j']?) := by
@@ -472,11 +485,11 @@ theorem erase_inj {l : List Nat} (nd : ∀ i j n : Nat, l[i]? = some n → l[j]?
   rw [List.getElem?_eraseIdx] at ha hb
   split at ha <;> split at hb <;> have := nd _ _ _ ha hb <;> omega
 
-theorem step {V s t} (S : Seated V) (i : Inv V s) (st : Step V s t) : Inv V t := by
+theorem step {V s t} (S : Seated P V) (i : Inv P V s) (st : Step V s t) : Inv P V t := by
   have tm := i.time
   cases st with
   | @tau p k l =>
-    refine ⟨i.time, i.takes, i.held, i.nodup, i.closes, i.uses, idle i l rfl, ?_⟩
+    refine ⟨i.time, i.takes, i.held, i.nodup, i.closes, i.uses, i.past, i.order, idle i l rfl, ?_⟩
     obtain ⟨h, o, r⟩ := i.code p
     obtain ⟨h', l', o'⟩ := o.tau l
     exact others i p k s.taken s.held s.tr (fun _ _ _ => rfl) (.inl rfl) ⟨h', o', (r.weaken l').size, (r.weaken l').owed⟩
@@ -500,7 +513,7 @@ theorem step {V s t} (S : Seated V) (i : Inv V s) (st : Step V s t) : Inv V t :=
       rw [z, ← hn, y] at *
       have : seat.stride * j < seat.stride * s.taken sd p := Nat.mul_lt_mul_of_pos_left lt this
       omega
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, idle i l rfl, ?_⟩ <;> simp only [State.log, State.goto]
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, idle i l rfl, ?_⟩ <;> simp only [State.log, State.goto]
     · intro e m; rcases List.mem_cons.mp m with rfl | m
       · simp
       · exact Nat.lt_succ_of_lt (tm e m)
@@ -562,6 +575,23 @@ theorem step {V s t} (S : Seated V) (i : Inv V s) (st : Step V s t) : Inv V t :=
         · obtain ⟨a, b, c⟩ := w x xm xc xw xe
           exact ⟨a, fun k ak => (b k ak).imp fun f ⟨m, x, y⟩ => ⟨.tail _ m, x.mono _, y⟩,
             fun bk => (c bk).imp fun f ⟨m, x, y⟩ => ⟨.tail _ m, x.mono _, y⟩⟩
+    · intro sd' q x xm xr j lt
+      simp only [upd] at lt
+      split at lt
+      · rename_i w; obtain ⟨rfl, rfl⟩ := w
+        rcases Nat.lt_succ_iff_lt_or_eq.mp lt with lt | rfl
+        · exact (i.past _ _ x xm xr j lt).mono _ (by simp)
+        · rw [S.same _ x xm seat sm (xr.trans sr.symm)]
+          exact ⟨_, .head _, rfl, rfl, hn.symm, by simp⟩
+      · exact (i.past _ _ x xm xr j lt).mono _ (by simp)
+    · intro t m sd' z x xm xr j j' e lt
+      rcases List.mem_cons.mp m with rfl | m
+      · simp only [Act.take.injEq] at z; subst z
+        rw [S.same _ x xm seat sm (xr.trans sr.symm)] at e ⊢
+        have : j' = s.taken sd p :=
+          Nat.eq_of_mul_eq_mul_left (S.phase _ seat sm).1 (by simp only at e; omega)
+        exact (i.past _ _ seat sm sr j (this ▸ lt)).mono _ (Nat.le_refl _)
+      · exact (i.order t m sd' z x xm xr j j' e lt).mono _ (Nat.le_refl _)
     · refine others i p k _ _ _ (fun sd' q e => by simp [upd, e]) (.inr ⟨_, rfl, rfl⟩) ⟨_, ok', ?_, ?_⟩
       · intro sd'; by_cases e : sd' = sd
         · subst e; simp [upd, r.size]
@@ -569,7 +599,7 @@ theorem step {V s t} (S : Seated V) (i : Inv V s) (st : Step V s t) : Inv V t :=
       · intro sd' j n' l' g g'
         simp only [upd, and_true, at_set] at g g'
         have old : ∀ {sd' l'}, (s.held sd' p)[j]? = some n' → (h0.at sd')[j]? = some l' →
-            Covers V (⟨s.tr.length, p, .take sd, n⟩ :: s.tr) p sd' n' l' :=
+            Covers P V (⟨s.tr.length, p, .take sd, n⟩ :: s.tr) p sd' n' l' :=
           fun g g' => (r.owed _ j n' _ g g').log _ (by simp)
         split at g
         · rename_i e; subst e
@@ -595,7 +625,7 @@ theorem step {V s t} (S : Seated V) (i : Inv V s) (st : Step V s t) : Inv V t :=
     subst ck; rename_i free
     have done := r.owed sd ix n {} get (clear_iff free)
     obtain ⟨tkn, unclosed⟩ := i.held sd p ix n get
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, idle i l rfl, ?_⟩ <;> simp only [State.log, State.goto]
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, idle i l rfl, ?_⟩ <;> simp only [State.log, State.goto]
     · intro e m; rcases List.mem_cons.mp m with rfl | m
       · simp
       · exact Nat.lt_succ_of_lt (tm e m)
@@ -641,6 +671,11 @@ theorem step {V s t} (S : Seated V) (i : Inv V s) (st : Step V s t) : Inv V t :=
         · obtain ⟨a, b, c⟩ := w x xm xc xw xe
           exact ⟨a, fun k ak => (b k ak).imp fun f ⟨m, x, y⟩ => ⟨.tail _ m, x.mono _, y⟩,
             fun bk => (c bk).imp fun f ⟨m, x, y⟩ => ⟨.tail _ m, x.mono _, y⟩⟩
+    · exact fun sd' q x xm xr j lt => (i.past sd' q x xm xr j lt).mono _ (by simp)
+    · intro t m sd' z x xm xr j j' e lt
+      rcases List.mem_cons.mp m with rfl | m
+      · simp at z
+      · exact (i.order t m sd' z x xm xr j j' e lt).mono _ (Nat.le_refl _)
     · refine others i p k _ _ _ (fun sd' q e => by simp [upd, e]) (.inr ⟨_, rfl, rfl⟩) ⟨_, ok', ?_, ?_⟩
       · intro sd'; by_cases e : sd' = sd
         · subst e; simp [upd, List.length_eraseIdx, r.size]
@@ -661,7 +696,7 @@ theorem step {V s t} (S : Seated V) (i : Inv V s) (st : Step V s t) : Inv V t :=
     simp only [Held.op] at ck
     split at ck <;> simp only [Option.some.injEq, reduceCtorEq] at ck
     subst ck
-    refine ⟨i.time, i.takes, ?_, ?_, i.closes, i.uses, idle i l rfl, ?_⟩
+    refine ⟨i.time, i.takes, ?_, ?_, i.closes, i.uses, i.past, i.order, idle i l rfl, ?_⟩
     · intro sd' q j n' g
       simp only [upd] at g
       split at g
@@ -740,8 +775,8 @@ theorem step {V s t} (S : Seated V) (i : Inv V s) (st : Step V s t) : Inv V t :=
     obtain ⟨l2, g2, rfl⟩ := g'
     exact (r.owed _ j n' _ g g2).fence tm f
 
-theorem inv {V s} (ok : V.check = true) (r : Reach V s) : Inv V s := by
-  have S : Seated V := by
+theorem inv {V s} (ok : V.check P = true) (r : Reach V s) : Inv P V s := by
+  have S : Seated P V := by
     simp only [View.check, Bool.and_eq_true] at ok; exact seated ok.1.1
   induction r with
   | init => exact init ok
@@ -792,73 +827,157 @@ theorem period_pos {l : List Seat} (h : ∀ x ∈ l, 0 < x.stride) : ∀ {n}, 0 
   | nil => exact id
   | cons a l ih => exact fun p => ih (fun x m => h x (.tail _ m)) (Nat.mul_pos p (h a (.head _)))
 
-theorem owner {V : View} (S : Seated V) {s r} (c : V.covered s r = true) (n : Nat) :
-    ∃ q, q.cta = r ∧ V.owns s q n := by
+/-- What a passing lane's signal carries on: always a synchronous one, others by `asyncRelay`. -/
+def Relays (P : Policy) (c : Chan) (s : Side) (role : Nat) : Prop :=
+  P.asyncRelay = true ∨ c.signals s role (·.async) = false
+
+theorem signals_seat {V : View} (S : Seated P V) {s x} (m : x ∈ V.chan.seats s) (f : Mech → Bool) :
+    V.chan.signals s x.role f = f x.mech := by
+  rw [Bool.eq_iff_iff]
+  simp only [Chan.signals, List.any_eq_true, Bool.and_eq_true, beq_iff_eq]
+  exact ⟨fun ⟨y, ym, yr, h⟩ => S.same s y ym x m yr ▸ h, fun h => ⟨x, m, rfl, h⟩⟩
+
+theorem owner {V : View} (S : Seated P V) {s r} (c : V.covered P s r = true) (n : Nat) :
+    ∃ q, q.cta = r ∧ V.owns s q n ∧ Relays P V.chan s q.role := by
   simp only [View.covered, List.all_eq_true, List.mem_range, List.any_eq_true, Bool.and_eq_true, beq_iff_eq,
     decide_eq_true_eq, List.contains_iff_mem] at c
-  obtain ⟨x, xm, ⟨e, rm⟩, l⟩ := c _ (Nat.mod_lt n (period_pos (fun x m => (S.phase s x m).1) Nat.one_pos))
+  obtain ⟨x, xm, ⟨⟨e, rl⟩, rm⟩, l⟩ := c _ (Nat.mod_lt n (period_pos (fun x m => (S.phase s x m).1) Nat.one_pos))
   rw [Nat.mod_mod_of_dvd _ (period_dvd.2 x xm)] at e
-  exact ⟨⟨x.role, r, 0⟩, rfl, ⟨rm, l⟩, x, xm, rfl, n / x.stride, by rw [← e, Nat.mod_add_div]⟩
+  refine ⟨⟨x.role, r, 0⟩, rfl, ⟨⟨rm, l⟩, x, xm, rfl, n / x.stride, by rw [← e, Nat.mod_add_div]⟩, ?_⟩
+  simp only [Policy.relays, Bool.or_eq_true, Bool.not_eq_true'] at rl
+  exact rl.imp id (signals_seat S xm _).trans
 
-structure Joined (V : View) (g : Bool) (s : Side) (a b : Nat) : Prop where
-  here : V.covered s a = true
-  there : V.covered s.flip b = true
+structure Heard (P : Policy) (V : View) (g : Bool) (s : Side) (a b : Nat) : Prop where
   go : b ∈ V.chan.sent s a
-  back : a ∈ V.chan.sent s.flip b
-  wide : g = true → a = b ∨ (V.chan.wide s = true ∧ V.chan.wide s.flip = true)
+  wide : g = true → a = b ∨ V.chan.wide P s = true
 
-theorem joined {V : View} {g s a b} (h : V.joined g s a b = true) : Joined V g s a b := by
-  simp only [View.joined, Bool.and_eq_true, List.contains_iff_mem, Bool.or_eq_true, Bool.not_eq_true',
+theorem heard {V : View} {g s a b} (h : V.heard P g s a b = true) : Heard P V g s a b := by
+  simp only [View.heard, Bool.and_eq_true, List.contains_iff_mem, Bool.or_eq_true, Bool.not_eq_true',
     beq_iff_eq] at h
-  obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩ := h
-  refine ⟨h1, h2, h3, h4, fun g => ?_⟩
-  rcases h5 with (h5 | h5) | h5
-  · simp [g] at h5
-  · exact .inl h5
-  · exact .inr h5
+  refine ⟨h.1, fun g => ?_⟩
+  rcases h.2 with (h | h) | h
+  · simp [g] at h
+  · exact .inl h
+  · exact .inr h
+
+/-! ## Edges -/
+
+theorem act_sync {e : Event} (h : ∀ s x, e.act ≠ .use s x) : e.async = false := by
+  unfold Event.async; split
+  · rename_i a; exact absurd a (h _ _)
+  · rfl
+
+theorem not_signal {c : Chan} {f : Event} (h : ∀ s, f.act ≠ .close s) : c.asyncSignal f = false := by
+  unfold Chan.asyncSignal; split
+  · rename_i a; exact absurd a (h _)
+  · rfl
+
+theorem close_signal {c : Chan} {f : Event} {s} (h : f.act = .close s) :
+    c.asyncSignal f = c.signals s f.who.role (·.async) := by simp [Chan.asyncSignal, h]
+
+/-- Program order out of a wait, a signal or a fence. -/
+theorem HB.next {V g tr e f} (em : e ∈ tr) (fm : f ∈ tr) (w : e.who = f.who) (t : e.time < f.time)
+    (a : ∀ s x, e.act ≠ .use s x) (b : P.asyncRelay = true ∨ V.chan.asyncSignal f = false) : HB P V g tr e f :=
+  .po em fm w t (b.imp id fun b => .inl ⟨act_sync a, b⟩)
+
+theorem HB.via {V g tr e f h} (x : HB P V g tr e f) (a : ∀ s x, f.act ≠ .use s x) (y : HB P V g tr f h) :
+    HB P V g tr e h := .trans x (.inr (act_sync a)) y
 
 /-- A signal awaited by the logged wait `t`, with the edge between them. -/
-theorem granted {V s} (i : Inv V s) {g sd} {t : Event} (tm : t ∈ s.tr) (ta : t.act = .take sd.flip) {q m}
-    (aw : Awaits V.chan.depth sd.flip m t.epoch) (own : V.owns sd q m) (go : t.who.cta ∈ V.chan.sent sd q.cta)
-    (wide : g = true → q.cta = t.who.cta ∨ V.chan.wide sd = true) :
-    ∃ x ∈ s.tr, x.act = .close sd ∧ x.who = q ∧ x.epoch = m ∧ HB V g s.tr x t := by
-  obtain ⟨x, xm, xa, xw, xe⟩ := (i.takes t tm _ ta).2.1 q m aw (by simpa using own) (by simpa using go)
+theorem granted {V s} (S : Seated P V) (i : Inv P V s) {g sd} {t : Event} (tm : t ∈ s.tr) (ta : t.act = .take sd.flip)
+    {q m} (aw : Awaits V.chan.depth sd.flip m t.epoch) (own : V.owns sd q m)
+    (H : Heard P V g sd q.cta t.who.cta) :
+    ∃ x ∈ s.tr, x.act = .close sd ∧ x.who = q ∧ x.epoch = m ∧ HB P V g s.tr x t := by
+  obtain ⟨x, xm, xa, xw, xe⟩ := (i.takes t tm _ ta).2.1 q m aw (by simpa using own) (by simpa using H.go)
   simp only [flip_flip] at xa
-  exact ⟨x, xm, xa, xw, xe, .sync xm tm ⟨sd.flip, by simpa using xa, ta, by rw [xe]; exact aw,
-    by simpa [xw] using go, by simpa [xw] using wide⟩⟩
+  refine ⟨x, xm, xa, xw, xe, .sync xm tm ⟨sd.flip, by simpa using xa, ta, by rw [xe]; exact aw,
+    by simpa [xw] using H.go, by simpa [xw] using H.wide, fun w => ?_⟩⟩
+  simp only [Chan.signals, List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at w
+  obtain ⟨y, ym, _, yw⟩ := w
+  exact S.elect _ y ym yw
+
+/-- A lane that holds the same stages every lap waited for this one `k` laps ago too. -/
+theorem same_lane {V s} (S : Seated P V) (i : Inv P V s) {sd k n0} {t : Event} (tm : t ∈ s.tr) (ta : t.act = .take sd)
+    (st : V.chan.steady sd = true) (e : n0 + (k + 1) * V.chan.depth = t.epoch) :
+    ∃ t0 ∈ s.tr, t0.act = .take sd ∧ t0.who = t.who ∧ t0.epoch = n0 ∧ t0.time < t.time := by
+  obtain ⟨_, y, ym, yr, j, ej⟩ := (i.takes t tm _ ta).1
+  simp only [Chan.steady, List.all_eq_true, beq_iff_eq] at st
+  obtain ⟨c, hc⟩ := Nat.dvd_of_mod_eq_zero (st y ym)
+  have ph := S.phase _ y ym
+  have pos := S.depth
+  have shift : (k + 1) * V.chan.depth = y.stride * ((k + 1) * c) := by rw [hc]; exact Nat.mul_left_comm ..
+  have some : 0 < (k + 1) * c := by
+    rcases Nat.eq_zero_or_pos c with z | z
+    · rw [z] at hc; omega
+    · exact Nat.mul_pos (Nat.succ_pos k) z
+  have le : (k + 1) * c ≤ j := by
+    rcases Nat.lt_or_ge j ((k + 1) * c) with lt | ge
+    · have := Nat.mul_le_mul_left y.stride (Nat.succ_le_of_lt lt)
+      rw [Nat.mul_succ] at this; omega
+    · exact ge
+  have e0 : n0 = y.first + y.stride * (j - (k + 1) * c) := by
+    have := Nat.mul_le_mul_left y.stride le
+    rw [Nat.mul_sub]; omega
+  rw [e0]
+  exact i.order t tm _ ta y ym yr _ j ej (by omega)
 
 /-- Walk back from a wait on rank `b` to any opposite close on rank `a`, `k` laps earlier. The
 walk ends at the first wait on `b` that awaited that close. -/
-theorem walk {V s} (S : Seated V) (i : Inv V s) {g sd a b} (J : Joined V g sd a b) (k : Nat) :
+theorem walk {V s} (S : Seated P V) (i : Inv P V s) {g sd a b} (C : V.carries P g sd a b = true) (k : Nat) :
     ∀ t ∈ s.tr, t.act = .take sd.flip → t.who.cta = b → ∀ q m, V.owns sd q m → q.cta = a →
       Lag V.chan.depth sd.flip k m t.epoch →
-      ∃ x ∈ s.tr, x.act = .close sd ∧ x.who = q ∧ x.epoch = m ∧ HB V g s.tr x t ∧
+      ∃ x ∈ s.tr, x.act = .close sd ∧ x.who = q ∧ x.epoch = m ∧ HB P V g s.tr x t ∧
         ∃ t0 ∈ s.tr, t0.act = .take sd.flip ∧ t0.who.cta = b ∧ Awaits V.chan.depth sd.flip m t0.epoch ∧
-          (t0 = t ∨ HB V g s.tr t0 t) := by
+          (t0 = t ∨ HB P V g s.tr t0 t) := by
+  simp only [View.carries, Bool.and_eq_true, Bool.or_eq_true] at C
+  obtain ⟨there, back⟩ := C
+  have there := heard there
+  have direct : ∀ t ∈ s.tr, t.act = .take sd.flip → t.who.cta = b → ∀ q m, V.owns sd q m → q.cta = a →
+      Awaits V.chan.depth sd.flip m t.epoch →
+      ∃ x ∈ s.tr, x.act = .close sd ∧ x.who = q ∧ x.epoch = m ∧ HB P V g s.tr x t :=
+    fun t tm ta tb q m own qa aw => granted S i tm ta aw own (by rw [tb, qa]; exact there)
+  rcases back with st | ⟨⟨here, far⟩, back⟩
+  · intro t tm ta tb q m own qa lag
+    cases k with
+    | zero =>
+      obtain ⟨x, xm, xa, xw, xe, hb⟩ := direct t tm ta tb q m own qa (lag_zero.mp lag)
+      exact ⟨x, xm, xa, xw, xe, hb, t, tm, ta, tb, lag_zero.mp lag, .inl rfl⟩
+    | succ k =>
+      obtain ⟨n0, aw, e⟩ : ∃ n0, Awaits V.chan.depth sd.flip m n0 ∧ n0 + (k + 1) * V.chan.depth = t.epoch := by
+        revert lag
+        cases sd <;> simp only [Lag, Awaits, FencePolicy.Side.flip] <;> intro lag
+        · exact ⟨m, rfl, lag⟩
+        · exact ⟨m + V.chan.depth, rfl, by rw [← lag, Nat.succ_mul (k + 1)]; omega⟩
+      obtain ⟨t0, tm0, ta0, tw0, te0, tt0⟩ := same_lane S i tm ta st e
+      obtain ⟨x, xm, xa, xw, xe, hb⟩ := direct t0 tm0 ta0 (by rw [tw0, tb]) q m own qa (by rw [te0]; exact aw)
+      have hop : HB P V g s.tr t0 t := .next tm0 tm tw0 tt0 (by simp [ta0]) (.inr (not_signal (by simp [ta])))
+      exact ⟨x, xm, xa, xw, xe, hb.via (by simp [ta0]) hop, t0, tm0, ta0, by rw [tw0, tb], by rw [te0]; exact aw, .inr hop⟩
+  have back := heard back
   induction k with
   | zero =>
     intro t tm ta tb q m own qa lag
-    obtain ⟨x, xm, xa, xw, xe, hb⟩ := granted i (g := g) tm ta (lag_zero.mp lag) own (by rw [tb, qa]; exact J.go)
-      (fun g => by rw [qa, tb]; exact (J.wide g).imp id (·.1))
+    obtain ⟨x, xm, xa, xw, xe, hb⟩ := direct t tm ta tb q m own qa (lag_zero.mp lag)
     exact ⟨x, xm, xa, xw, xe, hb, t, tm, ta, tb, lag_zero.mp lag, .inl rfl⟩
   | succ k ih =>
     intro t tm ta tb q m own qa lag
     obtain ⟨m1, m2, a1, a2, lag⟩ := lag_succ lag
-    obtain ⟨q1, qa1, own1⟩ := owner S J.here m1
-    obtain ⟨x1, xm1, xa1, xw1, xe1, hb1⟩ := granted i (g := g) tm ta a1 own1 (by rw [tb, qa1]; exact J.go)
-      (fun g => by rw [qa1, tb]; exact (J.wide g).imp id (·.1))
+    obtain ⟨q1, qa1, own1, r1⟩ := owner S here m1
+    obtain ⟨x1, xm1, xa1, xw1, xe1, hb1⟩ := direct t tm ta tb q1 m1 own1 qa1 a1
     obtain ⟨t1, tm1, ta1, tw1, te1, tt1⟩ := i.closes x1 xm1 _ xa1
-    obtain ⟨q2, qb2, own2⟩ := owner S J.there m2
+    obtain ⟨q2, qb2, own2, r2⟩ := owner S far m2
     have ta1' : t1.act = .take sd.flip.flip := by simpa using ta1
     have at1 : t1.who.cta = a := by rw [tw1, xw1, qa1]
-    obtain ⟨x2, xm2, xa2, xw2, xe2, hb2⟩ := granted i (g := g) tm1 ta1' (by rw [te1, xe1]; exact a2) own2
-      (by rw [at1, qb2]; exact J.back)
-      (fun g => by rw [at1, qb2]; exact (J.wide g).imp Eq.symm (·.2))
+    obtain ⟨x2, xm2, xa2, xw2, xe2, hb2⟩ := granted S i (g := g) tm1 ta1' (by rw [te1, xe1]; exact a2) own2
+      (by rw [at1, qb2]; exact back)
     obtain ⟨t2, tm2, ta2, tw2, te2, tt2⟩ := i.closes x2 xm2 _ xa2
-    have hop : HB V g s.tr t2 t := .trans (.po tm2 xm2 tw2 tt2) (.trans hb2 (.trans (.po tm1 xm1 tw1 tt1) hb1))
+    have hop1 : HB P V g s.tr t1 x1 := .next tm1 xm1 tw1 tt1 (by simp [ta1]) (by rw [close_signal xa1, xw1]; exact r1)
+    have hop2 : HB P V g s.tr t2 x2 := .next tm2 xm2 tw2 tt2 (by simp [ta2]) (by rw [close_signal xa2, xw2]; exact r2)
+    have hop : HB P V g s.tr t2 t :=
+      hop2.via (by simp [xa2]) (hb2.via (by simp [ta1]) (hop1.via (by simp [xa1]) hb1))
     obtain ⟨x, xm, xa, xw, xe, hb, t0, tm0, ta0, tb0, aw0, z⟩ :=
       ih t2 tm2 ta2 (by rw [tw2, xw2, qb2]) q m own qa (by rw [te2, xe2]; exact lag)
-    exact ⟨x, xm, xa, xw, xe, .trans hb hop, t0, tm0, ta0, tb0, aw0, .inr (z.elim (· ▸ hop) (.trans · hop))⟩
+    exact ⟨x, xm, xa, xw, xe, hb.via (by simp [ta2]) hop, t0, tm0, ta0, tb0, aw0,
+      .inr (z.elim (· ▸ hop) (·.via (by simp [ta2]) hop))⟩
 
 /-! ## Race freedom -/
 
@@ -868,55 +987,87 @@ theorem clash_iff {e f : Effect} : clash e f = true ↔ Clash e f := by
 theorem mem_all {c : Chan} {s e} (h : e ∈ c.effects s) : e ∈ c.all := by
   cases s <;> simp_all [Chan.effects, Chan.all]
 
+theorem asks_threads {s k m t} (h : pairRequires s k m t = true) : m.agent = .threads := by
+  rcases m with ⟨a, w⟩; rcases t with ⟨b, x⟩
+  revert h; cases s <;> cases k <;> cases a <;> cases w <;> cases b <;> cases x <;> decide
+
+theorem Fenced.act {tr k u f} (h : Fenced P tr k u f) : ∀ s x, f.act ≠ .use s x := by
+  rcases h.2 with ⟨a, _⟩ | ⟨_, _, a, _⟩ <;> simp [a]
+
 /-- The return of an access's own lease completes it and precedes whatever follows. -/
-theorem protect {V s} (i : Inv V s) {u v x : Event} {r su sv eu ev} (um : u ∈ s.tr) (ua : u.act = .use su eu)
-    (adv : V.chan.admits v.who.role sv ev = true) (cl : Clash eu ev) (xm : x ∈ s.tr) (xa : x.act = .close su)
-    (xw : x.who = u.who) (xe : x.epoch = u.epoch) (xv : HB V (eu.generic || ev.generic) s.tr x v)
+theorem protect {V s} (S : Seated P V) (i : Inv P V s) {u v x : Event} {r su sv eu ev} (um : u ∈ s.tr)
+    (ua : u.act = .use su eu) (adv : V.chan.admits v.who.role sv ev = true) (cl : Clash eu ev) (xm : x ∈ s.tr)
+    (xa : x.act = .close su) (xw : x.who = u.who) (xe : x.epoch = u.epoch)
+    (xv : HB P V (eu.generic || ev.generic) s.tr x v)
     (landed : eu.isFill = true → ∃ t ∈ s.tr, t.act = .take .consumer ∧ t.epoch = u.epoch ∧
-      V.chan.word[r]? = some t.who.cta ∧ HB V (eu.generic || ev.generic) s.tr t v) :
-    Protects V s.tr r su eu ev u v := by
-  obtain ⟨ad, _, w⟩ := i.uses u um su eu ua
+      V.chan.word[r]? = some t.who.cta ∧ HB P V (eu.generic || ev.generic) s.tr t v)
+    (mma : mmaPair eu ev = true → P.mmaReuse = true) : Protects P V s.tr r su eu ev u v := by
+  obtain ⟨ad, ⟨tu, tum, tua, tuw, _⟩, w⟩ := i.uses u um su eu ua
   obtain ⟨lt, fence, drain⟩ := w x xm xa xw xe
   simp only [Chan.admits, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, bne_iff_ne,
     List.contains_iff_mem] at ad adv
-  refine ⟨.trans (.po um xm xw.symm lt) xv, fun x xm xr => (ad.2 x xm).resolve_left (absurd xr), ?_, ?_, landed⟩
-  · intro k rk
-    have : V.chan.asks eu k = true := by
+  have published : ∀ y ∈ V.chan.seats su, y.role = u.who.role → publishes y.mech eu = true :=
+    fun y ym yr => (ad.2 y ym).resolve_left (absurd yr)
+  -- how the lane's own signal is delivered
+  obtain ⟨_, y, ym, yr, _⟩ := (i.takes tu tum _ tua).1
+  have pub := published y ym (yr.trans (by rw [tuw]))
+  have sig : V.chan.asyncSignal x = y.mech.async := by
+    rw [close_signal xa, xw, ← tuw, ← yr]; exact signals_seat S ym _
+  have after : ∀ {f : Event}, f ∈ s.tr → f.who = u.who → f.time < x.time → (∀ s x, f.act ≠ .use s x) →
+      eu.access.agent = .threads ∨ eu.isBulkRead = true → HB P V (eu.generic || ev.generic) s.tr f v := by
+    intro f fm fw ft fa mine
+    refine (HB.next fm xm (fw.trans xw.symm) ft fa (.inr (sig.trans ?_))).via (by simp [xa]) xv
+    rcases mine with h | h
+    · simp only [publishes, h] at pub; revert pub; cases y.mech <;> decide
+    · simp only [Effect.isBulkRead, beq_iff_eq] at h; subst h; revert pub; cases y.mech <;> decide
+  refine ⟨?_, published, fun k rk => ?_, fun b => ?_, landed, mma⟩
+  · have here : u.async = (eu.access.agent != .threads) := by simp [Event.async, ua]
+    by_cases b : eu.isBulkRead = true
+    · obtain ⟨f, fm, fu, fx⟩ := drain b
+      have fa : ∀ s x, f.act ≠ .use s x := by obtain ⟨_, _, n, a, _⟩ := fu; simp [a]
+      exact (HB.po um fm fu.1.symm fu.2.1 (.inr (.inr (.inr ⟨⟨su, eu, ua, b⟩, fu⟩)))).via fa (after fm fu.1 fx fa (.inr b))
+    · refine (HB.po um xm xw.symm lt (.inr ?_)).via (by simp [xa]) xv
+      by_cases h : eu.access.agent = .threads
+      · refine .inl ⟨by simp [here, h], sig.trans ?_⟩
+        simp only [publishes, h] at pub; revert pub; cases y.mech <;> decide
+      · refine .inr (.inl ⟨by simp [here, h], sig.trans ?_, xe, su, eu, ua, xa⟩)
+        rcases eu with ⟨st, ⟨ag, wr⟩⟩
+        revert pub b h; cases st <;> cases ag <;> cases wr <;> cases y.mech <;> decide
+  · have : V.chan.asks eu k = true := by
       simp only [Chan.asks, List.any_eq_true, Bool.and_eq_true]
       exact ⟨ev, mem_all adv.1, clash_iff.mpr cl, rk⟩
     obtain ⟨f, fm, fu, fx⟩ := fence k this
-    exact ⟨f, fm, fu, .trans (.po fm xm (fu.1.trans xw.symm) fx) xv⟩
-  · intro b
-    obtain ⟨f, fm, fu, fx⟩ := drain b
-    exact ⟨f, fm, fu, .trans (.po fm xm (fu.1.trans xw.symm) fx) xv⟩
+    exact ⟨f, fm, fu, after fm fu.1 fx fu.act (.inl (asks_threads rk))⟩
+  · obtain ⟨f, fm, fu, fx⟩ := drain b
+    exact ⟨f, fm, fu, after fm fu.1 fx (by obtain ⟨_, _, n, a, _⟩ := fu; simp [a]) (.inr b)⟩
 
-theorem opposite {V s} (S : Seated V) (i : Inv V s) {u v : Event} {r su eu ev k} (um : u ∈ s.tr) (vm : v ∈ s.tr)
+theorem opposite {V s} (S : Seated P V) (i : Inv P V s) {u v : Event} {r su eu ev k} (um : u ∈ s.tr) (vm : v ∈ s.tr)
     (ua : u.act = .use su eu) (va : v.act = .use su.flip ev) (cl : Clash eu ev)
-    (L : V.linked su su.flip eu ev u.who.cta v.who.cta r = true)
-    (lag : Lag V.chan.depth su.flip k u.epoch v.epoch) : Protects V s.tr r su eu ev u v := by
+    (L : V.linked P su su.flip eu ev u.who.cta v.who.cta r = true)
+    (lag : Lag V.chan.depth su.flip k u.epoch v.epoch) : Protects P V s.tr r su eu ev u v := by
   simp only [View.linked, if_neg (flip_ne su).symm, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
     beq_iff_eq] at L
-  obtain ⟨J, lands⟩ := L
+  obtain ⟨mma, C, lands⟩ := L
   obtain ⟨_, ⟨tu, tum, tua, tuw, tue, _⟩, _⟩ := i.uses u um _ _ ua
   obtain ⟨adv, ⟨t, tm, ta, tw, te, tt⟩, _⟩ := i.uses v vm _ _ va
   have own := (i.takes tu tum _ tua).1
   rw [tuw, tue] at own
   obtain ⟨x, xm, xa, xw, xe, hb, t0, tm0, ta0, tb0, aw, z⟩ :=
-    walk S i (joined J) k t tm ta (by rw [tw]) u.who u.epoch own rfl (by rw [te]; exact lag)
-  have tv : HB V (eu.generic || ev.generic) s.tr t v := .po tm vm tw tt
-  refine protect i um ua adv cl xm xa xw xe (.trans hb tv) fun f => ?_
+    walk S i C k t tm ta (by rw [tw]) u.who u.epoch own rfl (by rw [te]; exact lag)
+  have tv : HB P V (eu.generic || ev.generic) s.tr t v :=
+    .next tm vm tw tt (by simp [ta]) (.inr (not_signal (by simp [va])))
+  refine protect S i um ua adv cl xm xa xw xe (hb.via (by simp [ta]) tv) (fun f => ?_)
+    fun m => mma.resolve_right (by simp [m])
   obtain ⟨rfl, w⟩ := lands.resolve_left (by simp [f])
-  exact ⟨t0, tm0, ta0, aw.symm, by rw [w, tb0], z.elim (· ▸ tv) (.trans · tv)⟩
+  exact ⟨t0, tm0, ta0, aw.symm, by rw [w, tb0], z.elim (· ▸ tv) (·.via (by simp [ta]) tv)⟩
 
-theorem joint {V s} (S : Seated V) (i : Inv V s) {u v : Event} {r su eu ev k} (um : u ∈ s.tr) (vm : v ∈ s.tr)
+theorem joint {V s} (S : Seated P V) (i : Inv P V s) {u v : Event} {r su eu ev k} (um : u ∈ s.tr) (vm : v ∈ s.tr)
     (ua : u.act = .use su eu) (va : v.act = .use su ev) (cl : Clash eu ev)
-    (L : V.linked su su eu ev u.who.cta v.who.cta r = true)
-    (lag : u.epoch + (k + 1) * V.chan.depth = v.epoch) : Protects V s.tr r su eu ev u v := by
+    (L : V.linked P su su eu ev u.who.cta v.who.cta r = true)
+    (lag : u.epoch + (k + 1) * V.chan.depth = v.epoch) : Protects P V s.tr r su eu ev u v := by
   simp only [View.linked, if_true, List.any_eq_true, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
     beq_iff_eq] at L
-  obtain ⟨c, _, ⟨J, J'⟩, lands⟩ := L
-  have J := joined J
-  have J' := joined J'
+  obtain ⟨mma, c, _, ⟨⟨C, far⟩, back⟩, lands⟩ := L
   obtain ⟨_, ⟨tu, tum, tua, tuw, tue, _⟩, _⟩ := i.uses u um _ _ ua
   obtain ⟨adv, ⟨t, tm, ta, tw, te, tt⟩, _⟩ := i.uses v vm _ _ va
   have own := (i.takes tu tum _ tua).1
@@ -925,22 +1076,23 @@ theorem joint {V s} (S : Seated V) (i : Inv V s) {u v : Event} {r su eu ev k} (u
     cases su <;> simp only [Awaits, Lag, FencePolicy.Side.flip, Nat.add_mul, Nat.one_mul] at *
     · exact ⟨u.epoch + k * V.chan.depth, by omega, rfl⟩
     · exact ⟨v.epoch, rfl, by omega⟩
-  obtain ⟨q, qc, ownq⟩ := owner S J.there m
-  obtain ⟨y, ym, ya, yw, ye, hby⟩ := granted i (g := eu.generic || ev.generic) (sd := su.flip) tm
-    (by simpa using ta) (by rw [te]; simpa using aw) ownq (by rw [tw, qc]; exact J'.back)
-    (fun g => by rw [tw, qc]; exact (J'.wide g).imp Eq.symm (·.2))
+  obtain ⟨q, qc, ownq, rq⟩ := owner S far m
+  obtain ⟨y, ym, ya, yw, ye, hby⟩ := granted S i (g := eu.generic || ev.generic) (sd := su.flip) tm
+    (by simpa using ta) (by rw [te]; simpa using aw) ownq (by rw [tw, qc]; exact heard back)
   obtain ⟨ty, tym, tya, tyw, tye, tyt⟩ := i.closes y ym _ ya
   obtain ⟨x, xm, xa, xw, xe, hb, t0, tm0, ta0, tb0, aw0, z⟩ :=
-    walk S i J k ty tym tya (by rw [tyw, yw, qc]) u.who u.epoch own rfl (by rw [tye, ye]; exact lag)
-  have tv : HB V (eu.generic || ev.generic) s.tr ty v :=
-    .trans (.po tym ym tyw tyt) (.trans hby (.po tm vm tw tt))
-  refine protect i um ua adv cl xm xa xw xe (.trans hb tv) fun f => ?_
+    walk S i C k ty tym tya (by rw [tyw, yw, qc]) u.who u.epoch own rfl (by rw [tye, ye]; exact lag)
+  have tv : HB P V (eu.generic || ev.generic) s.tr ty v :=
+    (HB.next tym ym tyw tyt (by simp [tya]) (by rw [close_signal ya, yw]; exact rq)).via (by simp [ya])
+      (hby.via (by simp [ta]) (.next tm vm tw tt (by simp [ta]) (.inr (not_signal (by simp [va])))))
+  refine protect S i um ua adv cl xm xa xw xe (hb.via (by simp [tya]) tv) (fun f => ?_)
+    fun m => mma.resolve_right (by simp [m])
   obtain ⟨rfl, w⟩ := lands.resolve_left (by simp [f])
-  exact ⟨t0, tm0, ta0, aw0.symm, by rw [w, tb0], z.elim (· ▸ tv) (.trans · tv)⟩
+  exact ⟨t0, tm0, ta0, aw0.symm, by rw [w, tb0], z.elim (· ▸ tv) (·.via (by simp [tya]) tv)⟩
 
-theorem linked {V : View} (ok : V.check = true) {su sv eu ev a b r} (eum : eu ∈ V.chan.effects su)
+theorem linked {V : View} (ok : V.check P = true) {su sv eu ev a b r} (eum : eu ∈ V.chan.effects su)
     (evm : ev ∈ V.chan.effects sv) (cl : Clash eu ev) (am : a ∈ V.ranks su) (bm : b ∈ V.ranks sv)
-    (ra : r ∈ V.chan.touches eu a) (rb : r ∈ V.chan.touches ev b) : V.linked su sv eu ev a b r = true := by
+    (ra : r ∈ V.chan.touches eu a) (rb : r ∈ V.chan.touches ev b) : V.linked P su sv eu ev a b r = true := by
   simp only [View.check, Bool.and_eq_true] at ok
   have L := ok.1.2
   simp only [View.links, List.all_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at L
@@ -949,10 +1101,10 @@ theorem linked {V : View} (ok : V.check = true) {su sv eu ev a b r} (eum : eu �
   exact (this a am b bm r ra).resolve_left (by simpa using rb)
 
 /-- **One theorem for every kernel**: any lanes, ranks, loop trips, branches and interleavings. -/
-theorem raceFree {V : View} (ok : V.check = true) : RaceFree V := by
+theorem raceFree {V : View} (ok : V.check P = true) : RaceFree P V := by
   intro s reach u um v vm r su sv eu ev ⟨ua, va, cl, slot, ne, ru, rv⟩
   have i := inv ok reach
-  have S : Seated V := by
+  have S : Seated P V := by
     have ok := ok; simp only [View.check, Bool.and_eq_true] at ok; exact seated ok.1.1
   have rank : ∀ {w : Event} {sw ew}, w ∈ s.tr → w.act = .use sw ew →
       ew ∈ V.chan.effects sw ∧ w.who.cta ∈ V.ranks sw := by
@@ -969,9 +1121,9 @@ theorem raceFree {V : View} (ok : V.check = true) : RaceFree V := by
   have L' := linked ok evm eum cl' av au rv ru
   have cross : ∀ {u v : Event} {eu ev}, u ∈ s.tr → v ∈ s.tr → u.act = .use .producer eu → v.act = .use .consumer ev →
       Clash eu ev → u.epoch % V.chan.depth = v.epoch % V.chan.depth →
-      V.linked .producer .consumer eu ev u.who.cta v.who.cta r = true →
-      V.linked .consumer .producer ev eu v.who.cta u.who.cta r = true →
-      Protects V s.tr r .producer eu ev u v ∨ Protects V s.tr r .consumer ev eu v u := by
+      V.linked P .producer .consumer eu ev u.who.cta v.who.cta r = true →
+      V.linked P .consumer .producer ev eu v.who.cta u.who.cta r = true →
+      Protects P V s.tr r .producer eu ev u v ∨ Protects P V s.tr r .consumer ev eu v u := by
     intro u v eu ev um vm ua va cl slot L L'
     rcases Nat.lt_trichotomy u.epoch v.epoch with lt | e | lt
     · obtain ⟨k, e⟩ := laps lt slot
@@ -989,7 +1141,7 @@ theorem raceFree {V : View} (ok : V.check = true) : RaceFree V := by
     · exact cross um vm ua va cl slot L L'
     · exact (cross vm um va ua cl' slot.symm L' L).symm
 
-theorem leased {V : View} (ok : V.check = true) : Leased V := by
+theorem leased {V : View} (ok : V.check P = true) : Leased V := by
   intro s reach p o k l
   obtain ⟨h, o', r0⟩ := (inv ok reach).code p
   obtain ⟨h0, h1, l0, ck, _⟩ := o'.op l
@@ -1012,10 +1164,10 @@ theorem leased {V : View} (ok : V.check = true) : Leased V := by
     · rename_i e; simp only [r.size]; simpa using (List.getElem?_eq_some_iff.mp e).1
     · cases ck
 
-theorem certified {V : View} (ok : V.check = true) : Certified V := ⟨raceFree ok, leased ok⟩
+theorem certified {V : View} (ok : V.check P = true) : Certified P V := ⟨raceFree ok, leased ok⟩
 
 /-- **The certificate contract holds for `View.check`.** -/
-theorem certContract : CertContract View.check := fun _ ok => certified ok
+theorem certContract : CertContract View.check := fun _ _ ok => certified ok
 
 #print axioms certContract
 

@@ -13,12 +13,38 @@ Three layers, each reviewable alone:
    channel depends on no other channel being modeled, checked or even correct.
 2. `Step`: any interleaving of all lanes, any loop trip counts, any branch outcomes. The only
    environmental law is `Grant`, what a passing barrier wait has observed.
-3. `RaceFree` and `Leased`: what a checked channel guarantees.
+3. `RaceFree` and `Leased`: what a checked channel guarantees, under a `Policy` that names each
+   hardware assumption the theorem uses. The default policy is PTX alone.
 
 `Cert/Check.lean` holds the checker, `Cert/Grant.lean` reduces `Grant` to single-word facts,
 and `CertContract.md` lists the premises and exclusions. -/
 namespace Warpdrive.Cert
 open FencePolicy (Agent Access Storage Kind Mech Side pairRequires)
+
+/-! ## Hardware assumptions -/
+
+/-- What a theorem assumes beyond PTX, one flag per assumption; `{}` assumes none of them.
+`CertContract.md` gives each one's source, and `certify.py` turns on only what a channel needs. -/
+structure Policy where
+  /-- An asynchronous signal (a transaction count, `tcgen05.commit`) also carries what its issuer
+  had observed. PTX §8.9.1.1 rules this out for a transaction count. -/
+  asyncRelay : Bool := false
+  /-- `bar.warp.sync` orders the accesses of a warp's lanes before the arrival of its elected lane. -/
+  electedLane : Bool := false
+  /-- MMA completion orders its SMEM reads before a later write, and a completed fill is visible to
+  an MMA. -/
+  mmaReuse : Bool := false
+  /-- `tcgen05.wait::st` completes an earlier `tcgen05.ld` of its lane once a `tcgen05.st` came between. -/
+  waitSt : Bool := false
+  deriving DecidableEq, Repr
+
+/-- Every assumption at once: the weakest guarantee. -/
+def Policy.all : Policy := ⟨true, true, true, true⟩
+
+/-- Signals of these mechanisms are effects of an asynchronous instruction, not instructions of the lane. -/
+def _root_.Warpdrive.FencePolicy.Mech.async : Mech → Bool
+  | .tma | .umma => true
+  | .threads | .warps => false
 
 /-! ## 1. One channel's view, as data -/
 
@@ -219,44 +245,37 @@ def Effect.generic (e : Effect) : Bool := e.storage == .smem && e.access.agent =
 def Effect.isFill (e : Effect) : Bool := e == ⟨.smem, .tma, true⟩
 def Effect.isBulkRead (e : Effect) : Bool := e == ⟨.smem, .tma, false⟩
 
+/-- The pairs that `Policy.mmaReuse` orders: an MMA's SMEM read before a write, a fill before an MMA. -/
+def mmaPair (e f : Effect) : Bool :=
+  e.storage == .smem && ((e.access.agent == .umma && f.access.write) || (e.isFill && f.access.agent == .umma))
+
 /-- Ranks whose copy of the stage an access issued in rank `r` touches: its own unless a table
 says otherwise. -/
 def Chan.touches (c : Chan) (e : Effect) (r : Nat) : List Nat :=
   if e.isFill then c.fill.getD r [r] else if e.access.agent = .umma then c.pair.getD r [r] else [r]
 
 /-- A side's signal carries generic SMEM order to another CTA. `clusterSmem` publishes the
-signaller's own SMEM on FULL; its EMPTY side is commit-only and rests on the hardware
-assumption `mmaReuse` (`FenceContract.md`). -/
-def Chan.wide (c : Chan) (s : Side) : Bool :=
+signaller's own SMEM on FULL; its EMPTY side is commit-only and rests on `mmaReuse`
+(`FenceContract.md`). -/
+def Chan.wide (P : Policy) (c : Chan) (s : Side) : Bool :=
   match c.scope, s with
   | .cta, _ => false
   | .cluster, _ => true
   | .clusterSmem, .producer => true
-  | .clusterSmem, .consumer => c.consumers.all (·.mech == .umma)
+  | .clusterSmem, .consumer => P.mmaReuse && c.consumers.all (·.mech == .umma)
+
+/-- Some seat of `role` on side `s` signals through a mechanism that satisfies `p`. -/
+def Chan.signals (c : Chan) (s : Side) (role : Nat) (p : Mech → Bool) : Bool :=
+  (c.seats s).any fun x => x.role == role && p x.mech
 
 /-- A signal and the passing wait that awaited it. With `generic`, only signals that also order
-generic SMEM count. -/
-def Syncs (V : View) (generic : Bool) (e f : Event) : Prop :=
+generic SMEM count. Each lane of a `warps` seat closes, but one elected lane arrives for all: the
+others' closes order nothing without `electedLane`, and any lane may be one of the others. -/
+def Syncs (P : Policy) (V : View) (generic : Bool) (e f : Event) : Prop :=
   ∃ s : Side, e.act = .close s.flip ∧ f.act = .take s ∧ Awaits V.chan.depth s e.epoch f.epoch ∧
     f.who.cta ∈ V.chan.sent s.flip e.who.cta ∧
-    (generic = true → e.who.cta = f.who.cta ∨ V.chan.wide s.flip = true)
-
-/-- Happens-before through this channel alone. Every signal extends the order of its lane, also the
-asynchronous ones (a transaction count, `tcgen05.commit`): the premise `asyncRelay` of
-`CertContract.md`, which PTX does not state. It matters where an MMA or a fill stands between two
-thread accesses. -/
-inductive HB (V : View) (generic : Bool) (tr : List Event) : Event → Event → Prop where
-  | po {e f} : e ∈ tr → f ∈ tr → e.who = f.who → e.time < f.time → HB V generic tr e f
-  | sync {e f} : e ∈ tr → f ∈ tr → Syncs V generic e f → HB V generic tr e f
-  | trans {e f g} : HB V generic tr e f → HB V generic tr f g → HB V generic tr e g
-
-/-- `f` completes `u` for the rule `k`, in `u`'s own lane. A `tcgen05.ld` also completes at a
-`wait::st` that follows a later `tcgen05.st` of the lane: same-lane `ld → st` is pipelined. -/
-def Fenced (tr : List Event) (k : Kind) (u f : Event) : Prop :=
-  f.who = u.who ∧ (
-    (f.act = .fence (.run k) ∧ u.time < f.time) ∨
-    (k = .tmemLoad ∧ f.act = .fence (.run .tmemStore) ∧ ∃ w ∈ tr, w.who = u.who ∧
-      (∃ s, w.act = .use s ⟨.tmem, .threads, true⟩) ∧ u.time < w.time ∧ w.time < f.time))
+    (generic = true → e.who.cta = f.who.cta ∨ V.chan.wide P s.flip = true) ∧
+    (V.chan.signals s.flip e.who.role (· == .warps) = true → P.electedLane = true)
 
 /-- Bulk groups `u`'s lane closed after `u` and before `t`. The first contains `u`. -/
 def groups (tr : List Event) (u : Event) (t : Nat) : Nat :=
@@ -265,26 +284,68 @@ def groups (tr : List Event) (u : Event) (t : Nat) : Nat :=
 def Drained (tr : List Event) (u f : Event) : Prop :=
   f.who = u.who ∧ u.time < f.time ∧ ∃ n, f.act = .fence (.bulkWait n) ∧ n < groups tr u f.time
 
+/-- An access made by the TMA or an MMA: an effect of an instruction of its lane. -/
+def Event.async (e : Event) : Bool :=
+  match e.act with
+  | .use _ x => x.access.agent != .threads
+  | _ => false
+
+/-- A signal delivered by the TMA or an MMA. -/
+def Chan.asyncSignal (c : Chan) (f : Event) : Bool :=
+  match f.act with
+  | .close s => c.signals s f.who.role (·.async)
+  | _ => false
+
+/-- Whether the order of a lane's operations orders `e` before `f` in PTX. Asynchronous effects are
+"not part of the program order" (§8.9.1.1). One is followed only by its completion: the signal of
+its own lease, or a bulk wait for its group. An asynchronous signal is preceded by those effects only. -/
+def Follows (V : View) (tr : List Event) (e f : Event) : Prop :=
+  (e.async = false ∧ V.chan.asyncSignal f = false) ∨
+  (e.async = true ∧ V.chan.asyncSignal f = true ∧ f.epoch = e.epoch ∧ ∃ s x, e.act = .use s x ∧ f.act = .close s) ∨
+  ((∃ s x, e.act = .use s x ∧ x.isBulkRead = true) ∧ Drained tr e f)
+
+/-- Happens-before through this channel alone. Without `asyncRelay` no path passes through an
+asynchronous effect: §8.9.1.1 orders the effect after its issuer's earlier instructions, and its
+completion after the effect, but the completion "does not transitively establish ordering with
+respect to prior instructions from the issuing thread". With it, a signal of any mechanism extends
+the order of its lane. The two differ where an MMA or a fill stands between two accesses. -/
+inductive HB (P : Policy) (V : View) (generic : Bool) (tr : List Event) : Event → Event → Prop where
+  | po {e f} : e ∈ tr → f ∈ tr → e.who = f.who → e.time < f.time → (P.asyncRelay = true ∨ Follows V tr e f) →
+      HB P V generic tr e f
+  | sync {e f} : e ∈ tr → f ∈ tr → Syncs P V generic e f → HB P V generic tr e f
+  | trans {e f g} : HB P V generic tr e f → (P.asyncRelay = true ∨ f.async = false) → HB P V generic tr f g →
+      HB P V generic tr e g
+
+/-- `f` completes `u` for the rule `k`, in `u`'s own lane. With `waitSt`, a `tcgen05.ld` also completes
+at a `wait::st` that follows a later `tcgen05.st` of the lane: same-lane `ld → st` is pipelined. -/
+def Fenced (P : Policy) (tr : List Event) (k : Kind) (u f : Event) : Prop :=
+  f.who = u.who ∧ (
+    (f.act = .fence (.run k) ∧ u.time < f.time) ∨
+    (P.waitSt = true ∧ k = .tmemLoad ∧ f.act = .fence (.run .tmemStore) ∧ ∃ w ∈ tr, w.who = u.who ∧
+      (∃ s, w.act = .use s ⟨.tmem, .threads, true⟩) ∧ u.time < w.time ∧ w.time < f.time))
+
 /-- Which accesses a signal of mechanism `m` can publish: MMAs complete only through
 `tcgen05.commit`, fills only through the transaction count. One elected lane issues a commit, which says
-nothing about the loads and stores of its warp's other lanes. -/
+nothing about the loads and stores of its warp's other lanes. The TMA does not reach TMEM. -/
 def publishes (m : Mech) (e : Effect) : Bool :=
   match e.access.agent with
   | .threads => m == .threads || m == .warps
   | .umma => m == .umma
-  | .tma => if e.access.write then m == .tma else m == .threads || m == .warps
+  | .tma => e.storage == .smem && if e.access.write then m == .tma else m == .threads || m == .warps
 
 /-- `u` is complete, and ordered before `v`, on rank `r`'s copy of the stage. -/
-structure Protects (V : View) (tr : List Event) (r : Nat) (su : Side) (eu ev : Effect) (u v : Event) :
+structure Protects (P : Policy) (V : View) (tr : List Event) (r : Nat) (su : Side) (eu ev : Effect) (u v : Event) :
     Prop where
-  ordered : HB V (eu.generic || ev.generic) tr u v
+  ordered : HB P V (eu.generic || ev.generic) tr u v
   published : ∀ seat ∈ V.chan.seats su, seat.role = u.who.role → publishes seat.mech eu = true
   fenced : ∀ k, pairRequires eu.storage k eu.access ev.access = true →
-    ∃ f ∈ tr, Fenced tr k u f ∧ HB V (eu.generic || ev.generic) tr f v
-  drained : eu.isBulkRead = true → ∃ f ∈ tr, Drained tr u f ∧ HB V (eu.generic || ev.generic) tr f v
+    ∃ f ∈ tr, Fenced P tr k u f ∧ HB P V (eu.generic || ev.generic) tr f v
+  drained : eu.isBulkRead = true → ∃ f ∈ tr, Drained tr u f ∧ HB P V (eu.generic || ev.generic) tr f v
   /-- A fill is complete only on the word counting the bytes of the copy `v` touches. -/
   landed : eu.isFill = true → ∃ t ∈ tr, t.act = .take .consumer ∧ t.epoch = u.epoch ∧
-    V.chan.word[r]? = some t.who.cta ∧ HB V (eu.generic || ev.generic) tr t v
+    V.chan.word[r]? = some t.who.cta ∧ HB P V (eu.generic || ev.generic) tr t v
+  /-- PTX has no rule that orders the MMA side of these pairs. -/
+  mma : mmaPair eu ev = true → P.mmaReuse = true
 
 def Clash (e f : Effect) : Prop := e.storage = f.storage ∧ (e.access.write = true ∨ f.access.write = true)
 
@@ -296,8 +357,8 @@ def Conflict (V : View) (r : Nat) (su sv : Side) (eu ev : Effect) (u v : Event) 
   u.epoch % V.chan.depth = v.epoch % V.chan.depth ∧ ¬(su = sv ∧ u.epoch = v.epoch) ∧
   r ∈ V.chan.touches eu u.who.cta ∧ r ∈ V.chan.touches ev v.who.cta
 
-def RaceFree (V : View) : Prop := ∀ s, Reach V s → ∀ u ∈ s.tr, ∀ v ∈ s.tr, ∀ r su sv eu ev,
-  Conflict V r su sv eu ev u v → Protects V s.tr r su eu ev u v ∨ Protects V s.tr r sv ev eu v u
+def RaceFree (P : Policy) (V : View) : Prop := ∀ s, Reach V s → ∀ u ∈ s.tr, ∀ v ∈ s.tr, ∀ r su sv eu ev,
+  Conflict V r su sv eu ev u v → Protects P V s.tr r su eu ev u v ∨ Protects P V s.tr r sv ev eu v u
 
 /-- Every access and return names a lease its lane holds. Without this, `RaceFree` could hold
 because an execution got stuck. Only a wait may block. -/
@@ -306,11 +367,11 @@ def Leased (V : View) : Prop := ∀ s, Reach V s → ∀ p o k, Local (s.cont p)
   | .close sd i | .retire sd i | .use sd i _ => i < (s.held sd p).length
   | .take _ | .fence _ => True
 
-structure Certified (V : View) : Prop where
-  raceFree : RaceFree V
+structure Certified (P : Policy) (V : View) : Prop where
+  raceFree : RaceFree P V
   leased : Leased V
 
-/-- **The contract**: `check` is sound for every channel of every kernel. -/
-def CertContract (check : View → Bool) : Prop := ∀ V, check V = true → Certified V
+/-- **The contract**: under each policy, `check` is sound for every channel of every kernel. -/
+def CertContract (check : Policy → View → Bool) : Prop := ∀ P V, check P V = true → Certified P V
 
 end Warpdrive.Cert

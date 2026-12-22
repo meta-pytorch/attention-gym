@@ -9,6 +9,8 @@ import re
 import shutil
 import warnings
 from collections import Counter
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -71,32 +73,39 @@ for name, cls, args, dtypes in delta_rule.KERNELS:
     if name != "kda_prep":
         KERNELS.setdefault(name, (f"{delta_rule.PACKAGE}.{name}", cls, delta_rule.COMPILE[name], args, dtypes))
 
-# Proved, conditional and uncovered channels. A channel that moves left is progress; one that moves
-# right, or a refusal, means a kernel or the emitter changed what the trace shows.
+# Proved channels, conditional ones that need ``async_relay``, other conditional ones, uncovered ones. A
+# channel that moves left is progress; one that moves right, or a refusal, means a kernel or the
+# emitter changed what the trace shows.
 CHANNELS = {
-    "gemm": ("", "ab acc", ""),
-    "pgemm_clc_pair": ("acc work_ring work_clc", "ab work_cluster", ""),
-    "fa4_fwd": ("q kv s p_last epi", "stats", ""),
-    "fa4_fwd_clc_pair": ("q kv s p_last epi work_ring work_clc", "stats work_cluster", ""),
-    "fa4_bwd": ("k v q do lse dpsum s dp ds dq dkv", "", ""),
-    "fa4_bwd_2cta": ("k kt v q qt do lse dpsum s dp dq dkv", "", "ds"),
-    "sparse_mla": ("q qv bitmask p_ready o final_stats work_ring work_clc", "s stats work_cluster", "k v"),
-    "gdn_bprop": ("k a tinv dm u z", "sched q v do dq dk dv", "gate beta state"),
-    "gdn_bprop_summary": ("q k dout tinv a_acc do_prime a_tile trip dstate dstate_in", "gate", ""),
-    "gdn_prefill": ("tinv a", "ticket v gate beta cg0 o", "kq state cg1 qs qs_scaled state_in slot0 slot1"),
-    "gdn_recompute": ("k tinv v ckpt", "sched gate", ""),
-    "gdn_summary": ("k tinv v trip_m trip_h", "gate", ""),
-    "gdn_tinv": ("k tile", "acc gate", ""),
-    "kda_bprop": ("raw state decay tinv a da dm dqk dstate", "qk_raw state_in da_diag dq dk dgate sched", "do beta dv"),
-    "kda_bprop_summary": ("raw dout beta kk qk tinv a trip", "dscale", ""),
+    "gemm": ("", "ab", "acc", ""),
+    "pgemm_clc_pair": ("acc work_ring", "ab", "work_cluster work_clc", ""),
+    "fa4_fwd": ("p_last", "q kv s", "stats epi", ""),
+    "fa4_fwd_clc_pair": ("p_last work_ring", "q kv s", "stats epi work_cluster work_clc", ""),
+    "fa4_bwd": ("", "k v q do s dp ds", "lse dpsum dq dkv", ""),
+    "fa4_bwd_2cta": ("", "k kt v q qt do s dp", "lse dpsum dq dkv", "ds"),
+    "sparse_mla": ("bitmask final_stats work_ring", "q qv p_ready o", "s stats work_cluster work_clc", "k v"),
+    "gdn_bprop": ("", "a tinv dm u z", "sched k q v do dq dk dv", "gate beta state"),
+    "gdn_bprop_summary": ("a_acc", "q k tinv do_prime a_tile trip dstate dstate_in", "dout gate", ""),
+    "gdn_prefill": ("", "tinv a", "ticket v gate beta cg0 o", "kq state cg1 qs qs_scaled state_in slot0 slot1"),
+    "gdn_recompute": ("", "k tinv", "v sched gate ckpt", ""),
+    "gdn_summary": ("", "k tinv trip_m trip_h", "v gate", ""),
+    "gdn_tinv": ("", "k", "acc gate tile", ""),
+    "kda_bprop": (
+        "dqk",
+        "tinv a da dm",
+        "raw state decay qk_raw state_in da_diag dstate dq dk dgate sched",
+        "do beta dv",
+    ),
+    "kda_bprop_summary": ("", "raw dout tinv a trip", "beta dscale kk qk", ""),
     "kda_prefill": (
         "",
-        "next_work_item decay_keys q_decay_k_restore chunk_inverse causal_scores output_tiles output_accum",
+        "chunk_inverse causal_scores",
+        "next_work_item decay_keys q_decay_k_restore output_tiles output_accum",
         "input_tiles gate_prefix beta_weights",
     ),
-    "kda_prep_prefill": ("raw", "rec sched o_smem o_acc", ""),
-    "kda_recompute": ("", "sched kk restore tinv", "raw exchange beta ckpt"),
-    "kda_summary": ("", "sched kk kr tinv", "raw exchange beta"),
+    "kda_prep_prefill": ("", "rec", "raw sched o_smem o_acc", ""),
+    "kda_recompute": ("", "restore tinv", "sched kk", "raw exchange beta ckpt"),
+    "kda_summary": ("", "kr tinv", "sched kk", "raw exchange beta"),
 }
 
 
@@ -110,6 +119,12 @@ def traced(name: str):
         warnings.simplefilter("ignore")  # the alias and fence reports have their own tests
         getattr(mod, build).__wrapped__(op)
     return op
+
+
+def premises(verdict: certify.Verdict) -> tuple[set[str], list[str]]:
+    """The keys of the premises that have one (``async_relay: ...``), and the other lines of ``detail``."""
+    keyed = [re.match(r"([a-z]+_[a-z_]+): ", line) for line in verdict.detail]
+    return {m[1] for m in keyed if m}, [d for d, m in zip(verdict.detail, keyed, strict=True) if not m]
 
 
 # A reading of the fence rules that shares no code with the checker: walk one lane's operations and
@@ -201,11 +216,11 @@ def mutants(view: certify.View):
 
 
 def survivors(views: list[certify.View]) -> tuple[list, list[set[int]]]:
-    """Each view's mutants, and the positions of those the checker still accepts."""
+    """Each view's mutants, and the positions of those the checker still accepts under every assumption."""
     edits = [list(mutants(v)) for v in views]
     data = "\n".join(v.lean() for v in views)
     evals = "\n".join(
-        f"#eval {v.name}.view.survivors [{', '.join(f'({r}, {i}, {new})' for _, r, i, new, _ in e)}]"
+        f"#eval {v.name}.view.survivors .all [{', '.join(f'({r}, {i}, {new})' for _, r, i, new, _ in e)}]"
         for v, e in zip(views, edits, strict=True)
     )
     lean = certify._lean(
@@ -221,7 +236,9 @@ def test_shipped_kernels(name, record_property):
     the mutants that break the protocol."""
     cert = certify.certify(traced(name))
     report = certify.check(cert)
-    found = tuple(" ".join(report.channels(s)) for s in ("proved", "conditional", "uncovered"))
+    relay = [n for n in report.channels("conditional") if "async_relay" in premises(report.verdicts[n])[0]]
+    rest = [n for n in report.channels("conditional") if n not in relay]
+    found = tuple(" ".join(names) for names in (report.channels("proved"), relay, rest, report.channels("uncovered")))
     assert found == CHANNELS[name], report.describe()
     assert not report.channels("refused"), report.describe()
     for verdict in report.verdicts.values():
@@ -230,7 +247,10 @@ def test_shipped_kernels(name, record_property):
     messages = certify._lean(report.lean)
     assert not messages, messages
 
-    views = [certify.assume_hand_fences(v) for v in cert.views]
+    views = certify.assume_policies([certify.assume_hand_fences(v) for v in cert.views])
+    for flag in certify.ASSUMPTIONS:  # no theorem assumes more than its channel needs
+        without = [replace(v, policy=tuple(f for f in v.policy if f != flag)) for v in views if flag in v.policy]
+        assert certify.decide(without) == {v.name for v in without}, flag
     killed, wrong = Counter(), []
     for view, edits, alive in zip(views, *survivors(views), strict=True):
         for k, (what, r, i, _, refused) in enumerate(edits):
@@ -362,6 +382,40 @@ class TwoRings(Model):
         return a, b
 
 
+class RawBuffer(Model):
+    """The reader annotates its read and releases the stage. Under ``late`` it then writes the stage through
+    ``self.buffer()``; under ``prologue`` it does so through a tensor the kernel took before the roles."""
+
+    def __init__(self, mode: str):
+        self.mode = mode
+        self.smem_plan = SmemPlan()
+        self.ring = Ring(2, Threads, Threads, buffer=self.smem_plan.buffer("X", cutlass.Int32, align=128))
+
+    @role(warps=0)
+    @cute.jit
+    def store(self, ctx, *, ring: Producer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.produce() as h:
+                h.access(write=True)
+        return ring
+
+    @role(warps=1)
+    @cute.jit
+    def read(self, ctx, *, ring: Consumer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.consume() as h:
+                h.access(read=True)
+            if cutlass.const_expr(self.mode != "handle"):
+                x = self.buffer("X") if self.mode == "late" else ctx.x
+                x[0, 0] = cutlass.Int32(0)
+        return ring
+
+    @cute.kernel
+    def kernel(self, n: cutlass.Int32):
+        self.begin_roles(layouts=self.layouts())
+        self.run_roles(SimpleNamespace(n=n, x=self.buffer("X") if self.mode == "prologue" else None))
+
+
 class RetiredFill(RefilledRing):
     """The producer retires its stage, whose bytes complete FULL all the same."""
 
@@ -412,66 +466,116 @@ def accumulator(kind=Ring, depth=1):
     return kind(depth, Umma, Threads, release_fence="tmem_load")
 
 
+WARP_FILL = "elected_lane_sync tma_fill_unverified"  # RefilledRing issues no copy, and Warps read the stage
+OPERAND = "async_relay mma_reuse"
+
+
 @pytest.mark.parametrize(
-    "model, status, detail",
+    "model, status, keys, detail",
     [
-        (lambda: RefilledRing(None), "proved", ""),
-        (lambda: RefilledRing((), "hand_fenced"), "proved", ""),
-        (lambda: RefilledRing((), "fenced_in_branch"), "proved", ""),
-        (lambda: RefilledRing("smem_async", "span"), "proved", ""),
-        (lambda: RefilledRing(()), "refused", "compute: consumer signal at .*still owing smem_async"),
-        (lambda: RefilledRing((), "span"), "refused", "compute: consumer signal at .*still owing smem_async"),
+        # No copy is issued, so nothing shows that a fill lands on FULL.
+        (lambda: RefilledRing(None), "conditional", WARP_FILL, ""),
+        (lambda: RefilledRing((), "hand_fenced"), "conditional", WARP_FILL, ""),
+        (lambda: RefilledRing((), "fenced_in_branch"), "conditional", WARP_FILL, ""),
+        (lambda: RefilledRing("smem_async", "span"), "conditional", WARP_FILL, ""),
+        (lambda: RefilledRing(()), "refused", "", "compute: consumer signal at .*still owing smem_async"),
+        (lambda: RefilledRing((), "span"), "refused", "", "compute: consumer signal at .*still owing smem_async"),
         # A fence that some path skips is no fence.
-        (lambda: RefilledRing((), "conditional_fence"), "refused", "still owing smem_async"),
-        (lambda: RefilledRing((), "loop_fence"), "refused", "still owing smem_async"),
+        (lambda: RefilledRing((), "conditional_fence"), "refused", "", "still owing smem_async"),
+        (lambda: RefilledRing((), "loop_fence"), "refused", "", "still owing smem_async"),
         # What the trace cannot show becomes a named premise.
-        (lambda: RefilledRing((), "unannotated"), "conditional", "compute runs fence.proxy.async before"),
-        (lambda: RefilledRing((), "opted_out"), "conditional", "compute runs fence.proxy.async before"),
-        (lambda: RefilledRing((), "raw_release"), "conditional", "compute signals ring itself"),
-        (lambda: StoresForAsyncReader(Umma, None), "proved", ""),
-        (lambda: StoresForAsyncReader(Umma, ()), "refused", "write: producer signal at .*still owing smem_async"),
-        (lambda: StoresForAsyncReader(Threads, "smem_async"), "conditional", "read runs a wait for its bulk stores"),
-        (lambda: StoresOverAccumulator(("tmem_store", "tmem_load")), "proved", ""),
-        # The softmax stores after it loads, so waiting for the store completes both.
-        (lambda: StoresOverAccumulator("tmem_store"), "proved", ""),
-        (lambda: StoresOverAccumulator("tmem_load"), "conditional", "softmax runs tcgen05.wait::st before"),
+        (lambda: RefilledRing((), "unannotated"), "conditional", WARP_FILL, "compute runs fence.proxy.async before"),
+        (lambda: RefilledRing((), "opted_out"), "conditional", WARP_FILL, "compute runs fence.proxy.async before"),
+        (lambda: RefilledRing((), "raw_release"), "conditional", WARP_FILL, "compute signals ring itself"),
+        (lambda: RawBuffer("handle"), "proved", "", ""),
+        (lambda: RawBuffer("late"), "conditional", "raw_buffer", ""),
+        (lambda: RawBuffer("prologue"), "conditional", "raw_buffer", ""),
+        (lambda: StoresForAsyncReader(Umma, None), "conditional", OPERAND, ""),
+        (lambda: StoresForAsyncReader(Umma, ()), "refused", "", "write: producer signal at .*still owing smem_async"),
+        (
+            lambda: StoresForAsyncReader(Threads, "smem_async"),
+            "conditional",
+            "",
+            "read runs a wait for its bulk stores",
+        ),
+        (lambda: StoresOverAccumulator(("tmem_store", "tmem_load")), "conditional", "async_relay", ""),
+        # The softmax stores after it loads, so waiting for the store completes both, by assumption.
+        (lambda: StoresOverAccumulator("tmem_store"), "conditional", "async_relay wait_st", ""),
+        (
+            lambda: StoresOverAccumulator("tmem_load"),
+            "conditional",
+            "async_relay",
+            "softmax runs tcgen05.wait::st before",
+        ),
         # A proxy fence serves every channel, whichever one emitted it.
-        (lambda: OtherChannelFence("after"), "proved", ""),
+        (lambda: OtherChannelFence("after"), "conditional", WARP_FILL, ""),
         # An unannotated reader might be a bulk store, which would owe the producer's proxy fence.
         (
             lambda: StoresForAsyncReader(Threads, None, annotation="raw"),
             "conditional",
+            "",
             "read only loads from the stages",
         ),
         (
             lambda: SmemReader("bulk_branch"),
             "conditional",
+            "",
             "read issues its bulk store at .* only on paths that commit",
         ),
-        (lambda: SmemReader("read_in_span"), "proved", ""),
-        (lambda: SmemReader("empty_span"), "conditional", "read only loads from the stages"),
-        (lambda: SmemReader("read_before_span"), "refused", "read: consumer smem read by threads"),
-        (lambda: SmemReader("fence_after_span"), "uncovered", "read goes on in the loop of its span after the last"),
-        (lambda: SmemReader("peek_then_span"), "uncovered", "read peeks before the first wait of its span"),
-        (lambda: TwoSpans(fence_first=True), "proved", ""),
-        (lambda: TwoSpans(fence_first=False), "refused", "read: consumer signal at .*still owing smem_async"),
-        (lambda: RetiredFill(()), "refused", "compute: consumer signal at .*still owing smem_async"),
-        (lambda: SmemReader("raw", consumer=Umma), "conditional", "read passes the raw views it takes only to MMAs"),
-        (lambda: SmemReader("skewed"), "uncovered", "stage 0 of X overlaps stage 1 of Y"),
-        (lambda: SmemReader("read", producer=Umma), "uncovered", "store loads or stores .* one elected tcgen05.commit"),
-        (lambda: TmemReader(accumulator()), "proved", ""),
-        (lambda: TmemReader(accumulator(), late=True), "uncovered", "load touches TMEM P at .* without holding it"),
-        (lambda: TmemReader(accumulator(depth=2)), "uncovered", "TMEM P has 1 slots for its 2 stages"),
-        (lambda: TmemReader(accumulator(depth=2), slots=2), "conditional", "use the slot of TMEM P that belongs to"),
-        (lambda: TmemReader(accumulator(Slots, 2)), "uncovered", "slots .* hand over the same TMEM columns"),
+        (lambda: SmemReader("read_in_span"), "proved", "", ""),
+        (lambda: SmemReader("empty_span"), "conditional", "", "read only loads from the stages"),
+        (lambda: SmemReader("read_before_span"), "refused", "", "read: consumer smem read by threads"),
+        (
+            lambda: SmemReader("fence_after_span"),
+            "uncovered",
+            "",
+            "read goes on in the loop of its span after the last",
+        ),
+        (lambda: SmemReader("peek_then_span"), "uncovered", "", "read peeks before the first wait of its span"),
+        (lambda: TwoSpans(fence_first=True), "conditional", "tma_fill_unverified", ""),
+        (lambda: TwoSpans(fence_first=False), "refused", "", "read: consumer signal at .*still owing smem_async"),
+        (lambda: RetiredFill(()), "refused", "", "compute: consumer signal at .*still owing smem_async"),
+        (
+            lambda: SmemReader("raw", consumer=Umma),
+            "conditional",
+            OPERAND,
+            "read passes the raw views it takes only to MMAs",
+        ),
+        (lambda: SmemReader("skewed"), "uncovered", "", "stage 0 of X overlaps stage 1 of Y"),
+        (
+            lambda: SmemReader("read", producer=Umma),
+            "uncovered",
+            "",
+            "store loads or stores .* one elected tcgen05.commit",
+        ),
+        (lambda: TmemReader(accumulator()), "proved", "", ""),
+        (lambda: TmemReader(accumulator(), late=True), "uncovered", "", "load touches TMEM P at .* without holding it"),
+        (lambda: TmemReader(accumulator(depth=2)), "uncovered", "", "TMEM P has 1 slots for its 2 stages"),
+        (
+            lambda: TmemReader(accumulator(depth=2), slots=2),
+            "conditional",
+            "",
+            "use the slot of TMEM P that belongs to",
+        ),
+        (lambda: TmemReader(accumulator(Slots, 2)), "uncovered", "", "slots .* hand over the same TMEM columns"),
     ],
 )
-def test_models(model, status, detail):
+def test_models(model, status, keys, detail):
     op = model()
     trace_model(op)
     verdict = certify.check_kernel(op).verdicts["ring"]
     assert verdict.status == status, verdict.describe()
-    assert bool(detail) == bool(verdict.detail) and re.search(detail, "\n".join(verdict.detail)), verdict.describe()
+    named, rest = premises(verdict)
+    assert named == set(keys.split()), verdict.describe()
+    assert bool(detail) == bool(rest) and re.search(detail, "\n".join(rest)), verdict.describe()
+
+
+def test_a_theorem_states_its_assumptions():
+    """The policy is in the theorem, not only in the report. A fill that the TMA check verified is no premise."""
+    report = certify.check_kernel(traced("gemm"))
+    assert premises(report.verdicts["ab"])[0] == {"async_relay", "mma_reuse", "raw_buffer"}
+    assert "theorem ch_ab : Certified {asyncRelay := true, mmaReuse := true} ch_ab.view" in report.lean
+    assert "theorem ch_acc : Certified {} ch_acc.view" in report.lean
 
 
 def test_a_refusal_leaves_the_other_channels_alone():
@@ -493,7 +597,6 @@ def test_boundaries_name_what_no_theorem_covers():
     # Raw barriers order these columns: a missing tcgen05.wait::ld there is invisible (issue 1304).
     text = "\n".join(certify.certify(traced("gdn_bprop")).boundaries)
     assert "tmem acc_a: cg1 only takes raw views" in text and "tmem acc_b: cg1 only takes raw views" in text
-    assert "k: the TMA check cannot tell that its fills land" in text
     text = "\n".join(certify.certify(traced("gdn_recompute")).boundaries)
     assert re.search("tmem ks: compute at .* is under no channel that hands it over", text), text
 
@@ -520,17 +623,16 @@ def test_an_untraced_kernel_has_no_certificate():
 
 
 def test_contract_axioms():
-    names = [
-        "certContract",
-        "grant_of_words",
-        "ring_grant_single",
-        "Controls.held_twice",
-        "Controls.dropped_proxy_fence",
-    ]
-    names += ["Controls.dropped_load_wait", "Controls.narrow_scope", "Controls.contract_discriminates"]
+    controls = re.findall(
+        r"^theorem (\w+)", (certify.PACKAGE / "Warpdrive/Cert/Controls.lean").read_text(), re.MULTILINE
+    )
+    assert {"async_relay", "elected_lane", "mma_reuse", "wait_st", "contract_discriminates"} <= set(controls)
+    names = ["certContract", "grant_of_words", "ring_grant", "ring_grant_single", *(f"Controls.{c}" for c in controls)]
     source = "import Warpdrive.Cert.Controls\n" + "\n".join(f"#print axioms Warpdrive.Cert.{n}" for n in names)
     messages = certify._lean(source)
     assert len(messages) == len(names), messages
     for msg in messages:
-        used = set(re.search(r"\[(.*)\]", msg["data"], re.DOTALL)[1].split(", "))
-        assert {u.strip() for u in used} <= {"propext", "Classical.choice", "Quot.sound"}, msg["data"]
+        found = re.search(r"depends on axioms: \[(.*)\]", msg["data"], re.DOTALL)
+        assert found or "does not depend on any axioms" in msg["data"], msg["data"]
+        used = {u.strip() for u in found[1].split(",")} if found else set()
+        assert used <= {"propext", "Classical.choice", "Quot.sound"}, msg["data"]
