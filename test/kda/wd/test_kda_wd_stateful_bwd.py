@@ -103,26 +103,34 @@ def _assert_gradients_equal(actual: Sequence[torch.Tensor], expected: Sequence[t
         torch.testing.assert_close(got, reference, atol=0, rtol=0, msg=name)
 
 
-@pytest.mark.parametrize("outer_strided", [False, True], ids=["compact", "outer-strided"])
-def test_stateful_backward_op_registration(outer_strided: bool) -> None:
+@pytest.mark.parametrize(
+    ("dtype", "outer_strided"),
+    [
+        pytest.param(torch.bfloat16, False, id="compact"),
+        pytest.param(torch.bfloat16, True, id="outer-strided"),
+        pytest.param(torch.float16, False, id="fp16"),
+    ],
+)
+def test_stateful_backward_op_registration(dtype: torch.dtype, outer_strided: bool) -> None:
     """Both fixed-arity ops register cleanly with and without an exit cotangent."""
     q, k, value, gate, beta, initial_state, d_output, d_final_state = _make_inputs(
-        [65, 0, 63], heads=2, gate_scale=math.log(2.0), seed=97
+        [65, 0, 63], heads=2, gate_scale=math.log(2.0), seed=97, dtype=dtype
     )
+    precision = (True, "tf32+fp16") if dtype == torch.float16 else PRECISION
     if outer_strided:
         initial_state = swap_middle_storage(initial_state)
         d_final_state = swap_middle_storage(d_final_state)
         assert not initial_state.is_contiguous()
     operands = (q, k, value, gate, beta, d_output, cumulative_sequence_offsets([65, 0, 63]))
     for exit_cotangent in (d_final_state, None):
-        with_state = (*operands, initial_state, exit_cotangent, SCALE, *PRECISION)
+        with_state = (*operands, initial_state, exit_cotangent, SCALE, *precision)
         grads = chunk_warpdrive_packed_bwd_with_state_op(*with_state)
         assert len(grads) == 6
         assert grads[5].shape == initial_state.shape and grads[5].is_contiguous()
         assert grads[5].dtype == torch.float32
         torch.library.opcheck(chunk_warpdrive_packed_bwd_with_state_op, with_state, test_utils=OPCHECK_UTILITIES)
         # Without an entry state the fixed-arity sibling returns the five token gradients.
-        without_state = (*operands, exit_cotangent, SCALE, *PRECISION)
+        without_state = (*operands, exit_cotangent, SCALE, *precision)
         assert len(chunk_warpdrive_packed_bwd_with_exit_cotangent_op(*without_state)) == 5
         torch.library.opcheck(
             chunk_warpdrive_packed_bwd_with_exit_cotangent_op,

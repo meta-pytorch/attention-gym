@@ -654,9 +654,8 @@ FP16_OPERAND_DTYPES = OperandDtypes("tf32", "fp16")
 
 
 def operand_dtypes(io: str, intra_chunk_dtypes: str) -> OperandDtypes:
-    """Map a validated option to its kernel dtypes. FP16 kernels also accept the old raw-op
-    default (``"bf16"``) so serialized calls still select TF32 decay and FP16 solve operands.
-    """
+    """Map a validated option to its kernel dtypes. FP16 io has one kernel set, so every valid value
+    selects it."""
     if io == "fp16" and intra_chunk_dtypes == FP16_INTRA_CHUNK_DTYPES:
         return FP16_OPERAND_DTYPES
     if intra_chunk_dtypes not in INTRA_CHUNK_DTYPES:
