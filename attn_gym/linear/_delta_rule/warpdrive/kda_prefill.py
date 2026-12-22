@@ -154,7 +154,6 @@ from .kda_common import (
     precision_suffix,
     raw_beta_release,
     raw_beta_wait,
-    row_halves,
     solve_mma,
     solve_mma_desc,
     solve_tile,
@@ -187,7 +186,6 @@ from .ptx import (
     st_shared_v4,
     stmatrix,
     swizzle_xor_128b,
-    tmem_ld,
 )
 from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, item_checkpoint_row, store_checkpoint
@@ -1067,12 +1065,7 @@ class KdaPrefill(WarpSpecialized):
             value_dim = warp * 16 + lane % 16
             value_base = warp * 16
             row_valid = lane < 16
-        lane_base = tmem.base.toint() + ((32 * (warp % 4)) << 16)  # warp-uniform: this subpartition
         state, sin = kda_seed_tiles(tmem, me.tmem_row // 32, self.d_k)
-        names = ["state", "qs", "ks", "u", "yin", "uin"]
-        if cutlass.const_expr(self.tf32_solve):
-            names += ["u32"]
-        cols = {name: tmem.cols(name) for name in names}
         ov_lo = box128(ov_row, value_base + ov_col)
         ov_hi = box128(ov_row, value_base + 16 + ov_col)
         pack_col = opaque_i32(2 * (lane % 4))
@@ -1085,11 +1078,12 @@ class KdaPrefill(WarpSpecialized):
             "u": tmem_tile(tmem, "u", warp % 4, B_T),
             "uin": tmem_tile(tmem, "uin", warp % 4, B_T // 2, Int32),
             "ks": tmem_tile(tmem, "ks", warp % 4, B_T),
+            "qs": tmem_tile(tmem, "qs", warp % 4, QS_STAGES * B_T),
             "yin": solve_tile(tmem, "yin", warp % 4, self.solve_type),
         }
         if cutlass.const_expr(self.tf32_solve):
             tiles["u32"] = tmem_tile(tmem, "u32", warp % 4, B_T)
-        geo = (lane, lane_base, cols, ov_lo, ov_hi, pack_col, pack_col_x, value_dim, row_valid, tiles)
+        geo = (lane, ov_lo, ov_hi, pack_col, pack_col_x, value_dim, row_valid, tiles)
         entry_row = self.entry_row(warp, lane)
         # Completed waits on the KS and U accumulators and on the right-half state updates.
         n_ks = Int32(0)
@@ -1220,7 +1214,7 @@ class KdaPrefill(WarpSpecialized):
         seqlen,
     ):
         """Seed both state halves if needed, then stage Y and U for the first chunk."""
-        lane, _lane_base, _cols, ov_lo, ov_hi, _pc, _pcx, value_dim, _rv, tiles = geo
+        lane, ov_lo, ov_hi, _pc, _pcx, value_dim, _rv, tiles = geo
         io = self.io_dtype
         # Without an initial state no seed loads TMEM before the next fenced wait.
         skip = None if self.use_initial_state else "after"
@@ -1310,11 +1304,11 @@ class KdaPrefill(WarpSpecialized):
         return n_u + 1
 
     @cute.jit
-    def load_o(self, geo, slot):
+    def load_o(self, tiles, slot):
         """Chunk ``slot``'s O accumulator tile ``(lo, hi)`` (``16x256b`` layout)."""
-        _l, lane_base, cols, _lo, _hi, _pc, _pcx, _vd, _rv, _t = geo
         two = self.d_v == 128
-        o = [tmem_ld("16x256b", 2, lane_base + h + cols["qs"] + slot * B_T) for h in row_halves(two)]
+        stage = cute.local_tile(tiles["qs"], (B_T, 32), (slot, 0))
+        o = [load_tmem(lane_half(stage, h)) for h in range(2 if two else 1)]
         return o[0], (o[1] if two else [Float32(0.0)] * 8)
 
     @cute.jit
@@ -1340,7 +1334,7 @@ class KdaPrefill(WarpSpecialized):
     ):
         """A chunk after the first: right state half, the previous chunk's O, Y, U; ``entry`` as
         in ``prepare_qk_chunk`` for the right key half."""
-        lane, _lane_base, _cols, ov_lo, ov_hi, pack_col, pack_col_x, _vd, row_valid, tiles = geo
+        lane, ov_lo, ov_hi, pack_col, pack_col_x, _vd, row_valid, tiles = geo
         io = self.io_dtype
         d_k = self.d_k
         stage = raw_beta_wait(input_tiles, beta_weights, n_raw, self.raw_stages, fence=False)
@@ -1385,7 +1379,7 @@ class KdaPrefill(WarpSpecialized):
         warp_arrive(state_signals + STATE_SLOT["right_state_operand_ready"])
         oa = output_accum.wait()
         # Ordered before oa.release() by the state store below and stage_y's wait::st.
-        o_lo, o_hi = self.load_o(geo, oa.index)
+        o_lo, o_hi = self.load_o(tiles, oa.index)
         store_tmem(right, scaled, columns)
         self.stage_o(params, oh, o_lo, o_hi, ov_lo, ov_hi, active)
         # ---- Y = beta (V - K_decay S), U -------------------------------------------------------
@@ -1454,9 +1448,9 @@ class KdaPrefill(WarpSpecialized):
     @cute.jit
     def drain_o(self, params, output_accum, output_tiles, geo, active):
         """The item's last chunk's O."""
-        _l, _lb, _c, ov_lo, ov_hi, _pc, _pcx, _vd, _rv, _t = geo
+        _l, ov_lo, ov_hi, _pc, _pcx, _vd, _rv, tiles = geo
         oa = output_accum.wait()
-        o_lo, o_hi = self.load_o(geo, oa.index)
+        o_lo, o_hi = self.load_o(tiles, oa.index)
         # Paged calls store final state, so checkpoint reads also retain this fence.
         skip = None if self.store_final_state else "after"
         with output_tiles.produce(skip_fence=skip, reason=AFTER_FENCE_COVERED) as oh:
@@ -1470,7 +1464,7 @@ class KdaPrefill(WarpSpecialized):
     def final_state(self, params, geo, batch, head_o, v_offset, seqlen, final_dst, slot, active, clear_empty):
         """TMEM state -> ``state_out``; empty items copy the initial state or write zeros (paged:
         fresh empty routes clear their slot)."""
-        _l, _lb, _c, _lo, _hi, _pc, _pcx, value_dim, row_valid, tiles = geo
+        _l, _lo, _hi, _pc, _pcx, value_dim, row_valid, tiles = geo
         out = params.state_out
         owns = final_dst >= 0
         if cutlass.const_expr(self.paged_state > 0):

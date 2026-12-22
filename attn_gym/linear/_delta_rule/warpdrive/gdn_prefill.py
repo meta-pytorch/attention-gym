@@ -157,7 +157,6 @@ from .ptx import (
     stmatrix,
     sub_f16x2,
     swizzle_xor_128b,
-    tmem_ld,
 )
 from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, item_checkpoint_row, store_checkpoint
@@ -1637,9 +1636,7 @@ class GdnPrefillCompute(GdnPrefill):
         store_col = (lane // 16) * 8
         store_row_frag = lane % 16
         mask_zero = opaque_f32_zero()
-        lane_lo = (32 * (me.tmem_row // 32)) << 16
-        lane_hi = (32 * (me.tmem_row // 32) + 16) << 16
-        cg0_col = tmem.ptr("cg0").toint()
+        cg0_tile = cg0_stages(tmem, me)
         sG, sB = params.sGate, params.sBeta
         do_a = have_m1 or pair_half == 1
         rows = (
@@ -1677,7 +1674,7 @@ class GdnPrefillCompute(GdnPrefill):
         t0.access(read=True, by="threads")
         t_addr0 = tinv_base + t0.index * TILE_BYTES
         if pair_half == 0:
-            self.kk_epilogue(cg0_col + c0.index * B_T, t_addr0, kk_beta, decay_kk, me, tmem, 0)
+            self.kk_epilogue(cg0_stage(cg0_tile, c0.index), t_addr0, kk_beta, decay_kk, me, tmem, 0)
         c_idx1 = c0.index
         t_addr1 = t_addr0
         if cutlass.const_expr(have_m1):
@@ -1688,7 +1685,7 @@ class GdnPrefillCompute(GdnPrefill):
             c_idx1 = c1.index
             t_addr1 = tinv_base + t1.index * TILE_BYTES
             if pair_half == 1:
-                self.kk_epilogue(cg0_col + c1.index * B_T, t_addr1, kk_beta, decay_kk, me, tmem, 1)
+                self.kk_epilogue(cg0_stage(cg0_tile, c1.index), t_addr1, kk_beta, decay_kk, me, tmem, 1)
         a_acc = c0.index if pair_half == 1 else c_idx1
 
         # ---- pair inverse: warps 0-1 own member 0, warps 2-3 member 1 ------------------
@@ -1734,8 +1731,7 @@ class GdnPrefillCompute(GdnPrefill):
         if cutlass.const_expr(have_m1):
             g1.release()
         record_cg0_load(tmem)
-        a_lo = tmem_ld("16x256b", 8, cg0_col + a_acc * B_T + lane_lo)
-        a_hi = tmem_ld("16x256b", 8, cg0_col + a_acc * B_T + lane_hi)
+        a_lo, a_hi = (load_tmem(lane_half(cg0_stage(cg0_tile, a_acc), h)) for h in range(2))
         c0.release()  # tcgen05.wait::ld first
         if cutlass.const_expr(have_m1):
             c1.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
@@ -1768,16 +1764,15 @@ class GdnPrefillCompute(GdnPrefill):
         return gate, beta, cg0, tinv, a
 
     @cute.jit
-    def kk_epilogue(self, col, tile_addr, kk_beta, decay_kk, me, tmem, half: cutlass.Constexpr[int]):
-        """This warp's 32 KK rows of one member: TMEM -> scaled 16-bit -> swizzled tile."""
+    def kk_epilogue(self, kk, tile_addr, kk_beta, decay_kk, me, tmem, half: cutlass.Constexpr[int]):
+        """This warp's 32 KK rows of one member (``kk``, its cg0 stage): TMEM -> scaled 16-bit ->
+        swizzled tile."""
         lane = me.lane
         half_row_base = (me.warp % 2) * 32
-        lane_lo = (32 * (me.tmem_row // 32)) << 16
-        lane_hi = (32 * (me.tmem_row // 32) + 16) << 16
         (consumer,) = self.cg0.bound("consumer")
         record_cg0_load(tmem, warps=consumer[0].warps[2 * half : 2 * half + 2])
-        kk_lo = tmem_ld("16x256b", 8, col + lane_lo)
-        kk_hi = tmem_ld("16x256b", 8, col + lane_hi)
+        kk_lo = load_tmem(lane_half(kk, 0))
+        kk_hi = load_tmem(lane_half(kk, 1))
         cute.arch.fence_view_async_tmem_load()
         for u in cutlass.range_constexpr(2):
             factors = [kk_beta[2 * u + (k % 2)] for k in range(16)]
@@ -1808,6 +1803,18 @@ class GdnPrefillCompute(GdnPrefill):
         for c in cutlass.range_constexpr(B_T // 16):
             off = store_row * B_T + swizzle_xor_128b(store_row, store_col + c * 16)
             stmatrix(tile_addr + off * 2, pack[c * 4 : c * 4 + 4])
+
+
+@cute.jit
+def cg0_stages(tmem, me):
+    """This warp's tile of every cg0 stage: the KK and QK accumulators, one 64-token stage each."""
+    # Not cg1_chunk's warp-uniform me.warp % 4: it measured 0.5% slower in this role.
+    return tmem_tile(tmem, "cg0", me.tmem_row // 32, CG0_STAGES * B_T)
+
+
+def cg0_stage(tile, index):
+    """Stage ``index`` (runtime) of ``cg0_stages``."""
+    return cute.local_tile(tile, (B_T, 32), (index, 0))
 
 
 def record_cg0_load(tmem, *, warps=None, lanes=None):
@@ -1900,8 +1907,7 @@ class GdnPrefillGmem(GdnPrefill):
         store_col = (lane // 16) * 8
         row_lo = warp * 16 + lane // 4
         mask_zero = opaque_f32_zero()
-        lane_lo = (32 * (me.tmem_row // 32)) << 16
-        cg0_col = tmem.ptr("cg0").toint()
+        cg0_tile = cg0_stages(tmem, me)
         g0 = gate.wait(skip_fence="both", reason=BOTH_FENCES_COVERED)
         g_idx = [g0.index]
         if cutlass.const_expr(have_m1):
@@ -1912,7 +1918,7 @@ class GdnPrefillGmem(GdnPrefill):
             decay = decay_tile(params.sGate, g_idx[member], (row_lo, row_lo + 8), lane, mask_zero)
             ch = cg0.wait()
             record_cg0_load(tmem, lanes=umma.m64_lanes)
-            vals = tmem_ld("16x256b", 8, cg0_col + ch.index * B_T + lane_lo)
+            vals = load_tmem(lane_half(cg0_stage(cg0_tile, ch.index), 0))
             ch.release()  # tcgen05.wait::ld first
             ah = a.acquire(skip_fence="both", reason=BOTH_FENCES_COVERED)
             ah.access(write=True, by="threads")

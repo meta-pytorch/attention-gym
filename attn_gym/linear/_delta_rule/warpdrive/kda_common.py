@@ -686,11 +686,6 @@ def precision_suffix(io: str, dtypes: OperandDtypes) -> str:
     return decay + solve_suffix(io, dtypes.solve_dtype)
 
 
-def row_halves(two: bool) -> tuple[int, ...]:
-    """TMEM address offsets of a fragment's 16-lane halves: ``(0, 16 << 16)`` when ``two``."""
-    return (0, 16 << 16) if two else (0,)
-
-
 def tf32_k_major_tile():
     """Map (n, k) to a 32-bit word in the 16 x 16 TF32 B tile. Each unswizzled core matrix
     has eight rows of four words; ``tf32_k_major_desc`` describes that layout to the MMA."""

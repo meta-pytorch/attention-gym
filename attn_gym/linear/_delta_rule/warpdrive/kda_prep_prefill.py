@@ -140,7 +140,6 @@ from .ptx import (
     fp32_to_fp16,
     ld_shared_f32,
     stmatrix,
-    tmem_ld,
 )
 from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, checkpoint_row, store_checkpoint
@@ -531,7 +530,7 @@ class KdaPrepPrefill(WarpSpecialized):
         ov_row = (lane // 16) * 8 + (lane & 7)
         ov_col = ((lane // 8) & 1) * 8
         ov = box128(ov_row, warp * 16 + ov_col)
-        qs_col = tmem.base.toint() + ((32 * warp) << 16) + tmem.cols("qs")
+        qs = tmem_tile(tmem, "qs", warp, QS_STAGES * B_T)
         scale = params.scale
         while work.valid:
             unit, _, _ = work.item
@@ -544,7 +543,7 @@ class KdaPrepPrefill(WarpSpecialized):
                     oh = o_smem.acquire(skip_fence="after", reason=AFTER_FENCE_COVERED)
                     oh.access(write=True, by="threads")
                     oa = o_acc.wait()
-                    acc = tmem_ld("16x256b", 2, qs_col + oa.index * B_T)
+                    acc = load_tmem(lane_half(cute.local_tile(qs, (B_T, 32), (oa.index, 0)), 0))
                     words = []
                     for r in cutlass.range_constexpr(4):
                         a0, a1 = fmul2(acc[2 * r], acc[2 * r + 1], scale, scale)
