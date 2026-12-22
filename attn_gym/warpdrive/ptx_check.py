@@ -60,6 +60,10 @@ mixed restricted handoff (including local arrivals), ``cluster-fence`` for a rel
 restricted fence, and ``cluster-store`` for a remote arrival reachable from this lane's
 unfenced SMEM store, even if both sides use CTA scope.
 
+``check_sys_comm`` checks the marked signal and payload sites of a serialized SysRing
+handoff: system scope, acquire/release patterns, issuer-local bulk completion and the
+async and alias proxy fences. Run ``check_bulk_copies`` separately for SMEM stores.
+
 ``capture_ptx`` dumps the PTX of the CuTeDSL compiles inside a block.
 """
 
@@ -69,13 +73,28 @@ import re
 from collections import Counter
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
 from attn_gym.warpdrive._copy_drain import UNCHECKED_COPY_DRAIN_FILE
 
-RULES = ("after", "before", "drain", "copy-drain", "proxy", "exit", "cluster-arrive", "cluster-fence", "cluster-store")
+RULES = (
+    "after",
+    "before",
+    "drain",
+    "copy-drain",
+    "proxy",
+    "exit",
+    "cluster-arrive",
+    "cluster-fence",
+    "cluster-store",
+    "sys-scope",
+    "sys-pattern",
+    "sys-drain",
+    "sys-proxy",
+    "sys-alias",
+)
 
 _SYNCHRONOUS = tuple(
     f"tcgen05.{name}"
@@ -145,6 +164,11 @@ class Finding:
             "cluster-arrive": "arrival and wait have incompatible memory scopes or ordering",
             "cluster-store": "remote arrival after this lane's shared store without a lane fence or cluster release",
             "cluster-fence": "relaxed cluster arrival or wait missing its restricted fence",
+            "sys-scope": "signal is not a system-scope strong global u64 access",
+            "sys-pattern": "incomplete system acquire, payload or release pattern",
+            "sys-drain": "handoff or exit before this issuer observed bulk completion",
+            "sys-proxy": "bulk access without fence.proxy.async.global after the system acquire",
+            "sys-alias": "aliased handoff without its system alias proxy fence",
             "proxy": "bulk copy reads shared memory after this thread's store without fence.proxy.async",
             "exit": "return while a bulk copy may still read shared memory (no commit_group and wait_group 0)",
         }[self.rule]
@@ -1107,6 +1131,211 @@ def check_bulk_copies(ptx: str) -> list[Finding]:
             for key, origin in _may_analysis(instrs, labels, decided, _bulk_transfer, 3).items():
                 found[key] = min(origin, found.get(key, origin))
         findings += _findings(name, instrs, found)
+    return findings
+
+
+# ---- system-scope symmetric-memory handoffs --------------------------------------------
+
+_SYS_PAYLOAD = {
+    "store": "st.global.u32",
+    "load": "ld.global.u32",
+    "put": "cp.async.bulk.global.shared::cta.bulk_group",
+    "get": "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes",
+}
+_SYS_SIGNALS = {
+    "wait": ("ld.acquire.sys.global.u64", "ld.relaxed.sys.global.u64"),
+    "release": ("st.release.sys.global.u64", "st.relaxed.sys.global.u64"),
+}
+
+
+def _sys_markers(ptx: str) -> dict[int, str]:
+    """Only lowering annotations identify symmetric accesses; cursor loads are also global u64."""
+    markers = {}
+    for comment in _COMMENTS_AND_STRINGS.finditer(ptx):
+        if comment[0].startswith("// sys_comm:"):
+            line = _line(ptx, comment.start())
+            site = comment[0].split(":", 1)[1].strip()
+            if site not in _SYS_SIGNALS and site not in _SYS_PAYLOAD:
+                raise ValueError(f"PTX line {line}: unknown sys_comm site {site!r}")
+            markers[line] = site
+    if not markers:
+        raise ValueError("no sys_comm sites in PTX")
+    return markers
+
+
+@dataclass(frozen=True)
+class _SysState:
+    """One path of one issuer. Keep the poll's success edge distinct from the retry edge."""
+
+    poll: int | None = None
+    matched: bool = False
+    acquired: bool = False
+    alias_acquired: bool = False
+    proxy: bool = False
+    last: int | None = None  # last payload access or completion the release must cover
+    fenced: bool = False
+    alias_released: bool = False
+    issued: int | None = None
+    grouped: int | None = None
+    arm: int | None = None  # arrival producing the current load's phase token
+    get: int | None = None
+
+
+def _sys_success(instrs, labels, sites: dict[int, str]) -> dict[int, bool]:
+    """For a poll followed by setp and a branch, which edge observed equality?"""
+    entries = set(labels.values())
+    success = {}
+    for i, site in sites.items():
+        if site != "wait" or i + 2 >= len(instrs) or entries.intersection((i + 1, i + 2)):
+            continue
+        load, compare, branch = instrs[i : i + 3]
+        if (
+            not compare.guard
+            and compare.opcode in ("setp.eq.u64", "setp.ne.u64")
+            and len(load.operands) == 2
+            and compare.operands[1:].count(load.operands[0]) == 1
+            and branch.opcode in ("bra", "bra.uni")
+            and branch.guard
+            and branch.guard[0] == compare.operands[0]
+        ):
+            success[i + 2] = branch.guard[1] == (compare.opcode == "setp.eq.u64")
+    return success
+
+
+def _sys_paths(instrs, labels, decided, sites, success, aliased, found):
+    """Follow both outcomes of unknown guards. Only the successful edge can start an acquire.
+    Keep paths separate at joins: a load's arm, issue and successful wait must all match on
+    the same path, including on a back edge. Every state component ranges over static sites.
+    """
+    seen, work = set(), [(0, _SysState())]
+
+    def report(rule: str, origin: int | None) -> None:
+        origin = i if origin is None else origin
+        found[i, rule] = min(origin, found.get((i, rule), origin))
+
+    while work:
+        i, state = work.pop()
+        if (i, state) in seen:
+            continue
+        seen.add((i, state))
+        ins, site = instrs[i], sites.get(i)
+        op, args = ins.opcode, ins.operands
+        runs = decided.get(i) if ins.guard else True
+        if i in success and state.poll == i - 2:
+            for taken in (True, False) if runs is None else (runs,):
+                out = state
+                if taken == success[i]:
+                    direct = instrs[state.poll].opcode != "ld.relaxed.sys.global.u64"
+                    out = replace(state, matched=True, acquired=direct)
+                work.extend((j, out) for j in _next(instrs, labels, i, taken))
+            continue
+        if runs is not True:
+            work.extend((j, state) for j in _next(instrs, labels, i, False))
+            if runs is False:
+                continue
+
+        if site in _SYS_SIGNALS and op not in _SYS_SIGNALS[site]:
+            report("sys-scope", i)
+        payload = site in _SYS_PAYLOAD
+        end = site == "release" or op in _RETURNS
+        if site == "wait" and state.matched:
+            report("sys-pattern", state.poll)  # overlapping handoffs cannot be paired
+        if site == "release" and state.poll is not None and state.last is None:
+            report("sys-pattern", state.poll)  # missing payload site
+        if (site == "wait" or op in _RETURNS) and state.last is not None:
+            report("sys-pattern", state.last)  # missing release site
+        if payload or (end and state.poll is not None and state.last is None):
+            if not state.acquired:
+                report("sys-pattern", state.poll)
+            if aliased and not state.alias_acquired:
+                report("sys-alias", state.poll)
+        if end:
+            for debt in (state.issued, state.grouped, state.get):
+                if debt is not None:
+                    report("sys-drain", debt)
+
+        if state.arm is not None:
+            token, bar, size = instrs[state.arm].operands
+            # A redefined register no longer names the same phase, address or byte count.
+            if ins.scopes != instrs[state.arm].scopes or set(_results(ins)).intersection(
+                (token, bar.strip("[]"), size)
+            ):
+                state = replace(state, arm=None)
+        if site == "wait":
+            state = _SysState(poll=i, issued=state.issued, grouped=state.grouped, get=state.get)
+        elif site == "release":
+            if op == "st.relaxed.sys.global.u64" and not state.fenced:
+                report("sys-pattern", state.last)
+            if aliased and not state.alias_released:
+                report("sys-alias", state.last)
+            # Signalling never pays an outstanding debt, even on an invalid path.
+            state = _SysState(issued=state.issued, grouped=state.grouped, get=state.get)
+        elif op == "fence.acq_rel.sys":
+            state = replace(state, acquired=state.matched, fenced=True)
+        elif op == "fence.proxy.alias.acquire.sys" and state.matched:
+            state = replace(state, alias_acquired=True, proxy=False)
+        elif op == "fence.proxy.alias.release.sys":
+            state = replace(state, alias_released=True)
+        elif op in ("fence.proxy.async.global", "fence.proxy.async") and state.acquired:
+            state = replace(state, proxy=True)
+        elif payload:
+            if site in ("put", "get") and not state.proxy:
+                report("sys-proxy", state.poll)
+            if site == "put" and state.issued is None:
+                state = replace(state, issued=i)
+            if site == "get":
+                if state.get is not None:
+                    report("sys-drain", state.get)
+                if state.arm is None or (args[3], args[2]) != instrs[state.arm].operands[1:]:
+                    state = replace(state, arm=None)
+                state = replace(state, get=i)
+            state = replace(state, last=i, fenced=False, alias_released=False)
+        elif op == "cp.async.bulk.commit_group" and state.issued is not None:
+            state = replace(state, issued=None, grouped=state.issued if state.grouped is None else state.grouped)
+        elif op == "cp.async.bulk.wait_group" and _first_int(ins) == 0 and state.grouped is not None:
+            state = replace(state, grouped=None, last=i, fenced=False, alias_released=False)
+        elif op == "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64" and state.get is None:
+            state = replace(state, arm=i)
+        elif (
+            op == "mbarrier.try_wait.acquire.cta.shared::cta.b64"
+            and state.get is not None
+            and state.arm is not None
+            and args[1:3] == (instrs[state.arm].operands[1], instrs[state.arm].operands[0])
+            and _blocking_wait(instrs, labels, i)
+        ):
+            state = replace(state, get=None, arm=None, last=i, fenced=False, alias_released=False)
+        work.extend((j, state) for j in _next(instrs, labels, i, True))
+
+
+def check_sys_comm(ptx: str, *, aliased: bool = True) -> list[Finding]:
+    """Check SysRing's single-issuer PTX templates, not reads-from or peer scheduling.
+
+    Mark exactly one instruction per line with a trailing ``// sys_comm:wait``, ``:release``,
+    ``:store``, ``:load``, ``:put`` or ``:get``. Each issuer serializes handoffs; other memory
+    accesses (including local cursor updates) are not symmetric sites. A standalone poll
+    or release is legal; a successful poll cannot be followed by another poll before
+    a payload and its release. Missing module metadata, ambiguous lines and unsupported
+    payloads raise. As in ``check_bulk_copies``,
+    unknown guards can run or skip. Require an equality branch on the polled value and
+    a blocking acquire wait on the exact token, barrier and byte count of a bulk get.
+    The caller owns marker coverage, pointer identity, epochs and mbarrier initialization.
+    """
+    markers, files, findings = _sys_markers(ptx), _files(ptx), []
+    for name, first, body, directives in _kernels(ptx):
+        instrs, labels = _parse(body, first, files)
+        sites = {i: markers[ins.line] for i, ins in enumerate(instrs) if ins.line in markers}
+        if not sites:
+            continue
+        for i, site in sites.items():
+            ins = instrs[i]
+            if markers.pop(ins.line, None) is None or (site in _SYS_PAYLOAD and ins.opcode != _SYS_PAYLOAD[site]):
+                raise ValueError(f"PTX line {ins.line}: ambiguous or unsupported sys_comm:{site} site")
+        success, found = _sys_success(instrs, labels, sites), {}
+        for decided in _threads(instrs, labels, directives):
+            _sys_paths(instrs, labels, decided, sites, success, aliased, found)
+        findings += _findings(name, instrs, found)
+    if markers:
+        raise ValueError(f"PTX line {min(markers)}: unbound sys_comm marker")
     return findings
 
 
