@@ -185,8 +185,8 @@ SIGNALS = (
     ("kk_free", "cg0"),  # cg0 read KK -> KS may overwrite acc_a (ST chunks only)
     ("a_acc_full", "mma"),  # QK in acc_b -> cg0; U overwrites acc_b after tinv (cg0 read it)
     ("ks_full", "mma"),  # KS in acc_a -> cg1; Z overwrites after du_in_full (cg1 read it)
-    ("u_acc_full", "mma"),  # U in acc_b -> cg1; dA overwrites after u (cg1 read it)
-    ("z_acc_full", "mma"),  # Z in acc_a -> cg1; dM overwrites after z (cg1 read it)
+    ("u_acc_full", "mma"),  # U in acc_b -> cg1; dA overwrites after u (cg1's loads completed)
+    ("z_acc_full", "mma"),  # Z in acc_a -> cg1; dM overwrites after z (cg1's loads completed)
     ("da_acc_full", "mma"),  # dA in acc_b -> cg0; the next QK waits a (cg0 read it)
     ("dm_acc_full", "mma"),  # dM in acc_a -> cg0; the next KK waits dm (cg0 read it)
     ("spath_full", "mma"),  # dK state path in the inputs region -> cg2 (next dO' waits cg2_chunk)
@@ -211,7 +211,7 @@ SIGNALS = (
     ("du_in_full", "cg1"),  # fp16 dU (inputs + 32) -> Z GEMM
     ("dyp_full", "cg1"),  # dY' over dU -> K term
     ("y_full", "cg1"),  # Y and 2^g KS (y, gks regions) -> U GEMM
-    ("dstate_smem_full", "cg2"),  # sDstate written and dS read -> cg0 dot, cg1 rescale, dK inter
+    ("dstate_smem_full", "cg2"),  # sDstate written, dS loads completed -> cg0 dot, cg1 rescale, dK inter
     ("state_dot_done", "cg0"),  # cg0 read sDstate (starts free) -> cg2 may rewrite it
     ("dbeta_cg1", "cg1"),  # cg1's dBeta V-term in the beta stage -> cg0
     ("dgate_cg1", "cg1"),  # cg1's dGate part folded -> cg2
@@ -1374,7 +1374,7 @@ class GdnBprop(WarpSpecialized):
             bs = bh.index
             cumprod_fp32 = [s_cumprod[(lane % 4) * 2 + g * 8 + b, gs] for g in range(8) for b in range(2)]
             cumprod_vals = [cumprod_fp32[(kv // 4) * 2 + (kv % 2)] for kv in range(n_vals)]
-            # ---- dS *= this chunk's cumprod (after cg2 read dS into sDstate) -----------------
+            # ---- dS *= this chunk's cumprod (after cg2 loaded dS into sDstate) ---------------
             if have_dstate:
                 ph = SIG.wait(sig, ph, "dstate_smem_full")
                 cumprod_top = s_cumprod[B_T - 1, gs]
@@ -1491,6 +1491,9 @@ class GdnBprop(WarpSpecialized):
                 u_regs.append(tmem_ld("16x256b", 8, self._rows(lane_base, half, u_col)))
             uh = u.acquire(skip_fence="after", reason=AFTER_FENCE_COVERED)
             self._store_tile(v_base, offs, u_regs)
+            # The MMA overwrites acc_b with dA after u: complete the U loads (a register
+            # dependency orders no memory, PTX ISA 9.7.18.6.4.5).
+            cute.arch.fence_view_async_tmem_load()
             uh.commit()
             # The u commit's fence (every thread) ordered this group's V/dO reads before the
             # async proxy; the releases need no fence of their own (release_fence=()).
@@ -1514,6 +1517,7 @@ class GdnBprop(WarpSpecialized):
                 self._store_tile(dq_base, offs, z_regs, z_s)
             else:
                 self._store_tile(dq_base, offs, z_regs)
+            cute.arch.fence_view_async_tmem_load()  # as for U: dM core overwrites acc_a after z
             zh.commit()
             # ---- dY' = -Beta cumprod Z -> TMEM over dU ---------------------------------------
             neg_beta_cumprod = [Float32(0.0) - cumprod_vals[kv] * beta_vals[kv] for kv in range(n_vals)]
@@ -1705,6 +1709,8 @@ class GdnBprop(WarpSpecialized):
                 off = box * d * BOX + row * BOX + swizzle_xor_128b(row, in_box)
                 if row_valid:
                     st_shared_v4(base + off * 2, pack)
+        # Before dstate_smem_full lets cg1 rescale these dS columns in place.
+        cute.arch.fence_view_async_tmem_load()
         cute.arch.fence_proxy("async.shared", space="cta")
 
     @cute.jit
