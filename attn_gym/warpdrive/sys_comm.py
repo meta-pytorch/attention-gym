@@ -3,7 +3,7 @@
 One stable lane per end polls its local pad, transfers one tile and signals its peer.
 Use the same lane for the whole handle: bulk groups are per thread. Other lanes must
 fence their own generic SMEM accesses before handing stages to the async proxy.
-See formal/warpdrive/SysCommDesign.md for the cross-GPU ordering and progress assumptions;
+See docs/warpdrive/dropping-down.md for setup, watchdog and cross-GPU ordering assumptions;
 this raw protocol is not covered by Warpdrive's managed-channel liveness checks.
 """
 
@@ -221,7 +221,7 @@ class SysRing:
 
         if not self.aliased:
             raise ValueError("PyTorch symm_mem maps peers without an address hint; bind requires aliased=True")
-        if getattr(handle, "offset", 0) != 0:
+        if handle.offset != 0:
             raise ValueError("SysRing needs a dedicated allocation at offset zero, not a split pool block")
         if type(reset_pad) is not bool:
             raise TypeError("reset_pad must be a boolean")

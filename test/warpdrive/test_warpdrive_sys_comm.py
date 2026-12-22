@@ -205,6 +205,7 @@ def handle():
     return SimpleNamespace(
         rank=0,
         world_size=2,
+        offset=0,
         buffer_size=48,
         signal_pad_size=32,
         get_buffer=lambda rank, shape, dtype: buffers[rank].view(dtype).view(shape),

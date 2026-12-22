@@ -160,7 +160,9 @@ Bulk copies need 16-byte alignment, an exclusive `Barriers(1, counts=1)` pointer
 `done` and `"smem_async"` fences on local source commit and destination release.
 The default `payload="generic"` uses 4-byte words and needs no completion barrier.
 You own peer access, system-atomic signals and concurrent progress; managed liveness
-checks don't cover this protocol. Run `ptx_check.check_sys_comm(ptx, aliased=link.aliased)`
+checks don't cover this protocol. Polling traps after `timeout_ns` (default 10 min from
+`ATTN_GYM_SYMM_TIMEOUT_MS`, `0` disables), which poisons the CUDA context; the resolved
+deadline is part of the compile key. Run `ptx_check.check_sys_comm(ptx, aliased=link.aliased)`
 on fresh PTX for signal ordering, proxy fences and bulk completion, alongside
 `check_bulk_copies` for local SMEM. Neither proves peer mapping or progress.
 
