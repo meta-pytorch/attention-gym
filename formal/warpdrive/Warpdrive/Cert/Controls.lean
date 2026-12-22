@@ -236,56 +236,52 @@ theorem drainedB_of {tr u f} (h : Drained tr u f) : drainedB tr u f = true := by
   obtain ⟨w, t, n, a, l⟩ := h
   simp [drainedB, w, t, a, l]
 
-def followsB (V : View) (tr : List Event) (e f : Event) : Bool :=
-  (!e.async && !V.chan.asyncSignal f) ||
+def followsB (P : Policy) (V : View) (tr : List Event) (e f : Event) : Bool :=
+  (!e.async && !V.chan.asyncSignal e && (P.asyncRelay || !V.chan.asyncSignal f)) ||
   (e.async && V.chan.asyncSignal f && f.epoch == e.epoch && match e.act, f.act with
     | .use s _, .close t => s == t
     | _, _ => false) ||
   ((match e.act with | .use _ x => x.isBulkRead | _ => false) && drainedB tr e f)
 
-theorem followsB_of {V tr e f} (h : Follows V tr e f) : followsB V tr e f = true := by
-  rcases h with ⟨a, b⟩ | ⟨a, b, c, s, x, d, k⟩ | ⟨⟨s, x, d, k⟩, l⟩
-  · simp [followsB, a, b]
+theorem followsB_of {P V tr e f} (h : Follows P V tr e f) : followsB P V tr e f = true := by
+  rcases h with ⟨a, a', b⟩ | ⟨a, b, c, s, x, d, k⟩ | ⟨⟨s, x, d, k⟩, l⟩
+  · rcases b with b | b <;> simp [followsB, a, a', b]
   · simp only [followsB, a, b, c, d, k]; simp
   · simp only [followsB, d, k, drainedB_of l]; simp
 
 def edgeB (P : Policy) (V : View) (g : Bool) (tr : List Event) (e f : Event) : Bool :=
-  (e.who == f.who && e.time < f.time && (P.asyncRelay || followsB V tr e f)) || syncB P V g e f
+  (e.who == f.who && e.time < f.time && followsB P V tr e f) || syncB P V g e f
 
 /-- A path from `u` may continue through `e`. -/
-def passes (P : Policy) (u e : Event) : Bool := e == u || P.asyncRelay || !e.async
+def passes (u e : Event) : Bool := e == u || !e.async
 
 /-- Everything `u` happens before, by `n` rounds of closure. -/
 def after (P : Policy) (V : View) (g : Bool) (tr : List Event) (u : Event) : Nat → List Event
   | 0 => [u]
   | n + 1 => let s := after P V g tr u n
-    tr.filter fun f => s.contains f || s.any fun e => passes P u e && edgeB P V g tr e f
+    tr.filter fun f => s.contains f || s.any fun e => passes u e && edgeB P V g tr e f
 
 /-- `v` is outside a set that contains `u` and is closed under every edge a path may take. -/
 def apart (P : Policy) (V : View) (g : Bool) (tr : List Event) (u v : Event) : Bool :=
   let s := after P V g tr u tr.length
   s.contains u && !s.contains v &&
-    s.all fun e => !passes P u e || tr.all fun f => !edgeB P V g tr e f || s.contains f
+    s.all fun e => !passes u e || tr.all fun f => !edgeB P V g tr e f || s.contains f
 
 theorem apart_no_hb {P V g tr u v} (h : apart P V g tr u v = true) : ¬ HB P V g tr u v := by
   simp only [apart, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true, Bool.or_eq_true, List.contains_iff_mem] at h
   obtain ⟨⟨hu, hv⟩, closed⟩ := h
-  have stay : ∀ {e f}, HB P V g tr e f → e ∈ after P V g tr u tr.length → passes P u e = true →
+  have stay : ∀ {e f}, HB P V g tr e f → e ∈ after P V g tr u tr.length → passes u e = true →
       f ∈ after P V g tr u tr.length := by
     intro e f hb
     induction hb with
     | @po e f _ fm w l a =>
       refine fun m p => ((closed e m).resolve_left (by simp [p]) f fm).resolve_left ?_
-      have : (P.asyncRelay || followsB V tr e f) = true := by
-        rcases a with a | a
-        · simp [a]
-        · simp [followsB_of a]
-      simp [edgeB, w, l, this]
+      simp [edgeB, w, l, followsB_of a]
     | @sync e f _ fm sy =>
       exact fun m p => ((closed e m).resolve_left (by simp [p]) f fm).resolve_left (by simp [edgeB, syncB_of sy])
     | trans _ mid _ a b =>
       refine fun m p => b (a m p) ?_
-      rcases mid with x | x <;> simp [passes, x]
+      simp [passes, mid]
   intro hb
   exact absurd (stay hb hu (by simp [passes])) (by simpa using hv)
 
@@ -649,5 +645,16 @@ theorem elected_commit : ¬ RaceFree .all elected :=
 /-- A checker that skips the fences would violate the contract. -/
 theorem contract_discriminates : ¬ CertContract fun P V => V.seated P && V.links P := fun h =>
   dropped_proxy_fence (h _ _ (by decide +kernel)).raceFree
+
+/-- Without a consumer wait, an asynchronous commit does not order its effect before the issuer's
+next access on the same lane, even with `asyncRelay := true`. -/
+def solo : View where
+  chan := { depth := 1, producers := [{ role := 0, mech := .umma }], consumers := [],
+            writes := [acc, st], reads := [] }
+  roles := [{ lanes := 1, body := ops [.take .producer, .use .producer 0 acc, .close .producer 0,
+                                       .take .producer, .use .producer 0 st, .close .producer 0] }]
+
+theorem issuer_reuse : ¬ RaceFree .all solo :=
+  racy_not_raceFree (ts := [(⟨0, 0, 0⟩, 6, [])]) (i := 1) (j := 4) (r := 0) (by decide +kernel)
 
 end Warpdrive.Cert.Controls

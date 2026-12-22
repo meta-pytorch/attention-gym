@@ -299,8 +299,8 @@ def Chan.asyncSignal (c : Chan) (f : Event) : Bool :=
 /-- Whether the order of a lane's operations orders `e` before `f` in PTX. Asynchronous effects are
 "not part of the program order" (§8.9.1.1). One is followed only by its completion: the signal of
 its own lease, or a bulk wait for its group. An asynchronous signal is preceded by those effects only. -/
-def Follows (V : View) (tr : List Event) (e f : Event) : Prop :=
-  (e.async = false ∧ V.chan.asyncSignal f = false) ∨
+def Follows (P : Policy) (V : View) (tr : List Event) (e f : Event) : Prop :=
+  (e.async = false ∧ V.chan.asyncSignal e = false ∧ (P.asyncRelay = true ∨ V.chan.asyncSignal f = false)) ∨
   (e.async = true ∧ V.chan.asyncSignal f = true ∧ f.epoch = e.epoch ∧ ∃ s x, e.act = .use s x ∧ f.act = .close s) ∨
   ((∃ s x, e.act = .use s x ∧ x.isBulkRead = true) ∧ Drained tr e f)
 
@@ -310,10 +310,10 @@ completion after the effect, but the completion "does not transitively establish
 respect to prior instructions from the issuing thread". With it, a signal of any mechanism extends
 the order of its lane. The two differ where an MMA or a fill stands between two accesses. -/
 inductive HB (P : Policy) (V : View) (generic : Bool) (tr : List Event) : Event → Event → Prop where
-  | po {e f} : e ∈ tr → f ∈ tr → e.who = f.who → e.time < f.time → (P.asyncRelay = true ∨ Follows V tr e f) →
+  | po {e f} : e ∈ tr → f ∈ tr → e.who = f.who → e.time < f.time → Follows P V tr e f →
       HB P V generic tr e f
   | sync {e f} : e ∈ tr → f ∈ tr → Syncs P V generic e f → HB P V generic tr e f
-  | trans {e f g} : HB P V generic tr e f → (P.asyncRelay = true ∨ f.async = false) → HB P V generic tr f g →
+  | trans {e f g} : HB P V generic tr e f → f.async = false → HB P V generic tr f g →
       HB P V generic tr e g
 
 /-- `f` completes `u` for the rule `k`, in `u`'s own lane. With `waitSt`, a `tcgen05.ld` also completes
