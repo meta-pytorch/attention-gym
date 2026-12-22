@@ -384,10 +384,3 @@ def mma_ts_tf32_op(idesc: cutlass.Constexpr[int], tmem_a, desc_b, tmem_d, accumu
                 Int32(idesc).ir_value(),
                 cutlass.Boolean(acc).ir_value(),
             )
-
-
-@cute.jit
-def tf32_k_major_desc(addr):
-    """Shared-memory descriptor of a K-major fp32 16 x 16 tile at ``addr``
-    (``kda_common.tf32_k_major_tile``: unswizzled, leading byte offset 128, stride 512)."""
-    return smem_desc(addr, 128, 512, SWIZZLE_NONE)

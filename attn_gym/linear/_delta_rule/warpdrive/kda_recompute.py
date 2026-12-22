@@ -147,8 +147,8 @@ from .kda_common import (
     raw_beta_wait,
     solve_mma,
     solve_mma_desc,
+    solve_smem_layout,
     solve_tile,
-    solve_tile_bytes,
     solve_tile_desc,
     solve_type,
     spin_wait,
@@ -158,7 +158,6 @@ from .kda_common import (
     store_solve_tile,
     sts_f32,
     sts_tf32x8,
-    swz32,
     umma_commit,
     warp_arrive,
 )
@@ -220,7 +219,6 @@ class KdaRecomputeParams:
     s_kdecay: Int32
     s_krestore: Int32
     s_kinv: Int32  # fp32 (tf32) under tf32 decay products
-    s_tinv: Int32
     s_ckpt: Int32
     s_beta: Int32
 
@@ -1084,9 +1082,6 @@ class KdaRecompute(WarpSpecialized):
         me: Local,
     ):
         lane = me.lane
-        t_row = (lane & 7) + (8 if (lane // 8) & 1 else 0)
-        t_col = 8 if lane // 8 >= 2 else 0
-        t_idx = t_row * B_T + swz32(t_row, t_col)
         kd_offs, ki_offs = decay_fragment_offsets(lane, self.d_k, self.tf32_decay)
         row_lo = lane // 4
         row_hi = row_lo + 8
@@ -1119,12 +1114,9 @@ class KdaRecompute(WarpSpecialized):
                         bs = beta_hi if cutlass.const_expr(p % 2 == 1) else beta_lo
                         l_regs[2 * p], l_regs[2 * p + 1] = fmul2(l_regs[2 * p], l_regs[2 * p + 1], bs, bs)
                     bh.release()
-                    solve = self.solve_type
-                    t = invert_solve(l_regs, lane, solve)
+                    t = invert_solve(l_regs, lane, self.solve_type)
                     with tinv.produce() as th:
-                        th.access(write=True, by="threads")
-                        s_t = params.s_tinv + th.index * solve_tile_bytes(solve)
-                        store_solve_tile(s_t, t, lane, t_idx, solve)
+                        store_solve_tile(th.view(write=True), t, lane)
                     kh.release()
                 sched, tile = next_tile(sched)
             work.advance()
@@ -1243,11 +1235,7 @@ class KdaRecompute(WarpSpecialized):
                     qh.access(read=True, by="umma")
                     # ---- U = T Y ----------------------------------------------------------------
                     th = tinv.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
-                    th.access(read=True, by="umma")
-                    desc_t = solve_tile_desc(
-                        params.s_tinv + th.index * solve_tile_bytes(self.solve_type),
-                        self.solve_type,
-                    )
+                    desc_t = solve_tile_desc(th.view(read=True, by="umma"))
                     with self.trace_region("yin.wait"):
                         spin_wait(tstate + YIN, n_y & 1)
                     n_y += 1
@@ -1331,7 +1319,6 @@ class KdaRecompute(WarpSpecialized):
             s_kdecay=addr["Kdecay"],
             s_krestore=addr["Krestore"],
             s_kinv=addr["Kinv"],
-            s_tinv=addr["Tinv"],
             s_ckpt=addr["Ckpt"],
             s_beta=addr["Beta"],
         )
@@ -1377,7 +1364,7 @@ class KdaRecompute(WarpSpecialized):
             "Kdecay": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Krestore": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Kinv": cute.make_layout((d_k * B_T, DECAY_STAGES)),
-            "Tinv": cute.make_layout((B_T * B_T, INTER_STAGES)),
+            "Tinv": solve_smem_layout(self.solve_type, INTER_STAGES),
             "K": cute.make_layout((d_k * B_T, RAW_STAGES)),
             "V": cute.make_layout((d_v * B_T, RAW_STAGES)),
             "Gate": cute.make_layout((d_k * B_T, RAW_STAGES)),

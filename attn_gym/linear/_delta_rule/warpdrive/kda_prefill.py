@@ -156,8 +156,8 @@ from .kda_common import (
     raw_beta_wait,
     solve_mma,
     solve_mma_desc,
+    solve_smem_layout,
     solve_tile,
-    solve_tile_bytes,
     solve_tile_desc,
     solve_type,
     spin_wait,
@@ -170,7 +170,6 @@ from .kda_common import (
     store_tmem_state,
     sts_f32,
     sts_tf32x8,
-    swz32,
     umma_commit,
     uncut_work,
     warp_arrive,
@@ -293,8 +292,6 @@ class KdaPrefillParams:
     s_qdecay: Int32
     s_krestore: Int32
     s_kinv: Int32  # fp32 (tf32) under tf32 decay products
-    s_a: Int32
-    s_tinv: Int32
     s_o: Int32
     s_beta: Int32
 
@@ -498,7 +495,6 @@ class KdaPrefill(WarpSpecialized):
         acc_idesc = instr_desc(f32, io_t, io_t, m=d_v, n=B_T)
         self.ks_desc = MmaDesc(M=d_v, N=B_T, K=d_k, bpe_a=2, bpe_b=2, idesc=acc_idesc)
         self.t_desc = solve_mma_desc(d_v, solve_t)
-        self.tile_bytes = solve_tile_bytes(solve_t)
         self.kr_desc = MmaDesc(
             M=d_v,
             N=self.n_update,
@@ -1549,9 +1545,6 @@ class KdaPrefill(WarpSpecialized):
 
     @cute.jit
     def inverse_offsets(self, lane):
-        t_row = (lane & 7) + (8 if (lane // 8) & 1 else 0)
-        t_col = 8 if lane // 8 >= 2 else 0
-        t_idx = t_row * B_T + swz32(t_row, t_col)
         kd_offs, ki_offs = decay_fragment_offsets(lane, self.d_k, self.tf32_decay)
         row_lo = lane // 4
         row_hi = row_lo + 8
@@ -1559,7 +1552,7 @@ class KdaPrefill(WarpSpecialized):
         # in front of the beta loads, and the T_inv chain, on the d128 critical path, waits.
         beta_lo_off = opaque_i32(4 * row_lo)
         beta_hi_off = opaque_i32(4 * row_hi)
-        return kd_offs, ki_offs, t_idx, row_lo, beta_lo_off, beta_hi_off
+        return kd_offs, ki_offs, row_lo, beta_lo_off, beta_hi_off
 
     @role(warps=12, regs=56)
     @cute.jit
@@ -1604,7 +1597,7 @@ class KdaPrefill(WarpSpecialized):
 
     @cute.jit
     def publish_chunk_inverse(self, params, decay_keys, beta_weights, chunk_inverse, epoch, lane, offsets):
-        kd_offs, ki_offs, t_idx, row_lo, beta_lo_off, beta_hi_off = offsets
+        kd_offs, ki_offs, row_lo, beta_lo_off, beta_hi_off = offsets
         kh = decay_keys.wait()
         acc = cute.make_rmem_tensor((8,), Float32)
         for i in cutlass.range_constexpr(8):
@@ -1635,9 +1628,7 @@ class KdaPrefill(WarpSpecialized):
             bh.release()
         t = invert_solve(l_regs, lane, self.solve_type)
         with chunk_inverse.produce() as th:
-            th.access(write=True, by="threads")
-            s_t = params.s_tinv + th.index * self.tile_bytes
-            store_solve_tile(s_t, t, lane, t_idx, self.solve_type)
+            store_solve_tile(th.view(write=True), t, lane)
         kh.release()
         return decay_keys, beta_weights, chunk_inverse
 
@@ -1658,9 +1649,6 @@ class KdaPrefill(WarpSpecialized):
         me: Local,
     ):
         lane = me.lane
-        a_row = (lane & 7) + (8 if (lane // 8) & 1 else 0)
-        a_col = 8 if lane // 8 >= 2 else 0
-        a_idx = a_row * B_T + swz32(a_row, a_col)
         qd_offs, ki_offs = decay_fragment_offsets(lane, self.d_k, self.tf32_decay)
         while work.valid:
             unit, _, _ = work.item
@@ -1688,9 +1676,7 @@ class KdaPrefill(WarpSpecialized):
                         c = (i // 4) * 8 + 2 * (lane % 4) + (i % 2)
                         acc[i] = acc[i] if r >= c else Float32(0.0)
                     with causal_scores.produce() as ah:
-                        ah.access(write=True, by="threads")
-                        s_a = params.s_a + ah.index * self.tile_bytes
-                        store_solve_tile(s_a, acc, lane, a_idx, self.solve_type)
+                        store_solve_tile(ah.view(write=True), acc, lane)
                     kh.release()
                     qh.release()
                     if local > 0:
@@ -1851,8 +1837,7 @@ class KdaPrefill(WarpSpecialized):
                     umma_commit(kh.empty_barrier, elect)
                     # ---- U = T_inv Y ------------------------------------------------------------
                     th = chunk_inverse.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
-                    th.access(read=True, by="umma")
-                    desc_t = solve_tile_desc(params.s_tinv + th.index * self.tile_bytes, self.solve_type)
+                    desc_t = solve_tile_desc(th.view(read=True, by="umma"))
                     with self.trace_region("residual_ready.wait"):
                         spin_wait(state_signals + STATE_SLOT["residual_ready"], n_y & 1)
                     n_y += 1
@@ -1884,8 +1869,7 @@ class KdaPrefill(WarpSpecialized):
                     umma_commit(state_signals + STATE_SLOT["right_state_updated_even"] + (cum & 1), elect)
                     # ---- O += U A -------------------------------------------------------------
                     ah = causal_scores.wait()
-                    ah.access(read=True, by="umma")
-                    desc_a = solve_tile_desc(params.s_a + ah.index * self.tile_bytes, self.solve_type)
+                    desc_a = solve_tile_desc(ah.view(read=True, by="umma"))
                     if cutlass.const_expr(self.tf32_solve):  # U's tf32 copy
                         with self.trace_region("tf32_output_operand_ready.wait"):
                             spin_wait(
@@ -1980,8 +1964,6 @@ class KdaPrefill(WarpSpecialized):
             s_qdecay=addr["Qdecay"],
             s_krestore=addr["Krestore"],
             s_kinv=addr["Kinv"],
-            s_a=addr["A"],
-            s_tinv=addr["Tinv"],
             s_o=addr["O"],
             s_beta=addr["Beta"],
         )
@@ -2040,8 +2022,8 @@ class KdaPrefill(WarpSpecialized):
             "Qdecay": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Krestore": cute.make_layout((d_k * B_T, DECAY_STAGES)),
             "Kinv": cute.make_layout((d_k * B_T, DECAY_STAGES)),
-            "A": cute.make_layout((B_T * B_T, INTER_STAGES)),
-            "Tinv": cute.make_layout((B_T * B_T, INTER_STAGES)),
+            "A": solve_smem_layout(self.solve_type, INTER_STAGES),
+            "Tinv": solve_smem_layout(self.solve_type, INTER_STAGES),
             "Q": cute.make_layout((d_k * B_T, self.raw_stages)),
             "K": cute.make_layout((d_k * B_T, self.raw_stages)),
             "V": cute.make_layout((d_v * B_T, self.raw_stages)),

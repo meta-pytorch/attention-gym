@@ -138,6 +138,7 @@ from attn_gym.warpdrive.primitives.ragged_tma import (
 )
 from attn_gym.warpdrive.primitives.tma_tiles import (
     boxes_at,
+    smem_box,
     swizzled_box,
     tma_load_boxes,
 )
@@ -178,6 +179,7 @@ from .kda_common import (
     solve_mma,
     solve_mma_desc,
     solve_tile,
+    solve_tile_desc,
     store_solve_operand,
     store_tf32_k_major,
     sts_f32,
@@ -226,7 +228,6 @@ from .umma import (
     mma_tmem_access,
     mma_ts_all_op,
     smem_desc,
-    tf32_k_major_desc,
 )
 
 RAW_STAGES = 2
@@ -2044,8 +2045,8 @@ class KdaBprop(WarpSpecialized):
                         l_regs[i] = lower * b
                     if cutlass.const_expr(self.tf32_solve):
                         t = invert_solve(l_regs, lane, Float32)
-                        store_tf32_k_major(params.s_inter + TF32_TILE, t, lane)
-                        store_tf32_k_major(params.s_inter + 2 * TF32_TILE, t, lane, transpose=True)
+                        store_tf32_k_major(_tf32_tile(params.s_inter + TF32_TILE), t, lane)
+                        store_tf32_k_major(_tf32_tile(params.s_inter + 2 * TF32_TILE), t, lane, transpose=True)
                     else:
                         t = invert_unit_lower_16x16_fragments(l_regs, lane, io)
                         inter = params.s_inter + th.index * (self.inter_tiles * TILE)
@@ -2150,7 +2151,7 @@ class KdaBprop(WarpSpecialized):
                     for i in cutlass.range_constexpr(8):
                         acc[i] = acc[i] if (incl >> i) & 1 else Float32(0.0)
                     if cutlass.const_expr(self.tf32_solve):
-                        store_tf32_k_major(params.s_inter, acc, lane, transpose=True)
+                        store_tf32_k_major(_tf32_tile(params.s_inter), acc, lane, transpose=True)
                     else:
                         inter = params.s_inter + ah.index * (self.inter_tiles * TILE)
                         _store_tile(inter, frag, acc, io)
@@ -2306,9 +2307,9 @@ class KdaBprop(WarpSpecialized):
         d_ki_t0 = smem_desc(params.s_kinv, B_T * 128, 1024, sw128)
         d_int0 = smem_desc(params.s_inter, 16, 256, SWIZZLE_32B)
         if cutlass.const_expr(self.tf32_solve):
-            solve_a = desc_opaque(tf32_k_major_desc(params.s_inter))
-            solve_t = desc_opaque(tf32_k_major_desc(params.s_inter + TF32_TILE))
-            solve_tt = desc_opaque(tf32_k_major_desc(params.s_inter + 2 * TF32_TILE))
+            solve_a = solve_tile_desc(_tf32_tile(params.s_inter))
+            solve_t = solve_tile_desc(_tf32_tile(params.s_inter + TF32_TILE))
+            solve_tt = solve_tile_desc(_tf32_tile(params.s_inter + 2 * TF32_TILE))
         d_dv0 = smem_desc(params.s_dv, 16, 1024, sw128)
         d_dstate_t0 = smem_desc(params.s_dstate, d_v * 128, 1024, sw128)
         d_u0 = smem_desc(params.s_u, 16, 1024, sw128)
@@ -2563,9 +2564,9 @@ class KdaBprop(WarpSpecialized):
     @cute.jit
     def store_pair_tiles(self, base, tile: cutlass.Constexpr, transposed: cutlass.Constexpr, acc, lane, scale=None):
         if cutlass.const_expr(self.tf32_solve):
-            store_tf32_k_major(base + tile, acc, lane)
+            store_tf32_k_major(_tf32_tile(base + tile), acc, lane)
             adjoint = acc if cutlass.const_expr(scale is None) else [acc[i] * scale for i in range(8)]
-            store_tf32_k_major(base + transposed, adjoint, lane, transpose=True)
+            store_tf32_k_major(_tf32_tile(base + transposed), adjoint, lane, transpose=True)
         else:
             _store_tiles_tf32(base, tile, transposed, acc, lane, scale)
 
@@ -2855,6 +2856,12 @@ class KdaBprop(WarpSpecialized):
 
 
 # ---- module helpers -------------------------------------------------------------------------
+
+
+@cute.jit
+def _tf32_tile(addr):
+    """One K-major view in the shared Inter and Inter32 workspaces."""
+    return smem_box(Float32, addr, tf32_k_major_tile(), align=16)
 
 
 @cute.jit
