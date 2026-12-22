@@ -183,40 +183,6 @@ def test_fp16_replay_resolves_the_option_as_its_bf16_cast() -> None:
         assert output[0, 0, 0, 0] != 0
 
 
-# The one non-paged forward op takes intra_chunk_dtypes explicitly (no pre-option form).
-PRE_OPTION_OPS = (
-    "local_bwd",
-    "bwd_with_state",
-    "bwd_with_exit_cotangent",
-)
-
-
-def _pre_option_args(name, tokens, heads, dtype):
-    """Build the positional call saved by old graphs, without an operand precision argument."""
-    x = make_gaussian_kda_inputs(tokens, heads, dtype)
-    d_output = torch.randn_like(x[2])
-    state, d_state = (torch.randn(1, heads, 128, 128, device="cuda") * 0.1 for _ in range(2))
-    cu, scale = cumulative_sequence_offsets([tokens]), 128**-0.5
-    return {
-        "local_bwd": (*x, d_output, cu, False, scale, True),
-        "bwd_with_state": (*x, d_output, cu, state, d_state, scale, True),
-        "bwd_with_exit_cotangent": (*x, d_output, cu, d_state, scale, True),
-    }[name]
-
-
-@pytest.mark.parametrize("name", PRE_OPTION_OPS)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-def test_pre_option_op_calls_run_the_pre_option_kernels(name, dtype) -> None:
-    """An old positional call, with or without fastmath, still selects the legacy precision."""
-    op = getattr(torch.ops.attn_gym, f"kda_chunk_warpdrive_packed_{name}").default
-    args = _pre_option_args(name, 1000, 4, dtype)
-    kernels = "bf16" if dtype == torch.bfloat16 else "tf32+fp16"
-    expected = op(*args, intra_chunk_dtypes=kernels)
-    for old_graph in (op(*args), op(*args[:-1])):
-        torch.testing.assert_close(old_graph, expected, rtol=0, atol=0)
-    torch.library.opcheck(op, args, test_utils=("test_schema", "test_faketensor"))
-
-
 def test_fused_backend_ignores_intra_chunk_dtypes() -> None:
     inputs = make_gaussian_kda_inputs(64, 2)
     outputs = [

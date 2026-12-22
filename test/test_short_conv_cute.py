@@ -15,6 +15,8 @@ import triton.language as tl
 
 pytest.importorskip("cutlass")
 
+from cutlass import Int32, cute
+
 import attn_gym.linear.short_conv.cute as cute_backend
 from attn_gym.linear.short_conv import activations, backward, causal_conv1d, causal_conv1d_decode, paged_causal_conv1d
 from attn_gym.linear.short_conv.cute import (
@@ -25,7 +27,7 @@ from attn_gym.linear.short_conv.cute import (
     _candidate_configs,
     tune_causal_conv1d,
 )
-from attn_gym.linear.short_conv.forward import EMPTY_SEQUENCES_PER_ITEM
+from attn_gym.linear.short_conv.forward import EMPTY_SEQUENCES_PER_ITEM, CausalConv1dPagedForward
 from attn_gym.linear.short_conv.ops import (
     short_conv_backward_op as _backward_op,
 )
@@ -2184,6 +2186,31 @@ def test_paged_short_conv_prefill_owns_sequences_at_every_tile_offset(times_per_
     lengths[-1] += -sum(lengths) % times_per_block  # The active endpoint is a tile boundary.
     lengths += [1] * (2 * times_per_block)  # Reach the offsets the pattern above misses.
     _check_paged_prefill_layout([*lengths, 0, 0], width, times_per_block, dtype)
+
+
+class _SlowOddTiles(CausalConv1dPagedForward):
+    """Paged prefill whose odd time tiles start long after the even ones finish."""
+
+    @cute.jit
+    def run_item(self, params, thread_idx: Int32, item):
+        time_block, channel_block, batch = item
+        zero = Int32(0)
+        if time_block % 2 == 1:
+            for _ in range(20000):
+                zero = Int32(params.cu_seqlens[zero])  # cu_seqlens[0] is 0; each load waits for the last
+        CausalConv1dPagedForward.run_item(self, params, thread_idx, (time_block + zero, channel_block, batch))
+
+
+def test_paged_short_conv_prefill_does_not_race_the_history_advance(monkeypatch):
+    """A tile that computed another tile's early outputs would read history that tile overwrites.
+    At normal speed it reads first and gets the right bits, so delay the odd tiles."""
+    # Skip the disk cache: its key does not cover edits to a kernel class defined in a test.
+    compile_slow = functools.cache(cute_backend._compile_paged_forward.__wrapped__)
+    monkeypatch.setattr(cute_backend, "CausalConv1dPagedForward", _SlowOddTiles)
+    monkeypatch.setattr(cute_backend, "_compile_paged_forward", compile_slow)
+    torch.manual_seed(163)
+    # The third sequence resumes a history and starts on the last token of an even tile.
+    _check_paged_prefill_layout([6, 1, 5], 4, 4, torch.bfloat16)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
