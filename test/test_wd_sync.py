@@ -484,6 +484,13 @@ KERNELS = [
         ("bf16", "fp32", 128, 128, 152),
         {"beta_dtype": "fp32", **TF32_BF16},
     ),
+    # The backward's transition alone, on its own role layout.
+    (
+        "kda_summary",
+        "KdaSummary",
+        ("bf16", "fp32", 128, 128, 152),
+        {"beta_dtype": "fp32", "transition_only": True, **TF32_BF16},
+    ),
 ]
 KERNELS += [
     ("gdn_prefill", "GdnPrefillCompute", ("bf16", "bf16", 128, 128, 1, True, True, False), {}),
