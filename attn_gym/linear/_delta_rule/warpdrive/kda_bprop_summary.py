@@ -157,11 +157,9 @@ from .ptx import (
     st_shared_v4,
     stmatrix,
     swizzle_xor_128b,
-    tmem_ld,
-    tmem_st,
 )
 from .ragged import make_ragged_tmas
-from .tmem_tiles import lane_half
+from .tmem_tiles import lane_half, load_tmem, pack_operand, store_operand, store_tmem, tmem_tile
 from .umma import (
     SWIZZLE_32B,
     SWIZZLE_128B,
@@ -808,9 +806,12 @@ class KdaBpropSummary(WarpSpecialized):
             value_dim = warp * 16 + lane % 16
             row_valid = lane < 16
         frag_lanes = m64_lanes if self.d_v == 64 else None
-        lane0 = (32 * (me.tmem_row // 32)) << 16
-        hi = 16 << 16  # the upper 16 lanes of this warp's 32
-        cols = {name: lane0 + tmem.ptr(name).toint() for name in ("dstate", "dstate_in", "du", "dy", "nbdy")}
+        # Using the uniform warp for these too grows the seeded FP16 summary stack by 16 bytes.
+        tmem_warp = me.tmem_row // 32
+        state = tmem_tile(tmem, "dstate", tmem_warp, self.d_k)
+        state_in = tmem_tile(tmem, "dstate_in", tmem_warp, self.d_k // 2, Int32)
+        du, dy = (tmem_tile(tmem, name, tmem_warp, B_T) for name in ("du", "dy"))
+        nbdy = tmem_tile(tmem, "nbdy", tmem_warp, B_T // 2, Int32)
         du_in = solve_tile(tmem, "du_in", warp, self.solve_t)
         beta_col = (lane % 4) * 2
         value_base = warp * (self.d_v // 4)
@@ -831,7 +832,7 @@ class KdaBpropSummary(WarpSpecialized):
                         seed = compute_end == (end - start + B_T - 1) // B_T
                         tmem.access("dstate", write=True)
                         tmem.access("dstate_in", write=True)
-                        self.seed(params, dh, cols, seq, head, value_dim, seed)
+                        self.seed(params, dh, state, state_in, seq, head, value_dim, seed)
                     th.release()
                 else:
                     with dscale.consume():
@@ -847,15 +848,15 @@ class KdaBpropSummary(WarpSpecialized):
                 # Stage dU for the dY product.
                 th = trip.wait()
                 tmem.access("du", read=True, lanes=frag_lanes)
-                du_lo = tmem_ld("16x256b", 2, cols["du"])
+                du_lo = load_tmem(lane_half(du, 0))
                 if cutlass.const_expr(self.d_v == 128):
-                    du_hi = tmem_ld("16x256b", 2, cols["du"] + hi)
+                    du_hi = load_tmem(lane_half(du, 1))
                 have = cutlass.Boolean(True) if cutlass.const_expr(self.seeded) else r > 0
                 if have:  # scale_du loads the state term only on this path.
                     tmem.access("dy", read=True, lanes=frag_lanes)
-                du_lo = scale_du(du_lo, params.scale, cols["dy"], have)
+                du_lo = scale_du(du_lo, params.scale, lane_half(dy, 0), have)
                 if cutlass.const_expr(self.d_v == 128):
-                    du_hi = scale_du(du_hi, params.scale, cols["dy"] + hi, have)
+                    du_hi = scale_du(du_hi, params.scale, lane_half(dy, 1), have)
                 # Scale dO between the unscaled dU read and the Q-term read; trip orders both.
                 addr = params.s_do + ((base + r) & 1) * self.do_stage_bytes
                 stage_scaled_do(addr, addr, ov_lo, params.scale, io)
@@ -871,18 +872,18 @@ class KdaBpropSummary(WarpSpecialized):
                 # ---- dY -> (-beta dY)16, the K term's A operand -----------------------------------
                 th = trip.wait()
                 tmem.access("dy", read=True, lanes=frag_lanes)
-                dy_lo = tmem_ld("16x256b", 2, cols["dy"])
+                dy_lo = load_tmem(lane_half(dy, 0))
                 if cutlass.const_expr(self.d_v == 128):
-                    dy_hi = tmem_ld("16x256b", 2, cols["dy"] + hi)
+                    dy_hi = load_tmem(lane_half(dy, 1))
                 cute.arch.fence_view_async_tmem_load()
                 bh = beta.wait()
                 s_beta = bh.view(read=True).iterator.toint()
                 betas = [lds_f32(s_beta + 4 * (beta_col + c)) for c in (0, 1, 8, 9)]
                 bh.release()
                 tmem.access("nbdy", write=True, lanes=frag_lanes)
-                self.stage_neg_beta_dy(cols["nbdy"], dy_lo, betas)
+                self.stage_neg_beta_dy(lane_half(nbdy, 0), dy_lo, betas)
                 if cutlass.const_expr(self.d_v == 128):
-                    self.stage_neg_beta_dy(cols["nbdy"] + hi, dy_hi, betas)
+                    self.stage_neg_beta_dy(lane_half(nbdy, 1), dy_hi, betas)
                 th.release()
                 # ---- D: rescale and D16 for the next chunk, or store C ------------------------------
                 th = trip.wait()
@@ -890,10 +891,10 @@ class KdaBpropSummary(WarpSpecialized):
                     with dscale.consume() as dh:
                         tmem.access("dstate", read=True, write=True)
                         tmem.access("dstate_in", write=True)
-                        self.rescale(dh, cols)
+                        self.rescale(dh, state, state_in)
                 elif write_start == 0:
                     tmem.access("dstate", read=True)
-                    self.store(out, cols, seq, head, value_dim, row_valid)
+                    self.store(out, state, seq, head, value_dim, row_valid)
                 th.release()
             if n_chunks == 0 and row_valid:
                 # An item without chunks passes the exit cotangent through (cold path).
@@ -914,27 +915,25 @@ class KdaBpropSummary(WarpSpecialized):
         store_solve_operand(dst, frag, Float32)
 
     @cute.jit
-    def seed(self, params, dh, cols, seq, head, value_dim, seed):
+    def seed(self, params, dh, state, state_in, seq, head, value_dim, seed):
         """Seed D16 from the unscaled exit cotangent and D from its decayed FP32 value."""
         src = params.d_final_state[seq, head, value_dim, None]
         s_scale = dh.view(read=True).iterator.toint()
         for i in cutlass.range(self.d_k // 16, unroll=1):
             vals = load_state(cute.local_tile(src, (16,), (i,)))
             vals = [cutlass.select_(seed, v, Float32(0.0)) for v in vals]
-            words = [  # D16 = 16-bit(dS_end)
-                fp32_to_fp16(vals[2 * p], vals[2 * p + 1], dtype=self.io_dtype) for p in range(8)
-            ]
+            words = pack_operand(vals, self.io_dtype)  # D16 = 16-bit(dS_end)
             for grp in cutlass.range_constexpr(4):
                 f = ld_shared_f32(s_scale + 4 * (i * 16 + grp * 4), 4)
                 for t in cutlass.range_constexpr(2):
                     k = grp * 4 + 2 * t
                     vals[k], vals[k + 1] = fmul2(vals[k], vals[k + 1], f[2 * t], f[2 * t + 1])
-            tmem_st("32x32b", cols["dstate"] + i * 16, vals)
-            tmem_st("32x32b", cols["dstate_in"] + i * 8, words)
+            store_tmem(cute.local_tile(state, (16, 32), (i, 0)), vals)
+            store_tmem(cute.local_tile(state_in, (8, 32), (i, 0)), words)
 
     @cute.jit
-    def stage_neg_beta_dy(self, col, dy, betas):
-        """``-(beta dY)`` of 16 TMEM lanes x 16 tokens -> its packed 16-bit operand at ``col``."""
+    def stage_neg_beta_dy(self, dst, dy, betas):
+        """``-(beta dY)`` of 16 TMEM lanes x 16 tokens -> its packed 16-bit operand at ``dst``."""
         b0, b1, b8, b9 = betas
         words = []
         for e2 in cutlass.range_constexpr(4):
@@ -942,14 +941,15 @@ class KdaBpropSummary(WarpSpecialized):
             lo, hi = (b8, b9) if cutlass.const_expr(e >= 4) else (b0, b1)
             s0, s1 = fmul2(dy[e], dy[e + 1], lo, hi)
             words.append(fp32_to_fp16(-s0, -s1, dtype=self.io_dtype))
-        tmem_st("16x128b", col, words)
+        store_tmem(dst, words)
 
     @cute.jit
-    def rescale(self, dh, cols):
+    def rescale(self, dh, state, state_in):
         """Stage the dU operand before rescaling D for the next chunk."""
         s_scale = dh.view(read=True).iterator.toint()
         for i in cutlass.range(self.d_k // 32, unroll=1):
-            vec = tmem_ld("32x32b", 32, cols["dstate"] + i * 32)
+            frag = cute.local_tile(state, (32, 32), (i, 0))
+            vec = load_tmem(frag)
             cute.arch.fence_view_async_tmem_load()
             scaled = []
             for grp in cutlass.range_constexpr(8):
@@ -958,16 +958,15 @@ class KdaBpropSummary(WarpSpecialized):
                     k = grp * 4 + 2 * t
                     s0, s1 = fmul2(vec[k], vec[k + 1], f[2 * t], f[2 * t + 1])
                     scaled += [s0, s1]
-            words = [fp32_to_fp16(vec[2 * p], vec[2 * p + 1], dtype=self.io_dtype) for p in range(16)]
-            tmem_st("32x32b", cols["dstate_in"] + i * 16, words)
-            tmem_st("32x32b", cols["dstate"] + i * 32, scaled)
+            store_operand(cute.local_tile(state_in, (16, 32), (i, 0)), vec, self.io_dtype)
+            store_tmem(frag, scaled)
 
     @cute.jit
-    def store(self, out, cols, seq, head, value_dim, row_valid):
+    def store(self, out, state, seq, head, value_dim, row_valid):
         """C: TMEM -> ``d_initial_state[seq, head, value_dim]``."""
         row_addr = (out.iterator + out.layout((seq, head, value_dim, 0))).toint()
         for i in cutlass.range_constexpr(self.d_k // 32):
-            vals = tmem_ld("32x32b", 32, cols["dstate"] + i * 32)
+            vals = load_tmem(cute.local_tile(state, (32, 32), (i, 0)))
             cute.arch.fence_view_async_tmem_load()
             if row_valid:
                 for g in cutlass.range_constexpr(8):
