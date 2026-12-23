@@ -13,8 +13,17 @@ open FencePolicy (Kind)
 
 /-! ## Lexing -/
 
-/-- A form feed separates tokens for `ptxas`, though not for `Char.isWhitespace`. -/
+/-- A form feed separates tokens for `ptxas`, though not for `Char.isWhitespace`. So `String.trim` keeps one, and a token
+with it matches nothing the decoder knows. From such a token the decoder may only know less: never let a check pass
+because a token is not something. -/
 def blank (c : Char) : Bool := c.isWhitespace || c == '\x0c' || c == '\x0b'
+
+/-- An identifier (PTX ISA 9.5 §4.4). -/
+def identifier (s : String) : Bool :=
+  let follow (c : Char) := c.isAlphanum || c == '_' || c == '$'
+  match s.toList with
+  | [] => false
+  | c :: cs => cs.all follow && (c.isAlpha || ((c == '_' || c == '$' || c == '%') && !cs.isEmpty))
 
 /-- Split at top-level commas: `{..}` and `[..]` keep theirs. -/
 def operands (s : String) : List String :=
@@ -176,13 +185,14 @@ def exact (n : Names) (op : String) (args : List String) : Option (List Instr) :
   | ["shfl", "sync", "idx", "b32"], [d, a, "0", "31", "-1"] => return [.cast (← n.reg d) (← n.reg a)]
   | _, _ => none
 
-/-- `ld.param` from a constant address: each register gets a value of the launch. -/
+/-- `ld.param` from a constant address: each register gets a value of the launch. The address must be a
+name. It is not enough that it is no register, or `[\faddr]` would pass for a register `addr`. -/
 def parameter (n : Names) (op : String) (args : List String) : Option (List Instr) := do
   guard (op.startsWith "ld.param.")
   let [d, a] := args | none
   let w ← bits op
   let x ← ((← inside "[" "]" a).splitOn "+").head?
-  guard (!x.trim.startsWith "%" && (n.reg x.trim).isNone)
+  guard (identifier x.trim && !x.trim.startsWith "%" && (n.reg x.trim).isNone)
   let ds := match inside "{" "}" d with | some b => operands b | none => [d]
   (ds.mapIdx fun i r => (i, r)).filter (·.2 != "_") |>.mapM fun (i, r) => return .alu (← n.reg r) (.mov w) [.launch s!"{op} {a} {i}"]
 
@@ -294,13 +304,6 @@ def Body.instruction (b : Body) (line : Nat) (text : String) : Except String Bod
       | .havoc ds => .op (.havoc ds)
       | .nop => .op .nop
       | _ => .op (.bad s!"guarded {op}"))
-
-/-- An identifier (PTX ISA 9.5 §4.4). -/
-def identifier (s : String) : Bool :=
-  let follow (c : Char) := c.isAlphanum || c == '_' || c == '$'
-  match s.toList with
-  | [] => false
-  | c :: cs => cs.all follow && (c.isAlpha || ((c == '_' || c == '$' || c == '%') && !cs.isEmpty))
 
 /-- `%r<N>`, for a prefix in `files`. -/
 def range (s : String) : Bool :=

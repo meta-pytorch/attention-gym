@@ -541,6 +541,22 @@ def test_form_feed_in_statement(kernel, tmp_path):
     refuses(wdcheck(tmp_path, ptx, cert), ptx, "ab", "add.s32", "unreadable operands of add.s32")
 
 
+@pytest.mark.parametrize("address", ["\faddr", "addr\f"])
+def test_form_feed_in_parameter_address(kernel, tmp_path, address):
+    """Lane 0 may skip the load. wdcheck took the register for a parameter, whose value every lane shares."""
+    ptx, cert = kernel("gemm")
+    head = f""".reg .b32 addr, value;
+.reg .pred p;
+mov.u32 addr, %laneid;
+ld.param.b32 value, [{address}];
+setp.eq.b32 p, value, 0;
+@p bra SKIP;
+"""
+    ptx = around_load(head, "SKIP:\n")(ptx)
+    why = "cannot show that the warp's lanes go the same way here"
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "acc", "@p bra SKIP", why)
+
+
 DEALLOC = "\ttcgen05.dealloc.cta_group::1.sync.aligned.b32"
 OPCODES = {
     # A guarded aligned instruction, without its .aligned.
