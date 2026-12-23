@@ -275,6 +275,22 @@ _TEARDOWN = "barrier.sync 2, 64;"
 _FULL_WAIT = WAIT.replace("%r2, 10000000", "0, 10000000")
 
 
+@pytest.mark.parametrize(
+    "copy_group,commit_group,wait,expected",
+    [
+        (2, 2, WAIT, []),
+        (2, 1, WAIT, ["copy-drain"]),
+        (1, 2, WAIT, ["copy-drain"]),
+        (2, 2, "", ["copy-drain"]),
+    ],
+    ids=["matched-pair", "pair-copy-single-commit", "single-copy-pair-commit", "missing-wait"],
+)
+def test_tmem_copy_needs_same_cta_group_commit_and_wait(copy_group, commit_group, wait, expected):
+    copy = f"tcgen05.cp.cta_group::{copy_group}.128x256b [%r7], %rd1;"
+    commit = COMMIT.replace("cta_group::1", f"cta_group::{commit_group}")
+    assert _rules(copy, commit, wait, BEFORE, _TEARDOWN, teardown_barrier=2) == expected
+
+
 def test_unchecked_copy_drain_only_waives_its_own_origin():
     mark = ".loc 1 7 1"
     other = _COPY.replace("%r7", "%r8")
