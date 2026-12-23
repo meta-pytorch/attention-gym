@@ -532,16 +532,6 @@ def test_spec_decode_rejects_unsupported_modes():
         )
     with pytest.raises(ValueError, match="state_indices"):
         causal_conv1d_decode(x, weight, state, spec_decode=spec_decode, impl="reference")
-    with pytest.raises(ValueError, match="batch_invariant"):
-        causal_conv1d_decode(
-            x,
-            weight,
-            state,
-            state_indices=slots,
-            spec_decode=spec_decode,
-            impl="reference",
-            kernel_options={"batch_invariant": True},
-        )
     with pytest.raises(ValueError, match="state must have shape"):
         causal_conv1d_decode(x, weight, state[:, :2], state_indices=slots, spec_decode=spec_decode, impl="reference")
     with pytest.raises(ValueError, match="checkpoint_slots must be int32"):
@@ -772,10 +762,14 @@ def test_reference_validates_batch_invariance_for_all_operations():
     weight = torch.randn(12, 4, device=DEVICE)
     pool = torch.randn(2, 3, 12, device=DEVICE)
     slots = torch.tensor([1], dtype=torch.int32, device=DEVICE)
+    offsets = torch.tensor([0, 3], dtype=torch.int32, device=DEVICE)
+    checkpoints = SpecDecodeCheckpoints(offsets, torch.tensor([[1, 0, 1]], dtype=torch.int32, device=DEVICE))
+    spec_decode = functools.partial(causal_conv1d_decode, state_indices=slots, spec_decode=checkpoints)
     for op, args in (
         (causal_conv1d, (x, weight)),
         (paged_causal_conv1d, (x, weight, pool, slots)),
         (causal_conv1d_decode, (x[:, 0], weight, pool[:1])),
+        (spec_decode, (x[0], weight, pool)),
     ):
         with pytest.raises(TypeError, match="batch_invariant.*must be a bool"):
             op(*args, impl="reference", kernel_options={"batch_invariant": 1})

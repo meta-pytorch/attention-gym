@@ -88,13 +88,16 @@ def validate_compact_slots(state: torch.Tensor) -> None:
         raise ValueError("state must be contiguous within each [W - 1, C] slot")
 
 
-def validate_contiguous(**tensors: torch.Tensor | None) -> None:
-    """Require the operands the CuTeDSL kernels address as compact arrays to be contiguous."""
+def validate_contiguous(*, has_triton_kernel: bool = True, **tensors: torch.Tensor | None) -> None:
+    """Require the operands the CuTeDSL kernels address as compact arrays to be contiguous.
+
+    The error suggests the Triton backend, which takes any layout, unless the operation has no
+    Triton kernel.
+    """
     for name, tensor in tensors.items():
         if tensor is not None and not tensor.is_contiguous():
-            raise ValueError(
-                f"the CuTeDSL backend requires a contiguous {name}; kernel_options={{'backend': 'fused'}} takes any layout"
-            )
+            alternative = "; kernel_options={'backend': 'fused'} takes any layout" if has_triton_kernel else ""
+            raise ValueError(f"the CuTeDSL backend requires a contiguous {name}{alternative}")
 
 
 def _reject_aliasing(state: torch.Tensor, read_only: tuple[torch.Tensor | None, ...]) -> None:

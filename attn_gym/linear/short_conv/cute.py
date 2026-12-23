@@ -866,7 +866,7 @@ def _cute_short_conv_spec_decode_cuda(
     """Allocate a contiguous output and launch the compiled speculative decode."""
     validate_spec_decode_inputs(x, weight, state, state_indices, cu_seqlens, checkpoint_slots, reject_aliasing=True)
     validate_compact_slots(state)
-    validate_contiguous(weight=weight)
+    validate_contiguous(weight=weight, has_triton_kernel=False)
     channels, width = weight.shape
     sequences = cu_seqlens.shape[0] - 1
     if schedule is None:
@@ -985,8 +985,9 @@ def _decode_fake(x, weight, state, state_indices, schedule=None, *, activation=N
 def _spec_decode_fake(x, weight, state, state_indices, cu_seqlens, checkpoint_slots, schedule=None, *, activation=None):
     validate_spec_decode_inputs(x, weight, state, state_indices, cu_seqlens, checkpoint_slots)
     validate_compact_slots(state)
-    validate_contiguous(weight=weight)
+    validate_contiguous(weight=weight, has_triton_kernel=False)
     _validate_cuda_input(x, allow_meta=True)
+    resolve_activation(activation)
     if schedule is not None:
         validate_config(ShortConvConfig(*schedule), x.shape[1], "forward_config")
     return x.new_empty(x.shape)

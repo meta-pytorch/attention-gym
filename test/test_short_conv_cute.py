@@ -1,6 +1,7 @@
 """Correctness and integration tests for the CuTeDSL short convolution."""
 
 import functools
+import itertools
 import math
 import sys
 from dataclasses import astuple, replace
@@ -12,6 +13,7 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 pytest.importorskip("cutlass")
 
@@ -1803,6 +1805,10 @@ def test_short_conv_batch_invariant_rejects_custom_activations(paged_short_conv_
         paged_causal_conv1d(x[:, None], weight, state, slots, **kwargs)
     with pytest.raises(ValueError, match="batch_invariant requires a built-in activation"):
         causal_conv1d_decode(x, weight, state, state_indices=slots, **kwargs)
+    offsets = torch.arange(x.shape[0] + 1, device="cuda", dtype=torch.int32)
+    spec_decode = SpecDecodeCheckpoints(offsets, slots[:, None])
+    with pytest.raises(ValueError, match="batch_invariant requires a built-in activation"):
+        causal_conv1d_decode(x, weight, state, state_indices=slots, spec_decode=spec_decode, **kwargs)
 
 
 def _make_scaled(scale: float):
@@ -3768,10 +3774,19 @@ def _assert_spec_output(actual, expected, activation):
     torch.testing.assert_close(actual[~zero_rows].double(), expected[~zero_rows], rtol=tolerance, atol=tolerance)
 
 
-@pytest.mark.parametrize("activation", ["silu", None])
-@pytest.mark.parametrize("num_drafts", [1, 3])
-@pytest.mark.parametrize("width", [2, 3, 4])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def _spec_cases(dtypes):
+    """Every dtype, width and activation at 1 and 3 drafts, then the other chunk sizes: a one-token
+    chunk (0 drafts), a full 8-token chunk whose longest row spills into a second one (7), and a
+    checkpoint table that itself spans two chunks (9)."""
+    return [
+        *itertools.product(dtypes, (2, 3, 4), (1, 3), ("silu", None)),
+        *itertools.product((torch.bfloat16,), (2, 4), (0, 7, 9), ("silu",)),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("dtype", "width", "num_drafts", "activation"), _spec_cases((torch.bfloat16, torch.float16, torch.float32))
+)
 def test_short_conv_spec_decode_matches_reference(
     deterministic_algorithms, monkeypatch, dtype, width, num_drafts, activation
 ):
@@ -3795,10 +3810,7 @@ def test_short_conv_spec_decode_matches_reference(
     torch.testing.assert_close(storage[:, state_elements:], initial_storage[:, state_elements:], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("activation", ["silu", None])
-@pytest.mark.parametrize("num_drafts", [1, 3])
-@pytest.mark.parametrize("width", [2, 3, 4])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(("dtype", "width", "num_drafts", "activation"), _spec_cases((torch.bfloat16, torch.float32)))
 def test_short_conv_spec_decode_sliding_view_matches_vllm_layout(dtype, width, num_drafts, activation):
     """Over a sliding view of a vLLM-style buffer, rows resume after any accepted prefix and
     leave every block exactly as vLLM's sliding-history update does."""
@@ -3817,10 +3829,31 @@ def test_short_conv_spec_decode_sliding_view_matches_vllm_layout(dtype, width, n
     torch.testing.assert_close(buffer, expected_buffer, rtol=0, atol=0)
 
 
+def test_short_conv_spec_decode_zeroes_padding_longer_than_the_batch(deterministic_algorithms, monkeypatch):
+    """A CUDA Graph captured at a large capacity leaves more padding rows than sequences, so each
+    CTA zeroes several of them on both sides of the packed rows."""
+    # The output starts as NaN, so a padding row the kernel skips cannot match the zeros.
+    monkeypatch.setattr(torch.utils.deterministic, "fill_uninitialized_memory", True)
+    channels, leading, trailing = 80, 8, 11
+    cu_seqlens = torch.tensor([0, 2, 3, 6], device="cuda", dtype=torch.int32) + leading
+    x = torch.randn(leading + 6 + trailing, channels, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(channels, 4, device="cuda", dtype=x.dtype) * 0.5
+    state = torch.randn(13, 3, channels, device="cuda", dtype=x.dtype)
+    slots = torch.arange(1, 13, device="cuda", dtype=torch.int32).view(3, 4)
+    spec_decode = SpecDecodeCheckpoints(cu_seqlens, slots[:, 1:])
+    expected, expected_state = _spec_reference(x, weight, state, slots[:, 0], spec_decode, "silu")
+    actual = causal_conv1d_decode(
+        x, weight, state, activation="silu", state_indices=slots[:, 0], spec_decode=spec_decode
+    )
+    _assert_spec_output(actual, expected, "silu")
+    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+
+
 def test_short_conv_spec_decode_sliding_view_writes_tokens_in_order():
     """Non-consecutive checkpoints of a sliding view take full writes, and where they overlap the
-    later token wins, bitwise as the reference: a null slot between consecutive slots, a slot two
-    rows on, and a slot before the previous one."""
+    later token wins, bitwise as the reference: a null slot between slots two apart and between
+    consecutive ones (``[s, 0, s + 1]``, whose third token must not assume the second wrote the
+    rows they share), a slot two rows on, and a slot before the previous one."""
     width, channels = 4, 64
     x, weight, buffer, _, _, state, state_indices, spec_decode = _sliding_inputs(
         dtype=torch.bfloat16, width=width, num_drafts=3, channels=channels
@@ -3829,6 +3862,7 @@ def test_short_conv_spec_decode_sliding_view_writes_tokens_in_order():
     table[0, 1] = 0
     table[2, 2] = table[2, 1] + 2
     table[3, 3] = table[3, 2] - 1
+    table[4, 1], table[4, 2] = 0, table[4, 0] + 1
     spec_decode = SpecDecodeCheckpoints(spec_decode.cu_seqlens, table)
     reference_buffer = buffer.clone()
     reference_state = reference_buffer.as_strided(state.shape, state.stride())
@@ -3847,21 +3881,31 @@ def test_short_conv_spec_decode_sliding_view_writes_tokens_in_order():
         pytest.param(torch.bfloat16, 4096, ShortConvConfig(128, 8, 1), 1, id="16B-odd-slot-stride"),
         pytest.param(torch.float32, 4096, ShortConvConfig(128, 4, 1), 8, id="fp32-16B"),
         pytest.param(torch.bfloat16, 96, ShortConvConfig(64, 8, 1), 8, id="partial-block"),
+        pytest.param(torch.bfloat16, 8192, None, None, id="sliding-default-16B-groups"),
     ],
 )
 def test_short_conv_spec_decode_channel_groups(dtype, channels, config, slot_padding):
     """Vector channel groups over many channel blocks, including the default schedules once
     ``N * C > 65536`` and ``> 262144``, and 16-byte groups over slots whose stride is not a vector
-    multiple."""
+    multiple. ``slot_padding=None`` is a sliding view."""
     sequences = 24 if channels == 4096 else 40
     if config is None:
         expected = 2 if sequences * channels <= 262144 else 8
         assert cute_backend._spec_decode_config(channels, sequences, 2).channels_per_thread == expected
-    x, weight, state, storage, state_indices, spec_decode = _spec_inputs(
-        dtype=dtype, width=4, num_drafts=3, sequences=sequences, channels=channels, slot_padding=slot_padding
-    )
-    expected, expected_state = _spec_reference(x, weight, state, state_indices, spec_decode, "silu")
-    initial_storage = storage.clone()
+    if slot_padding is None:
+        x, weight, storage, blocks, accepted, state, state_indices, spec_decode = _sliding_inputs(
+            dtype=dtype, width=4, num_drafts=3, sequences=sequences, channels=channels
+        )
+        expected, expected_storage = _sliding_reference(
+            x, weight, storage, blocks, accepted, spec_decode.cu_seqlens, "silu"
+        )
+    else:
+        x, weight, state, storage, state_indices, spec_decode = _spec_inputs(
+            dtype=dtype, width=4, num_drafts=3, sequences=sequences, channels=channels, slot_padding=slot_padding
+        )
+        expected, expected_state = _spec_reference(x, weight, state, state_indices, spec_decode, "silu")
+        expected_storage = storage.clone()
+        expected_storage[:, : 3 * channels] = expected_state.flatten(1)
     actual = causal_conv1d_decode(
         x,
         weight,
@@ -3872,9 +3916,7 @@ def test_short_conv_spec_decode_channel_groups(dtype, channels, config, slot_pad
         kernel_options=None if config is None else {"backend": "warpdrive", "forward_config": config},
     )
     _assert_spec_output(actual, expected, "silu")
-    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
-    state_elements = state.shape[1] * state.shape[2]
-    torch.testing.assert_close(storage[:, state_elements:], initial_storage[:, state_elements:], rtol=0, atol=0)
+    torch.testing.assert_close(storage, expected_storage, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -3963,20 +4005,38 @@ def test_short_conv_spec_decode_reuses_compile_across_counts():
         assert compile_fn.cache_info().currsize == specializations, sequences
 
 
-def test_short_conv_spec_decode_fullgraph(fresh_compile_cache):
-    """The speculative path traces into one dynamic graph that matches eager bitwise."""
+def _spec_pool(sliding: bool, *, sequences: int = 8, seed: int = 0):
+    """Verify rows over a padded pool or a sliding view, plus the buffer that owns the pool."""
+    sizes = {"dtype": torch.bfloat16, "width": 4, "num_drafts": 3, "sequences": sequences, "seed": seed}
+    if sliding:
+        x, weight, base, _, _, state, state_indices, spec_decode = _sliding_inputs(**sizes)
+    else:
+        x, weight, state, base, state_indices, spec_decode = _spec_inputs(**sizes)
+    return x, weight, state, base, state_indices, spec_decode
+
+
+def _clone_pool(state, base):
+    """Copy the owning buffer and view it as ``state``; cloning a sliding view would separate its slots."""
+    base = base.clone()
+    return base.as_strided(state.shape, state.stride()), base
+
+
+@pytest.mark.parametrize("sliding", [False, True])
+def test_short_conv_spec_decode_fullgraph(fresh_compile_cache, sliding):
+    """The speculative path traces into one dynamic graph that matches eager bitwise, also when the
+    mutated pool's slots overlap."""
     compiled = torch.compile(causal_conv1d_decode, fullgraph=True, dynamic=True)
     with torch._dynamo.config.patch(error_on_recompile=True):
         for sequences in (7, 11):  # neither equals W - 1 or the table width, which duck sizing would tie
-            x, weight, state, _, state_indices, spec_decode = _spec_inputs(
-                dtype=torch.bfloat16, width=4, num_drafts=3, sequences=sequences, seed=sequences
+            x, weight, state, base, state_indices, spec_decode = _spec_pool(
+                sliding, sequences=sequences, seed=sequences
             )
             kwargs = {"activation": "silu", "state_indices": state_indices, "spec_decode": spec_decode}
-            expected_state = state.clone()
+            expected_state, expected_base = _clone_pool(state, base)
             expected = causal_conv1d_decode(x, weight, expected_state, **kwargs)
             actual = compiled(x, weight, state, **kwargs)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+            assert_bitwise((base,), (expected_base,), "pool")
 
 
 @pytest.mark.parametrize("width", [2, 4])
@@ -4080,10 +4140,12 @@ def test_short_conv_spec_decode_cuda_graph_replays_new_routing():
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
 
 
-def test_short_conv_spec_decode_custom_op_registration():
-    x, weight, state, _, state_indices, (cu_seqlens, table) = _spec_inputs(dtype=torch.bfloat16, width=4, num_drafts=3)
+@pytest.mark.parametrize("sliding", [False, True])
+def test_short_conv_spec_decode_custom_op_registration(sliding):
+    x, weight, state, base, state_indices, (cu_seqlens, table) = _spec_pool(sliding)
+    checked_state, _ = _clone_pool(state, base)
     torch.library.opcheck(
-        _spec_decode_op, (x, weight, state.clone(), state_indices, cu_seqlens, table), {"activation": "silu"}
+        _spec_decode_op, (x, weight, checked_state, state_indices, cu_seqlens, table), {"activation": "silu"}
     )
     # Like the other in-place operators, the op bumps the pool's autograd version.
     version = state._version
@@ -4120,3 +4182,13 @@ def test_short_conv_spec_decode_validates_inputs():
         causal_conv1d_decode(storage.flatten()[: x.numel()].view_as(x), weight, state, **kwargs)
     with pytest.raises(ValueError, match="activation"):
         causal_conv1d_decode(x, weight, state, activation="relu", **kwargs)
+    # A fake or traced call fails like the kernel launch.
+    with FakeTensorMode() as mode:
+        fakes = [mode.from_tensor(tensor) for tensor in (x, weight, state, state_indices, cu_seqlens, table)]
+        with pytest.raises(ValueError, match="unknown activation 'relu'"):
+            _spec_decode_op(*fakes, activation="relu")
+    # No other fused backend runs speculative decode, so the error must not suggest one.
+    strided_weight = weight.t().contiguous().t()
+    with pytest.raises(ValueError, match="requires a contiguous weight") as error:
+        causal_conv1d_decode(x, strided_weight, state, **kwargs)
+    assert "fused" not in str(error.value)

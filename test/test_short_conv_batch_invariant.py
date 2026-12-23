@@ -6,6 +6,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 pytest.importorskip("cutlass")
 
+from attn_gym.linear import SpecDecodeCheckpoints
 from attn_gym.linear.short_conv import causal_conv1d, causal_conv1d_decode, paged_causal_conv1d
 
 pytestmark = pytest.mark.skipif(
@@ -235,6 +236,42 @@ def test_decode_rebatching_across_channel_groups_and_launch_modes():
         actual = causal_conv1d_decode(x[-batch:], weight, state, state_indices=slots, **opts)
         _assert_bits(actual[-1], expected[0])
         _assert_bits(state[1], alone[0])
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_spec_decode_rebatching_across_schedules_and_chunk_sizes(dtype):
+    """These batches assign 1, 2 and 8 BF16 or 1, 1 and 4 FP32 channels per thread; the wider table
+    changes the chunk size. FP32 products are inexact, so only FP32 detects a changed contraction."""
+    torch.manual_seed(174)
+    channels, tokens, batches = 768, 3, (1, 129, 513)
+    x = torch.randn(batches[-1] * tokens, channels, device="cuda", dtype=dtype)
+    weight = torch.randn(channels, 4, device="cuda", dtype=x.dtype)
+    initial = torch.randn(4 * batches[-1] + 1, 3, channels, device="cuda", dtype=x.dtype)
+
+    def verify(batch, columns):
+        """The last row always verifies the same tokens from slot 1 into slots 2, 3 and 4."""
+        slots = torch.arange(4 * batch, 0, -1, device="cuda", dtype=torch.int32).view(batch, 4).flip(1)
+        table = torch.zeros(batch, columns, device="cuda", dtype=torch.int32)
+        table[:, :tokens] = slots[:, 1:]
+        offsets = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * tokens
+        state = initial.clone()
+        output = causal_conv1d_decode(
+            x[-batch * tokens :],
+            weight,
+            state,
+            activation="silu",
+            state_indices=slots[:, 0],
+            spec_decode=SpecDecodeCheckpoints(offsets, table),
+            kernel_options=INVARIANT,
+        )
+        return output[-tokens:], state[:5]
+
+    expected, expected_state = verify(1, tokens)
+    for batch in batches[1:]:
+        for columns in (tokens, 8):
+            actual, state = verify(batch, columns)
+            _assert_bits(actual, expected)
+            _assert_bits(state, expected_state)
 
 
 def test_decode_schedule_fields_are_checked_before_dispatch():

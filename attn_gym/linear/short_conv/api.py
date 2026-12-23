@@ -346,14 +346,14 @@ def causal_conv1d_decode(
             caller guarantees ``0 <= cu_seqlens[0] <= ... <= cu_seqlens[N] <= T`` and that no
             pool row one row writes is read or written by another; these device values are
             not checked. ``has_initial_state`` is not supported. Runs on CuTeDSL and
-            ``impl="reference"``; the Triton backend raises ``ValueError``, as does
-            ``batch_invariant=True``.
+            ``impl="reference"``; the Triton backend raises ``ValueError``.
         impl: ``"fused"`` (default) runs the backend ``kernel_options["backend"]`` selects, as for
             :func:`causal_conv1d`. ``"reference"`` runs the PyTorch implementation on any device.
         kernel_options: Optional :class:`ShortConvDecodeKernelOptions` selecting the backend and,
             with ``backend="warpdrive"``, the CuTeDSL schedule; the step updates ``state`` in place,
             so nothing is tuned. ``{"batch_invariant": True}`` gives the CuTeDSL output and updated
-            slots the same guarantee as :func:`paged_causal_conv1d`; the Triton backend rejects it.
+            slots (each row's checkpoints in speculative decode) the same guarantee as
+            :func:`paged_causal_conv1d`; the Triton backend rejects it.
             The PyTorch implementation validates and ignores these options.
 
     Returns:
@@ -430,8 +430,7 @@ def _causal_conv1d_spec_decode(
         raise ValueError("speculative decode does not support has_initial_state")
     if state_indices is None:
         raise ValueError("speculative decode needs int32 state_indices, one slot per row")
-    if options["batch_invariant"]:
-        raise ValueError("speculative decode does not support batch_invariant=True")
+    # No Triton kernel exists with or without batch_invariant, so the error below covers both.
     backend = _select_backend(selected_impl, options["backend"], x, "causal_conv1d_decode", batch_invariant=False)
     if backend == "triton":
         raise ValueError(
@@ -440,6 +439,7 @@ def _causal_conv1d_spec_decode(
         )
     if backend == "cutedsl":
         _import_cutedsl("causal_conv1d_decode")
+        _validate_invariant_activation(options["batch_invariant"], activation)
         config = options["forward_config"]
         if config is not None:
             # Checked before the operator schema converts its fields to ints.

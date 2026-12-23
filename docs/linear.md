@@ -545,8 +545,8 @@ GDN's `recurrent_gdn_decode`: row `i` reads the `[W - 1, C]` slot `state_indices
 ordinary pool and writes the history after its token `t` to `checkpoint_slots[i, t]`, so a
 rejected draft needs no rollback. Output rows outside `cu_seqlens` (CUDA Graph padding) are
 zero, as in GDN. Speculative decode runs on CuTeDSL (`backend="auto"` on NVIDIA, or
-`"warpdrive"`) and `impl="reference"`; the Triton backend and `batch_invariant=True` raise
-`ValueError`.
+`"warpdrive"`) and `impl="reference"`; the Triton backend raises `ValueError`.
+`batch_invariant=True` covers each row's output and checkpoints, as in ordinary decode.
 
 The pool may also be a sliding view whose slots are one row apart, which keeps vLLM's
 `[num_blocks, L, C]` conv buffer (`L = W - 1 + k`) in place: slot `b * L + t` is the history

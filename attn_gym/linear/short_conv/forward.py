@@ -881,9 +881,20 @@ class CausalConv1dSpecDecode(ShortConvKernel):
             # Padding rows before the first and after the last packed token.
             first = cutlass.min(Int32(params.cu_seqlens[0]), tokens)
             last = Int32(params.cu_seqlens[sequences])
-            for token in cutlass.range(sequence, first, sequences, unroll=1):
-                output[((0, None), (self.upcast_offset(token), group))].store(self.zero_group())
-            for token in cutlass.range(last + sequence, tokens, sequences, unroll=1):
+            self.zero_padding(output, group, Int32(0), first, sequence, sequences)
+            self.zero_padding(output, group, last, tokens, sequence, sequences)
+
+    @cute.jit
+    def zero_padding(self, output: cute.Tensor, group, begin, end, sequence, sequences):
+        """Zero this CTA's share of padding rows ``[begin, end)``: every ``sequences``-th row from
+        ``begin + sequence``.
+
+        The loop counts rows because a token index stepped past ``end`` can exceed int32.
+        """
+        padding = end - begin
+        if sequence < padding:
+            for index in cutlass.range((padding - sequence - 1) // sequences + 1, unroll=1):
+                token = begin + sequence + index * sequences
                 output[((0, None), (self.upcast_offset(token), group))].store(self.zero_group())
 
     @cute.jit
