@@ -56,7 +56,8 @@ Nesting one registered op inside another pays the boundary again (nested `custom
 nested `define`/`impl` 3.7 us). Wrapping the real `kda_l2norm_fwd` launcher in `custom_op` added
 ~11 us per forward call over invoking the launcher directly.
 
-Consequences for launch-bound paths (small kernels, high call rate):
+Consequences for launch-bound paths (small kernels, high call rate). For the launcher inside the
+boundary, follow [write a launch path](../../../docs/developers/host-overhead.md#write-a-launch-path):
 
 - Registration exists for compile and fake-tensor consumers; eager execution gains nothing from
   it. The eager floor is a plain `autograd.Function` over the launcher with no `torch.library`

@@ -20,7 +20,8 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32, const_expr, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
-from attn_gym._backends.cute.utils import initialized_cuda_device, tensor_supports_tma
+from attn_gym._backends.cute.utils import tensor_supports_tma, untracked
+from attn_gym._backends.device import initialized_cuda_device
 from attn_gym.warpdrive import (
     Barriers,
     ClusterLaunchControl,
@@ -1047,7 +1048,7 @@ def sparse_mla_fwd(
         if attention_sink is None:
             lse.fill_(-math.inf)
         else:
-            lse.copy_(attention_sink.detach())
+            lse.copy_(untracked(attention_sink))
         return result
 
     def batch(t):

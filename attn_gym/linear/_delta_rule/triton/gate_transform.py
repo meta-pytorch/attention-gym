@@ -300,11 +300,11 @@ def _gate_transform_fwd_cuda(
     """Launch the forward over any input layout and return a compact FP32 gate."""
     shape = raw_gate.shape
     raw_element_stride = _element_stride(raw_gate)
-    if raw_gate.ndim == 3:  # Per-head gate: view as per-channel with D=1.
-        raw_gate, dt_bias = raw_gate.unsqueeze(-1), dt_bias.unsqueeze(-1)
-    batch, tokens, heads, head_dim = raw_gate.shape
+    # Per-head gates use D=1. Append its unit stride without making tensor views.
+    extra_stride = (1,) if raw_gate.ndim == 3 else ()
+    batch, tokens, heads, head_dim = shape + extra_stride
     rows, channels = batch * tokens, heads * head_dim
-    gate = torch.empty(raw_gate.shape, device=raw_gate.device, dtype=torch.float32)
+    gate = torch.empty(shape, device=raw_gate.device, dtype=torch.float32)
     elements_per_program, num_warps = FWD_PROGRAM
     block_rows, block_channels = _launch_config(channels, elements_per_program)
     gate_transform_fwd_kernel[(triton.cdiv(rows, block_rows), triton.cdiv(channels, block_channels))](
@@ -315,10 +315,10 @@ def _gate_transform_fwd_cuda(
         lower_bound,
         rows,
         tokens,
-        RAW_STRIDES=(0, 0, 0, 0) if raw_element_stride else raw_gate.stride(),
+        RAW_STRIDES=(0, 0, 0, 0) if raw_element_stride else raw_gate.stride() + extra_stride,
         RAW_ELEMENT_STRIDE=raw_element_stride,
         A_LOG_STRIDE=A_log.stride(0),
-        DT_STRIDES=dt_bias.stride(),
+        DT_STRIDES=dt_bias.stride() + extra_stride,
         C=channels,
         D=head_dim,
         BLOCK_ROWS=block_rows,
@@ -328,7 +328,7 @@ def _gate_transform_fwd_cuda(
         **reflect_ftz_option(fastmath),
         num_warps=num_warps,
     )
-    return gate.view(shape)
+    return gate
 
 
 def _gate_transform_bwd_cuda(
@@ -343,9 +343,9 @@ def _gate_transform_bwd_cuda(
     """Launch the backward; returns ``(d_raw_gate, d_A_log, d_dt_bias)`` with reduced params."""
     shape = raw_gate.shape
     raw_element_stride = _element_stride(raw_gate)
-    if raw_gate.ndim == 3:  # Per-head gate: view as per-channel with D=1.
-        raw_gate, dt_bias, d_gate = (t.unsqueeze(-1) for t in (raw_gate, dt_bias, d_gate))
-    batch, tokens, heads, head_dim = raw_gate.shape
+    # Per-head gates use D=1. Append its unit stride without making tensor views.
+    extra_stride = (1,) if raw_gate.ndim == 3 else ()
+    batch, tokens, heads, head_dim = shape + extra_stride
     rows, channels = batch * tokens, heads * head_dim
     d_raw_gate = torch.empty_like(raw_gate, memory_format=torch.contiguous_format)
     elements_per_program, num_warps = BWD_PROGRAM
@@ -357,7 +357,7 @@ def _gate_transform_bwd_cuda(
     # d_dt_bias occupies row 0 so the returned view has the compact, zero-offset metadata the
     # fake implementation describes.
     partials = torch.empty(2, row_blocks, channels, device=raw_gate.device, dtype=torch.float32)
-    d_dt_bias_partial, d_A_log_partial = partials[0], partials[1]
+    d_dt_bias_partial, d_A_log_partial = partials.unbind(0)
     gate_transform_bwd_kernel[(row_blocks, triton.cdiv(channels, block_channels))](
         raw_gate,
         A_log,
@@ -369,11 +369,11 @@ def _gate_transform_bwd_cuda(
         lower_bound,
         rows,
         tokens,
-        RAW_STRIDES=(0, 0, 0, 0) if raw_element_stride else raw_gate.stride(),
+        RAW_STRIDES=(0, 0, 0, 0) if raw_element_stride else raw_gate.stride() + extra_stride,
         RAW_ELEMENT_STRIDE=raw_element_stride,
         A_LOG_STRIDE=A_log.stride(0),
-        DT_STRIDES=dt_bias.stride(),
-        D_GATE_STRIDES=(0, 0, 0, 0) if d_gate_element_stride else d_gate.stride(),
+        DT_STRIDES=dt_bias.stride() + extra_stride,
+        D_GATE_STRIDES=(0, 0, 0, 0) if d_gate_element_stride else d_gate.stride() + extra_stride,
         D_GATE_ELEMENT_STRIDE=d_gate_element_stride,
         C=channels,
         D=head_dim,
@@ -386,4 +386,4 @@ def _gate_transform_bwd_cuda(
     )
     d_dt_bias, d_A_log_channels = partials.sum(1)
     d_A_log = d_A_log_channels.view(heads, head_dim).sum(1)
-    return d_raw_gate.view(shape), d_A_log, d_dt_bias.view(shape[2:])
+    return d_raw_gate, d_A_log, d_dt_bias.view(shape[2:])

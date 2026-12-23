@@ -1256,9 +1256,12 @@ def _launch_backward(
                 **sparse_args,
             )
             if tiled:
-                dest = slice(first_key, first_key + rows)
-                grad_sparse_kv[:, :, dest].copy_(grad_sparse_kv_partials[:, :, :rows].sum(dim=1, keepdim=True))
-                grad_sparse_rope[:, :, dest].copy_(grad_sparse_rope_partials[:, :, :rows].sum(dim=1, keepdim=True))
+                grad_sparse_kv.narrow(2, first_key, rows).copy_(
+                    grad_sparse_kv_partials.narrow(2, 0, rows).sum(dim=1, keepdim=True)
+                )
+                grad_sparse_rope.narrow(2, first_key, rows).copy_(
+                    grad_sparse_rope_partials.narrow(2, 0, rows).sum(dim=1, keepdim=True)
+                )
         if not tiled:
             if combined_pool:
                 grad_sparse_kv_partials.add_(grad_local_kv)
@@ -1671,8 +1674,8 @@ def _launch_grouped_backward(
         gather_counts = selected_counts
         if tile_spans is not None:
             # The dense kernels cover their tiles' queries.
-            dense = (tile_spans[..., 1] >= 0).repeat_interleave(tile_queries, dim=1)
-            gather_counts = torch.where(dense[:, :seq_len], 0, selected_counts)
+            dense = (tile_spans.select(-1, 1) >= 0).repeat_interleave(tile_queries, dim=1)
+            gather_counts = torch.where(dense.narrow(1, 0, seq_len), 0, selected_counts)
         pair_queries, pair_masks, tile_offsets = build_tile_query_map(
             selected_rows, gather_counts, sparse_seq_len, tile
         )

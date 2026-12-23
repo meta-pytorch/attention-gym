@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 
 from attn_gym._backends.cute import tensor_supports_contiguous_dim, tensor_supports_tma
-from attn_gym._backends.cute.utils import initialized_cuda_device
+from attn_gym._backends.device import initialized_cuda_device
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.validation import resolve_scale
 
@@ -94,12 +94,12 @@ def chunk_delta_rule_bwd_warpdrive_packed(
             if not tensor_supports_tma(state):
                 raise TypeError(f"{name} requires a TMA-compatible inner mode")
         *gradients, d_initial_state = kda_backward(
-            q[0],
-            k[0],
-            value[0],
-            gate[0],
-            beta[0],
-            d_output[0],
+            q.select(0, 0),
+            k.select(0, 0),
+            value.select(0, 0),
+            gate.select(0, 0),
+            beta.select(0, 0),
+            d_output.select(0, 0),
             cu_seqlens,
             scale=scale,
             split=split,

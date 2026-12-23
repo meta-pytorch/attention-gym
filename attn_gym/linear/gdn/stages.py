@@ -236,7 +236,7 @@ class ChunkGDNWarpdrivePrepared:
             from attn_gym.linear._delta_rule.warpdrive.drivers import staged
 
             output, final_state = staged.gdn_forward_from_pieces(
-                *(t[0] for t in inputs),
+                *(t.select(0, 0) for t in inputs),
                 saved.cu_seqlens,
                 self.pieces,
                 scale=self.scale,
@@ -296,10 +296,14 @@ def chunk_gdn_prepare(
         from attn_gym.linear._delta_rule.warpdrive.drivers import staged
 
         invariant = options["batch_invariant"]
-        launch = None if invariant else staged.plan(staged.GDN, v[0], cu_seqlens)
+        v_rows = v.select(0, 0)
+        launch = None if invariant else staged.plan(staged.GDN, v_rows, cu_seqlens)
         tape = ChunkGDNWarpdriveInvariantSaved if invariant else ChunkGDNWarpdriveSaved
         saved = tape(q, k, v, gate, beta, cu_seqlens, *staged.plan_tables(launch))
-        pieces = staged.gdn_forward_pieces(*(t[0] for t in (q, k, v, gate, beta)), cu_seqlens, launch)
+        pieces = staged.gdn_forward_pieces(
+            q.select(0, 0), k.select(0, 0), v_rows, gate.select(0, 0), beta.select(0, 0),
+            cu_seqlens, launch,
+        )  # fmt: skip
         return ChunkGDNWarpdrivePrepared(saved, scale, pieces)
     q, k, v, beta, metadata, cu_seqlens, chunk_offsets, scale = prepare_span(
         q, k, v, beta, cu_seqlens=cu_seqlens, scale=scale, batch_invariant=options["batch_invariant"]
@@ -464,7 +468,7 @@ class ChunkGDNWarpdriveBackward:
             from attn_gym.linear._delta_rule.warpdrive.drivers import staged
 
             *grads, d_initial_state = staged.gdn_backward_from_pieces(
-                *(t[0] for t in operands),
+                *(t.select(0, 0) for t in operands),
                 saved.cu_seqlens,
                 self.pieces,
                 scale=self.scale,
@@ -517,7 +521,7 @@ def chunk_gdn_prepare_backward(
         launch = staged.restore_plan(saved)
         initial_state = _normalize_warpdrive_state(initial_state)
         pieces = staged.gdn_backward_pieces(
-            *(t[0] for t in (saved.q, saved.k, saved.v, saved.gate, saved.beta, d_output)),
+            *(t.select(0, 0) for t in (saved.q, saved.k, saved.v, saved.gate, saved.beta, d_output)),
             saved.cu_seqlens,
             launch,
             scale=scale,

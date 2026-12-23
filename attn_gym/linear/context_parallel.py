@@ -690,7 +690,7 @@ def context_parallel_conv_history(
     if history == 0:
         return None
     routing.validate(qkv, group)
-    span = qkv[0]
+    span = qkv.select(0, 0)
     # ``tokens`` marks a zero row; clamp and mask instead of appending one, which would copy the
     # whole span to pick out a few tail tokens.
     sources = routing.tail_sources

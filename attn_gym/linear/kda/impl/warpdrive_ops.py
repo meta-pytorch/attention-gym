@@ -100,7 +100,7 @@ def _normalize_operands(q, k, value, gate, beta, cu_seqlens, *states):
 
 def _empty_like_token_operand(tensor: torch.Tensor) -> torch.Tensor:
     """Allocate a ``[1, T, ...]`` result as the launchers do: like the operand's token rows."""
-    return torch.empty_like(tensor[0]).unsqueeze(0)
+    return torch.empty_like(tensor.select(0, 0)).unsqueeze(0)
 
 
 def _restore_layout(

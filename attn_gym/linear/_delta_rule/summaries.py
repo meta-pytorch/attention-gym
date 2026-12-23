@@ -8,6 +8,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 from attn_gym._backends.arch import get_device_properties
+from attn_gym._backends.device import on_tensor_device
 from attn_gym.linear._delta_rule.triton.work_items import compose_work_items, work_table
 from attn_gym.utils import cdiv
 
@@ -41,12 +42,12 @@ def plan_work_budget(max_chunks: int, work_tiles: int, sm_count: int, *, batch_i
     return max(1, min(max_chunks // MIN_CHUNKS_PER_ITEM, sm_count // work_tiles))
 
 
-def _configure_allocator(device: torch.device, capability: tuple[int, int]) -> None:
+def _configure_allocator(tensor: torch.Tensor, capability: tuple[int, int]) -> None:
     """Install the Triton scratch allocator that SM100/SM120 kernels may need (triton#10002)."""
     if capability[0] in (10, 12):
         from attn_gym._backends.triton.utils import configure_triton_allocator
 
-        with torch.cuda.device(device):
+        with on_tensor_device(tensor):
             configure_triton_allocator()
 
 
@@ -134,7 +135,7 @@ def build_state_summaries(
     capability = (properties.major, properties.minor)
     if capability < (8, 0):
         raise ValueError(f"affine_summary_fwd requires CUDA capability 8.0+, got {capability}")
-    _configure_allocator(device, capability)
+    _configure_allocator(kg, capability)
     from attn_gym.linear._delta_rule.triton.affine_summary_fwd import (
         _select_block_columns,
         launch_affine_summary_fwd,
@@ -253,7 +254,7 @@ def build_state_grad_summaries(
     capability = (properties.major, properties.minor)
     if capability < (8, 0):
         raise ValueError(f"affine_summary_rev requires CUDA capability 8.0+, got {capability}")
-    _configure_allocator(device, capability)
+    _configure_allocator(qg, capability)
     from attn_gym.linear._delta_rule.triton.affine_summary_rev import (
         _select_block_columns,
         launch_affine_summary_rev,

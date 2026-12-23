@@ -78,6 +78,10 @@ Follow the guide's lifecycle, prologue and launch sections. In particular:
 - Launch with `compile_fn(Kernel.get_or_build(...))` on every call
   ([hot path](../../../docs/warpdrive/cache.md#launch-from-a-hot-path)); do not hand-build keys,
   keep dictionaries of kernels, or cache the compiled function yourself.
+- Write the host wrapper with the
+  [launch-path spellings](../../../docs/developers/host-overhead.md#write-a-launch-path): `select(0, 0)` views,
+  the device guards in `attn_gym/_backends/device.py` and no caching on tensors. A backward launcher
+  needs `initialized_cuda_device`.
 - For raw synchronization, overrides or opt-outs, explain the exact ordering supplied instead.
   Never suppress a check just to obtain a successful compile. Inspect unverified TMA/alias
   sites rather than interpreting silence as proof.

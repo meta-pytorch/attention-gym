@@ -17,6 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
+from attn_gym._backends.device import on_tensor_device
 from attn_gym._backends.triton.utils import launch_addressed, ptr_offset
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE, LOG2_E
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
@@ -154,7 +155,7 @@ def _plain_gate_scan_cuda(
     reverse: bool,
 ) -> torch.Tensor:
     """Launch the internal dense or packed gate scan."""
-    with torch.cuda.device(values.device):
+    with on_tensor_device(values):
         _, tokens, heads, head_dim = values.shape
         is_ragged = cu_seqlens is not None
         output = torch.empty_like(values, memory_format=torch.contiguous_format)

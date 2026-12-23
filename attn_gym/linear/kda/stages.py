@@ -336,7 +336,7 @@ class ChunkKDAWarpdrivePrepared:
             from attn_gym.linear._delta_rule.warpdrive.drivers import staged
 
             output, final_state = staged.forward_from_pieces(
-                *(t[0] for t in (saved.q, saved.k, saved.v, saved.gate, saved.beta)),
+                *(t.select(0, 0) for t in (saved.q, saved.k, saved.v, saved.gate, saved.beta)),
                 saved.cu_seqlens,
                 self.pieces,
                 scale=self.scale,
@@ -428,10 +428,11 @@ def chunk_kda_prepare(
         from attn_gym.linear._delta_rule.warpdrive.drivers import staged
 
         invariant = options.batch_invariant
-        launch = None if invariant else staged.plan(staged.KDA, v[0], cu_seqlens)
+        v_rows = v.select(0, 0)
+        launch = None if invariant else staged.plan(staged.KDA, v_rows, cu_seqlens)
         pieces = staged.forward_pieces(
-            *(t[0] for t in (q, k, v, gate, beta)), cu_seqlens, launch, fastmath=fastmath,
-            intra_chunk_dtypes=intra_chunk_dtypes,
+            q.select(0, 0), k.select(0, 0), v_rows, gate.select(0, 0), beta.select(0, 0),
+            cu_seqlens, launch, fastmath=fastmath, intra_chunk_dtypes=intra_chunk_dtypes,
         )  # fmt: skip
         tape = ChunkKDAWarpdriveSaved
         if invariant:
@@ -618,7 +619,7 @@ class ChunkKDAWarpdriveBackward:
             from attn_gym.linear._delta_rule.warpdrive.drivers import staged
 
             *grads, d_initial_state = staged.backward_from_pieces(
-                *(t[0] for t in operands),
+                *(t.select(0, 0) for t in operands),
                 saved.cu_seqlens,
                 self.pieces,
                 scale=self.scale,
@@ -706,7 +707,7 @@ def chunk_kda_prepare_backward(
             )
         initial_state = _normalize_warpdrive_state(initial_state)
         pieces = staged.backward_pieces(
-            *(t[0] for t in (saved.q, saved.k, saved.v, saved.gate, saved.beta, d_output)),
+            *(t.select(0, 0) for t in (saved.q, saved.k, saved.v, saved.gate, saved.beta, d_output)),
             saved.cu_seqlens,
             launch,
             scale=scale,

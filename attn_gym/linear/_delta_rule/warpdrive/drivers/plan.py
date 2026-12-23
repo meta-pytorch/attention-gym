@@ -19,7 +19,7 @@ import cutlass
 import torch
 
 from attn_gym._backends.arch import get_device_properties
-from attn_gym._backends.cute.utils import align_tensor_base
+from attn_gym._backends.cute.utils import align_tensor_base, untracked
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.cache import module_source_digest
 from attn_gym.warpdrive.primitives.ragged_tma import DESCRIPTOR_WORDS, tma_slot_rows
@@ -265,7 +265,7 @@ def kernel_operands(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
     """The operands as the kernels read them: detached from autograd, which never differentiates
     them (inference operands arrive untracked and skip the alias), on 16-byte aligned bases
     (``align_tensor_base``)."""
-    return tuple(align_tensor_base(t.detach() if t.requires_grad else t) for t in tensors)
+    return tuple(align_tensor_base(untracked(t)) for t in tensors)
 
 
 def int32(n: int, device) -> torch.Tensor:

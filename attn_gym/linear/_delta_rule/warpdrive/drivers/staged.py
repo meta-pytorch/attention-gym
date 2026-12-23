@@ -52,7 +52,8 @@ import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.cute.utils import initialized_cuda_device, requires_int64_abi
+from attn_gym._backends.cute.utils import requires_int64_abi
+from attn_gym._backends.device import initialized_cuda_device
 from attn_gym._backends.triton.utils import launch_addressed, offset_strides
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.warpdrive.primitives.ragged_tma import (
@@ -193,7 +194,7 @@ def _piece_states(
     sequences = cu_seqlens.shape[0] - 1
     _check_state(state, (sequences, heads, dim_v, dim_k), maps.device, name)
     if state is None:
-        return maps[:, :, :dim_v], None if sequence_maps is None else sequence_maps[:, :, :dim_v]
+        return maps.narrow(2, 0, dim_v), None if sequence_maps is None else sequence_maps.narrow(2, 0, dim_v)
 
     def fp32(slots: int) -> torch.Tensor:
         return torch.empty(slots, heads, dim_v, dim_k, dtype=torch.float32, device=maps.device)

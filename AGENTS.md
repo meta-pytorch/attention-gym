@@ -66,10 +66,15 @@ Copy a read-only operand only when the kernel cannot address its layout; reject 
 a copy would drop the write. When a change moves or removes a check, test the error through both the
 public call and the raw operator.
 
-## Capture-Safe Launch Paths
+## Launch Paths
 
 Launch paths run every step and under CUDA Graph capture:
 
+- Spend host time only on what the kernel reads: `x.select(0, 0)` rather than `x[0]`, no view the
+  caller drops, no device context or `detach` that changes nothing.
+  [Write a launch path](docs/developers/host-overhead.md#write-a-launch-path) has the costs and helpers.
+- Never cache on tensors to save host time: hold no tensor, and key nothing by its identity, pointer,
+  strides or full shape (the bounded scratch-size memo is the one exception).
 - Read sizes from host shape metadata. Never allocate a temporary or launch a kernel to recover
   a size.
 - Choose the backend first, then build only the metadata it consumes (the warpdrive path builds

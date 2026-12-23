@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import math
 import operator
-from collections.abc import Iterator
-from contextlib import contextmanager
 from functools import cache
 from typing import NamedTuple
 
@@ -49,17 +47,6 @@ def cute_dtype(dtype: str | torch.dtype | type) -> CuteDType:
         raise TypeError(f"no CuTeDSL storage type for {dtype}")
     type_name, name = _CUTE_DTYPES[dtype]
     return CuteDType(getattr(cutlass, type_name), name)
-
-
-@contextmanager
-def initialized_cuda_device(tensor: torch.Tensor) -> Iterator[None]:
-    """Make ``tensor``'s device current for a TVM-FFI launch and restore the caller's device."""
-    previous_device = torch.cuda.current_device()
-    torch.cuda.set_device(tensor.device)
-    try:
-        yield
-    finally:
-        torch.cuda.set_device(previous_device)
 
 
 def requires_int64_abi(*tensors: torch.Tensor | None) -> bool:
@@ -137,6 +124,11 @@ def tensor_supports_tma_rows(tensor: torch.Tensor) -> bool:
     return tensor.ndim >= 2 and tensor.stride(-2) == tensor.shape[-1] and tensor_supports_tma(tensor)
 
 
+def untracked(tensor: torch.Tensor | None) -> torch.Tensor | None:
+    """``tensor`` detached from autograd, without the alias a ``detach`` of an untracked one costs."""
+    return tensor.detach() if tensor is not None and tensor.requires_grad else tensor
+
+
 def align_tensor_base(tensor: torch.Tensor) -> torch.Tensor:
     """Copy only when the base misses the 16-byte alignment promised by the kernel ABI."""
     return tensor if tensor.data_ptr() % 16 == 0 else tensor.clone()
@@ -195,7 +187,6 @@ __all__ = [
     "CuteDType",
     "align_tensor_base",
     "cute_dtype",
-    "initialized_cuda_device",
     "normalize_compact_tensor",
     "normalize_tma_rows",
     "normalize_tma_tensor",
@@ -203,5 +194,6 @@ __all__ = [
     "tensor_supports_contiguous_dim",
     "tensor_supports_tma",
     "tensor_supports_tma_rows",
+    "untracked",
     "validate_tma_tensor",
 ]

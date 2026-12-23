@@ -84,6 +84,7 @@ import torch
 import triton
 import triton.language as tl
 
+from attn_gym._backends.device import on_tensor_device
 from attn_gym._backends.triton.utils import launch_addressed
 
 # The op-wrapped metadata builder is re-exported so every caller routes the offsets
@@ -340,7 +341,7 @@ def _prepare_ragged_chunk_offsets(
     # at most ~0.4 us per launch (GB200), negligible next to the chunk kernels, while each
     # power-of-two block is a separate compile.
     block = max(128, triton.next_power_of_2(num_sequences))
-    with torch.cuda.device(cu_seqlens.device):
+    with on_tensor_device(cu_seqlens):
         launch_addressed(
             _prepare_ragged_chunk_offsets_kernel[(1,)],
             cu_seqlens,

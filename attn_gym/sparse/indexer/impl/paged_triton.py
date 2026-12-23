@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, get_device_properties, runs_sm100_kernels
+from attn_gym._backends.device import on_tensor_device
 from attn_gym._backends.triton.utils import (
     _document_ids,
     can_use_tma,
@@ -543,7 +544,7 @@ def launch(
         bh, bd = max(16, triton.next_power_of_2(heads)), max(16, triton.next_power_of_2(dim))
         query_desc = TensorDescriptor.from_tensor(query, [1, bh, bd])
         key_desc = TensorDescriptor.from_tensor(key_cache, [1, bn, bd])
-    with torch.cuda.device(query.device):
+    with on_tensor_device(query):
         for start in range(0, tokens, slab):
             rows = min(slab, tokens - start)
             if warpdrive_score is not None:
