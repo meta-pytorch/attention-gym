@@ -11,6 +11,7 @@ import importlib
 
 import torch
 
+from attn_gym.linear._delta_rule.chunk_schedule import ScheduleRequest
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.recurrent_ops import (
     recurrent_fwd_fake,
@@ -19,6 +20,7 @@ from attn_gym.linear._delta_rule.recurrent_ops import (
 )
 from attn_gym.linear._delta_rule.validation import require_inference_only
 from attn_gym.linear._lazy import register_lazy_cuda_impls
+from attn_gym.linear.kda.validation import validate_persistent_schedule
 
 # Fixed-arity schema pairs avoid optional outputs on hot paths. ``fastmath`` is the trailing
 # defaulted argument so positional callers of the original schema keep working.
@@ -299,8 +301,8 @@ def _chunk_fwd_ragged_paged_fake(
         cu_seqlens,
         chunk_offsets,
         autotune,
-        schedule,
     )
+    validate_persistent_schedule(q.device, ScheduleRequest(schedule))
     return v.new_empty(v.shape, dtype=q.dtype)
 
 

@@ -32,7 +32,7 @@ from attn_gym.linear.kda.fwd.triton.chunk_delta_h import (
 )
 from attn_gym.linear.kda.fwd.triton.chunk_gla_fwd_o import chunk_gla_fwd_o_gk
 from attn_gym.linear.kda.fwd.triton.recompute_w_u import recompute_w_u_fwd_triton
-from attn_gym.linear.kda.validation import validate_output_chunk_grid
+from attn_gym.linear.kda.validation import validate_output_chunk_grid, validate_persistent_schedule
 from attn_gym.linear.types import StateCheckpoints
 
 # TODO: Revisit model-approved chunk sizes: this is a major performance lever,
@@ -414,8 +414,9 @@ def _chunk_kda_fwd_ragged_paged_cuda(
     )
     metadata = RaggedChunkMetadata.from_offsets(cu_seqlens, chunk_offsets, q.shape[1], _CHUNK_SIZE)
     request = ScheduleRequest(schedule)
-    # Reject the output grid before the recurrence advances the caller's state pool.
+    # Reject what the output kernel cannot run before the recurrence advances the caller's state pool.
     validate_output_chunk_grid(metadata.capacity, request)
+    validate_persistent_schedule(q.device, request)
     output, _state, _aqk, _akk = _chunk_kda_fwd(
         q,
         k,
