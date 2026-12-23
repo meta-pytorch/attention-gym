@@ -74,6 +74,9 @@ inductive Instr where
   /-- `shfl.sync.idx d, a, 0` over the whole warp: every lane gets lane 0's value. Without `a`, as from
   `vote.sync`, every lane gets the same value, but nothing says which. -/
   | cast (d : Nat) (a : Option Nat)
+  /-- Where a lane reaches `bar.warp.sync -1`, which every lane of the warp runs, together, and where it leaves. -/
+  | rally
+  | disperse
   | init (w : Addr) (count : Src)
   | wait (p : Nat) (w : Addr) (parity : Src)
   | arrive (ds : List Nat) (w : Addr) (n : Src)
@@ -174,6 +177,9 @@ inductive Act where
   /-- An arrival to phase `g`. -/
   | arrive (w g : Nat)
   | expect (w g : Nat)
+  /-- The lane reached its `n`-th `bar.warp.sync`, or left it. -/
+  | rally (n : Nat)
+  | disperse (n : Nat)
   | fence (k : Kind)
   | load (a n : Nat)
   | store (a n : Nat)
@@ -376,6 +382,9 @@ def State.ready (s : State) (f : Flight) : Prop :=
   | .copy .. | .bulkStore .. => True
   | _ => ∀ g ∈ s.flight, g.tid = f.tid → g.pos < f.pos → ∀ a na b nb, g.act ≠ .mma a na b nb
 
+/-- How many `bar.warp.sync` a lane with the turns `h` reached. -/
+def rallied (k : Program) (h : List Turn) : Nat := h.countP fun x => k.code[x.1]? == some .rally
+
 inductive Step (k : Program) : State → Event → State → Prop where
   | loc {s t i q} : t < k.threads → k.code[(s.lane t).pc]? = some i → Local s.launch t i (s.lane t) q →
       Step k s (.step t .quiet) (s.move t q)
@@ -391,6 +400,13 @@ inductive Step (k : Program) : State → Event → State → Prop where
       (∀ r, a = some r → if t % 32 = 0 then (s.lane t).reg r = s.launch.air (t / 32) (s.lane t).casts
         else (s.lane t).casts < (s.lane (32 * (t / 32))).casts) →
       Step k s (.step t .quiet) (s.move t ((s.lane t).cast d (s.launch.air (t / 32) (s.lane t).casts)))
+  | rally {s t} : t < k.threads → k.code[(s.lane t).pc]? = some .rally →
+      Step k s (.step t (.rally (rallied k (s.lane t).turns + 1))) (s.move t ((s.lane t).turn true ((s.lane t).pc + 1)))
+  /-- Every lane of the warp has reached this `bar.warp.sync`, or has returned. -/
+  | disperse {s t} : t < k.threads → k.code[(s.lane t).pc]? = some .disperse →
+      (∀ u < k.threads, u / 32 = t / 32 → rallied k (s.lane t).turns ≤ rallied k (s.lane u).turns ∨
+        k.code[(s.lane u).pc]? = some .ret) →
+      Step k s (.step t (.disperse (rallied k (s.lane t).turns))) (s.move t { s.lane t with pc := (s.lane t).pc + 1 })
   | init {s t a n} : t < k.threads → k.code[(s.lane t).pc]? = some (.init a n) →
       Step k s (.step t (.init (a.off s.launch t (s.lane t)))) ((s.move t { s.lane t with pc := (s.lane t).pc + 1 }).set
         (a.off s.launch t (s.lane t)) { count := n.eval s.launch t (s.lane t) })
@@ -444,6 +460,9 @@ inductive Edge (P : Policy) (tr : List Event) : Node → Node → Prop where
   | po {i j t : Nat} {a b : Act} : tr[i]? = some (.step t a) → tr[j]? = some (.step t b) → i < j → Edge P tr (.at i) (.at j)
   | issue {i j k t g : Nat} {a b : Act} : tr[i]? = some (.step t a) → tr[j]? = some (.land k t b g) → i ≤ k →
       Edge P tr (.at i) (.at j)
+  /-- `bar.warp.sync` orders what a lane did before it reached one before what another does after it left that one. -/
+  | warp {i j t u n n' : Nat} : P.electedLane = true → u / 32 = t / 32 → tr[i]? = some (.step u (.rally n)) →
+      tr[j]? = some (.step t (.disperse n')) → n ≤ n' → Edge P tr (.at i) (.at j)
   | arrive {i t w g} : tr[i]? = some (.step t (.arrive w g)) → Edge P tr (.at i) (.phase w g)
   | expect {i t w g} : tr[i]? = some (.step t (.expect w g)) → Edge P tr (.at i) (.phase w g)
   | fill {i k t a n w g} : tr[i]? = some (.land k t (.copy a n w) g) → Edge P tr (.at i) (.phase w g)
@@ -561,7 +580,7 @@ def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
   match k.code[q.pc]? with
   | none | some (.bad _) => True
   | some .ret => ∃ u < k.threads, u / 32 = t / 32 ∧ ¬ (s.lane u).turns <+: q.turns
-  | some .meet | some (.cast ..) => Astray k s t (q.turns ++ [(q.pc, true)])
+  | some .meet | some (.cast ..) | some .rally => Astray k s t (q.turns ++ [(q.pc, true)])
   | some (.steer p _ _) => Astray k s t (q.turns ++ [(q.pc, decide (q.reg p ≠ 0))])
   | some (.br (some _) true _) => F.uniform = false
   | some (.init a _) => Stray F l (a.eval l t q) ∨ (F.cover.hits (a.off l t q) ∧

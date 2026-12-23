@@ -65,7 +65,7 @@ theorem perform_cases {t sd g g' a} (h : C.perform t sd g a = .ok g') :
       ∃ s, sd = some s ∧ C.Acts t s g a g' := by
   have no_tmem : C.tmem = false → ¬ C.profile.cover.has .tmem := fun h => by simp [Cover.has, Plan.profile, h]
   cases a with
-  | quiet | init | pass | arrive | expect => cases h
+  | quiet | init | pass | arrive | expect | rally | disperse => cases h
   | fence k =>
     simp only [Plan.perform] at h
     have q : ¬ C.Touches (.fence k) := by rintro ⟨c, -, h⟩; cases c <;> exact h
@@ -232,16 +232,52 @@ theorem perform_cases {t sd g g' a} (h : C.perform t sd g a = .ok g') :
     subst hw
     exact .inr ⟨_, rfl, .commit m hd h⟩
 
+/-! ## What is owed -/
+
+theorem run_due {g g' : Ghost} {o m} (h : g.run o m = .ok g') : g'.due = g.due := by
+  unfold Ghost.run at h; split at h <;> cases h; rfl
+
+theorem take_due {s g g'} (h : C.take s g = .ok g') : g'.due = g.due := by
+  unfold Plan.take at h
+  simp only [bind, Except.bind, pure, Except.pure] at h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  rename_i e
+  cases h
+  have d := run_due e
+  exact d
+
+theorem lease_due {s g g'} (h : C.lease s g = .ok g') : g'.due = g.due := by
+  unfold Plan.lease at h
+  split at h
+  · cases h; rfl
+  split at h
+  · exact take_due h
+  · cases h
+
+theorem perform_due {t sd g g' a} (h : C.perform t sd g a = .ok g') : g'.due = g.due := by
+  rcases perform_cases h with ⟨rfl, -⟩ | ⟨s, -, h⟩
+  · rfl
+  cases h with
+  | fence => rfl
+  | use _ _ ls us => exact (run_due us).trans (lease_due ls)
+  | copy _ _ _ _ us fin =>
+    split at fin
+    · exact (close_due fin).trans (run_due us)
+    · cases fin; have d := run_due us; exact d
+  | commit _ _ cl => exact close_due cl
+
 /-! ## Preservation -/
 
 theorem setg_id {t : Nat} : setg gh t (gh t) = gh := by funext u; unfold setg; split <;> simp [*]
-theorem setg_setg {t : Nat} {g g' : Ghost} : setg (setg gh t g) t g' = setg gh t g' := by funext u; unfold setg; split <;> rfl
 
 /-- The held stage, or a first-lap one. -/
 theorem Core.lease (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p a g} (m : t ∈ C.lanes l s)
     (len : tr.length = p + 1)
     (last : tr[p]? = some (.step t a)) (h : C.lease s (gh t) = .ok g) :
-    g.held = true ∧ ∃ cs' pos' R', Core C l tr word fl (setg gh t g) cs' pos' R' ∧ Ext cs pos cs' pos' := by
+    g.held = true ∧ ∃ cs' pos' R', Core C l tr word fl (setg gh t g) cs' pos' R' ∧ Keeps C cs pos R cs' pos' R' := by
   unfold Plan.lease at h
   split at h
   · rename_i hd; cases h
@@ -263,34 +299,35 @@ theorem Core.perform (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V : 
     (h : C.perform t (C.side t (l.lead t)) (gh t) a = .ok g) :
     ∃ cs' pos' R', Core C l (tr ++ [.step t a]) word (if a.async then fl ++ [⟨tr.length, t, a⟩] else fl)
     (setg gh t g) cs' pos' R' ∧
-      Covers C (tr ++ [.step t a]) cs' pos' := by
+      Covers C (tr ++ [.step t a]) cs' pos' ∧ Keeps C cs pos R cs' pos' R' := by
   have len : (tr ++ [Event.step t a]).length = tr.length + 1 := by simp
   have last : (tr ++ [Event.step t a])[tr.length]? = some (.step t a) := by simp
   rcases perform_cases h with ⟨rfl, nt, np, nw⟩ | ⟨s, sd, h⟩
-  · obtain ⟨R', B'⟩ := B.event F t a (fun s i hi e => free_ne (nw _ e) s i hi rfl) (fun w c e => absurd e (np w c))
+  · obtain ⟨R', B', sh⟩ := B.event F t a (fun s i hi e => free_ne (nw _ e) s i hi rfl) (fun w c e => absurd e (np w c))
       (fun _ _ _ => ⟨rfl, rfl, rfl⟩) (fun _ _ _ => rfl)
-    exact ⟨cs, pos, R', by rw [setg_id]; exact B', V.step .refl fun h => absurd h nt⟩
+    exact ⟨cs, pos, R', by rw [setg_id]; exact B', V.step .refl fun h => absurd h nt, .refl, fun _ _ => by rw [sh], fun _ _ _ h _ => h⟩
   have m := F.side.mpr sd
   cases h with
   | @fence k c sk =>
-    obtain ⟨R', B'⟩ := B.event F t (.fence k) (by simp [Act.word]) (by simp) (fun _ _ _ => ⟨rfl, rfl, rfl⟩) (fun _ _ _ => rfl)
+    obtain ⟨R', B', sh⟩ := B.event F t (.fence k) (by simp [Act.word]) (by simp) (fun _ _ _ => ⟨rfl, rfl, rfl⟩) (fun _ _ _ => rfl)
     obtain ⟨cs', pos', B'', ex⟩ := B'.fence F m len last sk
-    refine ⟨cs', pos', R', B'', V.step ex ?_⟩
+    refine ⟨cs', pos', R', B'', V.step ex.ext ?_, ex.ext, fun s h => by rw [ex.shut s h, sh], ex.closes⟩
     rintro ⟨c, -, h⟩; cases c <;> exact h.elim
   | @use _ e g1 _ nw nf ls us dz =>
-    obtain ⟨R', B'⟩ := B.event F t a (by simp [nw]) (by rintro w c rfl; exact dz.elim) (fun _ _ _ => ⟨rfl, rfl, rfl⟩)
+    obtain ⟨R', B', sh⟩ := B.event F t a (by simp [nw]) (by rintro w c rfl; exact dz.elim) (fun _ _ _ => ⟨rfl, rfl, rfl⟩)
       (fun _ _ _ => rfl)
     obtain ⟨hd, c1, p1, R1, B1, ex1⟩ := B'.lease F m len last ls
     obtain ⟨-, c2, p2, B2, ex2, u⟩ := B1.use F m len last (g := g) (e := e) (by rw [setg_self]; exact hd)
       (by rw [setg_self]; exact us) nf (by rw [setg_self]; exact dz)
     rw [setg_setg] at B2
-    exact ⟨c2, p2, R1, B2, V.step (ex1.trans ex2) fun _ => u⟩
+    exact ⟨c2, p2, R1, B2, V.step (ex1.trans ex2).ext fun _ => u, (ex1.trans ex2).ext,
+      fun s h => by rw [(ex1.trans ex2).shut s h, sh], (ex1.trans ex2).closes⟩
   | copy mech hd td bm us fin =>
     obtain ⟨c1, p1, R1, B1, ex, u⟩ := B.copy F m mech hd td bm us fin
-    exact ⟨c1, p1, R1, B1, V.step ex fun _ => u⟩
+    exact ⟨c1, p1, R1, B1, V.step ex.ext fun _ => u, ex⟩
   | commit mech hd cl =>
     obtain ⟨c1, p1, R1, B1, ex⟩ := B.commit F m mech hd cl
-    refine ⟨c1, p1, R1, B1, V.step ex ?_⟩
+    refine ⟨c1, p1, R1, B1, V.step ex.ext ?_, ex⟩
     rintro ⟨c, -, h⟩; cases c <;> exact h.elim
 
 end Warpdrive.Tier2

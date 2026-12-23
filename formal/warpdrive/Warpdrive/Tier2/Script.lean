@@ -189,7 +189,7 @@ def step (S : Script) (k : Program) (steady : Bool) (i pc : Nat) (f : Fact) : Ex
   | some .ret =>
     if S.next i = some none then .ok ()
     else .error "returns while other lanes of its warp go on to an aligned instruction"
-  | some .meet => if S.next i = some (some pc) && enter true none (pc + 1) then .ok () else .error apart
+  | some .meet | some .rally => if S.next i = some (some pc) && enter true none (pc + 1) then .ok () else .error apart
   | some (.cast d _) =>
     if S.next i = some (some pc) && enter true (some d) (pc + 1) then .ok () else .error apart
   | some (.steer p b n) => match f.env.lookup p with

@@ -80,7 +80,7 @@ def region (k : Program) (steady : Bool) (live : Array (List Nat)) (pc : Nat) (f
     let some f := facts[pc]? | continue
     match k.code[pc]? with
     | none | some (.bad _) | some .ret => continue
-    | some .meet | some (.cast ..) | some (.steer ..) =>
+    | some .meet | some .rally | some (.cast ..) | some (.steer ..) =>
       if next.any (· != pc) then throw (pc, Script.apart)
       next := some pc
     | some i =>
@@ -335,7 +335,7 @@ def learn (k : Program) (C : Plan) (t pc : Nat) (a : Abs) : Plan :=
   | some (.init x _) => match C.offset t a x with
     | .ok w => if C.words.contains w && (C.initBy.lookup w).isNone then { C with initBy := (w, t) :: C.initBy } else C
     | _ => C
-  | some (.store x n) => if C.producer.mech != .threads then C else match C.offset t a x with
+  | some (.store x n) => if !C.producer.mech.manual then C else match C.offset t a x with
     | .ok x => if C.apart x n then C else
       { C with owners := (List.range ((n + 3) / 4)).foldl (fun os i =>
         if (os.lookup (x / 4 + i)).isSome then os else (x / 4 + i, t) :: os) C.owners }
@@ -466,6 +466,14 @@ def precise (k : Program) (S : Sites) (C : Plan) : Array Regs :=
     | _ => false
   live k.code (fun pc i => if own pc i then needs (fun _ => true) pc i else []) exact
 
+/-- The last `bar.warp.sync` before each arrival of a side whose elected lanes signal. -/
+def rallies (k : Program) (S : Sites) (C : Plan) : List Nat :=
+  let words := [FencePolicy.Side.producer, .consumer].flatMap fun s =>
+    if (C.crew s).mech == .warps then (List.range C.depth).map (C.word s) else []
+  let arrives := S.words.filterMap fun (pc, x) =>
+    if words.contains x && k.code[pc]?.any (· matches .arrive ..) then some pc else none
+  (arrives.eraseDups.filterMap fun pc => (List.range pc).reverse.find? fun i => k.code[i]? == some .rally).eraseDups
+
 /-- The buffer of a TMA ring that names none: `tx` bytes per stage, placed by the first copy its producer issues. -/
 def place (k : Program) (T : Ties) (S : Sites) (C : Plan) (tx : Nat) : Except (Nat × Nat × String) Plan := do
   let G := guide k.code T (live k.code (needs (ours S C)) exact) (needs (ours S C)) #[]
@@ -513,6 +521,7 @@ def _root_.Warpdrive.Tier2.Plan.copy (C fresh : Plan) : Plan := { C with
   initBy := pairs C.initBy
   bytes := pairs C.bytes
   spans := C.spans.map fun x => pair x.1 (pair x.2.1 x.2.2)
+  rallies := C.rallies.map (·)
   shared := C.shared.map (·)
   fills := C.fills.map fun f => fill (pair f.buf.1 f.buf.2) f.start f.bytes
   owners := pairs C.owners
@@ -605,6 +614,7 @@ partial def run (bufs : Buffers) (T : Ties) (S : Sites) (k : Program) (fresh : F
   go { C with
     bytes := sizes bufs (mapped S.copies) ++ sizes bufs (mapped S.stores)
     spans := extents bufs S
+    rallies := rallies k S C
     fills := C.bufs.flatMap fun b => (pieces b.2 (cuts S.copies (b.1, b.2, C.depth))).map fun (x, n) => ⟨b, x, n⟩ }
     (live k.code (needs (ours S C)) exact) 0
 where

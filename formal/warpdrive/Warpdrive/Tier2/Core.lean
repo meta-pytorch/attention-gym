@@ -17,10 +17,10 @@ variable (C : Plan) (l : Launch)
 
 /-- Instruction `a` of lane `t` makes the access `e` to stage `i` for side `s`. -/
 def Does (t : Nat) (s : Side) (e : Effect) (i : Nat) : Act → Prop
-  | .store x n => e = ⟨.smem, .threads, true⟩ ∧ (C.crew s).mech = .threads ∧ C.inStage i x n = true ∧ s = .producer ∧
+  | .store x n => e = ⟨.smem, .threads, true⟩ ∧ (C.crew s).mech.manual = true ∧ C.inStage i x n = true ∧ s = .producer ∧
       C.owns t x n = true
-  | .load x n => e = ⟨.smem, .threads, false⟩ ∧ (C.crew s).mech = .threads ∧ C.inStage i x n = true ∧ s = .consumer
-  | .tmemLoad => e = ⟨.tmem, .threads, false⟩ ∧ (C.crew s).mech = .threads ∧ C.tmem = true
+  | .load x n => e = ⟨.smem, .threads, false⟩ ∧ (C.crew s).mech.manual = true ∧ C.inStage i x n = true ∧ s = .consumer
+  | .tmemLoad => e = ⟨.tmem, .threads, false⟩ ∧ (C.crew s).mech.manual = true ∧ C.tmem = true
   | .mma x nx y ny => (C.crew s).mech = .umma ∧ ((C.tmem = true ∧ e = ⟨.tmem, .umma, true⟩) ∨
       (C.tmem = false ∧ e = ⟨.smem, .umma, false⟩ ∧ (C.inStage i x nx = true ∨ C.apart x nx = true) ∧
         (C.inStage i y ny = true ∨ C.apart y ny = true)))
@@ -36,7 +36,7 @@ def Means (t : Nat) (s : Side) (x : Cert.Event) (a : Act) : Prop :=
       | .threads => a = .arrive (C.word s (x.epoch % C.depth)) (x.epoch / C.depth)
       | .umma => a = .commit (C.word s (x.epoch % C.depth))
       | .tma => ∃ b n, a = .copy b n (C.word s (x.epoch % C.depth))
-      | .warps => False
+      | .warps => ∃ n, a = .rally n
   | .use s' e => s' = s ∧ C.Does t s e (x.epoch % C.depth) a
   | .fence (.run k) => C.once = true ∨ a = .fence k
   | .fence _ => False
@@ -45,7 +45,7 @@ def Shows (tr : List Event) (i : Nat) (x : Cert.Event) : Prop :=
   ∃ s, ∃ t ∈ C.lanes l s, x.who = C.part s t ∧ ∃ a, tr[i]? = some (.step t a) ∧ C.Means t s x a
 
 /-- `x` reaches the barrier of its stage only when an engine is done. -/
-def Sends (s : Side) (x : Cert.Event) : Prop := (x.act = .use s fill ∨ x.act = .close s) ∧ (C.crew s).mech ≠ .threads
+def Sends (s : Side) (x : Cert.Event) : Prop := (x.act = .use s fill ∨ x.act = .close s) ∧ (C.crew s).mech.manual = false
 
 /-- `ph s i`: completed phases of the barrier that side `s` signals for stage `i`. -/
 structure Ledger (tr : List Event) (fl : List Flight) (es : List Cert.Event) (pos : Nat → Nat) (ph : Side → Nat → Nat) :
@@ -61,12 +61,19 @@ structure Ledger (tr : List Event) (fl : List Flight) (es : List Cert.Event) (po
     ∀ {t a n w t' a' n' w' : Nat}, tr[pos x.time]? = some (.step t (.copy a n w)) →
     tr[pos y.time]? = some (.step t' (.copy a' n' w')) → a + n ≤ a' ∨ a' + n' ≤ a
 
+/-- What lane `t` owes in signals, if it signals for itself or for its warp. -/
+structure Owes (R : Ring) (g : Ghost) (s : Side) (t : Nat) : Prop where
+  held : g.held = true → g.due = 0
+  even : C.head l s t = t → (C.crew s).mech.manual = true → g.due = 0 → R.sent s t = R.shut s t
+  behind : C.head l s t = t → (C.crew s).mech.manual = true → g.due ≠ 0 → R.shut s t = R.sent s t + 1
+
 structure Tie (cs : Cert.State) (R : Ring) (g : Ghost) (s : Side) (t : Nat) : Prop where
   cont : cs.cont (C.part s t) = g.cont
   taken : cs.taken s (C.part s t) = R.taken s t
   near : Near C.depth g.taken (R.taken s t)
   busy : g.held = true → R.taken s t = R.shut s t + 1 ∧ cs.held s (C.part s t) = [R.shut s t]
   idle : g.held = false → R.taken s t = R.shut s t ∧ cs.held s (C.part s t) = [] ∧ g.todo = none
+  owes : C.Owes l R g s t
 
 end Plan
 
@@ -90,7 +97,7 @@ structure Core (C : Plan) (l : Launch) (tr : List Event) (word : Nat → Word) (
   kinds : ∀ f ∈ fl, ∀ s, ∀ i < C.depth, f.act.word = some (C.word s i) →
     ((C.crew s).mech = .tma ∧ ∃ a n, f.act = .copy a n (C.word s i)) ∨ ((C.crew s).mech = .umma ∧ f.act = .commit (C.word s i))
   reach : Cert.Reach C.view cs
-  ties : ∀ s, ∀ t ∈ C.lanes l s, C.Tie cs R (gh t) s t
+  ties : ∀ s, ∀ t ∈ C.lanes l s, C.Tie l cs R (gh t) s t
   rest : ∀ t ∈ C.lanes l .producer, C.producer.mech = .tma → R.rest = (gh t).todo.map bytesOf
   norest : C.producer.mech ≠ .tma → R.rest = none
   todo : ∀ t ∈ C.lanes l .producer, ∀ bs, (gh t).todo = some bs → (∀ b ∈ bs, b ∈ C.fills) ∧ bs.Nodup
@@ -101,8 +108,38 @@ structure Core (C : Plan) (l : Launch) (tr : List Event) (word : Nat → Word) (
       ∀ {t' a n w : Nat}, tr[pos x.time]? = some (.step t' (.copy a n w)) → ∀ b ∈ bs,
         a + n ≤ b.at (x.epoch % C.depth) ∨ b.at (x.epoch % C.depth) + b.bytes ≤ a
   once : C.once = true → ∀ t ∈ C.lanes l .producer, R.taken .producer t ≤ C.depth
+  /-- A signaled stage was given back before its phase completed, by every lane that the signal is for. -/
+  relayed : ∀ s, (C.crew s).mech.manual = true → ∀ t ∈ C.lanes l s, ∀ x ∈ cs.tr, x.act = .close s → x.who = C.part s t →
+    x.epoch < R.sent s t → HB C.policy tr (.at (pos x.time)) (.phase (C.word s (x.epoch % C.depth)) (x.epoch / C.depth))
 
 variable {C : Plan} {l : Launch} {T : Nat}
+
+theorem Edge.mono {P : Cert.Policy} {tr tr' : List Event} (h : tr <+: tr') {x y : Node} (e : Edge P tr x y) : Edge P tr' x y := by
+  obtain ⟨u, rfl⟩ := h
+  have up : ∀ {i : Nat} {a : Event}, tr[i]? = some a → (tr ++ u)[i]? = some a := fun h => by
+    rw [List.getElem?_append_left (lt_of_get h)]; exact h
+  cases e with
+  | po a b c => exact .po (up a) (up b) c
+  | issue a b c => exact .issue (up a) (up b) c
+  | warp p w a b c => exact .warp p w (up a) (up b) c
+  | arrive a => exact .arrive (up a)
+  | expect a => exact .expect (up a)
+  | fill a => exact .fill (up a)
+  | commit a b c => exact .commit (up a) (up b) c
+  | relay p a b c d => exact .relay p (up a) (up b) c d
+  | sync a => exact .sync (up a)
+
+theorem HB.mono {P : Cert.Policy} {tr tr' : List Event} (h : tr <+: tr') {x y : Node} (e : HB P tr x y) : HB P tr' x y := by
+  induction e with
+  | one e => exact .one (e.mono h)
+  | @trans x y z _ t _ a b =>
+    refine .trans a ?_ b
+    cases y with
+    | «at» i =>
+      obtain ⟨t', a', g⟩ := t
+      obtain ⟨u, rfl⟩ := h
+      exact ⟨t', a', by rw [List.getElem?_append_left (lt_of_get g)]; exact g⟩
+    | phase => trivial
 
 /-! ## The ledger -/
 
@@ -120,11 +157,9 @@ theorem Plan.Shows.sends {tr : List Event} {i x s} (h : C.Shows l tr i x) (sd : 
   · cases a with
     | copy b n w' => obtain ⟨-, -, rfl, -⟩ := h; exact ⟨rfl, rfl⟩
     | _ => exact absurd h (by simp [Plan.Does, fill])
-  · split at h
-    · exact absurd ‹_› h2
+  · split at h <;> rename_i e <;> (try (rw [e] at h2; cases h2))
     · subst h; exact ⟨rfl, rfl⟩
     · obtain ⟨b, n, rfl⟩ := h; exact ⟨rfl, rfl⟩
-    · exact h.elim
 
 namespace Plan.Ledger
 variable {tr : List Event} {fl fl' : List Flight} {es : List Cert.Event} {pos : Nat → Nat} {ph ph' : Side → Nat → Nat}
@@ -224,6 +259,11 @@ end Plan.Ledger
 
 /-! ## Lanes -/
 
+theorem Plan.Fit.producer (F : C.Fit l T) {s} (h : (C.crew s).mech = .tma) : s = .producer := by
+  cases s
+  · rfl
+  · rcases F.consumes with h' | h' <;> rw [show C.consumer.mech = _ from h] at h' <;> cases h'
+
 def setg (gh : Nat → Ghost) (t : Nat) (g : Ghost) : Nat → Ghost := fun u => if u = t then g else gh u
 @[simp] theorem setg_self {gh t g} : setg gh t g t = g := by simp [setg]
 theorem setg_ne {gh t g t'} (h : t' ≠ t) : setg gh t g t' = gh t' := if_neg h
@@ -248,36 +288,42 @@ theorem Plan.Fit.part_ne (F : C.Fit l T) {s s' t t'} (m : t ∈ C.lanes l s) (m'
 
 /-- A step of one crew lane leaves the ties of the others. -/
 theorem ties_update (F : C.Fit l T) {cs cs' : Cert.State} {R R' : Ring} {gh : Nat → Ghost} {g : Ghost} {s t} (m : t ∈ C.lanes l s)
-    (old : ∀ s, ∀ t ∈ C.lanes l s, C.Tie cs R (gh t) s t) (new : C.Tie cs' R' g s t)
+    (old : ∀ s, ∀ t ∈ C.lanes l s, C.Tie l cs R (gh t) s t) (new : C.Tie l cs' R' g s t)
     (cont : ∀ q, q ≠ C.part s t → cs'.cont q = cs.cont q)
     (taken : ∀ s' q, ¬(s' = s ∧ q = C.part s t) → cs'.taken s' q = cs.taken s' q)
     (held : ∀ s' q, ¬(s' = s ∧ q = C.part s t) → cs'.held s' q = cs.held s' q)
     (rt : ∀ s' t', ¬(s' = s ∧ t' = t) → R'.taken s' t' = R.taken s' t')
-    (rs : ∀ s' t', ¬(s' = s ∧ t' = t) → R'.shut s' t' = R.shut s' t') :
-    ∀ s, ∀ t' ∈ C.lanes l s, C.Tie cs' R' (setg gh t g t') s t' := by
+    (rs : ∀ s' t', ¬(s' = s ∧ t' = t) → R'.shut s' t' = R.shut s' t')
+    (rn : ∀ s' t', ¬(s' = s ∧ t' = t) → C.head l s' t' = t' → R'.sent s' t' = R.sent s' t') :
+    ∀ s, ∀ t' ∈ C.lanes l s, C.Tie l cs' R' (setg gh t g t') s t' := by
   intro s' t' m'
   by_cases e : s' = s ∧ t' = t
   · obtain ⟨rfl, rfl⟩ := e; rw [setg_self]; exact new
   · obtain ⟨a, b, c⟩ := F.part_ne m m' e
-    obtain ⟨o1, o2, o3, o4, o5⟩ := old s' t' m'
+    obtain ⟨o1, o2, o3, o4, o5, o6⟩ := old s' t' m'
     have : setg gh t g t' = gh t' := by simp [setg, c]
     rw [this]
-    refine ⟨(cont _ b).trans o1, ?_, ?_, ?_, ?_⟩
+    refine ⟨(cont _ b).trans o1, ?_, ?_, ?_, ?_, o6.held, fun h m d => ?_, fun h m d => ?_⟩
     · rw [taken _ _ a, rt _ _ e]; exact o2
     · rw [rt _ _ e]; exact o3
     · rw [rt _ _ e, rs _ _ e, held _ _ a]; exact o4
     · rw [rt _ _ e, rs _ _ e, held _ _ a]; exact o5
+    · rw [rn _ _ e h, rs _ _ e]; exact o6.even h m d
+    · rw [rn _ _ e h, rs _ _ e]; exact o6.behind h m d
 
-theorem Plan.Tie.slot {cs R g s t} (pos : 0 < C.depth) (H : C.Tie cs R g s t) (h : g.held = true) :
-    C.slot g = R.shut s t % C.depth := by
-  have b := (H.busy h).1
+/-- The stage of the last epoch a lane took. -/
+theorem Near.slot {g : Ghost} {n : Nat} (pos : 0 < C.depth) (h : Near C.depth g.taken (n + 1)) : C.slot g = n % C.depth := by
   unfold Plan.slot
-  rcases H.near with ⟨e, -⟩ | ⟨h1, h2, -, q, e⟩
-  · rw [e, b]; rfl
-  · have : R.shut s t = (g.taken - 1) + C.depth * (2 * q) := by
+  rcases h with ⟨e, -⟩ | ⟨h1, h2, -, q, e⟩
+  · rw [e]; rfl
+  · have : n = (g.taken - 1) + C.depth * (2 * q) := by
       have e' : 2 * C.depth * q = C.depth * (2 * q) := by rw [Nat.mul_comm 2 C.depth, Nat.mul_assoc]
       omega
     rw [this, Nat.add_mul_mod_self_left]
+
+theorem Plan.Tie.slot {cs R g s t} (pos : 0 < C.depth) (H : C.Tie l cs R g s t) (h : g.held = true) :
+    C.slot g = R.shut s t % C.depth := by
+  exact Near.slot pos ((H.busy h).1 ▸ H.near)
 
 /-- Every use is of an epoch its lane took. -/
 theorem use_taken (F : C.Fit l T) {cs : Cert.State} (r : Cert.Reach C.view cs) {x : Cert.Event} (m : x ∈ cs.tr) {s e t}

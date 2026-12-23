@@ -46,46 +46,89 @@ structure Inv (C : Plan) (k : Program) (l : Launch) (T : Tables) (s : State) (tr
   covers : Covers C tr cs pos
   lanes : ∀ t < k.threads, ∃ a ∈ (T t (l.lead t))[(s.lane t).pc]?.getD [], Fits C l s (gh t) t a
   /-- An mbarrier of the channel is untouched or counts its side's lanes. -/
-  made : ∀ sd, ∀ i < C.depth, s.word (C.word sd i) = {} ∨ (s.word (C.word sd i)).count = (C.lanes l sd).length
+  made : ∀ sd, ∀ i < C.depth, s.word (C.word sd i) = {} ∨ (s.word (C.word sd i)).count = C.heads l sd
   /-- After `bar.sync` they are all initialized. -/
   ready : ∀ t < k.threads, 0 < (s.lane t).syncs → ∀ w ∈ C.words, (s.word w).count ≠ 0
   flew : ∀ f ∈ s.flight, ∀ w ∈ C.words, f.act.word = some w → (s.word w).count ≠ 0
 
+/-- How often a lane with the turns `h` gave a stage back at a `bar.warp.sync`. -/
+def Plan.shuts (C : Plan) (h : List Turn) : Nat := h.countP fun x => C.rallies.contains x.1
+
+/-- For a side of warps, each of which signals through its elected lane: what the turns of its lanes say about their stages. -/
+structure Joined (C : Plan) (k : Program) (l : Launch) (s : State) (tr : List Event) (gh : Nat → Ghost) (cs : Cert.State)
+    (pos : Nat → Nat) (R : Ring) : Prop where
+  tally : ∀ sd, (C.crew sd).mech = .warps → ∀ t ∈ C.lanes l sd, R.shut sd t = C.shuts (s.lane t).turns
+  stamp : ∀ sd, (C.crew sd).mech = .warps → ∀ t ∈ C.lanes l sd, ∀ x ∈ cs.tr, x.act = .close sd → x.who = C.part sd t →
+    ∃ P y, P ++ [y] <+: (s.lane t).turns ∧ C.shuts P = x.epoch ∧ C.rallies.contains y.1 = true ∧
+      tr[pos x.time]? = some (.step t (.rally (rallied k (P ++ [y]))))
+  /-- The elected lane left the `bar.warp.sync`, so the others reached it. -/
+  left : ∀ sd, (C.crew sd).mech = .warps → ∀ t ∈ C.lanes l sd, 1 < (gh t).due →
+    (∃ (j : Nat) (P : List Turn), P <+: (s.lane t).turns ∧ C.shuts P = R.shut sd t ∧ tr[j]? = some (.step t (.disperse (rallied k P)))) ∧
+    ∀ u ∈ C.lanes l sd, u / 32 = t / 32 → R.shut sd t ≤ R.shut sd u
+
 def Holds (C : Plan) (k : Program) (l : Launch) (T : Tables) (s : State) (tr : List Event) : Prop :=
-  ∃ gh cs pos R, Inv C k l T s tr gh cs pos R
+  ∃ gh cs pos R, Inv C k l T s tr gh cs pos R ∧ Joined C k l s tr gh cs pos R
+
+/-- The invariant after a step that is neither a `bar.warp.sync` nor a warp's signal. -/
+def Moved (C : Plan) (k : Program) (l : Launch) (T : Tables) (gh : Nat → Ghost) (cs : Cert.State) (pos : Nat → Nat) (R : Ring)
+    (s' : State) (tr' : List Event) : Prop :=
+  ∃ gh' cs' pos' R', Inv C k l T s' tr' gh' cs' pos' R' ∧ Keeps C cs pos R cs' pos' R' ∧ ∀ u, 1 < (gh' u).due → 1 < (gh u).due
 
 variable {T : Tables} {s s' : State} {tr : List Event} {gh gh' : Nat → Ghost} {cs cs' : Cert.State}
   {pos pos' : Nat → Nat} {R R' : Ring}
 
 theorem Inv.count (I : Inv C k l T s tr gh cs pos R) {sd i} (hi : i < C.depth) (h : (s.word (C.word sd i)).count ≠ 0) :
-    (s.word (C.word sd i)).count = (C.lanes l sd).length := by
+    (s.word (C.word sd i)).count = C.heads l sd := by
   rcases I.made sd i hi with e | e
   · rw [e] at h; exact absurd rfl h
   · exact e
+
+/-- Turns that are none of the plan's leave what is joined. -/
+theorem Joined.next (J : Joined C k l s tr gh cs pos R) (led : ∀ x ∈ cs.tr, pos x.time < tr.length) {e : Event}
+    (turns : ∀ sd, (C.crew sd).mech = .warps → ∀ u ∈ C.lanes l sd, (s'.lane u).turns = (s.lane u).turns ∨
+      ∃ y, (s'.lane u).turns = (s.lane u).turns ++ [y] ∧ C.rallies.contains y.1 = false)
+    (keep : Keeps C cs pos R cs' pos' R') (due : ∀ u, 1 < (gh' u).due → 1 < (gh u).due) :
+    Joined C k l s' (tr ++ [e]) gh' cs' pos' R' := by
+  have pre : ∀ sd, (C.crew sd).mech = .warps → ∀ u ∈ C.lanes l sd, (s.lane u).turns <+: (s'.lane u).turns := fun sd w u m => by
+    rcases turns sd w u m with h | ⟨y, h, -⟩ <;> rw [h]
+    · exact List.prefix_rfl
+    · exact List.prefix_append ..
+  have same : ∀ sd, (C.crew sd).mech = .warps → ∀ u ∈ C.lanes l sd,
+      C.shuts (s'.lane u).turns = C.shuts (s.lane u).turns := fun sd w u m => by
+    rcases turns sd w u m with h | ⟨y, h, n⟩ <;> rw [h]
+    rw [Plan.shuts, List.countP_append, List.countP_cons, n]; rfl
+  refine ⟨fun sd w t m => ?_, fun sd w t m x xm xa xw => ?_, fun sd w t m d => ?_⟩
+  · rw [keep.shut sd w, same sd w t m]; exact J.tally sd w t m
+  · have x0 := keep.closes sd w x xm xa
+    obtain ⟨P, y, p, c, r, g⟩ := J.stamp sd w t m x x0 xa xw
+    exact ⟨P, y, p.trans (pre sd w t m), c, r, by rw [keep.ext.2 x x0, List.getElem?_append_left (led x x0)]; exact g⟩
+  · obtain ⟨⟨j, P, p, c, g⟩, a⟩ := J.left sd w t m (due t d)
+    rw [keep.shut sd w]
+    exact ⟨⟨j, P, p.trans (pre sd w t m), c, by rw [List.getElem?_append_left (lt_of_get g)]; exact g⟩, a⟩
 
 /-- What a barrier operation of lane `t` may do to the channel's mbarriers. -/
 structure Moves (C : Plan) (l : Launch) (t : Nat) (s s' : State) : Prop where
   phase : ∀ w ∈ C.words, (s.word w).phase ≤ (s'.word w).phase
   count : ∀ w ∈ C.words, C.initBy.lookup w = some t ∨ (s'.word w).count = (s.word w).count
   keeps : ∀ w ∈ C.words, (s.word w).count ≠ 0 → (s'.word w).count ≠ 0
-  made : ∀ sd, ∀ i < C.depth, s'.word (C.word sd i) = {} ∨ (s'.word (C.word sd i)).count = (C.lanes l sd).length
+  made : ∀ sd, ∀ i < C.depth, s'.word (C.word sd i) = {} ∨ (s'.word (C.word sd i)).count = C.heads l sd
 
 theorem Moves.same (I : Inv C k l T s tr gh cs pos R) {t} (h : ∀ w ∈ C.words, s'.word w = s.word w) : Moves C l t s s' :=
   ⟨fun w m => by rw [h w m]; exact Nat.le_refl _, fun w m => .inr (by rw [h w m]), fun w m => by rw [h w m]; exact id,
     fun sd i hi => by rw [h _ (mem_words.mpr ⟨sd, i, hi, rfl⟩)]; exact I.made sd i hi⟩
 
 /-- One lane moved, and the channel's part of the state has been dealt with. -/
-theorem Inv.next (I : Inv C k l T s tr gh cs pos R) {e : Event} {t : Nat} {q : Lane} {a : Abs} (ht : t < k.threads)
+theorem Inv.move (I : Inv C k l T s tr gh cs pos R) {e : Event} {t : Nat} {q : Lane} {a : Abs} (ht : t < k.threads)
     (lane : s'.lane = fun u => if u = t then q else s.lane u) (launch : s'.launch = s.launch) (now : s'.now = s.now + 1)
     (core : Core C l (tr ++ [e]) s'.word s'.flight gh' cs' pos' R') (covers : Covers C (tr ++ [e]) cs' pos')
     (gne : ∀ u, u ≠ t → gh' u = gh u) (mv : Moves C l t s s')
     (mem : ∃ c ∈ (T t (l.lead t))[q.pc]?.getD [], c.covers a = true) (fit : Fits C l s' (gh' t) t a)
     (ready : 0 < q.syncs → 0 < (s.lane t).syncs ∨ ∀ w ∈ C.words, (s.word w).count ≠ 0)
-    (flew : ∀ f ∈ s'.flight, f ∈ s.flight ∨ ∀ w ∈ C.words, f.act.word = some w → (s.word w).count ≠ 0) :
-    Holds C k l T s' (tr ++ [e]) := by
+    (flew : ∀ f ∈ s'.flight, f ∈ s.flight ∨ ∀ w ∈ C.words, f.act.word = some w → (s.word w).count ≠ 0)
+    : Inv C k l T s' (tr ++ [e]) gh' cs' pos' R' := by
   have at_ : s'.lane t = q := by rw [lane]; exact if_pos rfl
   have off : ∀ u, u ≠ t → s'.lane u = s.lane u := fun u h => by rw [lane]; exact if_neg h
-  refine ⟨gh', cs', pos', R', launch.trans I.launch, by rw [now, I.now]; simp, core, covers, ?_, mv.made, ?_, ?_⟩
+  refine ⟨launch.trans I.launch, by rw [now, I.now]; simp, core, covers, ?_, mv.made, ?_, ?_⟩
   · intro u hu
     by_cases eu : u = t
     · subst eu; obtain ⟨c, m, cv⟩ := mem; rw [at_]; exact ⟨c, m, fit.covers cv⟩
@@ -109,6 +152,20 @@ theorem Inv.next (I : Inv C k l T s tr gh cs pos R) {e : Event} {t : Nat} {q : L
     rcases flew f fm with h | h
     · exact mv.keeps w m (I.flew f h w m fw)
     · exact mv.keeps w m (h w m fw)
+
+theorem Inv.next (I : Inv C k l T s tr gh cs pos R) {e : Event} {t : Nat} {q : Lane} {a : Abs} (ht : t < k.threads)
+    (lane : s'.lane = fun u => if u = t then q else s.lane u) (launch : s'.launch = s.launch) (now : s'.now = s.now + 1)
+    (core : Core C l (tr ++ [e]) s'.word s'.flight gh' cs' pos' R') (covers : Covers C (tr ++ [e]) cs' pos')
+    (gne : ∀ u, u ≠ t → gh' u = gh u) (mv : Moves C l t s s')
+    (mem : ∃ c ∈ (T t (l.lead t))[q.pc]?.getD [], c.covers a = true) (fit : Fits C l s' (gh' t) t a)
+    (ready : 0 < q.syncs → 0 < (s.lane t).syncs ∨ ∀ w ∈ C.words, (s.word w).count ≠ 0)
+    (flew : ∀ f ∈ s'.flight, f ∈ s.flight ∨ ∀ w ∈ C.words, f.act.word = some w → (s.word w).count ≠ 0)
+    (keep : Keeps C cs pos R cs' pos' R') (due : 1 < (gh' t).due → 1 < (gh t).due) :
+    Moved C k l T gh cs pos R s' (tr ++ [e]) := by
+  refine ⟨gh', cs', pos', R', I.move ht lane launch now core covers gne mv mem fit ready flew, keep, fun u d => ?_⟩
+  by_cases eu : u = t
+  · subst eu; exact due d
+  · rwa [gne u eu] at d
 
 theorem Fits.congr {g g' : Ghost} {t : Nat} {a a' : Abs} (H : Fits C l s g t a) (env : Env.sound l C.size a'.env (s'.lane t))
     (seen : a'.seen = a.seen) (inited : a'.inited = a.inited) (syn : a'.synced = a.synced)
@@ -234,7 +291,7 @@ theorem Moves.signal (I : Inv C k l T s tr gh cs pos R) {t}
     · exact .inr (h'.trans (I.count hi h))
 
 theorem initial_count (F : C.Fit l k.threads) {sd i} (hi : i < C.depth) :
-    (if C.words.idxOf (C.word sd i) < C.depth then C.crew .producer else C.crew .consumer).count = (C.lanes l sd).length := by
+    (if C.words.idxOf (C.word sd i) < C.depth then C.crew .producer else C.crew .consumer).signals = C.heads l sd := by
   rw [← F.count]
   have len : ((List.range C.depth).map (C.word .producer)).length = C.depth := by simp
   unfold Plan.words
