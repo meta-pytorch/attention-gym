@@ -269,6 +269,36 @@ def test_shipped_kernels(name, record_property):
     assert not wrong, wrong
 
 
+@pytest.mark.parametrize("name", KERNELS)
+def test_shipped_words_are_wired(name):
+    """`Compose.every_take_granted` applies to every view, with the counts its host programs."""
+    kernel = traced(name)
+    views = certify.certify(kernel).views
+    data = "\n".join(v.lean() for v in views)
+    wired = "\n".join(
+        f"example : Compose.Wired {v.name}.view ∧ ∀ r ∈ {v.name}.view.roles, 32 ∣ r.lanes := by decide +kernel\n"
+        f"#eval [FencePolicy.Side.producer, .consumer].map fun s => (List.range {kernel.cluster.size}).map fun r => "
+        f"(List.range {v.name}.view.chan.depth).map fun i => (Compose.payers {v.name}.view s r i).length"
+        for v in views
+    )
+    messages = certify._lean(
+        f"import Warpdrive.Cert.Compose\nnamespace Warpdrive.Cert.Traced\n{data}\n{wired}\nend Warpdrive.Cert.Traced\n"
+    )
+    assert [m["severity"] for m in messages] == ["information"] * len(views), messages
+    for view, message in zip(views, messages, strict=True):
+        chan = kernel._ws_chans[view.channel]
+        full, empty = json.loads(message["data"])
+        for payers, counts in ((full, chan.scope.full_counts), (empty, chan.scope.empty_counts)):
+            for rank, paid in enumerate(payers):
+                if not any(paid):  # no payer: the host programs a placeholder
+                    continue
+                want = counts[rank] if view.slot is None else [counts[rank][view.slot]]
+                if payers is full and isinstance(chan.producer, Tma):  # one ticket, and the bytes of every fill
+                    assert set(want) == {1}, (view.name, rank)
+                    continue
+                assert paid == list(want), (view.name, rank)
+
+
 class SmemReader(Model):
     """A role stores the stage; another uses it as ``mode`` says."""
 
@@ -719,12 +749,20 @@ def test_an_untraced_kernel_has_no_certificate():
 
 
 def test_contract_axioms():
-    controls = re.findall(
-        r"^theorem (\w+)", (certify.PACKAGE / "Warpdrive/Cert/Controls.lean").read_text(), re.MULTILINE
+    controls, coupled = (
+        re.findall(r"^theorem (\w+)", (certify.PACKAGE / f"Warpdrive/Cert/{f}.lean").read_text(), re.MULTILINE)
+        for f in ("Controls", "ComposeControls")
     )
     assert {"async_relay", "elected_lane", "mma_reuse", "wait_st", "contract_discriminates"} <= set(controls)
-    names = ["certContract", "grant_of_words", "ring_grant", "ring_grant_single", *(f"Controls.{c}" for c in controls)]
-    source = "import Warpdrive.Cert.Controls\n" + "\n".join(f"#print axioms Warpdrive.Cert.{n}" for n in names)
+    assert {"wraps", "miscounted", "unheard"} <= set(coupled)
+    composed = ("reach_cert", "every_take_granted", "coupled_race_free", "counted_programmed", "counted_arrivals")
+    names = [
+        *("certContract", "grant_of_words", "ring_grant", "ring_grant_single"),
+        *(f"Controls.{c}" for c in controls),
+        *(f"Compose.{c}" for c in composed),
+        *(f"Compose.Controls.{c}" for c in coupled),
+    ]
+    source = "import Warpdrive.Cert.ComposeControls\n" + "\n".join(f"#print axioms Warpdrive.Cert.{n}" for n in names)
     messages = certify._lean(source)
     assert len(messages) == len(names), messages
     for msg in messages:

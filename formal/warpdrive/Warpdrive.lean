@@ -15,3 +15,4 @@ import Warpdrive.RingFifo.PtxAdmission
 import Warpdrive.RingFifo.PtxTrace
 import Warpdrive.SysComm.Controls
 import Warpdrive.Cert.Controls
+import Warpdrive.Cert.ComposeControls

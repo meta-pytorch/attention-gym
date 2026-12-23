@@ -13,11 +13,9 @@ one mbarrier word's completed phases. `grant_of_words` proves `Grant` from two f
 * `Passed`: a wait for epoch `n` passes only after its lap completed. `phase_passed` is that fact for one
   word; `ring_full_passed` and `ring_empty_passed` are it for the cursors of `RingFifo.ringContract`.
 
-The **binding** stays a premise for every channel: that the words of a run in `Cert.Reach` are
-instances of those models, so that these facts are `Paid` and `Passed` of its view. No theorem here
-relates `Cert.Reach` to `RingFifo.Reachable` or `Phase.Reachable`. `ring_grant` takes the binding as
-`Mirrors`. `ring_grant_single` constructs `Mirrors` only for `counted`, a trace built from the ring's own
-counters, not for the trace of a run. -/
+`Compose.lean` runs a view's roles against such words and proves both facts of every run. The lemmas here relate
+one word or one ring to them: `ring_grant` takes the binding as `Mirrors`, and `ring_grant_single` constructs it for
+`counted`, a trace built from the ring's own counters. -/
 namespace Warpdrive.Cert
 open FencePolicy (Side)
 
