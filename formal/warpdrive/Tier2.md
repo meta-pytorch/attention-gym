@@ -26,7 +26,8 @@ registers and `%r7` by name in every scope, so it accepts only:
   leading zeros. An inner `%r7` is a register of its own. The window's name is refused, and so is every other `%` name.
 
 Any other declaration in the body, such as `.shared` or `.param`, is unreadable, and so is a parameter or a variable
-of the module that takes one of these names.
+of the module that takes one of these names. The module must have one `.entry`, one `.reqntid`, one `.extern .shared`
+and at most one `.maxntid`. A string that holds `//` or a line break is unreadable.
 
 ## The theorem
 
@@ -191,6 +192,8 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | `__dynamic_shmem__0` as a register of the entry | the entry may declare only ranges |
 | `__dynamic_shmem__0` as a `.shared` variable of the entry, or `%laneid` behind a label, where no lane passes | cannot read the line |
 | `__dynamic_shmem__0` as a parameter | takes the name of the SMEM window |
+| A second `.reqntid`, `.maxntid`, `.extern .shared` or `.entry` | expected one |
+| `.reqntid` or `.shared` behind `.pragma "//";` or `.file 1 "//"` on one line | cannot read the line |
 
 ## Not claimed
 
