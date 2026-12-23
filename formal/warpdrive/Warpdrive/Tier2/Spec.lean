@@ -1,0 +1,477 @@
+import Warpdrive.Verified
+import Warpdrive.Cert.Spec
+
+/-! # A lane-level semantics for decoded PTX, and what `wdcheck` proves about it
+
+Definitions only. `Ptx.lean` decodes text into `Program`; the machine here runs every lane of one
+CTA over it, together with the TMA and tcgen05 effects those lanes issue. It is a semantics of the
+**PTX fragment**, fixed independently of any kernel: `Profile` only selects which channel's words
+and payload cells the clauses V1 and V2 speak about, and under which named assumptions.
+
+Over-approximations, each of which only adds behaviors or conflicts:
+
+* registers start arbitrary, and an instruction decoded as `havoc` writes arbitrary values;
+* lanes interleave freely; `elect.sync` and `barrier.sync` make nobody wait and order nothing;
+* the CTA's TMEM allocation is one cell, which every `tcgen05.ld` and `tcgen05.mma` touches.
+
+`Tier2.md` lists what is outside: global memory, TMEM lifetime, descriptor contents, liveness. -/
+namespace Warpdrive.Tier2
+open FencePolicy (Kind pairRequires)
+open Cert (Effect Policy mmaPair)
+
+/-! ## Programs -/
+
+/-- An operand. `base` is the address of `__dynamic_shmem__0`. -/
+inductive Src where
+  | reg (r : Nat) | imm (n : Nat) | base | tid | laneid
+  deriving DecidableEq, Repr
+
+inductive Cmp where
+  | eq | ne | lt | le | gt | ge
+  deriving DecidableEq, Repr
+
+/-- Register operations with an exact meaning; `w` is the width in bits. A predicate holds a number
+that is true when nonzero. -/
+inductive Alu where
+  | mov (w : Nat) | add (w : Nat) | sub (w : Nat) | shl (w : Nat) | shr (w : Nat)
+  | and | or | xor
+  | pand | por | pxor | pnot
+  | sel | cmp (c : Cmp) (signed : Bool) (w : Nat)
+  /-- The halves of a 64-bit register, and `mov.b64 %rd, {lo, hi}`. -/
+  | lo | hi | pack
+  deriving DecidableEq, Repr
+
+structure Addr where
+  reg : Src
+  disp : Nat
+  deriving DecidableEq, Repr
+
+inductive Instr where
+  | alu (d : Nat) (op : Alu) (args : List Src)
+  /-- A register operation whose results are left arbitrary, e.g. a load from global memory. -/
+  | havoc (ds : List Nat)
+  | nop
+  | ret
+  /-- `guard = (p, b)`: taken when `p` is `b`. `uni`: written `bra.uni`. -/
+  | br (guard : Option (Nat × Bool)) (uni : Bool) (target : Nat)
+  | sync
+  | elect (ds : List Nat) (p : Nat)
+  /-- `shfl.sync.idx d, a, 0` over the whole warp: every lane gets lane 0's value. -/
+  | cast (d a : Nat)
+  | init (w : Addr) (count : Src)
+  | wait (p : Nat) (w : Addr) (parity : Src)
+  | arrive (ds : List Nat) (w : Addr) (n : Src)
+  | expect (ds : List Nat) (w : Addr) (bytes : Src)
+  | copy (dst w : Addr)
+  /-- `a`, `b`: the SMEM operand descriptors. -/
+  | mma (a b : Src)
+  | commit (w : Addr)
+  | fence (k : Kind)
+  | tmemLoad (ds : List Nat)
+  | load (ds : List Nat) (a : Addr) (n : Nat)
+  | store (a : Addr) (n : Nat)
+  /-- Anything the decoder does not model. Reaching it is undefined. -/
+  | bad (why : String)
+  deriving DecidableEq, Inhabited
+
+structure Program where
+  threads : Nat
+  code : Array Instr
+  /-- Source line and text of each instruction, for messages. -/
+  source : Array (Nat × String)
+
+/-! ## Machine state -/
+
+/-- What a launch fixes and PTX does not show. -/
+structure Launch where
+  /-- The address of `__dynamic_shmem__0`. -/
+  base : Nat
+  /-- The lane each warp's `elect.sync` picks: the same one every time (PTX 9.4 §9.7.15.15). -/
+  leader : Nat → Nat
+  /-- Bytes the copy at a program counter writes: its tensor map's box. -/
+  bytes : Nat → Nat
+  /-- Extents of the A and B operands of the MMA at a program counter. -/
+  span : Nat → Nat × Nat
+
+structure Lane where
+  pc : Nat
+  reg : Nat → Nat
+  /-- `bar.sync 0` instructions passed. -/
+  syncs : Nat := 0
+  /-- Broadcasts received. -/
+  casts : Nat := 0
+
+/-- An mbarrier: completed phases, arrivals to the current one, and bytes it still expects. A zero
+`count` means it was never initialized. -/
+structure Word where
+  count : Nat := 0
+  phase : Nat := 0
+  arrived : Nat := 0
+  debt : Nat := 0
+  deriving DecidableEq
+
+/-- What an instruction did. Addresses are byte offsets from `Launch.base`. -/
+inductive Act where
+  | quiet
+  /-- A wait that returned true after `c` completed phases. -/
+  | pass (w c : Nat)
+  /-- An arrival to phase `g`. -/
+  | arrive (w g : Nat)
+  | expect (w g : Nat)
+  | fence (k : Kind)
+  | load (a n : Nat)
+  | store (a n : Nat)
+  | tmemLoad
+  | copy (a n w : Nat)
+  | mma (a na b nb : Nat)
+  | commit (w : Nat)
+  deriving DecidableEq
+
+/-- Instructions whose effect happens later. -/
+def Act.async : Act → Bool
+  | .copy .. | .mma .. | .commit _ => true
+  | _ => false
+
+/-- The barrier an asynchronous effect signals. -/
+def Act.word : Act → Option Nat
+  | .copy _ _ w | .commit w => some w
+  | _ => none
+
+inductive Event where
+  | step (t : Nat) (a : Act)
+  /-- The effect of the instruction `a` that lane `t` ran at trace position `i`. `g` is the phase of
+  `a.word` it counts toward. -/
+  | land (i t : Nat) (a : Act) (g : Nat)
+  deriving DecidableEq
+
+structure Flight where
+  pos : Nat
+  tid : Nat
+  act : Act
+  deriving DecidableEq
+
+structure State where
+  launch : Launch
+  lane : Nat → Lane
+  word : Nat → Word := fun _ => {}
+  /-- What lane 0 of each warp has broadcast. -/
+  sent : Nat → List Nat := fun _ => []
+  flight : List Flight := []
+  now : Nat := 0
+
+/-! ## Local steps -/
+
+def Src.eval (l : Launch) (t : Nat) (q : Lane) : Src → Nat
+  | .reg r => q.reg r
+  | .imm n => n
+  | .base => l.base
+  | .tid => t
+  | .laneid => t % 32
+
+def toInt (w x : Nat) : Int := if 2 * (x % 2 ^ w) < 2 ^ w then (x % 2 ^ w : Nat) else (x % 2 ^ w : Nat) - (2 ^ w : Nat)
+
+def ofBool (b : Bool) : Nat := if b then 1 else 0
+
+def Cmp.holds (c : Cmp) (x y : Int) : Bool :=
+  match c with
+  | .eq => x == y | .ne => x != y | .lt => x < y | .le => x ≤ y | .gt => y < x | .ge => y ≤ x
+
+def Alu.eval : Alu → List Nat → Nat
+  | .mov w, [x] => x % 2 ^ w
+  | .add w, [x, y] => (x + y) % 2 ^ w
+  | .sub w, [x, y] => (x + (2 ^ w - y % 2 ^ w)) % 2 ^ w
+  | .shl w, [x, y] => (x <<< y) % 2 ^ w
+  | .shr w, [x, y] => (x % 2 ^ w) >>> y
+  | .and, [x, y] => x &&& y
+  | .or, [x, y] => x ||| y
+  | .xor, [x, y] => x ^^^ y
+  | .pand, [x, y] => ofBool (x != 0 && y != 0)
+  | .por, [x, y] => ofBool (x != 0 || y != 0)
+  | .pxor, [x, y] => ofBool ((x != 0) != (y != 0))
+  | .pnot, [x] => ofBool (x == 0)
+  | .sel, [x, y, p] => if p ≠ 0 then x else y
+  | .cmp c s w, [x, y] => ofBool (c.holds (if s then toInt w x else (x % 2 ^ w : Nat)) (if s then toInt w y else (y % 2 ^ w : Nat)))
+  | .lo, [x] => x % 2 ^ 32
+  | .hi, [x] => x / 2 ^ 32 % 2 ^ 32
+  | .pack, [x, y] => x % 2 ^ 32 + 2 ^ 32 * (y % 2 ^ 32)
+  | _, _ => 0
+
+def Lane.put (q : Lane) (d v : Nat) : Lane := { q with pc := q.pc + 1, reg := fun r => if r = d then v else q.reg r }
+
+/-- `q'` is `q` one instruction later with arbitrary values in `ds`. -/
+def Havoc (ds : List Nat) (q q' : Lane) : Prop :=
+  q'.pc = q.pc + 1 ∧ q'.syncs = q.syncs ∧ q'.casts = q.casts ∧ ∀ r, r ∉ ds → q'.reg r = q.reg r
+
+/-- Instructions that touch only their lane. A timed wait may always time out. -/
+inductive Local (l : Launch) (t : Nat) : Instr → Lane → Lane → Prop where
+  | alu {d op xs q} : Local l t (.alu d op xs) q (q.put d (op.eval (xs.map (Src.eval l t q))))
+  | havoc {ds q q'} : Havoc ds q q' → Local l t (.havoc ds) q q'
+  | nop {q} : Local l t .nop q { q with pc := q.pc + 1 }
+  | goto {u n q} : Local l t (.br none u n) q { q with pc := n }
+  | jump {p b u n q} : decide (q.reg p ≠ 0) = b → Local l t (.br (some (p, b)) u n) q { q with pc := n }
+  | fall {p b u n q} : decide (q.reg p ≠ 0) ≠ b → Local l t (.br (some (p, b)) u n) q { q with pc := q.pc + 1 }
+  | elect {ds p q q'} : Havoc (p :: ds) q q' → q'.reg p = (if l.leader (t / 32) = t then 1 else 0) →
+      Local l t (.elect ds p) q q'
+  | timeout {p w x q} : Local l t (.wait p w x) q (q.put p 0)
+
+/-- The 32-bit address an operand names, and its offset in the SMEM window. -/
+def Addr.eval (l : Launch) (t : Nat) (q : Lane) (a : Addr) : Nat := (a.reg.eval l t q + a.disp) % 2 ^ 32
+def Addr.off (l : Launch) (t : Nat) (q : Lane) (a : Addr) : Nat := a.eval l t q - l.base
+
+/-- Bits 0..13 of an SMEM operand descriptor hold its address over 16. An operand stays in the 1 KiB
+swizzle atoms from there on, `Launch.span` bytes in all. -/
+def operand (v : Nat) : Nat := 16 * (v % 2 ^ 14) / 1024 * 1024
+def operandOff (l : Launch) (v : Nat) : Nat := operand v - l.base
+
+/-- The instructions that leave more than registers behind, other than the barrier's own. -/
+def Instr.act (l : Launch) (t : Nat) (q : Lane) : Instr → Option Act
+  | .copy d w => some (.copy (d.off l t q) (l.bytes q.pc) (w.off l t q))
+  | .mma a b => some (.mma (operandOff l (a.eval l t q)) (l.span q.pc).1 (operandOff l (b.eval l t q)) (l.span q.pc).2)
+  | .commit w => some (.commit (w.off l t q))
+  | .fence k => some (.fence k)
+  | .tmemLoad _ => some .tmemLoad
+  | .load _ a n => some (.load (a.off l t q) n)
+  | .store a n => some (.store (a.off l t q) n)
+  | _ => none
+
+def Instr.defs : Instr → List Nat
+  | .tmemLoad ds | .load ds _ _ | .arrive ds _ _ | .expect ds _ _ => ds
+  | _ => []
+
+/-! ## Transitions -/
+
+/-- A phase completes when every arrival and every expected byte is in. -/
+def Word.settle (w : Word) : Word :=
+  if w.arrived = w.count ∧ w.debt = 0 then { w with phase := w.phase + 1, arrived := 0 } else w
+
+def Word.arrive (w : Word) (n : Nat) : Word := settle { w with arrived := w.arrived + n }
+def Word.expect (w : Word) (n : Nat) : Word := settle { w with arrived := w.arrived + 1, debt := w.debt + n }
+/-- An asynchronous effect reaches its barrier: a copy pays its bytes, a commit arrives. -/
+def Word.land (w : Word) : Act → Word
+  | .copy _ n _ => settle { w with debt := w.debt - n }
+  | .commit _ => w.arrive 1
+  | _ => w
+
+def State.move (s : State) (t : Nat) (q : Lane) : State :=
+  { s with lane := fun u => if u = t then q else s.lane u, now := s.now + 1 }
+
+def State.set (s : State) (w : Nat) (v : Word) : State :=
+  { s with word := fun u => if u = w then v else s.word u }
+
+/-- An MMA completes after the earlier MMAs of its lane, and a commit signals after them. -/
+def State.ready (s : State) (f : Flight) : Prop :=
+  match f.act with
+  | .copy .. => True
+  | _ => ∀ g ∈ s.flight, g.tid = f.tid → g.pos < f.pos → ∀ a na b nb, g.act ≠ .mma a na b nb
+
+inductive Step (k : Program) : State → Event → State → Prop where
+  | loc {s t i q} : t < k.threads → k.code[(s.lane t).pc]? = some i → Local s.launch t i (s.lane t) q →
+      Step k s (.step t .quiet) (s.move t q)
+  /-- `bar.sync 0`: every lane of the CTA has reached this one or a later one. -/
+  | sync {s t} : t < k.threads → k.code[(s.lane t).pc]? = some .sync →
+      (∀ u < k.threads, (s.lane t).syncs < (s.lane u).syncs ∨
+        ((s.lane u).syncs = (s.lane t).syncs ∧ k.code[(s.lane u).pc]? = some .sync)) →
+      Step k s (.step t .quiet)
+        (s.move t { s.lane t with pc := (s.lane t).pc + 1, syncs := (s.lane t).syncs + 1 })
+  | send {s t d a} : t < k.threads → k.code[(s.lane t).pc]? = some (.cast d a) → t % 32 = 0 →
+      Step k s (.step t .quiet)
+        { s.move t { (s.lane t).put d ((s.lane t).reg a) with casts := (s.lane t).casts + 1 } with
+          sent := fun w => if w = t / 32 then s.sent w ++ [(s.lane t).reg a] else s.sent w }
+  | recv {s t d a v} : t < k.threads → k.code[(s.lane t).pc]? = some (.cast d a) → t % 32 ≠ 0 →
+      (s.sent (t / 32))[(s.lane t).casts]? = some v →
+      Step k s (.step t .quiet) (s.move t { (s.lane t).put d v with casts := (s.lane t).casts + 1 })
+  | init {s t a n} : t < k.threads → k.code[(s.lane t).pc]? = some (.init a n) →
+      Step k s (.step t .quiet) ((s.move t { s.lane t with pc := (s.lane t).pc + 1 }).set
+        (a.off s.launch t (s.lane t)) { count := n.eval s.launch t (s.lane t) })
+  /-- `try_wait.parity` returns true when the last completed phase has that parity. On a barrier with
+  no completed phase, parity 1 passes; PTX does not document that case (`Profile.fresh`). -/
+  | pass {s t p a x} : t < k.threads → k.code[(s.lane t).pc]? = some (.wait p a x) →
+      (s.word (a.off s.launch t (s.lane t))).phase % 2 ≠ x.eval s.launch t (s.lane t) % 2 →
+      Step k s (.step t (.pass (a.off s.launch t (s.lane t)) (s.word (a.off s.launch t (s.lane t))).phase))
+        (s.move t ((s.lane t).put p 1))
+  | arrive {s t ds a n q} : t < k.threads → k.code[(s.lane t).pc]? = some (.arrive ds a n) → Havoc ds (s.lane t) q →
+      Step k s (.step t (.arrive (a.off s.launch t (s.lane t)) (s.word (a.off s.launch t (s.lane t))).phase))
+        ((s.move t q).set (a.off s.launch t (s.lane t))
+          ((s.word (a.off s.launch t (s.lane t))).arrive (n.eval s.launch t (s.lane t))))
+  | expect {s t ds a n q} : t < k.threads → k.code[(s.lane t).pc]? = some (.expect ds a n) → Havoc ds (s.lane t) q →
+      Step k s (.step t (.expect (a.off s.launch t (s.lane t)) (s.word (a.off s.launch t (s.lane t))).phase))
+        ((s.move t q).set (a.off s.launch t (s.lane t))
+          ((s.word (a.off s.launch t (s.lane t))).expect (n.eval s.launch t (s.lane t))))
+  | act {s t i a q} : t < k.threads → k.code[(s.lane t).pc]? = some i → i.act s.launch t (s.lane t) = some a →
+      Havoc i.defs (s.lane t) q →
+      Step k s (.step t a)
+        { s.move t q with flight := if a.async then s.flight ++ [⟨s.now, t, a⟩] else s.flight }
+  | land {s f} : f ∈ s.flight → s.ready f →
+      Step k s (.land f.pos f.tid f.act (f.act.word.elim 0 fun w => (s.word w).phase))
+        { s with
+          flight := s.flight.erase f
+          now := s.now + 1
+          word := fun w => if f.act.word = some w then (s.word w).land f.act else s.word w }
+
+/-! ## Memory order -/
+
+/-- The accesses of an event, in the vocabulary of the fence rules. -/
+def Event.effects : Event → List Effect
+  | .step _ (.load ..) => [⟨.smem, .threads, false⟩]
+  | .step _ (.store ..) => [⟨.smem, .threads, true⟩]
+  | .step _ .tmemLoad => [⟨.tmem, .threads, false⟩]
+  | .land _ _ (.copy ..) _ => [⟨.smem, .tma, true⟩]
+  | .land _ _ (.mma ..) _ => [⟨.smem, .umma, false⟩, ⟨.tmem, .umma, true⟩]
+  | _ => []
+
+/-- A point of the happens-before graph: a trace position, or the completion of a barrier's phase. -/
+inductive Node where
+  | at (i : Nat)
+  | phase (w g : Nat)
+
+/-- Base order. Nothing leaves an asynchronous effect except toward the phase that counts it
+(PTX §8.9.1.1), and only `asyncRelay` lets that phase carry what the effect's issuer did before. -/
+inductive Edge (P : Policy) (tr : List Event) : Node → Node → Prop where
+  | po {i j t : Nat} {a b : Act} : tr[i]? = some (.step t a) → tr[j]? = some (.step t b) → i < j → Edge P tr (.at i) (.at j)
+  | issue {i j k t g : Nat} {a b : Act} : tr[i]? = some (.step t a) → tr[j]? = some (.land k t b g) → i ≤ k →
+      Edge P tr (.at i) (.at j)
+  | arrive {i t w g} : tr[i]? = some (.step t (.arrive w g)) → Edge P tr (.at i) (.phase w g)
+  | expect {i t w g} : tr[i]? = some (.step t (.expect w g)) → Edge P tr (.at i) (.phase w g)
+  | fill {i k t a n w g} : tr[i]? = some (.land k t (.copy a n w) g) → Edge P tr (.at i) (.phase w g)
+  /-- `tcgen05.commit` signals after its lane's earlier MMAs. -/
+  | commit {i j k k' t a na b nb w g g' : Nat} : tr[i]? = some (.land k t (.mma a na b nb) g') →
+      tr[j]? = some (.land k' t (.commit w) g) → k < k' → Edge P tr (.at i) (.phase w g)
+  | relay {i j k t w g : Nat} {a b : Act} : P.asyncRelay = true → tr[i]? = some (.step t a) → tr[j]? = some (.land k t b g) →
+      b.word = some w → i ≤ k → Edge P tr (.at i) (.phase w g)
+  /-- A true wait observes the phase that completed last. -/
+  | sync {j t w g : Nat} : tr[j]? = some (.step t (.pass w (g + 1))) → Edge P tr (.phase w g) (.at j)
+
+/-- Not an asynchronous effect, so order passes through it. -/
+def Node.through (tr : List Event) : Node → Prop
+  | .at i => ∃ t a, tr[i]? = some (.step t a)
+  | .phase .. => True
+
+inductive HB (P : Policy) (tr : List Event) : Node → Node → Prop where
+  | one {x y : Node} : Edge P tr x y → HB P tr x y
+  | trans {x y z : Node} : HB P tr x y → y.through tr → HB P tr y z → HB P tr x z
+
+/-- The event at `i` is complete, and visible to the one at `j`. For each pair of their accesses that
+clash, the lane of `i` ran the completion `FenceRules` asks for, and an MMA operand's order rests on
+`mmaReuse`. The MMAs of one lane execute in order. -/
+def Orders (P : Policy) (tr : List Event) (i j : Nat) : Prop :=
+  (∃ k k' t a na b nb g a' na' b' nb' g', tr[i]? = some (.land k t (.mma a na b nb) g) ∧
+    tr[j]? = some (.land k' t (.mma a' na' b' nb') g') ∧ k < k') ∨
+  (HB P tr (.at i) (.at j) ∧ ∃ x y, tr[i]? = some x ∧ tr[j]? = some y ∧
+    ∀ e ∈ x.effects, ∀ f ∈ y.effects, Cert.Clash e f →
+      (∀ k, pairRequires e.storage k e.access f.access = true →
+        ∃ m t a, tr[i]? = some (.step t a) ∧ tr[m]? = some (.step t (.fence k)) ∧ i < m ∧ HB P tr (.at m) (.at j)) ∧
+      (mmaPair e f = true → P.mmaReuse = true))
+
+/-! ## Scope of a claim -/
+
+/-- One channel's storage: its mbarriers, its stages, and whether it hands over the TMEM allocation. -/
+structure Cover where
+  words : List Nat
+  smem : List (Nat × Nat)
+  tmem : Bool
+
+/-- What a claim is about and what it assumes beyond the machine. -/
+structure Profile where
+  /-- Bytes of the SMEM window. -/
+  size : Nat
+  cover : Cover
+  policy : Policy
+  /-- A parity-1 wait on a barrier with no completed phase is defined, and passes. -/
+  fresh : Bool
+  /-- A guarded `bra.uni` is taken uniformly. -/
+  uniform : Bool
+
+inductive Cell where
+  | smem (x : Nat)
+  | tmem
+  deriving DecidableEq
+
+def Cover.has (c : Cover) : Cell → Prop
+  | .smem x => ∃ r ∈ c.smem, r.1 ≤ x ∧ x < r.1 + r.2
+  | .tmem => c.tmem = true
+
+def within (a n x : Nat) : Prop := a ≤ x ∧ x < a + n
+
+def Event.reads : Event → Cell → Prop
+  | .step _ (.load a n), .smem x => within a n x
+  | .step _ .tmemLoad, .tmem => True
+  | .land _ _ (.mma a na b nb) _, .smem x => within a na x ∨ within b nb x
+  | .land _ _ (.mma ..) _, .tmem => True
+  | _, _ => False
+
+def Event.writes : Event → Cell → Prop
+  | .step _ (.store a n), .smem x => within a n x
+  | .land _ _ (.copy a n _) _, .smem x => within a n x
+  | .land _ _ (.mma ..) _, .tmem => True
+  | _, _ => False
+
+/-- An 8-byte barrier operand that touches a covered mbarrier. -/
+def Cover.hits (c : Cover) (w : Nat) : Prop := ∃ o ∈ c.words, o < w + 8 ∧ w < o + 8
+def Cover.touches (c : Cover) (a n : Nat) : Prop := ∃ o ∈ c.words, o < a + n ∧ a < o + 8
+
+/-- A barrier instruction is misplaced: below the window, or not on an initialized covered mbarrier
+although it touches one. -/
+def BadWord (F : Profile) (s : State) (t : Nat) (a : Addr) : Prop :=
+  a.eval s.launch t (s.lane t) < s.launch.base ∨ (F.cover.hits (a.off s.launch t (s.lane t)) ∧
+    (a.off s.launch t (s.lane t) ∉ F.cover.words ∨ (s.word (a.off s.launch t (s.lane t))).count = 0))
+
+/-- An access leaves the window or overlaps a covered mbarrier. -/
+def BadSpan (F : Profile) (l : Launch) (v n : Nat) : Prop :=
+  v < l.base ∨ l.base + F.size < v + n ∨ F.cover.touches (v - l.base) n
+
+/-- Lane `t` is about to do something the semantics leaves undefined. -/
+def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
+  let q := s.lane t
+  let l := s.launch
+  match k.code[q.pc]? with
+  | none | some (.bad _) => True
+  | some (.br (some _) true _) => F.uniform = false
+  | some (.init a _) => a.eval l t q < l.base ∨ (F.cover.hits (a.off l t q) ∧
+      (a.off l t q ∉ F.cover.words ∨ (s.word (a.off l t q)).count ≠ 0))
+  | some (.wait _ a x) => BadWord F s t a ∨ (a.off l t q ∈ F.cover.words ∧ F.fresh = false ∧
+      x.eval l t q % 2 = 1 ∧ (s.word (a.off l t q)).phase = 0)
+  | some (.arrive _ a _) | some (.expect _ a _) | some (.commit a) => BadWord F s t a
+  | some (.copy d w) => BadWord F s t w ∨ BadSpan F l (d.eval l t q) (l.bytes q.pc)
+  | some (.mma a b) => BadSpan F l (operand (a.eval l t q)) (l.span q.pc).1 ∨
+      BadSpan F l (operand (b.eval l t q)) (l.span q.pc).2
+  | some (.load _ a n) | some (.store a n) => BadSpan F l (a.eval l t q) n
+  | _ => False
+
+/-- Launches with a 1 KiB-aligned SMEM window inside the 256 KiB a descriptor can address, a leader
+in each warp, and the copy and operand sizes in the tables. -/
+structure Domain (size : Nat) (bytes : List (Nat × Nat)) (spans : List (Nat × Nat × Nat)) (l : Launch) : Prop where
+  aligned : l.base % 1024 = 0
+  fits : l.base + size ≤ 2 ^ 18
+  leader : ∀ w, l.leader w / 32 = w
+  copies : ∀ x ∈ bytes, l.bytes x.1 = x.2
+  operands : ∀ x ∈ spans, l.span x.1 = x.2
+
+/-- The semantics for one channel. Only V1 and V2 are claimed, so completion, fairness and
+observation are placeholders. -/
+def semantics (decode : String → Option Program) (F : Profile) : Verified.Semantics where
+  Bytes := String
+  Program := Program
+  Launch := Launch
+  State := Program × State
+  Event := Event
+  Cell := Cell
+  Observation := Unit
+  decode := decode
+  init k l s := ∃ q : Nat → Lane, (∀ t, (q t).pc = 0 ∧ (q t).syncs = 0 ∧ (q t).casts = 0) ∧ s = (k, { launch := l, lane := q })
+  step s e s' := s'.1 = s.1 ∧ Step s.1 s.2 e s'.2
+  reads e c := F.cover.has c ∧ e.reads c
+  writes e c := F.cover.has c ∧ e.writes c
+  orders := Orders F.policy
+  exempt _ _ _ := False
+  undefined s := ∃ t < s.1.threads, Fault F s.1 s.2 t
+  final _ := False
+  fair _ _ := True
+  observe _ := ()
+
+def contract (decode : String → Option Program) (F : Profile) (bytes : List (Nat × Nat))
+    (spans : List (Nat × Nat × Nat)) : Verified.Contract (semantics decode F) where
+  domain := Domain F.size bytes spans
+  mayWrite _ _ := True
+  spec _ _ := True
+
+end Warpdrive.Tier2

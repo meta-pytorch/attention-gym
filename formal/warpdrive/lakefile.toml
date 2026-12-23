@@ -12,3 +12,8 @@ root = "Check"
 [[lean_lib]]
 name = "WarpdriveGradeF"
 roots = ["Warpdrive.GradeF.Controls"]
+
+# The compiled PTX translation validator (Tier2.md): `lake build wdcheck`.
+[[lean_exe]]
+name = "wdcheck"
+root = "Warpdrive.Tier2.Main"
