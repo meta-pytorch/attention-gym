@@ -1,10 +1,9 @@
 import Warpdrive.Tier2.Ring
 import Warpdrive.Tier2.Check
-import Warpdrive.Cert.Proof
 
 /-! # Issues and landings, and the layout `Plan.ok` checks -/
 namespace Warpdrive.Tier2
-open FencePolicy (Mech Side)
+open FencePolicy (Side)
 
 theorem at_snoc {α} {l : List α} {e x : α} {i : Nat} : (l ++ [e])[i]? = some x ↔ l[i]? = some x ∨ (i = l.length ∧ e = x) := by
   rcases Nat.lt_trichotomy i l.length with h | rfl | h
@@ -23,16 +22,20 @@ structure Log (tr : List Event) (fl : List Flight) : Prop where
   distinct : fl.Pairwise fun f g => f.pos ≠ g.pos
   landed : ∀ {j i t : Nat} {a : Act} {g : Nat}, tr[j]? = some (.land i t a g) →
     i < j ∧ tr[i]? = some (.step t a) ∧ a.async = true ∧ ∀ f ∈ fl, f.pos ≠ i
-  once : ∀ {j j' i t : Nat} {a : Act} {g t' : Nat} {a' : Act} {g' : Nat}, tr[j]? = some (.land i t a g) → tr[j']? = some (.land i t' a' g') → j = j'
-  all : ∀ {i t : Nat} {a : Act}, tr[i]? = some (.step t a) → a.async = true → ⟨i, t, a⟩ ∈ fl ∨ ∃ j g : Nat, tr[j]? = some (.land i t a g)
-  mmas : ∀ {j k t w g : Nat}, tr[j]? = some (.land k t (.commit w) g) → ∀ {i a na b nb : Nat}, tr[i]? = some (.step t (.mma a na b nb)) →
+  once : ∀ {j j' i t : Nat} {a : Act} {g t' : Nat} {a' : Act} {g' : Nat}, tr[j]? = some (.land i t a g) →
+    tr[j']? = some (.land i t' a' g') → j = j'
+  all : ∀ {i t : Nat} {a : Act}, tr[i]? = some (.step t a) → a.async = true → ⟨i, t, a⟩ ∈ fl ∨
+    ∃ j g : Nat, tr[j]? = some (.land i t a g)
+  mmas : ∀ {j k t w g : Nat}, tr[j]? = some (.land k t (.commit w) g) →
+    ∀ {i a na b nb : Nat}, tr[i]? = some (.step t (.mma a na b nb)) →
     i < k → ∃ j' g' : Nat, tr[j']? = some (.land i t (.mma a na b nb) g')
 
 theorem Log.nil : Log [] [] := by constructor <;> simp
 
 theorem Log.step {tr fl} (L : Log tr fl) (t : Nat) (a : Act) :
     Log (tr ++ [.step t a]) (if a.async then fl ++ [⟨tr.length, t, a⟩] else fl) := by
-  have mem : ∀ {f}, f ∈ (if a.async then fl ++ [⟨tr.length, t, a⟩] else fl) ↔ f ∈ fl ∨ (a.async = true ∧ f = ⟨tr.length, t, a⟩) := by
+  have mem : ∀ {f}, f ∈ (if a.async then fl ++ [⟨tr.length, t, a⟩] else fl) ↔ f ∈ fl ∨
+    (a.async = true ∧ f = ⟨tr.length, t, a⟩) := by
     intro f; split <;> simp [*]
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro f m
@@ -53,7 +56,8 @@ theorem Log.step {tr fl} (L : Log tr fl) (t : Nat) (a : Act) :
       · exact Ne.symm (Nat.ne_of_lt (lt_of_get st))
     · cases h
   · intro j j' i t' a' g t'' a'' g' h h'
-    rcases at_snoc.mp h with h | ⟨_, h⟩ <;> rcases at_snoc.mp h' with h' | ⟨_, h'⟩ <;> first | (exact L.once h h') | cases h | cases h'
+    rcases at_snoc.mp h with h | ⟨_, h⟩ <;> rcases at_snoc.mp h' with h' | ⟨_, h'⟩ <;>
+      first | (exact L.once h h') | cases h | cases h'
   · intro i t' a' h as
     rcases at_snoc.mp h with h | ⟨rfl, q⟩
     · rcases L.all h as with m | ⟨j, g, h⟩
@@ -142,7 +146,6 @@ structure Fit (threads : Nat) : Prop where
   live : ∀ s, (C.view.role (C.crew s).role).ranks = [0] ∧ (C.view.role (C.crew s).role).lanes = (C.lanes l s).length
   roles : C.producer.role ≠ C.consumer.role
   side : ∀ {s t}, t ∈ C.lanes l s ↔ C.side t (l.lead t) = some s
-  bound : ∀ {s t}, t ∈ C.lanes l s → t < threads
   nodup : ∀ s, (C.lanes l s).Nodup
   crewed : ∀ s, 0 < (C.lanes l s).length
   single : ∀ s, (C.crew s).mech ≠ .threads → ∃ t, C.lanes l s = [t]
@@ -151,26 +154,36 @@ structure Fit (threads : Nat) : Prop where
   inj : ∀ {s t t'}, t ∈ C.lanes l s → t' ∈ C.lanes l s → C.part s t = C.part s t' → t = t'
   count : ∀ s, (C.crew s).count = (C.lanes l s).length
   tables : C.view.chan.fullTo = [[0]] ∧ C.view.chan.emptyTo = [[0]] ∧ C.view.chan.fill = [[0]] ∧ C.view.chan.pair = [[0]]
-  produces : C.producer.mech = .tma ∨ C.producer.mech = .umma
+  produces : C.producer.mech = .tma ∨ C.producer.mech = .umma ∨ (C.producer.mech = .threads ∧ C.once = false)
   consumes : C.consumer.mech = .umma ∨ C.consumer.mech = .threads
   apart : C.full + 8 * C.depth ≤ C.empty ∨ C.empty + 8 * C.depth ≤ C.full
-  sizes : ∀ b ∈ C.bufs, 0 < b.2
   disjoint : (C.bufs.map fun b => (b.1, b.2 * C.depth)).Pairwise fun b c => b.1 + b.2 ≤ c.1 ∨ c.1 + c.2 ≤ b.1
-  fed : C.producer.mech = .tma → C.bufs ≠ []
+  parts : ∀ f ∈ C.fills, f.buf ∈ C.bufs ∧ 0 < f.bytes ∧ f.start + f.bytes ≤ f.buf.2
+  separate : C.fills.Pairwise fun f g => f.buf ≠ g.buf ∨ f.start + f.bytes ≤ g.start ∨ g.start + g.bytes ≤ f.start
+  fed : C.producer.mech = .tma → C.fills ≠ []
   tmem : C.tmem = true → C.bufs = [] ∧ C.depth = 1
   inits : ∀ w ∈ C.words, ∃ t < threads, C.initBy.lookup w = some t
 
-theorem disjoint_sound : ∀ {bs : List (Nat × Nat)}, Plan.disjoint bs = true → bs.Pairwise fun b c => b.1 + b.2 ≤ c.1 ∨ c.1 + c.2 ≤ b.1
+theorem disjoint_sound : ∀ {bs : List (Nat × Nat)}, Plan.disjoint bs = true →
+    bs.Pairwise fun b c => b.1 + b.2 ≤ c.1 ∨ c.1 + c.2 ≤ b.1
   | [], _ => .nil
   | b :: bs, h => by
     simp only [Plan.disjoint, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
     exact .cons h.1 (disjoint_sound h.2)
 
+theorem separate_sound : ∀ {fs : List Fill}, Plan.separate fs = true →
+    fs.Pairwise fun f g => f.buf ≠ g.buf ∨ f.start + f.bytes ≤ g.start ∨ g.start + g.bytes ≤ f.start
+  | [], _ => .nil
+  | f :: fs, h => by
+    simp only [Plan.separate, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, or_assoc] at h
+    exact .cons h.1 (separate_sound h.2)
+
 theorem fit {k : Program} (ok : C.ok k = true) (leader : ∀ w, l.leader w / 32 = w) : C.Fit l k.threads := by
   unfold Plan.ok at ok
   simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, List.all_eq_true, Bool.not_eq_true', beq_iff_eq,
     bne_iff_ne, Bool.or_assoc] at ok
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨dp, sp⟩, sc⟩, rl⟩, lp⟩, lc⟩, sep⟩, mp⟩, mc⟩, t1⟩, t2⟩, t3⟩, t4⟩, ap⟩, sz⟩, dj⟩, fd⟩, tm⟩, it⟩, ws⟩, ck⟩ := ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨dp, sp⟩, sc⟩, rl⟩, lp⟩, lc⟩, sep⟩, mp⟩, mc⟩, t1⟩, t2⟩, t3⟩, t4⟩, ap⟩, -⟩, dj⟩, pt⟩, sp'⟩,
+    fd⟩, tm⟩, it⟩, ws⟩, ck⟩ := ok
   have sd : ∀ s, C.view.chan.seats s = [⟨(C.crew s).role, 0, 1, (C.crew s).mech⟩] := by
     intro s
     have one : ∀ (c : Crew) (x : List Cert.Seat), (match x with
@@ -217,8 +230,9 @@ theorem fit {k : Program} (ok : C.ok k = true) (leader : ∀ w, l.leader w / 32 
       · rintro ⟨a, b⟩; rw [← a, b]
       · rintro rfl; have := leader ((C.crew s).first / 32); exact ⟨this, by rw [this]⟩
     · simp [List.mem_range'_1]
-  refine ⟨dp, ck, ws, sd, fun s => ?_, rl, ?_, ?_, ?_, fun s => cnt s ▸ (lv s).1.1.2, ?_, ?_, ?_, ?_, cnt, ⟨t1, t2, t3, t4⟩, mp, mc, ap,
-    fun b m => of_decide_eq_true (by simpa using sz b m), disjoint_sound dj, fun h => ?_, fun h => ?_, ?_⟩
+  refine ⟨dp, ck, ws, sd, fun s => ?_, rl, ?_, ?_, fun s => cnt s ▸ (lv s).1.1.2, ?_, ?_, ?_, ?_, cnt, ⟨t1, t2, t3, t4⟩,
+    mp, mc, ap, disjoint_sound dj,
+    fun f m => ?_, separate_sound sp', fun h => ?_, fun h => ?_, ?_⟩
   · have := (lv s).1.1.1; rw [cnt] at this; exact this
   · intro s t
     unfold side
@@ -234,7 +248,6 @@ theorem fit {k : Program} (ok : C.ok k = true) (leader : ∀ w, l.leader w / 32 
         simp only [crew] at a b
         rcases sep with h | h <;> omega
       · rw [← c]; split <;> simp [*]
-  · intro s t h; exact Nat.lt_of_lt_of_le (within h).2 (lv s).1.2
   · intro s; unfold lanes; split
     · simp
     · exact List.nodup_range' ..
@@ -256,6 +269,7 @@ theorem fit {k : Program} (ok : C.ok k = true) (leader : ∀ w, l.leader w / 32 
     split at h
     · rename_i c; rw [if_pos c] at h'; rw [List.mem_singleton] at h h'; rw [h, h']
     · rename_i c; rw [if_neg c] at h'; rw [List.mem_range'_1] at h h'; simp [c] at e; omega
+  · have := pt f m; simp only [List.contains_iff_mem] at this; exact ⟨this.1.1, this.1.2, this.2⟩
   · exact fd.resolve_left (· h)
   · exact tm.resolve_left (by simp [h])
   · intro w m

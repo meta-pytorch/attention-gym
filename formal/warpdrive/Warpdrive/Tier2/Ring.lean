@@ -275,7 +275,8 @@ theorem Good.arrive (G : Good S R) {s t n} (mech : S.mech s = .threads) (m : t �
           rw [List.countP_cons, List.countP_cons]
           by_cases e : a = t
           · subst e
-            have : L.countP (done s (n % S.depth) · == n / S.depth + 1) = L.countP (R.done s (n % S.depth) · == n / S.depth + 1) :=
+            have : L.countP (done s (n % S.depth) · == n / S.depth + 1) =
+                L.countP (R.done s (n % S.depth) · == n / S.depth + 1) :=
               List.countP_congr fun b bm => by rw [d2 b (by rintro rfl; exact nd.1 bm)]
             rw [this, d1, dn]; simp
           · have := ih (by rcases List.mem_cons.mp m with r | r; exact absurd r.symm e; exact r) nd.2
@@ -321,7 +322,8 @@ theorem Good.arrive (G : Good S R) {s t n} (mech : S.mech s = .threads) (m : t �
         · subst e; rw [set2_self, laps_other G.pos hi ei, sh]
         · rw [set2_other (by simp [e])]
       have e2 : ∀ b, done s i b = R.done s i b := fun b => by simp [done, ei]
-      simp only [Slot, mech, e1, e2, set2_other (f := R.word) (s := s) (t := n % S.depth) (s' := s) (t' := i) (by simp [ei])] at g ⊢
+      simp only [Slot, mech, e1, e2, set2_other (f := R.word) (s := s) (t := n % S.depth) (s' := s) (t' := i)
+        (by simp [ei])] at g ⊢
       exact g
 
 /-- The TMA lane arms the barrier of the epoch it holds. -/
@@ -333,7 +335,8 @@ theorem Good.expect (G : Good S R) {s t n r} (mech : S.mech s = .tma) (only : �
   have m : t ∈ S.crew s := by simp [crew]
   obtain ⟨ph, dn⟩ := G.holding m (by rw [tk, sh])
   rw [sh] at ph dn
-  refine G.of_slot (s := s) (fun s' e => ⟨rfl, rfl, ?_, rfl⟩) (fun s' e t => absurd (only s' t) e) (G.span s) ?_ (fun _ _ => Nat.le_refl _) ?_
+  refine G.of_slot (s := s) (fun s' e => ⟨rfl, rfl, ?_, rfl⟩) (fun s' e t => absurd (only s' t) e)
+    (G.span s) ?_ (fun _ _ => Nat.le_refl _) ?_
   · funext x; exact set2_other (fun c => e c.1)
   · rintro r' ⟨⟩
     refine ⟨pos, fun s' h' b bm => ?_⟩
@@ -343,7 +346,8 @@ theorem Good.expect (G : Good S R) {s t n r} (mech : S.mech s = .tma) (only : �
     have g := G.slot s i hi
     by_cases ei : i = n % S.depth
     · subst ei
-      simp only [Slot, mech, crew, List.mem_singleton, forall_eq, exists_eq_left, rest, sh, ph, laps_at, reduceCtorEq, false_and, false_or, set2_self] at g ⊢
+      simp only [Slot, mech, crew, List.mem_singleton, forall_eq, exists_eq_left, rest, sh, ph, laps_at, reduceCtorEq,
+        false_and, false_or, set2_self] at g ⊢
       obtain ⟨-, -, fpos, ⟨fl, ar, db, -⟩ | ⟨-, -, r', -, -, bad, -⟩⟩ := g
       · have w : (R.word s (n % S.depth)).expect r = { R.word s (n % S.depth) with arrived := 1, debt := r } := by
           simp only [Word.expect, Word.settle, ar, db]
@@ -352,7 +356,8 @@ theorem Good.expect (G : Good S R) {s t n r} (mech : S.mech s = .tma) (only : �
         simp only [ph, fl, dn, laps_at]
         exact ⟨by omega, trivial, by simp, .inr ⟨trivial, pos, r, by simp, .inl ⟨rfl, trivial, trivial⟩⟩⟩
       · omega
-    · simp only [Slot, mech, crew, List.mem_singleton, forall_eq, exists_eq_left, rest, sh, reduceCtorEq, false_and, false_or, true_or, and_true,
+    · simp only [Slot, mech, crew, List.mem_singleton, forall_eq, exists_eq_left, rest, sh, reduceCtorEq, false_and,
+        false_or, true_or, and_true,
         set2_other (f := R.word) (s := s) (t := n % S.depth) (s' := s) (t' := i) (by simp [ei])] at g ⊢
       obtain ⟨a, b, c, ⟨d1, d2, d3, d4⟩ | ⟨d1, d2, r', d3, d4⟩⟩ := g
       · exact ⟨a, b, c, .inl ⟨d1, d2, d3, d4, Ne.symm ei⟩⟩
@@ -368,7 +373,8 @@ theorem Good.fill (G : Good S R) {s t n x r} (mech : S.mech s = .tma) (only : �
   have h : n % S.depth < S.depth := Nat.mod_lt _ G.pos
   have m : t ∈ S.crew s := by simp [crew]
   have sh' : (if r = 0 then set2 R.shut s t (n + 1) else R.shut) s t = if r = 0 then n + 1 else n := by split <;> simp [sh]
-  refine G.of_slot (s := s) (fun s' e => ⟨?_, rfl, rfl, ?_⟩) (fun s' e t => absurd (only s' t) e) ?_ ?_ (fun _ _ => Nat.le_refl _) ?_
+  refine G.of_slot (s := s) (fun s' e => ⟨?_, rfl, rfl, ?_⟩) (fun s' e t => absurd (only s' t) e) ?_ ?_
+    (fun _ _ => Nat.le_refl _) ?_
   · split
     · funext x; exact set2_other (fun c => e c.1)
     · rfl
@@ -386,7 +392,8 @@ theorem Good.fill (G : Good S R) {s t n x r} (mech : S.mech s = .tma) (only : �
     · subst ei
       obtain ⟨ph, dn⟩ := G.holding m (by rw [tk, sh])
       rw [sh] at ph dn
-      simp only [Slot, mech, crew, List.mem_singleton, forall_eq, exists_eq_left, rest, sh, sh', ph, laps_at, reduceCtorEq, false_or, set2_self,
+      simp only [Slot, mech, crew, List.mem_singleton, forall_eq, exists_eq_left, rest, sh, sh', ph, laps_at,
+        reduceCtorEq, false_or, set2_self,
         Option.some.injEq, ne_eq, not_true_eq_false, and_false, or_false] at g ⊢
       obtain ⟨a, b, c, d1, d2, r', d3, d4, -⟩ := g
       subst d4
@@ -405,7 +412,8 @@ theorem Good.fill (G : Good S R) {s t n x r} (mech : S.mech s = .tma) (only : �
         split
         · exact laps_other G.pos hi ei
         · rfl
-      simp only [Slot, mech, crew, List.mem_singleton, forall_eq, exists_eq_left, rest, sh, sh', e1, reduceCtorEq, false_or, ne_eq,
+      simp only [Slot, mech, crew, List.mem_singleton, forall_eq, exists_eq_left, rest, sh, sh', e1, reduceCtorEq,
+        false_or, ne_eq,
         Ne.symm ei, not_false_eq_true, and_true, false_and, and_false, or_true,
         set2_other (f := R.fly) (s := s) (t := n % S.depth) (s' := s) (t' := i) (by simp [ei])] at g ⊢
       obtain ⟨a, b, c, ⟨d1, d2, d3, d4⟩ | ⟨d1, d2, r', d3, d4⟩⟩ := g
@@ -438,7 +446,8 @@ theorem Good.commit (G : Good S R) {s t n} (mech : S.mech s = .umma) (crew : S.c
     · subst ei
       obtain ⟨ph, dn⟩ := G.holding m (by rw [tk, sh])
       rw [sh] at ph dn
-      simp only [Slot, mech, crew, List.mem_singleton, forall_eq, exists_eq_left, sh, ph, laps_at, set2_self, laps_here G.pos] at g ⊢
+      simp only [Slot, mech, crew, List.mem_singleton, forall_eq, exists_eq_left, sh, ph, laps_at, set2_self,
+        laps_here G.pos] at g ⊢
       obtain ⟨a, b, c, d, ⟨e, -⟩ | ⟨-, bad⟩⟩ := g
       · exact ⟨⟨a.1, a.2.1, by omega⟩, b, c, d, .inr ⟨by simp [e], trivial⟩⟩
       · omega
@@ -449,16 +458,20 @@ theorem Good.commit (G : Good S R) {s t n} (mech : S.mech s = .umma) (crew : S.c
 /-- A signal under way reaches its barrier. Afterwards nothing is under way there if the phase completed. -/
 theorem Good.landed (G : Good S R) {s t i x fly} (hi : i < S.depth) (crew : S.crew s = [t]) (perm : (R.fly s i).Perm (x :: fly))
     (cnt : (R.word s i).count = 1) {w : Word}
-    (act : (S.mech s = .tma ∧ w = { R.word s i with debt := (R.word s i).debt - x }.settle) ∨ (S.mech s = .umma ∧ w = (R.word s i).arrive 1)) :
-    (∃ done, Good S { R with done, word := set2 R.word s i w, fly := set2 R.fly s i fly }) ∧ (w.phase = (R.word s i).phase ∨ fly = []) := by
+    (act : (S.mech s = .tma ∧ w = { R.word s i with debt := (R.word s i).debt - x }.settle) ∨
+      (S.mech s = .umma ∧ w = (R.word s i).arrive 1)) :
+    (∃ done, Good S { R with done, word := set2 R.word s i w, fly := set2 R.fly s i fly }) ∧
+      (w.phase = (R.word s i).phase ∨ fly = []) := by
   have m : t ∈ S.crew s := by simp [crew]
   have g := G.slot s i hi
   -- What the new barrier has to satisfy.
   have key : ∀ dn, R.done s i t ≤ dn → Slot S { R with
-        done := fun s' j b => if s' = s ∧ j = i then dn else R.done s' j b, word := set2 R.word s i w, fly := set2 R.fly s i fly } s i →
+        done := fun s' j b => if s' = s ∧ j = i then dn else R.done s' j b, word := set2 R.word s i w,
+        fly := set2 R.fly s i fly } s i →
       ∃ done, Good S { R with done, word := set2 R.word s i w, fly := set2 R.fly s i fly } := by
     intro dn le sl
-    refine ⟨fun s' j b => if s' = s ∧ j = i ∧ b = t then dn else R.done s' j b, G.of_slot (s := s) (fun s' e => ⟨rfl, ?_, ?_, ?_⟩) (fun _ _ _ => rfl) (G.span s) G.armed ?_ ?_⟩
+    refine ⟨fun s' j b => if s' = s ∧ j = i ∧ b = t then dn else R.done s' j b, G.of_slot (s := s)
+      (fun s' e => ⟨rfl, ?_, ?_, ?_⟩) (fun _ _ _ => rfl) (G.span s) G.armed ?_ ?_⟩
     · funext j b; simp [e]
     · funext x; exact set2_other (fun c => e c.1)
     · funext x; exact set2_other (fun c => e c.1)
@@ -489,7 +502,8 @@ theorem Good.landed (G : Good S R) {s t i x fly} (hi : i < S.depth) (crew : S.cr
         | cons y l => have := pos y (.head _); simp at z; omega
       have r0 : r = 0 := by omega
       subst f0 r0
-      have w : Word.settle { R.word s i with debt := (R.word s i).debt - x } = { R.word s i with phase := (R.word s i).phase + 1, arrived := 0, debt := 0 } := by
+      have w : Word.settle { R.word s i with debt := (R.word s i).debt - x } =
+          { R.word s i with phase := (R.word s i).phase + 1, arrived := 0, debt := 0 } := by
         have : (R.word s i).debt - x = 0 := by simp at sum; omega
         simp only [Word.settle, this, d1, cnt, and_self, if_true]
       rw [w] at key ⊢

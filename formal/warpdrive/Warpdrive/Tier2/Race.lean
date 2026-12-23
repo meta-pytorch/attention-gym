@@ -2,15 +2,16 @@ import Warpdrive.Tier2.Acts
 
 /-! # Tier 1 order becomes PTX order -/
 namespace Warpdrive.Tier2
-open FencePolicy (Mech Side Kind pairRequires)
+open FencePolicy (Side)
 open Cert (Effect)
 
 variable {C : Plan} {l : Launch} {T : Nat} {tr : List Event} {word : Nat → Word} {fl : List Flight} {gh : Nat → Ghost}
   {cs : Cert.State} {pos : Nat → Nat} {R : Ring}
 
-theorem Plan.Fit.engine (F : C.Fit l T) {s} (h : (C.crew s).mech ≠ .threads) : (C.crew s).mech = .tma ∨ (C.crew s).mech = .umma := by
+theorem Plan.Fit.engine (F : C.Fit l T) {s} (h : (C.crew s).mech ≠ .threads) :
+    (C.crew s).mech = .tma ∨ (C.crew s).mech = .umma := by
   cases s
-  · exact F.produces
+  · exact F.produces.imp id fun q => q.resolve_right fun q => h q.1
   · exact .inr (F.consumes.resolve_right h)
 
 /-- `x` is a signal an engine delivers. -/
@@ -18,7 +19,8 @@ def Late (C : Plan) (x : Cert.Event) : Prop := ∃ s, x.act = .close s ∧ (C.cr
 
 /-- Where a Tier 1 event sits in the happens-before graph of the PTX trace. -/
 def Img (C : Plan) (tr : List Event) (pos : Nat → Nat) (R : Ring) (x : Cert.Event) : Node → Prop
-  | .at j => (x.async = false ∧ ¬ Late C x ∧ j = pos x.time) ∨ (x.async = true ∧ ∃ t a g, tr[j]? = some (.land (pos x.time) t a g))
+  | .at j => (x.async = false ∧ ¬ Late C x ∧ j = pos x.time) ∨
+      (x.async = true ∧ ∃ t a g, tr[j]? = some (.land (pos x.time) t a g))
   | .phase w g => ∃ s, x.act = .close s ∧ (C.crew s).mech ≠ .threads ∧ w = C.word s (x.epoch % C.depth) ∧ g = x.epoch / C.depth ∧
       g < (R.word s (x.epoch % C.depth)).phase
 
@@ -44,7 +46,8 @@ theorem late_iff (F : C.Fit l T) {x : Cert.Event} {i} (h : C.Shows l tr i x) : C
 /-- An engine's effect whose phase completed has landed. -/
 theorem Core.landing (B : Core C l tr word fl gh cs pos R) {x s} (m : x ∈ cs.tr) (sd : C.Sends s x)
     (done : x.epoch / C.depth < (R.word s (x.epoch % C.depth)).phase) :
-    ∃ t ∈ C.lanes l s, ∃ (a : Act) (j : Nat), x.who = C.part s t ∧ tr[pos x.time]? = some (.step t a) ∧ a.word = some (C.word s (x.epoch % C.depth)) ∧
+    ∃ t ∈ C.lanes l s, ∃ (a : Act) (j : Nat), x.who = C.part s t ∧ tr[pos x.time]? = some (.step t a) ∧
+    a.word = some (C.word s (x.epoch % C.depth)) ∧
       tr[j]? = some (.land (pos x.time) t a (x.epoch / C.depth)) := by
   obtain ⟨t, tm, w, a, g, aw, as⟩ := (B.ledger.shows x m).sends sd
   rcases B.log.all g as with f | ⟨j, g', h⟩
@@ -53,7 +56,8 @@ theorem Core.landing (B : Core C l tr word fl gh cs pos R) {x s} (m : x ∈ cs.t
   · have := B.ledger.label x m s sd h; subst this
     exact ⟨t, tm, a, j, w, g, aw, h⟩
 
-theorem Core.same_lane (_ : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s s' t t'} (m : t ∈ C.lanes l s) (m' : t' ∈ C.lanes l s')
+theorem Core.same_lane (_ : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s s' t t'} (m : t ∈ C.lanes l s)
+    (m' : t' ∈ C.lanes l s')
     (h : C.part s t = C.part s' t') : s' = s ∧ t' = t := by
   apply Classical.byContradiction; intro ne
   exact (F.part_ne m m' ne).2.1 h.symm
@@ -66,7 +70,8 @@ theorem hb_mem {P V g es} {e f : Cert.Event} (h : Cert.HB P V g es e f) : e ∈ 
 
 /-- **Transfer.** Each step of Tier 1 order is an order of the PTX trace. -/
 theorem Core.transfer (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {g : Bool} {e f : Cert.Event}
-    (h : Cert.HB C.policy C.view g cs.tr e f) : ∀ y, Img C tr pos R f y → ∃ x, Img C tr pos R e x ∧ (x = y ∨ HB C.policy tr x y) := by
+    (h : Cert.HB C.policy C.view g cs.tr e f) : ∀ y, Img C tr pos R f y →
+    ∃ x, Img C tr pos R e x ∧ (x = y ∨ HB C.policy tr x y) := by
   induction h with
   | @po e f em fm who lt fo =>
     intro y hy
@@ -167,7 +172,8 @@ theorem Core.transfer (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {g :
     have edge : Edge C.policy tr (.phase (C.word sd.flip (e.epoch % C.depth)) (e.epoch / C.depth)) (.at (pos f.time)) := .sync ga'
     by_cases mech : (C.crew sd.flip).mech = .threads
     · rw [mech] at ma; dsimp only at ma; subst ma
-      refine ⟨.at (pos e.time), .inl ⟨by simp [Cert.Event.async, ce], ?_, rfl⟩, .inr (.trans (.one (.arrive ga)) trivial (.one edge))⟩
+      refine ⟨.at (pos e.time), .inl ⟨by simp [Cert.Event.async, ce], ?_, rfl⟩,
+        .inr (.trans (.one (.arrive ga)) trivial (.one edge))⟩
       rintro ⟨s2, e2, h⟩; rw [ce] at e2; cases e2; exact h mech
     · exact ⟨.phase _ _, ⟨_, ce, mech, rfl, rfl, seen⟩, .inr (.one edge)⟩
   | @trans e f g' h1 as h2 ih1 ih2 =>
@@ -195,18 +201,19 @@ theorem Core.transfer (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {g :
 def Act.writes : Act → Cell → Prop
   | .store a n, .smem x | .copy a n _, .smem x => within a n x
   | .init w, .smem x => within w 8 x
-  | .mma .., .tmem => True
+  | .mma .., .tmem | .tmemStore, .tmem => True
   | _, _ => False
 
 /-- The effect the fence rules see. An MMA has two; `Does` picks the channel's. -/
-structure Used (C : Plan) (l : Launch) (tr : List Event) (pos : Nat → Nat) (R : Ring) (es : List Cert.Event) (i : Nat) (ev : Event) (c : Cell)
+structure Used (C : Plan) (l : Launch) (tr : List Event) (pos : Nat → Nat) (R : Ring) (es : List Cert.Event) (i : Nat)
+    (ev : Event) (c : Cell)
     (x : Cert.Event) (s : Side) (t : Nat) (e : Effect) (a : Act) : Prop where
   mem : x ∈ es
   act : x.act = .use s e
   lane : t ∈ C.lanes l s
   who : x.who = C.part s t
   issued : tr[pos x.time]? = some (.step t a)
-  does : C.Does s e (x.epoch % C.depth) a
+  does : C.Does t s e (x.epoch % C.depth) a
   hits : a.accesses c
   image : Img C tr pos R x (.at i)
   event : (ev = .step t a ∧ i = pos x.time ∧ a.async = false) ∨ ∃ g, ev = .land (pos x.time) t a g ∧ a.async = true
@@ -214,8 +221,9 @@ structure Used (C : Plan) (l : Launch) (tr : List Event) (pos : Nat → Nat) (R 
 theorem Core.used (B : Core C l tr word fl gh cs pos R) (V : Covers C tr cs pos) {i ev c} (h : tr[i]? = some ev)
     (cov : C.profile.cover.has c) (ac : ev.reads c ∨ ev.writes c) :
     ∃ x s t e a, Used C l tr pos R cs.tr i ev c x s t e a ∧ (ev.writes c ↔ a.writes c) := by
-  have base : ∀ {j t : Nat} {a : Act}, tr[j]? = some (.step t a) → a.accesses c → ∃ x ∈ cs.tr, pos x.time = j ∧ ∃ s, ∃ t' ∈ C.lanes l s, ∃ e, x.act = .use s e ∧
-      x.who = C.part s t' ∧ t = t' ∧ C.Does s e (x.epoch % C.depth) a := by
+  have base : ∀ {j t : Nat} {a : Act}, tr[j]? = some (.step t a) → a.accesses c → ∃ x ∈ cs.tr, pos x.time = j ∧
+    ∃ s, ∃ t' ∈ C.lanes l s, ∃ e, x.act = .use s e ∧
+      x.who = C.part s t' ∧ t = t' ∧ C.Does t s e (x.epoch % C.depth) a := by
     intro j t a g ha
     obtain ⟨x, xm, xp, s, e, xa⟩ := V g ⟨c, cov, ha⟩
     obtain ⟨s', t', m, w, a', g', ma⟩ := B.ledger.shows x xm
@@ -223,10 +231,11 @@ theorem Core.used (B : Core C l tr word fl gh cs pos R) (V : Covers C tr cs pos)
     unfold Plan.Means at ma; rw [xa] at ma
     obtain ⟨rfl, dz⟩ := ma
     exact ⟨x, xm, xp, s, t, m, e, xa, w, rfl, dz⟩
-  have sync : ∀ {s e i a} {x : Cert.Event}, x.act = .use s e → C.Does s e i a → x.async = a.async := by
-    intro s e i a x xa dz
+  have sync : ∀ {t s e i a} {x : Cert.Event}, x.act = .use s e → C.Does t s e i a → x.async = a.async := by
+    intro t s e i a x xa dz
     unfold Cert.Event.async; rw [xa]
     cases a <;> simp only [Plan.Does] at dz
+    · obtain ⟨rfl, -⟩ := dz; rfl
     · obtain ⟨rfl, -⟩ := dz; rfl
     · obtain ⟨rfl, -⟩ := dz; rfl
     · obtain ⟨rfl, -⟩ := dz; rfl
@@ -253,7 +262,7 @@ def Cell.storage : Cell → FencePolicy.Storage
   | .tmem => .tmem
 
 /-- Which cell a use touches, whether it writes it, and in which stage. -/
-theorem does_cell (F : C.Fit l T) {s e i a c} (dz : C.Does s e i a) (ha : a.accesses c) (cov : C.profile.cover.has c) :
+theorem does_cell (F : C.Fit l T) {t s e i a c} (dz : C.Does t s e i a) (ha : a.accesses c) (cov : C.profile.cover.has c) :
     e.storage = c.storage ∧ (e.access.write = true ↔ a.writes c) ∧
     ∀ y, c = .smem y → ∃ b ∈ C.bufs, b.1 + b.2 * i ≤ y ∧ y < b.1 + b.2 * i + b.2 := by
   have stage : ∀ {x n y}, C.inStage i x n = true → within x n y → ∃ b ∈ C.bufs, b.1 + b.2 * i ≤ y ∧ y < b.1 + b.2 * i + b.2 := by
@@ -266,8 +275,13 @@ theorem does_cell (F : C.Fit l T) {s e i a c} (dz : C.Does s e i a) (ha : a.acce
     rintro h y ⟨r, m, -⟩
     simp [Plan.profile, (F.tmem h).1] at m
   cases a <;> simp only [Plan.Does] at dz
+  case store x n =>
+    obtain ⟨rfl, -, h, -⟩ := dz
+    cases c
+    · exact ⟨rfl, ⟨fun _ => ha, fun _ => rfl⟩, fun y e => by cases e; exact stage h ha⟩
+    · exact ha.elim
   case load x n =>
-    obtain ⟨rfl, -, h⟩ := dz
+    obtain ⟨rfl, -, h, -⟩ := dz
     cases c
     · exact ⟨rfl, by simp [Act.writes], fun y e => by cases e; exact stage h ha⟩
     · exact ha.elim
@@ -277,9 +291,13 @@ theorem does_cell (F : C.Fit l T) {s e i a c} (dz : C.Does s e i a) (ha : a.acce
     · exact ha.elim
     · exact ⟨rfl, by simp [Act.writes], fun y e => by cases e⟩
   case copy x n w =>
-    obtain ⟨rfl, -, -, b, bm, rfl, rfl⟩ := dz
+    obtain ⟨rfl, -, -, f, fm, rfl, rfl⟩ := dz
     cases c
-    · exact ⟨rfl, ⟨fun _ => ha, fun _ => rfl⟩, fun y e => by cases e; exact ⟨b, bm, ha⟩⟩
+    · refine ⟨rfl, ⟨fun _ => ha, fun _ => rfl⟩, fun y e => ?_⟩
+      cases e
+      obtain ⟨bm, -, le⟩ := F.parts f fm
+      unfold Act.accesses within Fill.at at ha
+      exact ⟨f.buf, bm, by omega, by omega⟩
     · exact ha.elim
   case mma x nx y ny =>
     rcases dz.2 with ⟨h, rfl⟩ | ⟨h, rfl, h1, h2⟩
@@ -294,8 +312,9 @@ theorem does_cell (F : C.Fit l T) {s e i a c} (dz : C.Does s e i a) (ha : a.acce
         · exact stage (h2.resolve_right fun h => apart_misses h ha cov) ha
       · simp [Cover.has, Plan.profile, h] at cov
 
-theorem same_stage (F : C.Fit l T) {b b' : Nat × Nat} {i i' y} (hi : i < C.depth) (hi' : i' < C.depth) (m : b ∈ C.bufs) (m' : b' ∈ C.bufs)
-    (h : b.1 + b.2 * i ≤ y ∧ y < b.1 + b.2 * i + b.2) (h' : b'.1 + b'.2 * i' ≤ y ∧ y < b'.1 + b'.2 * i' + b'.2) : b = b' ∧ i = i' := by
+theorem same_stage (F : C.Fit l T) {b b' : Nat × Nat} {i i' y} (hi : i < C.depth) (hi' : i' < C.depth) (m : b ∈ C.bufs)
+    (m' : b' ∈ C.bufs)
+    (h : b.1 + b.2 * i ≤ y ∧ y < b.1 + b.2 * i + b.2) (h' : b'.1 + b'.2 * i' ≤ y ∧ y < b'.1 + b'.2 * i' + b'.2) : i = i' := by
   have up : ∀ {b : Nat × Nat} {i}, i < C.depth → b.2 * i + b.2 ≤ b.2 * C.depth := by
     intro b i h; rw [← Nat.mul_succ]; exact Nat.mul_le_mul_left _ h
   have e : b = b' := by
@@ -303,29 +322,41 @@ theorem same_stage (F : C.Fit l T) {b b' : Nat × Nat} {i i' y} (hi : i < C.dept
     have := F.bufs_apart m m' ne; have := up (b := b) hi; have := up (b := b') hi'
     omega
   subst e
-  refine ⟨rfl, ?_⟩
   rcases Nat.lt_trichotomy i i' with h1 | h1 | h1
   · have := Nat.mul_le_mul_left b.2 (Nat.succ_le_of_lt h1); rw [Nat.mul_succ] at this; omega
   · exact h1
   · have := Nat.mul_le_mul_left b.2 (Nat.succ_le_of_lt h1); rw [Nat.mul_succ] at this; omega
+
+def isStore : Act → Bool
+  | .store .. => true
+  | _ => false
+
+/-- The one lane that stores the word around byte `z`. -/
+theorem owned {t a n z} (h : C.owns t a n = true) (w : within a n z) : C.owners.lookup (z / 4) = some t := by
+  unfold Plan.owns at h; rw [List.all_eq_true] at h
+  have := h (z - a) (List.mem_range.mpr (by unfold within at w; omega))
+  rw [beq_iff_eq, show a + (z - a) = z by unfold within at w; omega] at this; exact this
 
 def isMma : Act → Bool
   | .mma .. => true
   | _ => false
 
 /-- Two events have at most the one clash of the channel. -/
-theorem clash_unique {i i' s s' e e' a a'} {t t' k k' g g' : Nat} {x y : Event} (d : C.Does s e i a) (d' : C.Does s' e' i' a') (cl : Cert.Clash e e')
-    (hx : (x = .step t a ∧ a.async = false) ∨ (x = .land k t a g ∧ a.async = true)) (hy : (y = .step t' a' ∧ a'.async = false) ∨ (y = .land k' t' a' g' ∧ a'.async = true)) :
+theorem clash_unique {q q' i i' s s' e e' a a'} {t t' k k' g g' : Nat} {x y : Event} (d : C.Does q s e i a)
+    (d' : C.Does q' s' e' i' a') (cl : Cert.Clash e e')
+    (hx : (x = .step t a ∧ a.async = false) ∨ (x = .land k t a g ∧ a.async = true))
+    (hy : (y = .step t' a' ∧ a'.async = false) ∨ (y = .land k' t' a' g' ∧ a'.async = true)) :
     ∀ u ∈ x.effects, ∀ v ∈ y.effects, Cert.Clash u v → u = e ∧ v = e' := by
   intro u hu v hv c
-  have one : ∀ {i s e a} {t k g : Nat} {x : Event}, C.Does s e i a → isMma a = false →
+  have one : ∀ {q i s e a} {t k g : Nat} {x : Event}, C.Does q s e i a → isMma a = false →
       ((x = .step t a ∧ a.async = false) ∨ (x = .land k t a g ∧ a.async = true)) → x.effects = [e] := by
-    intro i s e a t k g x d n h
+    intro q i s e a t k g x d n h
     cases a <;> simp only [Plan.Does] at d <;> simp only [isMma, reduceCtorEq] at n <;> obtain ⟨rfl, -⟩ := d <;>
       rcases h with ⟨rfl, h⟩ | ⟨rfl, h⟩ <;> first | rfl | cases h
-  have two : ∀ {i s e a} {t k g : Nat} {x : Event}, C.Does s e i a → isMma a = true →
-      ((x = .step t a ∧ a.async = false) ∨ (x = .land k t a g ∧ a.async = true)) → ∀ u ∈ x.effects, u.storage = e.storage → u = e := by
-    intro i s e a t k g x d n h u hu q
+  have two : ∀ {q i s e a} {t k g : Nat} {x : Event}, C.Does q s e i a → isMma a = true →
+      ((x = .step t a ∧ a.async = false) ∨ (x = .land k t a g ∧ a.async = true)) →
+      ∀ u ∈ x.effects, u.storage = e.storage → u = e := by
+    intro q i s e a t k g x d n h u hu q
     cases a <;> simp only [isMma, reduceCtorEq, Bool.false_eq_true] at n
     rcases h with ⟨rfl, h⟩ | ⟨rfl, h⟩
     · cases h
@@ -337,10 +368,11 @@ theorem clash_unique {i i' s s' e e' a a'} {t t' k k' g g' : Nat} {x y : Event} 
     exact ⟨rfl, two d' m' hy v hv (c.1.symm.trans cl.1)⟩
   · rw [one d' m' hy, List.mem_singleton] at hv; subst hv
     exact ⟨two d m hx u hu (c.1.trans cl.1.symm), rfl⟩
-  · have tm : ∀ {i s e a} {t k g : Nat} {x : Event}, isMma a = true → C.Does s e i a →
-        ((x = .step t a ∧ a.async = false) ∨ (x = .land k t a g ∧ a.async = true)) → (∀ u ∈ x.effects, u.access.write = true → u.storage = .tmem) ∧
+  · have tm : ∀ {q i s e a} {t k g : Nat} {x : Event}, isMma a = true → C.Does q s e i a →
+        ((x = .step t a ∧ a.async = false) ∨ (x = .land k t a g ∧ a.async = true)) →
+        (∀ u ∈ x.effects, u.access.write = true → u.storage = .tmem) ∧
           (∀ u ∈ x.effects, u.storage = .tmem → u.access.write = true) ∧ (e.access.write = true → e.storage = .tmem) := by
-      intro i s e a t k g x n d h
+      intro q i s e a t k g x n d h
       cases a <;> simp only [isMma, reduceCtorEq, Bool.false_eq_true] at n
       rcases h with ⟨rfl, h⟩ | ⟨rfl, h⟩
       · cases h
@@ -405,7 +437,8 @@ theorem Core.orders (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {i j e
   have af' := mean.resolve_left fun o => nf o ag
   subst af'
   have le := B.ledger.mono (Nat.le_of_lt lt) (B.ledger.time f fm)
-  have isf : Img C tr pos R f (.at (pos f.time)) := .inl ⟨by simp [Cert.Event.async, fa], (by rintro ⟨_, h, -⟩; rw [fa] at h; cases h), rfl⟩
+  have isf : Img C tr pos R f (.at (pos f.time)) :=
+    .inl ⟨by simp [Cert.Event.async, fa], (by rintro ⟨_, h, -⟩; rw [fa] at h; cases h), rfl⟩
   refine ⟨pos f.time, tf, a, U.issued, gf, ?_, ?_⟩
   · rcases Nat.lt_or_eq_of_le le with h | h
     · exact h
@@ -463,33 +496,74 @@ theorem Core.raceFree (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V :
     · exact .inl (.inl ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hi, hj, h⟩)
     · rw [h] at hi; exact absurd (B.log.once hi hj) ne
     · exact .inr (.inl ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hj, hi, h⟩)
+  -- Stores are of one lane, which are in program order, or of two, which own different words.
+  by_cases ss : isStore a = true ∧ isStore a' = true
+  · obtain ⟨m1, m2⟩ := ss
+    cases a <;> simp only [isStore, reduceCtorEq, Bool.false_eq_true] at m1
+    cases a' <;> simp only [isStore, reduceCtorEq, Bool.false_eq_true] at m2
+    obtain ⟨rfl, -, -⟩ := U.event.resolve_right (by rintro ⟨_, -, h⟩; cases h)
+    obtain ⟨rfl, -, -⟩ := U'.event.resolve_right (by rintro ⟨_, -, h⟩; cases h)
+    have tt : t = t' := by
+      cases c with
+      | tmem => exact U.hits.elim
+      | smem z =>
+        have h := (owned U.does.2.2.2.2 U.hits).symm.trans (owned U'.does.2.2.2.2 U'.hits)
+        exact Option.some.inj h
+    subst tt
+    have po : ∀ {i j : Nat} {x n x' n' : Nat}, tr[i]? = some (.step t (.store x n)) →
+      tr[j]? = some (.step t (.store x' n')) → i < j → Orders C.policy tr i j := by
+      intro i j x n x' n' hi hj lt
+      refine .inr ⟨.one (.po hi hj lt), _, _, hi, hj, fun u hu v hv _ => ?_⟩
+      simp only [Event.effects, List.mem_singleton] at hu hv; subst hu; subst hv
+      refine ⟨fun k h => ?_, fun h => ?_⟩
+      · cases k <;> cases h
+      · cases h
+    exact (Nat.lt_or_gt_of_ne ne).imp (po hi hj) (po hj hi)
   have slot : x.epoch % C.depth = y.epoch % C.depth := by
     cases c with
     | smem z =>
       obtain ⟨b, bm, h⟩ := ce z rfl
       obtain ⟨b', bm', h'⟩ := ce' z rfl
-      exact (same_stage F d1 d2 bm bm' h h').2
+      exact same_stage F d1 d2 bm bm' h h'
     | tmem => have := (F.tmem cov).2; omega
-  -- One side's accesses in one epoch: only fills write, and those are of different buffers.
-  have writer : ∀ {s e i a}, C.Does s e i a → a.writes c → a.accesses c → (C.crew s).mech = .tma ∨ isMma a = true := by
-    intro s e i a d h _
+  -- One side's accesses in one epoch: only fills, of parts that do not overlap, are left to write.
+  have writer : ∀ {t s e i a}, C.Does t s e i a → a.writes c → (C.crew s).mech = .tma ∨ isMma a = true ∨ isStore a = true := by
+    intro t s e i a d h
     cases a <;> simp only [Plan.Does] at d
     · cases c <;> exact h.elim
+    · exact .inr (.inr rfl)
     · cases c <;> exact h.elim
     · exact .inl d.2.1
-    · exact .inr rfl
+    · exact .inr (.inl rfl)
   have away : ¬(s = s' ∧ x.epoch = y.epoch) := by
     rintro ⟨rfl, ep⟩
     have mech : (C.crew s).mech = .tma := by
-      have um : ∀ {e i a}, C.Does s e i a → isMma a = true → (C.crew s).mech = .umma := by
-        intro e i a d h; cases a <;> simp only [isMma, reduceCtorEq, Bool.false_eq_true] at h; exact d.1
-      have mu : ∀ {e i a}, C.Does s e i a → (C.crew s).mech = .umma → isMma a = true := by
-        intro e i a d h; cases a <;> simp only [Plan.Does, h, reduceCtorEq, false_and, and_false] at d; rfl
+      have um : ∀ {t e i a}, C.Does t s e i a → isMma a = true → (C.crew s).mech = .umma := by
+        intro t e i a d h; cases a <;> simp only [isMma, reduceCtorEq, Bool.false_eq_true] at h; exact d.1
+      have mu : ∀ {t e i a}, C.Does t s e i a → (C.crew s).mech = .umma → isMma a = true := by
+        intro t e i a d h; cases a <;> simp only [Plan.Does, h, reduceCtorEq, false_and, and_false] at d; rfl
+      -- The other access of a producer's stage by its threads is a store too.
+      have st : ∀ {t e i a t' e' i' a'}, C.Does t s e i a → isStore a = true → a.accesses c → C.Does t' s e' i' a' →
+        a'.accesses c → isStore a' = true := by
+        intro t e i a t' e' i' a' d h ha d' ha'
+        cases a <;> simp only [isStore, reduceCtorEq, Bool.false_eq_true] at h
+        obtain ⟨-, th, -, rfl, -⟩ := d
+        cases a' <;> simp only [Plan.Does, th, reduceCtorEq, false_and, and_false] at d'
+        · rfl
+        · cases c
+          · exact ha'.elim
+          · exact ha.elim
       rcases w with w | w
-      · exact (writer U.does w U.hits).resolve_right fun h => mm ⟨rfl, h, mu U'.does (um U.does h)⟩
-      · exact (writer U'.does w U'.hits).resolve_right fun h => mm ⟨rfl, mu U.does (um U'.does h), h⟩
-    have cp : ∀ {e i a}, C.Does s e i a → e = fill ∧ ∃ x n w, a = .copy x n w := by
-      intro e i a d; cases a <;> simp only [Plan.Does, mech, reduceCtorEq, false_and, and_false] at d
+      · rcases writer U.does w with h | h | h
+        · exact h
+        · exact absurd ⟨rfl, h, mu U'.does (um U.does h)⟩ mm
+        · exact absurd ⟨h, st U.does h U.hits U'.does U'.hits⟩ ss
+      · rcases writer U'.does w with h | h | h
+        · exact h
+        · exact absurd ⟨rfl, mu U.does (um U'.does h), h⟩ mm
+        · exact absurd ⟨st U'.does h U'.hits U.does U.hits, h⟩ ss
+    have cp : ∀ {t e i a}, C.Does t s e i a → e = fill ∧ ∃ x n w, a = .copy x n w := by
+      intro t e i a d; cases a <;> simp only [Plan.Does, mech, reduceCtorEq, false_and, and_false] at d
       exact ⟨d.1, _, _, _, rfl⟩
     obtain ⟨rfl, x1, n1, w1, rfl⟩ := cp U.does
     obtain ⟨rfl, x2, n2, w2, rfl⟩ := cp U'.does
@@ -500,16 +574,15 @@ theorem Core.raceFree (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V :
       · cases h
       intro h; rw [h] at hi; exact ne (B.log.once hi hj)
     have far := B.ledger.fills x U.mem y U'.mem s U.act U'.act ep pn U.issued U'.issued
-    obtain ⟨-, -, -, b, bm, rfl, rfl⟩ := U.does
-    obtain ⟨-, -, -, b', bm', rfl, rfl⟩ := U'.does
     cases c with
     | tmem => exact U.hits
     | smem z =>
-      have := (same_stage F d1 d2 bm bm' U.hits U'.hits).1
-      subst this; rw [ep] at far; exact far rfl
+      have h := U.hits; have h' := U'.hits
+      unfold Act.accesses within at h h'; omega
   by_cases o : C.once = true
   · -- The producer's epochs are the first lap, so a pair is a fill or MMA and the consumer's access of that epoch.
-    have first : ∀ {z e}, z ∈ cs.tr → z.act = .use .producer e → ∀ {t}, t ∈ C.lanes l .producer → z.who = C.part .producer t → z.epoch < C.depth := by
+    have first : ∀ {z e}, z ∈ cs.tr → z.act = .use .producer e → ∀ {t}, t ∈ C.lanes l .producer →
+      z.who = C.part .producer t → z.epoch < C.depth := by
       intro z e zm za t tm zw
       have := use_taken F B.reach zm za zw
       rw [(B.ties _ t tm).taken] at this
@@ -527,21 +600,25 @@ theorem Core.raceFree (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V :
         obtain ⟨s2, t2, m2, w2, a2, -, h2⟩ := B.ledger.shows y ym
         unfold Plan.Means at h2; rw [ya] at h2; obtain ⟨rfl, -⟩ := h2; exact ⟨t2, m2, w2⟩
       have own : C.view.owns .producer (C.part .producer q) y.epoch :=
-        ⟨⟨by show 0 ∈ _; rw [show (C.part .producer q).role = (C.crew .producer).role from rfl, (F.live .producer).1]; exact .head _,
+        ⟨⟨by show 0 ∈ _; rw [show (C.part .producer q).role = (C.crew .producer).role from rfl, (F.live .producer).1]
+             exact .head _,
           by rw [show (C.part .producer q).role = (C.crew .producer).role from rfl, (F.live .producer).2]; exact F.within qm⟩,
           ⟨(C.crew .producer).role, 0, 1, (C.crew .producer).mech⟩, by rw [F.seats]; exact .head _, rfl, y.epoch, by simp⟩
       obtain ⟨v, vm, va, vw, ve⟩ := g (C.part .producer q) y.epoch rfl own (by
         rw [wc]; show 0 ∈ C.view.chan.fullTo.getD 0 []; rw [F.tables.1]; exact .head _)
       obtain ⟨u, um, ua, uw, ue, -⟩ := inv.closes v vm _ va
       obtain ⟨-, -, h⟩ := inv.takes u um _ ua
-      obtain ⟨j, lt, e⟩ := h ⟨(C.crew .producer).role, 0, 1, (C.crew .producer).mech⟩ (by rw [F.seats]; exact .head _) (by rw [uw, vw]; rfl)
+      obtain ⟨j, lt, e⟩ := h ⟨(C.crew .producer).role, 0, 1, (C.crew .producer).mech⟩ (by rw [F.seats]; exact .head _)
+        (by rw [uw, vw]; rfl)
       rw [uw, vw] at lt
       change j < cs.taken .producer _ at lt
       rw [(B.ties _ q qm).taken] at lt
       have := B.once o q qm
       rw [ue, ve] at e; simp only [Nat.zero_add, Nat.one_mul] at e; omega
-    have go : ∀ {i j ei ej x t e a y t' e' a'}, tr[i]? = some ei → tr[j]? = some ej → i ≠ j → Used C l tr pos R cs.tr i ei c x .producer t e a →
-        Used C l tr pos R cs.tr j ej c y .consumer t' e' a' → Cert.Clash e e' → x.epoch % C.depth = y.epoch % C.depth → Orders C.policy tr i j := by
+    have go : ∀ {i j ei ej x t e a y t' e' a'}, tr[i]? = some ei → tr[j]? = some ej → i ≠ j →
+      Used C l tr pos R cs.tr i ei c x .producer t e a →
+        Used C l tr pos R cs.tr j ej c y .consumer t' e' a' → Cert.Clash e e' → x.epoch % C.depth = y.epoch % C.depth →
+        Orders C.policy tr i j := by
       intro i j ei ej x t e a y t' e' a' hi hj ne U U' cl slot
       rw [Nat.mod_eq_of_lt (first U.mem U.act U.lane U.who), Nat.mod_eq_of_lt (second U'.mem U'.act)] at slot
       have ax := (inv.uses x U.mem _ _ U.act).1; have ay := (inv.uses y U'.mem _ _ U'.act).1
@@ -551,19 +628,29 @@ theorem Core.raceFree (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V :
       have ex : x.who.cta = 0 := by rw [U.who]; rfl
       have ey : y.who.cta = 0 := by rw [U'.who]; rfl
       have lk := Cert.linked F.check ax.1 ay.1 cl (rk .producer) (rk .consumer) (r := 0) (touch F _) (touch F _)
-      refine B.orders F hi hj ne U U' cl (fun _ h => ?_) (Cert.opposite seat inv (k := 0) U.mem U'.mem U.act U'.act cl (by rw [ex, ey]; exact lk) (by
+      refine B.orders F hi hj ne U U' cl (fun _ h => ?_)
+        (Cert.opposite seat inv (k := 0) U.mem U'.mem U.act U'.act cl (by rw [ex, ey]; exact lk) (by
         show x.epoch + 0 * _ = y.epoch; omega))
       have d := U.does
+      have nt : (C.crew .producer).mech ≠ .threads := by
+        rcases F.produces with h | h | h
+        · exact fun q => by cases h.symm.trans q
+        · exact fun q => by cases h.symm.trans q
+        · rw [o] at h; cases h.2
       cases a <;> simp only [Plan.Does] at d
-      · rcases F.produces with h | h <;> rw [show (C.crew .producer).mech = C.producer.mech from rfl, h] at d <;> cases d.2.1
-      · rcases F.produces with h | h <;> rw [show (C.crew .producer).mech = C.producer.mech from rfl, h] at d <;> cases d.2.1
+      · exact nt d.2.1
+      · exact nt d.2.1
+      · exact nt d.2.1
       · rw [d.1] at h; cases h
       · rcases d.2 with ⟨-, rfl⟩ | ⟨-, rfl, -⟩ <;> cases h
     cases s <;> cases s'
-    · exact absurd ⟨rfl, by rw [← Nat.mod_eq_of_lt (first U.mem U.act U.lane U.who), ← Nat.mod_eq_of_lt (first U'.mem U'.act U'.lane U'.who)]; exact slot⟩ away
+    · exact absurd ⟨rfl, by
+        rw [← Nat.mod_eq_of_lt (first U.mem U.act U.lane U.who), ← Nat.mod_eq_of_lt (first U'.mem U'.act U'.lane U'.who)]
+        exact slot⟩ away
     · exact .inl (go hi hj ne U U' cl slot)
     · exact .inr (go hj hi ne.symm U' U cl' slot.symm)
-    · exact absurd ⟨rfl, by rw [← Nat.mod_eq_of_lt (second U.mem U.act), ← Nat.mod_eq_of_lt (second U'.mem U'.act)]; exact slot⟩ away
+    · exact absurd ⟨rfl, by
+        rw [← Nat.mod_eq_of_lt (second U.mem U.act), ← Nat.mod_eq_of_lt (second U'.mem U'.act)]; exact slot⟩ away
   · have ex : x.who.cta = 0 := by rw [U.who]; rfl
     have ey : y.who.cta = 0 := by rw [U'.who]; rfl
     exact ((Cert.certContract _ _ F.check).raceFree cs B.reach x U.mem y U'.mem 0 s s' e e'

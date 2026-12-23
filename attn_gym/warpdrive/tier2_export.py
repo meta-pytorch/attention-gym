@@ -24,8 +24,11 @@ WDCHECK = certify.PACKAGE / ".lake" / "build" / "bin" / "wdcheck"
 _FENCE_KIND = {text: kind for kind, text in certify.FENCES.items()}
 
 
-def export(kernel) -> dict:
-    """``kernel``'s certificate as JSON data. Raises ``CertificateError`` without a trace."""
+def export(kernel, *, steady_loads: bool = False) -> dict:
+    """``kernel``'s certificate as JSON data. Raises ``CertificateError`` without a trace.
+
+    ``steady_loads`` says that the lanes of a warp read the same values wherever their shared control flow depends on
+    memory: nothing writes the kernel's work schedule while it runs, and a schedule handed over in SMEM arrives whole. ``wdcheck`` cannot check this and lists it when a verdict needs it."""
     cert: Certificate = certify.certify(kernel)
     uncovered = dict(cert.uncovered)
     offsets, size = _smem_layout(kernel)
@@ -41,12 +44,13 @@ def export(kernel) -> dict:
         "kernel": cert.kernel,
         "size": size,
         "buffers": [
-            [offsets[name], buf.stage_bytes, buf.stages]
+            [offsets[name], nbytes, buf.stages]
             for name, buf in kernel._ws_results.smem.items()
-            if _contiguous(buf)
+            if (nbytes := _stage_bytes(buf)) is not None
         ],
         "channels": channels,
         "uncovered": [{"name": name, "why": why} for name, why in uncovered.items()],
+        "steadyLoads": steady_loads,
     }
 
 
@@ -58,7 +62,7 @@ def _unsupported(kernel, view: View) -> str | None:
         return "clusters are outside the single-CTA PTX semantics"
     if chan.fixed:
         return "wdcheck follows rings, not fixed slots"
-    for side, allowed in zip(SIDES, (("Tma", "Umma"), ("Umma", "Threads")), strict=True):
+    for side, allowed in zip(SIDES, (("Tma", "Umma", "Threads"), ("Umma", "Threads")), strict=True):
         bound = chan.bound(side)
         if len(bound) != 1 or chan.epoch_walk(side, bound[0][0]) != (0, 1):
             return f"its {side} side is not one role that joins every epoch"
@@ -78,13 +82,16 @@ def _unsupported(kernel, view: View) -> str | None:
         if chan.n != 1:
             return f"the PTX semantics has one TMEM cell, which cannot tell its {chan.n} stages apart"
     for buf in chan.buffers.values():
-        if not _contiguous(kernel._ws_results.smem[buf.name]):
+        if _stage_bytes(kernel._ws_results.smem[buf.name]) is None:
             return f"the stages of {buf.name} are not contiguous static byte ranges"
     return None
 
 
-def _contiguous(buf) -> bool:
-    return buf.stage_bytes is not None and (buf.stages == 1 or buf.stage_stride == buf.stage_bytes)
+def _stage_bytes(buf) -> int | None:
+    """Bytes of each of the buffer's contiguous stages, or None if they are not static byte ranges."""
+    if buf.stages == 1:
+        return buf.nbytes
+    return buf.stage_bytes if buf.stage_stride == buf.stage_bytes else None
 
 
 def _smem_layout(kernel) -> tuple[dict[str, int], int]:
@@ -124,7 +131,7 @@ def _channel(kernel, view: View, offsets: dict[str, int]) -> dict:
         "tx": chan.producer.tx_bytes if isinstance(chan.producer, Tma) and not chan.buffers else None,
         "full": kernel.barrier_offset(view.channel, "full"),
         "empty": kernel.barrier_offset(view.channel, "empty"),
-        "bufs": [[offsets[buf.name], kernel._ws_results.smem[buf.name].stage_bytes] for buf in chan.buffers.values()],
+        "bufs": [[offsets[buf.name], _stage_bytes(kernel._ws_results.smem[buf.name])] for buf in chan.buffers.values()],
         "tmem": any(op.kind == "use" and op.effect.storage == "tmem" for role in view.roles for op in role.ops),
         **crews,
         "view": {
@@ -177,11 +184,11 @@ def _op(op: Op) -> dict:
     return {"kind": "maybe", "body": [out]} if op.optional else out
 
 
-def run(ptx: Path | str, kernel) -> subprocess.CompletedProcess:
+def run(ptx: Path | str, kernel, *, steady_loads: bool = False) -> subprocess.CompletedProcess:
     """``wdcheck`` on ``ptx`` with ``kernel``'s certificate. Exit status 0: no channel is refused."""
     if not WDCHECK.is_file():
         raise CertificateError("wdcheck is not built: run `lake build wdcheck` in formal/warpdrive")
     with tempfile.NamedTemporaryFile("w", suffix=".cert.json") as f:
-        json.dump(export(kernel), f)
+        json.dump(export(kernel, steady_loads=steady_loads), f)
         f.flush()
         return subprocess.run([WDCHECK, ptx, f.name], text=True, capture_output=True, check=False)

@@ -5,11 +5,11 @@ import Warpdrive.Tier2.Search
 
 /-! # `wdcheck kernel.ptx kernel.cert.json`
 
-Prints one verdict per channel. A channel is `verified` exactly when `Plan.check` returns true on the decoded
-program, which is the premise of `Tier2.wdcheck_sound`. Everything else here is reporting. -/
+Prints one verdict per channel. The line `verified` is printed for an `Accepted` channel only, and that holds the
+conclusion of `wdcheck_sound` for the text that was read. Everything else here is reporting. -/
 open Lean (Json FromJson fromJson?)
 open Warpdrive Warpdrive.Tier2
-open FencePolicy (Agent Storage Kind Mech Side)
+open FencePolicy (Agent Storage Mech Side)
 
 /-! ## The certificate file -/
 
@@ -90,50 +90,88 @@ def channel (size : Nat) (j : Json) : Except String Channel := do
 /-! ## Verdicts -/
 
 def assumptions (C : Plan) : List String :=
-  C.policy.flags ++ (if C.fresh then ["freshParity"] else []) ++ if C.uniform then ["uniformWait"] else []
+  C.policy.flags ++ (if C.fresh then ["freshParity"] else []) ++ (if C.uniform then ["uniformWait"] else []) ++
+    if C.steady then ["steadyLoads"] else []
+
+/-- A script, with steady loads assumed only if it needs them and the certificate allows it. -/
+def together (k : Program) (steady : Bool) : Except (Nat × String) (Script × Bool) :=
+  match Search.script k false with
+  | .ok S => .ok (S, false)
+  | .error e => if steady then (Search.script k true).map (·, true) else .error e
 
 /-- Try the plan with as few assumptions as it needs: exact, for a channel whose stages are never reused, and then
 with the first-wait assumption when the certificate says the lowering relies on it. -/
-def attempt (bufs : List (Nat × Nat × Nat)) (k : Program) (c : Channel) : Except (Nat × Nat × String) Search.Found := do
+def attempt (bufs : Search.Buffers) (T : Search.Ties) (S : Search.Sites) (steady : Bool) (k : Program)
+    (fresh : Search.Fresh) (c : Channel) :
+    Except (Nat × Nat × String) (Search.Found k) := do
   let uniform := k.code.any fun | .br (some _) true _ => true | _ => false
-  let base := { c.plan with uniform }
+  let base := { c.plan with uniform, steady }
   let (base, bufs) ← match c.tx with
     | none => pure (base, bufs)
     | some tx =>
-      let C ← Search.place k base tx
+      let C ← Search.place k T S base tx
       pure ({ C with size := max C.size base.size }, C.bufs.map fun b => (b.1, b.2, C.depth))
-  let tries := (if c.fresh then [false, true] else [false]).flatMap fun fresh => [false, true].map fun once => { base with fresh, once }
-  let mut worst := (0, 0, "")
+  let tries := (if c.fresh then [false, true] else [false]).flatMap fun fresh => [false, true].map fun once =>
+    { base with fresh, once }
+  let mut last := (0, 0, "")
   for C in tries do
-    match Search.run bufs k C with
+    match Search.run bufs T S k fresh C with
     | .ok f => return f
-    -- The try that came furthest: through the most lanes, then to the last instruction.
-    | .error e => if worst.2.2.isEmpty || e.2.1 > worst.2.1 || (e.2.1 == worst.2.1 && e.1 > worst.1) then worst := e
-  throw worst
+    -- The last try assumes the most, unless its one-lap assumption is what fails.
+    | .error e => if e.2.2 != Plan.twice && (last.1, last.2.1) != (e.1, e.2.1) then last := e
+  throw last
 
 def at_ (k : Program) (pc : Nat) : String :=
   match k.source[pc]? with
   | some (line, text) => s!"line {line}: {text.map fun c => if c.isWhitespace then ' ' else c}"
   | none => "end of program"
 
-def judge (bufs : List (Nat × Nat × Nat)) (k : Program) (c : Channel) : Bool × List String :=
+def major (k : Program) (pc : Nat) : String :=
+  match k.code[pc]? with
+  | some (.mma a b mn) => if mn then "one of them MN-major," else if a == b then "K-major" else "both K-major"
+  | _ => ""
+
+/-- A channel of the program in `text` with a proof of what its verdict claims. -/
+structure Accepted (text : String) (k : Program) where
+  plan : Plan
+  states : Nat
+  claim : Tier2.ptx text = some k ∧ (∃ l, Domain plan.size plan.steady plan.bytes plan.spans l) ∧
+    Verified.Defined k (contract Tier2.ptx plan.profile plan.bytes plan.spans) ∧
+    Verified.RaceFree k (contract Tier2.ptx plan.profile plan.bytes plan.spans)
+
+def judge {text : String} {k : Program} (read : Ptx.decode text = .ok k) (bufs : Search.Buffers) (T : Search.Ties)
+    (S : Search.Sites)
+    (script : Except (Nat × String) (Script × Bool)) (fresh : Search.Fresh) (c : Channel) :
+    Except (List String) (Accepted text k) :=
   if !(c.plan.view.check c.plan.policy) then
-    (false, s!"{c.name}: refused" :: (c.plan.view.explain c.plan.policy).map ("  the certificate itself fails: " ++ ·)) else
-  match attempt bufs k c with
-  | .error (pc, t, why) => (false, [s!"{c.name}: refused", s!"  {at_ k pc}", s!"  lane {t}: {why}"])
+    .error ((c.plan.view.explain c.plan.policy).map ("the certificate itself fails: " ++ ·)) else
+  match script with
+  | .error (pc, why) => .error [at_ k pc, s!"lane 0: {why}"]
+  | .ok (script, steady) =>
+  match attempt bufs T S steady k fresh c with
+  | .error (pc, t, why) => .error [at_ k pc, s!"lane {t}: {why}"]
   | .ok f =>
-    if !(f.plan.check k f.keep f.table) then (false, [s!"{c.name}: refused", s!"  Plan.check rejects {if f.plan.ok k then "the lane states" else "the layout"}"]) else
-    (true, [s!"{c.name}: verified",
-        s!"  assumes {if (assumptions f.plan).isEmpty then "nothing beyond the PTX fragment" else ", ".intercalate (assumptions f.plan)}"] ++
-      (if f.plan.once then ["  one lap: the producer takes each stage at most once, so no return is awaited"] else []) ++
-      f.plan.bytes.map (fun (pc, n) => s!"  premise: the copy at line {(k.source[pc]?.getD (0, "")).1} moves {n} bytes") ++
-      f.plan.spans.map (fun (pc, m, n) => s!"  premise: the MMA at line {(k.source[pc]?.getD (0, "")).1} reads at most {m} and {n} bytes of its operands, both K-major with 128-byte swizzle") ++
-      [s!"  premise: the SMEM window has {f.plan.size} bytes", s!"  {(f.tables.map (·.size)).sum} lane states"])
+    if h : script.ok k f.plan.steady = true then
+      if ok : f.plan.sane = true ∧ f.plan.ok k = true then
+        .ok ⟨f.plan, f.states, wdcheck_sound read h ok.1 ok.2 f.closed⟩
+      else .error ["Plan.ok rejects the layout"]
+    else .error ["Script.ok rejects the script"]
+
+def Accepted.report {text k} (A : Accepted text k) : List String :=
+  let C := A.plan
+  let line pc := (k.source[pc]?.getD (0, "")).1
+  s!"assumes {if (assumptions C).isEmpty then "nothing beyond the PTX fragment" else ", ".intercalate (assumptions C)}" ::
+    (if C.once then ["one lap: the producer takes each stage at most once, so no return is awaited"] else []) ++
+    C.bytes.map (fun (pc, n) => s!"premise: the copy at line {line pc} moves {n} bytes") ++
+    C.spans.map (fun (pc, m, n) =>
+      s!"premise: the MMA at line {line pc} reads at most {m} and {n} bytes of its operands, " ++
+        s!"{major k pc} with 128-byte swizzle") ++
+    [s!"premise: the SMEM window has {C.size} bytes", s!"{A.states} lane states"]
 
 /-- What each instruction is to the semantics. -/
 def Warpdrive.Tier2.Instr.kind (i : Instr) (text : String) : String :=
   match i with
-  | .alu .. | .havoc _ => if (text.splitOn ".global").length > 1 then "global memory" else "register"
+  | .alu .. | .havoc _ | .app .. | .fetch .. => if (text.splitOn ".global").length > 1 then "global memory" else "register"
   | .br .. | .steer .. | .ret => "control"
   | .meet => "part of the next"
   | .nop => if (text.splitOn ".global").length > 1 then "global memory" else "no effect here"
@@ -146,28 +184,44 @@ def inventory (k : Program) : List String :=
     let c := kinds.countP (· == n)
     if c == 0 then none else some s!"{c} {n}"
 
+structure Input where
+  bufs : List (Nat × Nat × Nat)
+  channels : List Channel
+  uncovered : List (String × String)
+  /-- The kernel's author says that nobody writes what its guards load (`Launch.steady`). -/
+  steady : Bool
+
+def input (source : String) : Except String Input := do
+  let j ← Json.parse source
+  let uncovered ← items j "uncovered" fun u => do return (← field u "name", ← field u "why")
+  let bufs ← items j "buffers" fun b => do
+    let [o, n, d] ← fromJson? (α := List Nat) b | .error "a buffer is [offset, stage bytes, stages]"
+    return (o, n, d)
+  return { bufs, channels := ← items j "channels" (channel (← field j "size")), uncovered, steady := ← field j "steadyLoads" }
+
+/-- Read it all again. On its own, or the compiler would reuse what `main` has read. -/
+@[noinline] def fresh (text source : String) (i : Nat) : Search.Fresh := fun _ => do
+  let k ← Ptx.decode text
+  let some c := (← input source).channels[i]? | .error "no channel"
+  return (k, c.plan)
+
 def main (args : List String) : IO UInt32 := do
   let [ptx, cert] := args | IO.eprintln "usage: wdcheck KERNEL.ptx KERNEL.cert.json"; return 2
   let text ← IO.FS.readFile ptx
   let source ← IO.FS.readFile cert
-  let read : Except String (Nat × List (Nat × Nat × Nat) × List Json × List (String × String)) := do
-    let j ← Json.parse source
-    let uncovered ← items j "uncovered" fun u => do return (← field u "name", ← field u "why")
-    let bufs ← items j "buffers" fun b => do
-      let [o, n, d] ← fromJson? (α := List Nat) b | .error "a buffer is [offset, stage bytes, stages]"
-      return (o, n, d)
-    return (← field j "size", bufs, ← field j "channels", uncovered)
-  let input := do
-    let k ← (Ptx.decode text).mapError (s!"{ptx}: " ++ ·)
-    let (size, bufs, channels, uncovered) ← read.mapError (s!"{cert}: " ++ ·)
-    return (k, bufs, ← (channels.mapM (channel size)).mapError (s!"{cert}: " ++ ·), uncovered)
-  match input with
-  | .error e => IO.eprintln e; return 2
-  | .ok (k, bufs, channels, uncovered) =>
+  match read : Ptx.decode text, input source with
+  | .error e, _ => IO.eprintln s!"{ptx}: {e}"; return 2
+  | _, .error e => IO.eprintln s!"{cert}: {e}"; return 2
+  | .ok k, .ok { bufs, channels, uncovered, steady } =>
     IO.println s!"{k.code.countP (· != .meet)} instructions, {k.threads} lanes: {", ".intercalate (inventory k)}"
-    let tasks ← channels.mapM fun c => IO.asTask do
+    let ties := Search.ties k.code (Search.live k.code (Search.needs fun _ => true) Search.exact)
+    let sites := Search.sites k ties
+    let script := together k steady
+    let tasks ← channels.mapIdxM fun i c => IO.asTask do
       let start ← IO.monoMsNow
-      let (good, out) := judge bufs k c
+      let (good, out) := match judge read bufs ties sites script (fresh text source i) c with
+        | .ok A => (true, s!"{c.name}: verified" :: A.report.map ("  " ++ ·))
+        | .error why => (false, s!"{c.name}: refused" :: why.map ("  " ++ ·))
       return (good, out ++ [s!"  {(← IO.monoMsNow) - start} ms"])
     let mut verified := 0
     for t in tasks do
