@@ -349,25 +349,95 @@ def test_unread_text_is_an_error(kernel, tmp_path):
     assert result.returncode == 1 and "unmodeled instruction atom.shared.add.b32" in result.stdout
 
 
+COMMIT = "\ttcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 \t[%r159];\n"
+STAGE = "\tadd.s32 \t%r29, %r1, %r28;\n"
+LANE = "\tmov.u32 \t%r3, %laneid;\n"
+OTHER_WINDOW = """{
+.reg .b32 __dynamic_shmem__0;
+add.s32 __dynamic_shmem__0, %r1, 8192;
+add.s32 %r29, __dynamic_shmem__0, %r28;
+}
+"""
+WINDOW = "\tmov.b32 \t%r10, __dynamic_shmem__0;\n"
+
+
+def commit_through(name: str, *declarations: str) -> str:
+    """Compute the wrong EMPTY word in %r2000 and the right one in %r02000, then commit through name."""
+    lines = *declarations, "add.s32 %r2000, %r999, 32;", "add.s32 %r02000, %r999, 24;"
+    return "".join(f"\t{line}\n" for line in lines) + COMMIT.replace("%r159", name)
+
+
 HIDDEN = {
-    "register_range": (wrong_word(".reg .b32 %r<2000>;\nadd.s32 %r159, %r999, 24;"), "a parameterized register"),
-    "after_declaration": (EMPTY_WORD + "\t.reg .b32 x; add.s32 %r159, %r159, 8;\n", "cannot read"),
-    "after_pragma": (EMPTY_WORD + '\t.pragma "nounroll"; add.s32 %r159, %r159, 8;\n', "cannot read"),
-    "before_label": (EMPTY_WORD + "\tadd.s32 %r159, %r159, 8; HERE:\n", "cannot read"),
+    # The first group signals the wrong EMPTY word.
+    "register_range": (
+        *("gemm", EMPTY_WORD, wrong_word(".reg .b32 %r<2000>;\nadd.s32 %r159, %r999, 24;")),
+        "a parameterized register",
+    ),
+    "after_declaration": ("gemm", EMPTY_WORD, EMPTY_WORD + "\t.reg .b32 x; add.s32 %r159, %r159, 8;\n", "cannot read"),
+    "after_pragma": (
+        *("gemm", EMPTY_WORD, EMPTY_WORD + '\t.pragma "nounroll"; add.s32 %r159, %r159, 8;\n'),
+        "cannot read",
+    ),
+    "after_comment_in_pragma": (
+        *("gemm", EMPTY_WORD, EMPTY_WORD + '\t.pragma "a;//"; add.s32 %r159, %r159, 8;\n'),
+        "cannot read",
+    ),
+    "before_label": ("gemm", EMPTY_WORD, EMPTY_WORD + "\tadd.s32 %r159, %r159, 8; HERE:\n", "cannot read"),
+    "padded_twin": (
+        *("gemm", COMMIT, commit_through("%r2000", ".reg .b32 %r2000;", ".reg .b32 %r02000;")),
+        "the entry may declare only register ranges like %r<8>, not %r2000",
+    ),
+    "nested_padded_twin": (
+        *("gemm", COMMIT, "{\n" + commit_through("%r2000", ".reg .b32 %r2000, %r02000;") + "}\n"),
+        "a nested block may not declare %r02000",
+    ),
+    # The load reads 8 KiB further on.
+    "nested_window": (
+        *("second", STAGE),
+        OTHER_WINDOW,
+        "a nested block may not declare __dynamic_shmem__0",
+    ),
+    # No lane initializes the barriers.
+    "nested_laneid": (
+        *("second", LANE, "{\n.reg .b32 %laneid;\nmov.b32 %laneid, 5;\n" + LANE + "}\n"),
+        "a nested block may not declare %laneid",
+    ),
+    "laneid_behind_label": (
+        *("second", LANE, "{\nbra NEXT;\nHERE: .reg .b32 %laneid;\nNEXT:\n" + LANE + "}\n"),
+        "cannot read",
+    ),
+    # Every address comes from another variable than the window.
+    "entry_window": (
+        *("second", WINDOW, "\t.reg .b32 __dynamic_shmem__0;\n" + WINDOW),
+        "the entry may declare only register ranges like %r<8>, not __dynamic_shmem__0",
+    ),
+    "shared_window": (
+        *("second", WINDOW),
+        "\tbra.uni NEXT;\n\t.shared .align 1024 .b8 __dynamic_shmem__0[16896];\nNEXT:\n" + WINDOW,
+        "cannot read",
+    ),
+    "parameter_window": (
+        *("second", ")\n.reqntid", ",\t.param .b32 __dynamic_shmem__0\n)\n.reqntid"),
+        "takes the name of a register or of the SMEM window",
+    ),
+    "entry_laneid": (
+        *("second", LANE, "\t.reg .b32 %laneid;\n" + LANE),
+        "the entry may declare only register ranges like %r<8>, not %laneid",
+    ),
 }
 
 
 @pytest.mark.parametrize("mutant", HIDDEN)
 def test_declarations_hide_nothing(kernel, tmp_path, mutant):
-    """Each copy of ``Gemm()`` signals the wrong EMPTY word, in a way that a line-by-line reader can miss."""
-    text, why = HIDDEN[mutant]
-    ptx, cert = kernel("gemm")
-    ptx = swap(EMPTY_WORD, text)(ptx)
+    """Each copy is broken by a declaration, or by a statement beside one, that a line-by-line reader can miss."""
+    name, old, new, why = HIDDEN[mutant]
+    ptx, cert = kernel(name)
+    ptx = swap(old, new)(ptx)
     result = wdcheck(tmp_path, ptx, cert)
     assert result.returncode == 2, result.stdout + result.stderr
-    found = re.search(rf"line (\d+): {why}", result.stderr)
+    found = re.search(rf"line (\d+): {re.escape(why)}", result.stderr)
     assert found and int(found[1]) - 1 in range(
-        ptx[: ptx.index(text)].count("\n"), ptx[: ptx.index(text) + len(text)].count("\n")
+        ptx[: ptx.index(new)].count("\n"), ptx[: ptx.index(new) + len(new)].count("\n")
     )
 
 

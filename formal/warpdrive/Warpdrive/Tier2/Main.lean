@@ -127,7 +127,7 @@ def judge (bufs : List (Nat × Nat × Nat)) (k : Program) (c : Channel) : Bool �
         s!"  assumes {if (assumptions f.plan).isEmpty then "nothing beyond the PTX fragment" else ", ".intercalate (assumptions f.plan)}"] ++
       (if f.plan.once then ["  one lap: the producer takes each stage at most once, so no return is awaited"] else []) ++
       f.plan.bytes.map (fun (pc, n) => s!"  premise: the copy at line {(k.source[pc]?.getD (0, "")).1} moves {n} bytes") ++
-      f.plan.spans.map (fun (pc, m, n) => s!"  premise: the MMA at line {(k.source[pc]?.getD (0, "")).1} reads at most {m} and {n} bytes of its operands") ++
+      f.plan.spans.map (fun (pc, m, n) => s!"  premise: the MMA at line {(k.source[pc]?.getD (0, "")).1} reads at most {m} and {n} bytes of its operands, both K-major with 128-byte swizzle") ++
       [s!"  premise: the SMEM window has {f.plan.size} bytes", s!"  {(f.tables.map (·.size)).sum} lane states"])
 
 /-- What each instruction is to the semantics. -/

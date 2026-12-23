@@ -104,7 +104,7 @@ structure Program where
 structure Launch where
   /-- The address of `__dynamic_shmem__0`. -/
   base : Nat
-  /-- The lane each warp's `elect.sync` picks: the same one every time (PTX 9.4 §9.7.15.15). -/
+  /-- The lane each warp's `elect.sync` picks: the same one every time (PTX ISA 9.5 §9.7.15.15). -/
   leader : Nat → Nat
   /-- Bytes the copy at a program counter writes: its tensor map's box. -/
   bytes : Nat → Nat
