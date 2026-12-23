@@ -55,6 +55,33 @@ def Sym.flat : Sym → Bool
   | .two _ x y => x.flat && y.flat
   | .three _ x y z | .app _ x y z => x.flat && y.flat && z.flat
 
+/-- A formula over the lane's number alone. -/
+def Sym.ground : Sym → Bool
+  | .const _ | .tid | .laneid => true
+  | .one _ x => x.ground
+  | .two _ x y => x.ground && y.ground
+  | .three _ x y z => x.ground && y.ground && z.ground
+  | _ => false
+
+/-- What such a formula is for lane `t`. -/
+def Sym.of (t : Nat) : Sym → Nat
+  | .const n => n
+  | .tid => t
+  | .laneid => t % 32
+  | .one op x => op.eval [x.of t]
+  | .two op x y => op.eval [x.of t, y.of t]
+  | .three op x y z => op.eval [x.of t, y.of t, z.of t]
+  | _ => 0
+
+/-- Among `n` lanes, those of one warp agree on it: it is flat, or tells only warps apart, as `%tid / 128` does. The
+latter is tried out for each lane. -/
+def Sym.even (n : Nat) (x : Sym) : Bool :=
+  x.flat || (x.ground && (List.range n).all fun t => x.of t == x.of (32 * (t / 32))) || match x with
+    | .one _ x => x.even n
+    | .two _ x y => x.even n && y.even n
+    | .three _ x y z | .app _ x y z => x.even n && y.even n && z.even n
+    | _ => false
+
 /-- It means the same after another turn. -/
 def Sym.closed : Sym → Bool
   | .const _ | .launch _ | .base | .tid | .laneid | .lead => true
@@ -168,7 +195,7 @@ def step (S : Script) (k : Program) (steady : Bool) (i pc : Nat) (f : Fact) : Ex
   | some (.steer p b n) => match f.env.lookup p with
     | none => .error unclear
     | some g =>
-      if g.flat && S.next i = some (some pc) &&
+      if g.even k.threads && S.next i = some (some pc) &&
           (match g with | .const v => [decide (v ≠ 0)] | _ => [true, false]).all fun d =>
             enter d none (if d = b then n else pc + 1)
       then .ok () else .error parted
@@ -184,6 +211,13 @@ def ok (S : Script) (k : Program) (steady : Bool) : Bool :=
     | some R => (List.range R.facts.size).all fun j => match R.facts[j]?.join with
       | none => true
       | some f => (S.step k steady i (R.first + j) f).isOk
+
+/-- Lane 0 broadcasts what every lane of the warp has in that register, so for each the broadcast at `pc` is a move. -/
+def shares (S : Script) (k : Program) (pc : Nat) : Bool :=
+  match k.code[pc]? with
+  | some (.cast _ (some r)) => (List.range S.size).all fun i => (S.fact i pc).all fun f =>
+      (f.env.lookup r).any (·.even k.threads)
+  | _ => false
 
 end Script
 end Warpdrive.Tier2

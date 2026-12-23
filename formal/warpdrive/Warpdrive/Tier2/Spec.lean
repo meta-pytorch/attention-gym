@@ -71,15 +71,18 @@ inductive Instr where
   | steer (p : Nat) (b : Bool) (target : Nat)
   | sync
   | elect (ds : List Nat) (p : Nat)
-  /-- `shfl.sync.idx d, a, 0` over the whole warp: every lane gets lane 0's value. -/
-  | cast (d a : Nat)
+  /-- `shfl.sync.idx d, a, 0` over the whole warp: every lane gets lane 0's value. Without `a`, as from
+  `vote.sync`, every lane gets the same value, but nothing says which. -/
+  | cast (d : Nat) (a : Option Nat)
   | init (w : Addr) (count : Src)
   | wait (p : Nat) (w : Addr) (parity : Src)
   | arrive (ds : List Nat) (w : Addr) (n : Src)
   | expect (ds : List Nat) (w : Addr) (bytes : Src)
-  | copy (dst w : Addr)
+  /-- A bulk copy into SMEM that completes on `w`. `bytes` is what it moves if the instruction says so, and nothing if
+  its tensor map does. -/
+  | copy (dst w : Addr) (bytes : Option Src)
   /-- A bulk copy out of SMEM. -/
-  | bulkStore (src : Addr)
+  | bulkStore (src : Addr) (bytes : Option Src)
   /-- `a`, `b`: the SMEM operand descriptors, twice the same if the other operand is in TMEM. `desc`: the instruction
   descriptor. -/
   | mma (a b desc : Src)
@@ -124,8 +127,9 @@ structure Launch where
   fixed : String → Nat
   /-- The functions `Instr.app` names. -/
   fn : String → Nat → Nat → Nat → Nat
-  /-- What lane 0 of a warp broadcasts, by warp and position. A launch fixes it ahead of the run, and a broadcast of
-  another value does not run. A claim about every launch covers every run, since one launch foresees it. -/
+  /-- What a warp's lanes receive together, by warp and position: a broadcast of lane 0, or the result of a vote. A launch
+  fixes it ahead of the run, and a broadcast of another value does not run. A claim about every launch covers every run,
+  since one launch foresees it. -/
   air : Nat → Nat → Nat
   /-- The lanes of a warp that run the same load from the same address after the same turns read the same value: `read`,
   by warp, turns, loads since the last turn, program counter and address. -/
@@ -229,6 +233,9 @@ def Cmp.holds (c : Cmp) (x y : Int) : Bool :=
   match c with
   | .eq => x == y | .ne => x != y | .lt => x < y | .le => x ≤ y | .gt => y < x | .ge => y ≤ x
 
+/-- The special register with this CTA's place in its cluster. -/
+def ownRank : String := "%cluster_ctarank"
+
 def Alu.eval : Alu → List Nat → Nat
   | .mov w, [x] => x % 2 ^ w
   | .add w, [x, y] => (x + y) % 2 ^ w
@@ -292,6 +299,11 @@ inductive Local (l : Launch) (t : Nat) : Instr → Lane → Lane → Prop where
 def Addr.eval (l : Launch) (t : Nat) (q : Lane) (a : Addr) : Nat := (a.reg.eval l t q + a.disp) % 2 ^ 32
 def Addr.off (l : Launch) (t : Nat) (q : Lane) (a : Addr) : Nat := a.eval l t q - l.base
 
+/-- What the copy about to run moves. -/
+def Launch.moved (l : Launch) (t : Nat) (q : Lane) : Option Src → Nat
+  | some n => n.eval l t q
+  | none => l.bytes q.pc
+
 /-- Bits 0..13 of an SMEM operand descriptor hold its address over 16. An operand stays in the 1 KiB
 swizzle atoms from there on, `Launch.span` bytes in all. -/
 def operand (v : Nat) : Nat := 16 * (v % 2 ^ 14) / 1024 * 1024
@@ -310,8 +322,8 @@ instance (mn : Bool) (x : Nat) : Decidable (OffRow mn x) := by unfold OffRow; in
 
 /-- The instructions that leave more than registers behind, other than the barrier's own. -/
 def Instr.act (l : Launch) (t : Nat) (q : Lane) : Instr → Option Act
-  | .copy d w => some (.copy (d.off l t q) (l.bytes q.pc) (w.off l t q))
-  | .bulkStore a => some (.bulkStore (a.off l t q) (l.bytes q.pc))
+  | .copy d w n => some (.copy (d.off l t q) (l.moved t q n) (w.off l t q))
+  | .bulkStore a n => some (.bulkStore (a.off l t q) (l.moved t q n))
   | .mma a b _ => some (.mma (operandOff l (a.eval l t q)) (l.span q.pc).1 (operandOff l (b.eval l t q)) (l.span q.pc).2)
   | .commit w => some (.commit (w.off l t q))
   | .fence k => some (.fence k)
@@ -374,9 +386,9 @@ inductive Step (k : Program) : State → Event → State → Prop where
         ((s.lane u).syncs = (s.lane t).syncs ∧ k.code[(s.lane u).pc]? = some .sync) ∨ k.code[(s.lane u).pc]? = some .ret) →
       Step k s (.step t .quiet)
         (s.move t { s.lane t with pc := (s.lane t).pc + 1, syncs := (s.lane t).syncs + 1 })
-  /-- Lane 0 of a warp broadcasts; the others receive after it did. -/
+  /-- Lane 0 of a warp broadcasts `a`; the others receive after it did. -/
   | cast {s t d a} : t < k.threads → k.code[(s.lane t).pc]? = some (.cast d a) →
-      (if t % 32 = 0 then (s.lane t).reg a = s.launch.air (t / 32) (s.lane t).casts
+      (∀ r, a = some r → if t % 32 = 0 then (s.lane t).reg r = s.launch.air (t / 32) (s.lane t).casts
         else (s.lane t).casts < (s.lane (32 * (t / 32))).casts) →
       Step k s (.step t .quiet) (s.move t ((s.lane t).cast d (s.launch.air (t / 32) (s.lane t).casts)))
   | init {s t a n} : t < k.threads → k.code[(s.lane t).pc]? = some (.init a n) →
@@ -560,8 +572,8 @@ def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
   | some (.arrive _ a _) => BadWord F s t a ∨ (F.cover.tmem = true ∧ q.loaded = true ∧ a.off l t q ∈ F.cover.words)
   | some (.expect _ a _) | some (.commit a) => BadWord F s t a
   | some (.tmemLoad _) | some .tmemStore => F.cover.tmem = true ∧ Unfenced F q
-  | some (.bulkStore a) => BadSpan F l (a.eval l t q) (l.bytes q.pc)
-  | some (.copy d w) => BadWord F s t w ∨ BadSpan F l (d.eval l t q) (l.bytes q.pc)
+  | some (.bulkStore a n) => BadSpan F l (a.eval l t q) (l.moved t q n)
+  | some (.copy d w n) => BadWord F s t w ∨ BadSpan F l (d.eval l t q) (l.moved t q n)
   | some (.mma a b desc) =>
     let mn := mnMajor (desc.eval l t q) && !F.kMajor.contains q.pc
     BadSpan F l (operand (a.eval l t q)) (l.span q.pc).1 ∨

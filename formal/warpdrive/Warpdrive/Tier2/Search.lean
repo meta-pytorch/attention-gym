@@ -6,11 +6,16 @@ import Warpdrive.Tier2.Ptx
 
 Untrusted. One search follows what a warp's lanes share from turn to turn and builds the `Script`. The other walks every
 lane through `Plan.step` and records the states it meets. Along the way it fills the plan's tables: who initializes each
-mbarrier, what lane 0 broadcasts, how many bytes a copy brings. A mistake here can only make a check refuse. -/
+mbarrier, how many bytes a copy brings. A mistake here can only make a check refuse. -/
 namespace Warpdrive.Tier2.Search
 open Ptx (srcs defs uses)
 
 abbrev Regs := Std.HashSet Nat
+
+/-- What an instruction computes its result from, a broadcast as well. -/
+def sources : Instr → List Nat
+  | .cast _ a => a.toList
+  | i => uses i
 
 /-- Live registers at each instruction, following those that an instruction `needs` and, back through the operations that
 `follow` lets, what they are computed from. -/
@@ -24,7 +29,7 @@ where
       let pc := code.size - 1 - j
       let i := code[pc]!
       let out := (i.successors pc).foldl (fun (s : Regs) n => s.union (l[n]?.getD {})) {}
-      let use := needs pc i ++ if follow i && (defs i).any out.contains then uses i else []
+      let use := needs pc i ++ if follow i && (defs i).any out.contains then sources i else []
       let new := use.foldl .insert ((defs i).foldl .erase out)
       if new.size != l[pc]!.size then
         l := l.set! pc new
@@ -100,13 +105,13 @@ def region (k : Program) (steady : Bool) (live : Array (List Nat)) (pc : Nat) (f
   | some (.steer p b n) => match f.env.lookup p with
     | none => throw (pc, Script.unclear)
     | some g =>
-      if !g.flat then throw (pc, Script.parted)
+      if !g.even k.threads then throw (pc, Script.parted)
       return (R, (match g with | .const v => [decide (v ≠ 0)] | _ => [true, false]).map fun d =>
         out d none (if d = b then n else pc + 1))
   | _ => return (R, [out true none (pc + 1)])
 
 def script (k : Program) (steady : Bool) : Except (Nat × String) Script := do
-  let live := (live k.code (fun _ i => match i with | .steer p .. => [p] | _ => []) fun _ => true).map (·.toList)
+  let live := (live k.code (fun _ i => match i with | .steer p .. => [p] | .cast _ a => a.toList | _ => []) fun _ => true).map (·.toList)
   let mut starts : Std.HashMap Nat (Nat × Fact) := {}
   starts := starts.insert 0 (0, {})
   let mut S : Script := Array.replicate (2 * k.code.size + 1) none
@@ -217,7 +222,7 @@ def guide (code : Array Instr) (ties : Ties) (live : Array Regs) (needs : Nat �
   keep := live.map (·.toList.mergeSort)
   split := (Array.range code.size).map fun pc =>
     let i := code[pc]!
-    needs pc i ++ if (defs i).any fun d => (i.successors pc).any fun n => (live[n]?.getD {}).contains d then uses i else []
+    needs pc i ++ if (defs i).any fun d => (i.successors pc).any fun n => (live[n]?.getD {}).contains d then sources i else []
   tight
   ties
 
@@ -308,21 +313,20 @@ registers that took too many values. -/
             pc := min pc pc'
   return .ok (s, { states := T, size := T.foldl (fun n xs => n + xs.length) 0 }, lost)
 
-/-- Registers a lane walk must know at an instruction: SMEM addresses, instruction descriptors, branches, broadcasts, and
+/-- Registers a lane walk must know at an instruction: SMEM addresses, instruction descriptors, branches, and
 the parity and the count at a barrier that `ours` names. -/
 def needs (ours : Nat → Bool) (pc : Nat) : Instr → List Nat
-  | .init a x => srcs [a.reg, x]
+  | .init a x | .bulkStore a (some x) => srcs [a.reg, x]
   | .wait _ a x | .arrive _ a x | .expect _ a x => srcs (if ours pc then [a.reg, x] else [a.reg])
-  | .copy a w => srcs [a.reg, w.reg]
+  | .copy a w n => srcs ([a.reg, w.reg] ++ n.toList)
   | .mma a b desc => srcs [a, b, desc]
-  | .commit a | .bulkStore a | .load _ a _ | .store a _ => srcs [a.reg]
+  | .commit a | .bulkStore a _ | .load _ a _ | .store a _ => srcs [a.reg]
   | .br (some (p, _)) .. | .steer p .. => [p]
-  | .cast _ a => [a]
   | _ => []
 
-/-- Lane walks compute with `Instr.alu` alone. -/
+/-- Lane walks compute with `Instr.alu` and shared broadcasts alone. -/
 def exact : Instr → Bool
-  | .alu .. => true
+  | .alu .. | .cast .. => true
   | _ => false
 
 /-- Fill the plan's tables for the instruction a lane is about to run. -/
@@ -331,12 +335,6 @@ def learn (k : Program) (C : Plan) (t pc : Nat) (a : Abs) : Plan :=
   | some (.init x _) => match C.offset t a x with
     | .ok w => if C.words.contains w && (C.initBy.lookup w).isNone then { C with initBy := (w, t) :: C.initBy } else C
     | _ => C
-  | some (.cast _ r) =>
-    let row := C.casts.getD (t / 32) []
-    if t % 32 == 0 && row.length == a.casts then match a.env.lookup r with
-      | some v => { C with casts := (C.casts ++ List.replicate (t / 32 + 1 - C.casts.length) []).set (t / 32) (row ++ [v]) }
-      | none => C
-    else C
   | some (.store x n) => if C.producer.mech != .threads then C else match C.offset t a x with
     | .ok x => if C.apart x n then C else
       { C with owners := (List.range ((n + 3) / 4)).foldl (fun os i =>
@@ -386,8 +384,8 @@ def Sites.see (S : Sites) (C : Plan) (t pc : Nat) (a : Abs) (i : Option Instr) :
     | .ok x => add x
     | .error _ => S
   match i with
-  | some (.copy d _) => seen d fun x => { S with copies := S.copies.insert (pc, x) }
-  | some (.bulkStore d) => seen d fun x => { S with stores := S.stores.insert (pc, x) }
+  | some (.copy d _ _) => seen d fun x => { S with copies := S.copies.insert (pc, x) }
+  | some (.bulkStore d _) => seen d fun x => { S with stores := S.stores.insert (pc, x) }
   | some (.wait _ x _) | some (.arrive _ x _) | some (.expect _ x _) | some (.init x _) | some (.commit x) =>
       seen x fun x => { S with words := S.words.insert (pc, x) }
   | some (.load _ x _) | some (.store x _) => seen x fun x => { S with data := S.data.insert (pc, x) }
@@ -397,7 +395,7 @@ def Sites.see (S : Sites) (C : Plan) (t pc : Nat) (a : Abs) (i : Option Instr) :
   | _ => S
 
 /-- Walk the first lane of each warp, elected, past whatever stops it. -/
-partial def sites (k : Program) (T : Ties) : Sites :=
+partial def sites (k : Program) (T : Ties) (shared : List Nat) : Sites :=
   let l := live k.code (needs fun _ => false) exact
   let walks := (List.range ((k.threads + 31) / 32)).map fun w => Task.spawn fun _ => go (32 * w) l 100
   walks.foldl (init := {}) fun S w => let S' := w.get
@@ -405,7 +403,7 @@ partial def sites (k : Program) (T : Ties) : Sites :=
       data := S.data ++ S'.data, mmas := S.mmas ++ S'.mmas }
 where
   go (t : Nat) (l : Array Regs) (tries : Nat) : Sites :=
-    match walk k (guide k.code T l (needs fun _ => false) #[]) t { ghost := { cont := [] } } (({} : Sites), nobody k, 0)
+    match walk k (guide k.code T l (needs fun _ => false) #[]) t { ghost := { cont := [] } } (({} : Sites), { nobody k with shared }, 0)
       fun (S, C, n) pc a =>
       let C := learn k C t pc a
       -- What a long walk has seen so far will do.
@@ -481,7 +479,7 @@ def place (k : Program) (T : Ties) (S : Sites) (C : Plan) (tx : Nat) : Except (N
     let some (pc, a) := work[i]? | throw worst
     i := i + 1
     C := learn k C C.producer.first pc a
-    if let some (.copy d _) := k.code[pc]? then
+    if let some (.copy d _ _) := k.code[pc]? then
       let x ← (C.offset C.producer.first a d).mapError (pc, C.producer.first, ·)
       let o := x - tx * C.slot a.ghost
       return { base with bufs := [(o, tx)], size := o + tx * C.depth }
@@ -515,7 +513,7 @@ def _root_.Warpdrive.Tier2.Plan.copy (C fresh : Plan) : Plan := { C with
   initBy := pairs C.initBy
   bytes := pairs C.bytes
   spans := C.spans.map fun x => pair x.1 (pair x.2.1 x.2.2)
-  casts := C.casts.map (·.map value)
+  shared := C.shared.map (·)
   fills := C.fills.map fun f => fill (pair f.buf.1 f.buf.2) f.start f.bytes
   owners := pairs C.owners
   kMajor := C.kMajor.map (·) }
@@ -602,8 +600,10 @@ def everyone (k : Program) (C : Plan) (G : Guide) (fresh : Fresh) : Except Stop 
 
 partial def run (bufs : Buffers) (T : Ties) (S : Sites) (k : Program) (fresh : Fresh) (C : Plan) :
     Except (Nat × Nat × String) (Found k) :=
+  -- Where the instruction gives its size, the plan has nothing to assume.
+  let mapped (seen : List (Nat × Nat)) := seen.filter fun x => k.code[x.1]?.any (· matches .copy _ _ none | .bulkStore _ none)
   go { C with
-    bytes := sizes bufs S.copies ++ sizes bufs S.stores
+    bytes := sizes bufs (mapped S.copies) ++ sizes bufs (mapped S.stores)
     spans := extents bufs S
     fills := C.bufs.flatMap fun b => (pieces b.2 (cuts S.copies (b.1, b.2, C.depth))).map fun (x, n) => ⟨b, x, n⟩ }
     (live k.code (needs (ours S C)) exact) 0
@@ -615,7 +615,7 @@ where
     | .error (.refused pc t why) => .error (pc, t, why)
     | .error (.counter r) =>
       if tries > 200 then .error (0, 0, "too many counters") else go C (l.map (·.erase r)) (tries + 1)
-  /-- The first lane of each warp shows what the warp broadcasts and which registers count without end, and a crew of
+  /-- The first lane of each warp shows which registers count without end, and a crew of
   threads who stores what. -/
   lanes (C : Plan) (G : Guide) : Except Stop (Found k) := do
     let mut C := (List.range k.threads).foldl (inits k G (early k.code)) C

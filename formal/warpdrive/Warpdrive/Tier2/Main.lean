@@ -101,11 +101,12 @@ def together (k : Program) (steady : Bool) : Except (Nat × String) (Script × B
 
 /-- Try the plan with as few assumptions as it needs: exact, for a channel whose stages are never reused, and then
 with the first-wait assumption when the certificate says the lowering relies on it. -/
-def attempt (bufs : Search.Buffers) (T : Search.Ties) (S : Search.Sites) (steady : Bool) (k : Program)
+def attempt (bufs : Search.Buffers) (T : Search.Ties) (S : Search.Sites) (steady : Bool)
+    (shared : List Nat) (k : Program)
     (fresh : Search.Fresh) (c : Channel) :
     Except (Nat × Nat × String) (Search.Found k) := do
   let uniform := k.code.any fun | .br (some _) true _ => true | _ => false
-  let base := { c.plan with uniform, steady }
+  let base := { c.plan with uniform, steady, shared }
   let (base, bufs) ← match c.tx with
     | none => pure (base, bufs)
     | some tx =>
@@ -135,7 +136,7 @@ structure Accepted (text : String) (k : Program) where
     Verified.RaceFree k (contract Tier2.ptx plan.profile plan.bytes plan.spans)
 
 def judge {text : String} {k : Program} (read : Ptx.decode text = .ok k) (bufs : Search.Buffers) (T : Search.Ties)
-    (S : Search.Sites)
+    (S : Search.Sites) (shared : List Nat)
     (script : Except (Nat × String) (Script × Bool)) (fresh : Search.Fresh) (c : Channel) :
     Except (List String) (Accepted text k) :=
   if !(c.plan.view.check c.plan.policy) then
@@ -145,12 +146,12 @@ def judge {text : String} {k : Program} (read : Ptx.decode text = .ok k) (bufs :
   match script with
   | .error (pc, why) => .error [at_ k pc, s!"lane 0: {why}"]
   | .ok (script, steady) =>
-  match attempt bufs T S steady k fresh c with
+  match attempt bufs T S steady shared k fresh c with
   | .error (pc, t, why) => .error [at_ k pc, s!"lane {t}: {why}"]
   | .ok f =>
-    if h : script.ok k f.plan.steady = true then
+    if h : script.ok k f.plan.steady = true ∧ f.plan.shared.all (script.shares k) = true then
       if ok : f.plan.sane = true ∧ f.plan.ok k = true then
-        .ok ⟨f.plan, f.states, wdcheck_sound read h ok.1 ok.2 f.closed⟩
+        .ok ⟨f.plan, f.states, wdcheck_sound read h.1 h.2 ok.1 ok.2 f.closed⟩
       else .error ["Plan.ok rejects the layout"]
     else .error ["Script.ok rejects the script"]
 
@@ -224,11 +225,12 @@ def main (args : List String) : IO UInt32 := do
   | .ok k, .ok { bufs, channels, uncovered, steady } =>
     IO.println s!"{k.code.countP (· != .meet)} instructions, {k.threads} lanes: {", ".intercalate (inventory k)}"
     let ties := Search.ties k.code (Search.live k.code (Search.needs fun _ => true) Search.exact)
-    let sites := Search.sites k ties
     let script := together k steady
+    let shared := script.toOption.elim [] fun S => (List.range k.code.size).filter (S.1.shares k)
+    let sites := Search.sites k ties shared
     let tasks ← channels.mapIdxM fun i c => IO.asTask do
       let start ← IO.monoMsNow
-      let (good, out) := match judge read bufs ties sites script (fresh text source i) c with
+      let (good, out) := match judge read bufs ties sites shared script (fresh text source i) c with
         | .ok A => (true, s!"{c.name}: verified" :: A.report.map ("  " ++ ·))
         | .error why => (false, s!"{c.name}: refused" :: why.map ("  " ++ ·))
       return (good, out ++ [s!"  {(← IO.monoMsNow) - start} ms"])
