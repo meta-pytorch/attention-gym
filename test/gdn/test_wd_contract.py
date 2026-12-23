@@ -123,16 +123,18 @@ def misaligned(tensor):
     return storage[1 : 1 + tensor.numel()].view_as(tensor)
 
 
-def run_gdn_backward(tokens):
+def run_gdn_backward(tokens, beta_dtype=torch.float32):
     q, k, v, do = (packed(tokens, HEADS, DIM) for _ in range(4))
     gate = packed(tokens, HEADS, dtype=torch.float32)
-    beta = packed(tokens, HEADS, dtype=torch.float32)
+    beta = packed(tokens, HEADS, dtype=beta_dtype)
     cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
     gdn.gdn_backward(q, k, v, gate, beta, do, cu, scale=DIM**-0.5)
 
 
 @needs_cuda
-@pytest.mark.parametrize("invalid", [None, "n_tiles", "checkpoint_rows", "work_fields", "slot_width", "dq"])
+@pytest.mark.parametrize(
+    "invalid", [None, "n_tiles", "checkpoint_rows", "tinv_rows", "work_fields", "slot_width", "dq", "dstate_in"]
+)
 def test_gdn_warmup_backward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     """The real uncut plan reaches the compiler; corrupting one of its buffers fails before
     compiling."""
@@ -146,6 +148,10 @@ def test_gdn_warmup_backward_rejects_invalid_plan_buffers(monkeypatch, invalid):
             kwargs["n_tiles"] += 1
         elif invalid == "checkpoint_rows":
             kwargs["checkpoints"] = kwargs["checkpoints"][:1]
+        elif invalid == "tinv_rows":
+            kwargs["tinv"] = kwargs["tinv"][:1]
+        elif invalid == "dstate_in":
+            kwargs["dstate_in"] = packed(1, HEADS, DIM, DIM // 2)
         elif invalid == "work_fields":
             kwargs["work_items"] = kwargs["work_items"][:, :8]
         elif invalid == "slot_width":
@@ -158,6 +164,15 @@ def test_gdn_warmup_backward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     monkeypatch.setattr(gdn, "build_warmup_backward", corrupt)
     with pytest.raises(RuntimeError if invalid is None else ValueError):
         run_gdn_backward(TOKENS)
+
+
+@needs_cuda
+def test_gdn_warmup_backward_rejects_low_precision_beta_before_compiling(monkeypatch):
+    monkeypatch.setattr(gdn_warmup_backward, "_compile_warmup_backward", reached_compiler)
+    build_plan = gdn.BackwardPlan.build
+    monkeypatch.setattr(gdn.BackwardPlan, "build", lambda *a, **kw: replace(build_plan(*a, **kw), chain=None))
+    with pytest.raises(TypeError, match="beta, dgate and dbeta must be fp32"):
+        run_gdn_backward(TOKENS, beta_dtype=torch.bfloat16)
 
 
 @needs_cuda

@@ -26,26 +26,26 @@
 # the checkpoint-seeded coarse series, the bprop-side order and the stage switches the drivers
 # never compile are gone.
 
-"""One compiled launch for everything ahead of the bprop on the GDN warmup and uncut backward: the
-T pass with its row table (``gdn_tinv``), the split-K table (warmup only), the work-table
-prologue (``work_tables``: LPT order, zeroed scheduler counters of the recompute and the
-bprop) and the checkpoint-series recompute (``gdn_recompute``), all at ``--opt-level 2``.
-``gdn_bprop.gdn_bprop`` then uses the same work table in a separate launch. The warpdrive
-kernels address every sequence through ``ragged_tma`` descriptors: one per tensor, plus
-per-item slots written in-kernel for sequences ending in the first box; no prologue builds
-descriptor arrays."""
+"""One compiled launch for the GDN warmup and uncut backward at ``--opt-level 2``: the T pass with
+its row table (``gdn_tinv``), the split-K table (warmup only), the work-table prologue
+(``work_tables``: LPT order, zeroed scheduler counters of the recompute and the bprop), the
+checkpoint-series recompute (``gdn_recompute``) and the bprop (``gdn_bprop``). The warpdrive
+kernels address every sequence through ``ragged_tma`` descriptors: one per tensor, plus per-item
+slots written in-kernel for sequences ending in the first box; no prologue builds descriptor
+arrays."""
 
 from functools import partial
 
 import cuda.bindings.driver as cuda
 import cutlass
+import torch
 from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
 from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
-from .. import gdn_recompute, gdn_tinv, work_tables
+from .. import gdn_bprop, gdn_recompute, gdn_tinv, work_tables
 from ..common import GDN_B_T as B_T
 from ..common import WORK_ITEM_FIELDS
 from ..contract import (
@@ -57,6 +57,7 @@ from ..contract import (
     validate_gdn_bwd_bundle,
     validate_gdn_tinv,
     validate_seqlens,
+    validate_state_series,
     validate_tensor,
     validate_work_table,
 )
@@ -68,6 +69,7 @@ def warmup_backward_host(
     split: cutlass.Constexpr,
     tinv_cfg: cutlass.Constexpr,
     recompute_cfg: cutlass.Constexpr,
+    bprop_cfg: cutlass.Constexpr,
     n_heads_out: cutlass.Int32,
     n_tiles: cutlass.Int32,
     ideal_chunks: cutlass.Int32,
@@ -76,8 +78,14 @@ def warmup_backward_host(
     n_scan_ctas: cutlass.Int32,
     n_scan_blocks: cutlass.Int32,
     n_walk_ctas: cutlass.Int32,
+    scale: cutlass.Float32,
+    q: cute.Tensor,
     k: cute.Tensor,
     v: cute.Tensor,
+    do: cute.Tensor,
+    dq: cute.Tensor,
+    dk: cute.Tensor,
+    dv: cute.Tensor,
     gate: cute.Tensor,
     beta: cute.Tensor,
     cu_seqlens: cute.Tensor,
@@ -92,14 +100,18 @@ def warmup_backward_host(
     chunk_scratch: cute.Tensor | None,
     scheduler_all: cute.Tensor,
     scheduler_recompute: cute.Tensor,
+    scheduler_bwd: cute.Tensor,
     tma_slots: cute.Tensor,
     dgate: cute.Tensor,
+    dbeta: cute.Tensor,
+    dstate_in: cute.Tensor | None,
+    dstate0: cute.Tensor | None,
     stream: cuda.CUstream,
 ) -> None:
     """``split`` is the split table's :class:`~work_tables.SplitStatic` (None: the uncut
     table); the eight scalars after the configs are its runtime values (zeros when uncut).
     ``scheduler_all`` holds every consumer's claim counters (zeroed by the prologue),
-    ``scheduler_recompute`` the recompute's."""
+    ``scheduler_recompute`` and ``scheduler_bwd`` the recompute's and the bprop's."""
     tinv_op, tinv_sms = tinv_cfg
     tinv_op.launch(
         k,
@@ -159,6 +171,30 @@ def warmup_backward_host(
         cutlass.Int32(recompute_sms),
         stream,
     )
+    bprop_op, bprop_sms = bprop_cfg
+    bprop_op.launch(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        do,
+        checkpoints,
+        dq,
+        dk,
+        dv,
+        dgate,
+        dbeta,
+        dstate_in,
+        dstate0,
+        work_items,
+        work_count,
+        scheduler_bwd,
+        tma_slots,
+        scale,
+        cutlass.Int32(bprop_sms),
+        stream,
+    )
 
 
 @jit_cache
@@ -169,16 +205,20 @@ def _compile_warmup_backward(
     beta_dtype,
     cu_seqlens_dtype,
     state_dtype,
+    dstate_in_dtype,
+    dstate0_dtype,
     num_sm: int,
     d_k: int,
     d_v: int,
     use_int64_offsets: bool,
 ):
-    """Compile the warmup / uncut backward head over the upstream dynamic-layout tensor ABI."""
+    """Compile the warmup / uncut backward over the upstream dynamic-layout tensor ABI."""
     state_in = state_dtype is not None
     tinv_cfg = gdn_tinv.bundle_hook(io_dtype, d_k, num_sm)
     recompute_cfg = gdn_recompute.bundle_hook(io_dtype, d_k, d_v, state_in, num_sm)
-    flags = f"{dtype_name(io_dtype)}_{num_sm}_{d_k}_{d_v}_{int(state_in)}"
+    has_dstate_in, has_dstate0 = dstate_in_dtype is not None, dstate0_dtype is not None
+    bprop_cfg = gdn_bprop.bundle_hook(io_dtype, d_k, d_v, state_in, has_dstate_in, has_dstate0, num_sm)
+    flags = f"{dtype_name(io_dtype)}_{num_sm}_{d_k}_{d_v}_{int(state_in)}{int(has_dstate_in)}{int(has_dstate0)}"
     split_name = "none" if split is None else "_".join(str(v) for v in split)
     extent = cute.sym_int64 if use_int64_offsets else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
@@ -188,11 +228,12 @@ def _compile_warmup_backward(
         split,
         tinv_cfg,
         recompute_cfg,
+        bprop_cfg,
         *(cutlass.Int32(0) for _ in range(4)),
         cutlass.Float32(0.0),
         *(cutlass.Int32(0) for _ in range(3)),
-        tensor(io_dtype, 3),  # k
-        tensor(io_dtype, 3),  # v
+        cutlass.Float32(1.0),  # scale
+        *(tensor(io_dtype, 3) for _ in range(7)),  # q, k, v, do, dq, dk, dv
         tensor(gate_dtype, 2),
         tensor(beta_dtype, 2),
         tensor(cu_seqlens_dtype, 1, assumed_align=cu_seqlens_dtype.width // 8),
@@ -207,8 +248,12 @@ def _compile_warmup_backward(
         tensor(cutlass.Float32, 2, assumed_align=4) if split is not None else None,
         counter(),  # scheduler_all
         counter(),  # scheduler_recompute
+        counter(),  # scheduler_bwd
         make_fake_tma_slots(extent()),
         tensor(cutlass.Float32, 2),  # dgate
+        tensor(cutlass.Float32, 2),  # dbeta
+        tensor(dstate_in_dtype, 4),
+        tensor(dstate0_dtype, 4),
         name=f"gdn_wd_warmup_backward_{flags}_split_{split_name}_i64{int(use_int64_offsets)}".lower(),
         opt_level=2,
     )
@@ -237,7 +282,11 @@ def _validate_launch(
     chunk_scratch,
     scheduler_all,
     scheduler_recompute,
+    scheduler_bwd,
     dgate,
+    dbeta,
+    dstate_in,
+    dstate0,
     tma_slots,
     split,
     n_tiles,
@@ -247,6 +296,8 @@ def _validate_launch(
 ):
     """Check the warmup / uncut backward buffers of one plan (one checkpoint series per
     sequence)."""
+    if beta.dtype != torch.float32 or dgate.dtype != torch.float32 or dbeta.dtype != torch.float32:
+        raise TypeError("beta, dgate and dbeta must be fp32")
     tokens, heads_out, num_seqs = validate_gdn_bwd_bundle(
         q,
         k,
@@ -263,6 +314,7 @@ def _validate_launch(
         num_pieces=validate_seqlens(cu_seqlens),
         b_t=b_t,
         dgate=dgate,
+        dbeta=dbeta,
     )
     validate_cuda_tensors(
         q,
@@ -276,6 +328,9 @@ def _validate_launch(
         chunk_scratch=chunk_scratch,
         scheduler_all=scheduler_all,
         scheduler_recompute=scheduler_recompute,
+        scheduler_bwd=scheduler_bwd,
+        dstate_in=dstate_in,
+        dstate0=dstate0,
     )
     if num_sm <= 0 or n_tiles != num_seqs * heads_out:
         raise ValueError("num_sm must be positive and n_tiles must equal the number of sequences times output heads")
@@ -290,6 +345,9 @@ def _validate_launch(
             STATE_DTYPES,
             min_rows=num_seqs,
         )
+    for name, state in (("d_initial_state", dstate0), ("d_final_state", dstate_in)):
+        if state is not None:
+            validate_state_series(name, state, num_seqs, heads_out, dim_v, dim_k, STATE_DTYPES)
     table_rows = n_tiles
     if split:
         scan_tokens = gate.shape[0]
@@ -313,6 +371,7 @@ def _validate_launch(
         )
     validate_work_table(work_items, work_count, scheduler_all, min_rows=table_rows)
     validate_tensor("scheduler_recompute", scheduler_recompute, (None,), ("int32",), align=4, min_rows=1)
+    validate_tensor("scheduler_bwd", scheduler_bwd, (None,), ("int32",), align=4, min_rows=1)
     validate_gdn_tinv(
         tinv,
         tinv_rows,
@@ -333,8 +392,8 @@ def build_warmup_backward(
     b_t,
     **buffers,
 ):
-    """Compile (cached per static config) the head of the warmup or uncut backward over the buffers
-    of one plan; return ``(compiled, facts)`` with ``facts`` the split table's
+    """Compile (cached per static config) the warmup or uncut backward launch over the buffers of one
+    plan; return ``(compiled, facts)`` with ``facts`` the split table's
     :class:`~work_tables.SplitTableFacts` (None for the uncut table)."""
     _validate_launch(**buffers, split=split, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sm=num_sm, b_t=b_t)
     k, v, gate, beta = buffers["k"], buffers["v"], buffers["gate"], buffers["beta"]
@@ -351,12 +410,19 @@ def build_warmup_backward(
         floating_tensor_dtype(beta),
         offsets_dtype(cu_seqlens),
         floating_tensor_dtype(state_in),
+        floating_tensor_dtype(buffers["dstate_in"]),
+        floating_tensor_dtype(buffers["dstate0"]),
         int(num_sm),
         k.shape[2],
         v.shape[2],
         requires_int64_abi(
+            buffers["q"],
             k,
             v,
+            buffers["do"],
+            buffers["dq"],
+            buffers["dk"],
+            buffers["dv"],
             gate,
             beta,
             cu_seqlens,
@@ -364,6 +430,9 @@ def build_warmup_backward(
             buffers["checkpoints"],
             state_in,
             buffers["dgate"],
+            buffers["dbeta"],
+            buffers["dstate_in"],
+            buffers["dstate0"],
         ),
     )
     return compiled, facts
@@ -372,8 +441,13 @@ def build_warmup_backward(
 def run_warmup_backward(
     compiled,
     facts,
+    q,
     k,
     v,
+    do,
+    dq,
+    dk,
+    dv,
     gate,
     beta,
     cu_seqlens,
@@ -388,17 +462,28 @@ def run_warmup_backward(
     chunk_scratch,
     scheduler_all,
     scheduler_recompute,
+    scheduler_bwd,
     tma_slots,
     dgate,
+    dbeta,
+    dstate_in,
+    dstate0,
+    scale: float,
 ) -> None:
-    """Replay the backward head, which zeroes inactive ``dgate`` rows.
+    """Replay the backward on the current stream; it zeroes inactive ``dgate`` rows.
 
     The uncut plan supplies no split scratch.
     """
     compiled(
         *(facts.scalars() if facts is not None else (0, 0, 0, 0, 0.0, 0, 0, 0)),
+        float(scale),
+        q,
         k,
         v,
+        do,
+        dq,
+        dk,
+        dv,
         gate,
         beta,
         cu_seqlens,
@@ -413,6 +498,10 @@ def run_warmup_backward(
         chunk_scratch if facts is not None else None,
         scheduler_all,
         scheduler_recompute,
+        scheduler_bwd,
         tma_slots,
         dgate,
+        dbeta,
+        dstate_in,
+        dstate0,
     )

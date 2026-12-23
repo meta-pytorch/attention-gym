@@ -365,13 +365,7 @@ def test_flag_compiles_no_kernels_of_its_own(family: str) -> None:
         )
     else:
         uncut = (gdn_warmup_forward._compile_warmup_forward,)
-        # GDN launches its gradient kernel outside the warmup bundle.
-        from attn_gym.linear._delta_rule.warpdrive import gdn_bprop
-
-        uncut_backward = (
-            gdn_warmup_backward._compile_warmup_backward,
-            gdn_bprop.compile_gdn_bprop,
-        )
+        uncut_backward = (gdn_warmup_backward._compile_warmup_backward,)
         chains = (
             gdn_chain_forward._compile_chain_forward,
             gdn_chain_backward._compile_chain_backward_head,

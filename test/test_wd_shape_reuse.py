@@ -85,11 +85,6 @@ def test_one_compile_per_direction_serves_every_shape_class(monkeypatch, family:
         (gdn_warmup_forward, gdn_warmup_backward) if family == "gdn" else (kda_warmup_forward, kda_warmup_backward)
     )
     compile_fns = (forward._compile_warmup_forward, backward._compile_warmup_backward)
-    if family == "gdn":
-        # GDN launches its gradient kernel outside the warmup bundle.
-        from attn_gym.linear._delta_rule.warpdrive import gdn_bprop
-
-        compile_fns += (gdn_bprop.compile_gdn_bprop,)
     for compile_fn in compile_fns:
         compile_fn.cache_clear()  # count keys from zero; entries reload from disk
 
@@ -106,7 +101,7 @@ def test_one_compile_per_direction_serves_every_shape_class(monkeypatch, family:
         assert all(torch.isfinite(grad).all() for grad in grads), (lengths, heads)
 
     infos = [compile_fn.cache_info() for compile_fn in compile_fns]
-    assert [info.hits + info.misses for info in infos[:2]] == [len(SHAPE_CLASSES)] * 2
+    assert [info.hits + info.misses for info in infos] == [len(SHAPE_CLASSES)] * 2
     assert [info.currsize for info in infos] == [1] * len(compile_fns)
 
 
