@@ -188,21 +188,25 @@ theorem barrier_sound (W : Window l C.size) (sz : 0 < C.size) (H : Env.sound l C
     omega
 
 theorem operand_sound (W : Window l C.size) (sz : 0 < C.size) (H : Env.sound l C.size a.env (s.lane t)) {x : Src} {w} (h : C.operandAt t a x = .ok w) :
-    operand (x.eval l t (s.lane t)) = l.base + w ∧ operandOff l (x.eval l t (s.lane t)) = w := by
+    operand (x.eval l t (s.lane t)) = l.base + w ∧ operandOff l (x.eval l t (s.lane t)) = w ∧
+      ¬ OffRow (inAtom (x.eval l t (s.lane t))) := by
   have al := W.aligned
   have ft := W.fits
-  suffices q : operand (x.eval l t (s.lane t)) = l.base + w from ⟨q, by unfold operandOff; rw [q]; omega⟩
+  suffices q : operand (x.eval l t (s.lane t)) = l.base + w ∧ ¬ OffRow (inAtom (x.eval l t (s.lane t))) from
+    ⟨q.1, by unfold operandOff; rw [q.1]; omega, q.2⟩
   unfold Plan.operandAt at h
   have k := val_sound sz H x
   split at h
   · rename_i c e
+    split at h; · cases h
     split at h <;> cases h
     obtain ⟨v, -⟩ := k _ e
-    unfold operand; rw [v]; omega
+    unfold operand inAtom OffRow at *; rw [v]; omega
   · rename_i c e
+    split at h; · cases h
     split at h <;> cases h
     obtain ⟨v, -⟩ := k _ e
-    unfold operand; rw [v, Nat.mod_eq_of_lt (by omega)]; omega
+    unfold operand inAtom OffRow at *; rw [v, Nat.mod_eq_of_lt (by omega)]; omega
   · cases h
 
 theorem put_sound {q : Lane} {d x : Nat} {v : Option AVal} (H : Env.sound l C.size a.env q) (k : Knows l C.size v x) :
@@ -447,12 +451,12 @@ theorem act_sound {s : State} {t : Nat} {a : Abs} {i : Instr} {b : Act} (D : Dom
   case mma x y =>
     split at h; · cases h
     split at h <;> try cases h
-    rename_i n hn
-    split at h <;> try cases h
     rename_i u hu
-    split at h <;> cases h
+    split at h <;> try cases h
     rename_i v hv
-    simp only [Instr.act, (operand_sound W sz H hu).2, (operand_sound W sz H hv).2, D.operands _ (lookup_mem hn)]
+    split at h <;> cases h
+    rename_i n hn
+    simp only [Instr.act, (operand_sound W sz H hu).2.1, (operand_sound W sz H hv).2.1, D.operands _ (lookup_mem hn)]
   case commit w =>
     split at h <;> cases h
     rename_i x hx; simp only [Instr.act, (offset_sound W sz H (barrier_sound W sz H hx).1).2.1]
@@ -635,17 +639,19 @@ theorem step_safe {s : State} {g : Ghost} {t : Nat} {a : Abs} {lead next} (D : D
     split at hb; · cases hb
     rename_i nw
     split at hb <;> try cases hb
-    rename_i n hn
-    split at hb <;> try cases hb
     rename_i u hu
-    split at hb <;> cases hb
+    split at hb <;> try cases hb
     rename_i v hv
+    split at hb <;> cases hb
+    rename_i n hn
     have c := perform_clear hg
     rw [sl, D.operands _ (lookup_mem hn)]
-    rintro (h | h | ⟨w, h, m⟩)
+    rintro (h | h | ⟨w, h, m⟩ | h | h)
     · exact clear_span (operand_sound W sz H.env hu).1 c.1 h
     · exact clear_span (operand_sound W sz H.env hv).1 c.2 h
     · exact H.fenced.waited (eq_false_of_ne_true nw) w h m
+    · exact (operand_sound W sz H.env hu).2.2 h
+    · exact (operand_sound W sz H.env hv).2.2 h
   · rename_i ds x n hi
     obtain ⟨b, g', hb, hg, -, -⟩ := step_act hi rfl h
     simp only [Plan.act, bind, Except.bind, pure, Except.pure] at hb

@@ -85,15 +85,16 @@ def Names.addr (n : Names) (s : String) : Option Addr := do
 
 /-! ## Instructions -/
 
-/-- Operations that write their first operand and nothing else. Their results may be left arbitrary. -/
+/-- Operations that write their first operand and nothing else. Their results may be left arbitrary. `shfl` and `vote`
+are not among them: the lanes of a warp meet there, and the semantics pairs them up for `Instr.cast` alone. -/
 def registerOps : List String := ["abs", "add", "addc", "and", "bfe", "bfi", "bfind", "bmsk", "brev", "clz", "cnot", "copysign",
   "cos", "cvt", "cvta", "div", "dp2a", "dp4a", "ex2", "fma", "lg2", "lop3", "mad", "madc", "max", "min", "mov", "mul",
   "mul24", "neg", "not", "or", "popc", "prmt", "rcp", "rem", "rsqrt", "sad", "selp", "set", "setp", "shf", "shl", "shr",
-  "shfl", "sin", "slct", "sqrt", "sub", "subc", "szext", "tanh", "testp", "vote", "xor"]
+  "sin", "slct", "sqrt", "sub", "subc", "szext", "tanh", "testp", "xor"]
 
 /-- Prefixes of operations this semantics gives no effect: they only add order (so leaving them out adds
 races), end a resource's lifetime, change a register budget or touch global memory. -/
-def inert : List String := ["setmaxnreg.", "fence.mbarrier_init.", "fence.proxy.", "fence.acq_rel.", "fence.sc.",
+def inert : List String := ["setmaxnreg.dec.", "setmaxnreg.inc.", "fence.mbarrier_init.", "fence.proxy.", "fence.acq_rel.", "fence.sc.",
   "membar.", "bar.warp.sync", "barrier.sync", "barrier.cta.sync", "bar.sync", "bar.cta.sync", "st.global.",
   "tcgen05.relinquish_alloc_permit.", "tcgen05.dealloc."]
 
@@ -279,33 +280,38 @@ def Body.instruction (b : Body) (line : Nat) (text : String) : Except String Bod
     if together op then
       return push (if guard.isNone then .op .meet :: is.map .op else [.op (.bad s!"guarded {op}, which a warp must run together")])
     if guard.isNone then return push (is.map .op)
-    -- A guarded register write may or may not happen; anything else guarded is not modeled.
+    -- A guarded register write may or may not happen; anything else guarded, a broadcast too, is not modeled.
     return push (is.map fun
-      | .alu d _ _ | .cast d _ => .op (.havoc [d])
+      | .alu d _ _ => .op (.havoc [d])
       | .havoc ds => .op (.havoc ds)
       | .nop => .op .nop
       | _ => .op (.bad s!"guarded {op}"))
 
 def Body.line (b : Body) (k : Nat) (s : String) : Except String Body := do
   if b.closed then .error s!"line {k}: text after the entry" else
+  -- Ahead of every other case, or a declaration or a label could hide a statement.
+  if (s.dropRight 1).any (· == ';') then .error s!"line {k}: cannot read {s}" else
+  let head := s.takeWhile (!blank ·)
   if s == "{" then return { b with blocks := (b.opened + 1, []) :: b.blocks, opened := b.opened + 1 }
   if s == "}" then
     match b.blocks with
     | [] => return { b with closed := true }
     | _ :: rest => return { b with blocks := rest }
-  if s.startsWith ".reg " then
+  if head == ".reg" && s.endsWith ";" then
     let words := (((s.dropRight 1).splitOn ",").flatMap fun x => (x.split blank).filter (!·.isEmpty)).drop 2
     match b.blocks with
     | [] => return b
     | (id, regs) :: rest =>
+      -- `%r<N>` would shadow the entry's `%r0`, `%r1`, ..., which `Names.reg` resolves by number.
+      if s.any (· == '<') then .error s!"line {k}: a parameterized register declaration in a nested block is not modeled"
       let fresh := words.mapIdx fun i r => (r, 16 * (1000000 * id + regs.length + i) + 15)
       return { b with blocks := (id, fresh ++ regs) :: rest }
-  if s.startsWith ".pragma " || s.startsWith ".loc " then return b
-  if s.endsWith ":" then
+  if head == ".pragma" && s.endsWith ";" || head == ".loc" && (s.drop 4).all (fun c => c.isDigit || blank c) then return b
+  if s.endsWith ":" && (s.dropRight 1).all (fun c => c.isAlphanum || c == '_' || c == '$' || c == '%') then
     let l := scopeLabel b.blocks (s.dropRight 1)
     if b.labels.contains l then .error s!"line {k}: duplicate label {l}"
     return { b with labels := b.labels.insert l b.items.size }
-  if s.endsWith ";" && !((s.dropRight 1).any (· == ';')) then b.instruction k (s.dropRight 1).trim
+  if s.endsWith ";" then b.instruction k (s.dropRight 1).trim
   else .error s!"line {k}: cannot read {s}"
 
 def Body.link (b : Body) : Except String (Array Instr) :=

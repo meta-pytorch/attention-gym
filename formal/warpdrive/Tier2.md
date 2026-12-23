@@ -6,7 +6,7 @@ undefined step (V1) and no unordered conflict on its storage (V2), for every lau
 every interleaving and every trip count. No kernel has Lean of its own.
 
 **Stop-rule verdict: go, for `Gemm()`.** Both managed channels of the shipped GEMM pass in 3.4 s with zero
-lines of GEMM-specific Lean, and 21 broken copies of its PTX are refused with a line of the module. The result
+lines of GEMM-specific Lean, and 30 broken copies of its PTX are refused with a line of the module. The result
 is conditional on four named assumptions, and it is not yet broad: no other shipped kernel in the survey
 [below](#beyond-the-three-kernels) is verified.
 
@@ -17,7 +17,8 @@ CUTE_DSL_ARCH=sm_100a CUDA_VISIBLE_DEVICES= pytest test/warpdrive/test_formal_ti
 
 `tier2_export.run(ptx, op)` writes the certificate and runs the binary. Exit 0 means that no channel is
 refused; an `uncovered` channel is not verified, so read the count line. Exit 1 is a refusal and exit 2 an
-unreadable input.
+unreadable input. That includes PTX the decoder cannot read line by line: two statements on one line, or a
+`%r<N>` declaration in a nested block, which would shadow the entry's registers.
 
 ## The theorem
 
@@ -39,7 +40,7 @@ prints `verified` only after it computed both premises.
 | `Plan.check` re-runs the Tier 1 checker `Cert.View.check` and checks a table of abstract lane states closed under `Plan.step`. The search that finds the table is untrusted. | [Check](Warpdrive/Tier2/Check.lean), [Search](Warpdrive/Tier2/Search.lean) |
 | Every reachable machine state has each lane in its table and a Tier 1 execution behind the whole CTA. | [Core](Warpdrive/Tier2/Core.lean), [Inv](Warpdrive/Tier2/Inv.lean), [Proof](Warpdrive/Tier2/Proof.lean) |
 | No accepted step is a fault (V1). | `step_safe` in [Lane](Warpdrive/Tier2/Lane.lean) |
-| Tier 1 order becomes PTX order; `certContract` orders the conflicts. | [Race](Warpdrive/Tier2/Race.lean) |
+| Tier 1 order becomes PTX order; `certContract` orders the conflicts. A one-lap channel may skip the completion before its return, so its case shows that only accesses of one epoch conflict and orders them by the lemmas behind that theorem (`Cert.inv`, `Cert.linked`, `Cert.opposite`) directly. | [Race](Warpdrive/Tier2/Race.lean) |
 | Cell-level conflicts give `Verified.RaceFree`. | `raceFree_of_cells` in [Bridge](Warpdrive/Tier2/Bridge.lean) |
 
 For a verified channel this also discharges the [grant premise](CertContract.md#grant) that Tier 1 leaves
@@ -56,6 +57,10 @@ Beside barrier misuse and accesses outside the window:
   under itself; `steer` in the decoder). A guard `@p` on an aligned instruction is refused outright.
 - **Natural alignment.** An `ld.shared` or `st.shared` of `n` bytes needs an address that `n` divides, and an
   mbarrier one that 8 divides.
+- **MMA operands in row 0.** One MMA reads 32 bytes along K of each 128-byte row, from 1 KiB swizzle atoms
+  ([GemmOperand.md](GemmOperand.md)). Its operand must start at most 96 bytes into an atom. From any later start its
+  rows would spill into the atom after the extent, which the check counts from the atom's first byte. This
+  takes both operands as K-major with 128-byte swizzle.
 - **Barrier words in a stage.** `mbarrier.init` writes the 8 bytes at its address. Those bytes, and the operand of
   every other barrier instruction, must miss each stage the channel covers.
 
@@ -70,15 +75,32 @@ instruction inside a loop of unknown length is refused.
 2. **The decoder**, [Ptx.lean](Warpdrive/Tier2/Ptx.lean). An instruction it does not model is undefined to reach.
    It also finds the branches that decide about aligned instructions, and rejects code from which no path returns.
    Lanes that part at any other branch are taken to rejoin before the next aligned instruction, as they do
-   after an `elect.sync` block; PTX does not promise where.
+   after an `elect.sync` block; PTX does not promise where. Of the `shfl` and `vote` forms it models only an unguarded
+   `shfl.sync.idx.b32 d, a, 0, 31, -1`, lane 0's broadcast to its warp.
 3. **The Lean kernel** (4.19.0) and the three axioms.
 4. **The Lean compiler and runtime**, with the C compiler that builds the binary. `C.check k keep T = true` is
    evaluated by compiled code, not by the kernel. No Lean proof object exists for one PTX file.
-5. **The premises each verdict prints:** the bytes a copy moves (its tensor map), a bound on each MMA's operand
-   extents, and the size of the SMEM window. They come from the kernel's Python objects.
-6. **The launch domain:** a 1 KiB-aligned SMEM window in the first 256 KiB, an `elect.sync` that always picks
-   the same lane of a warp, and parameters and `%ctaid` that read the same in every lane.
+5. **The premises each verdict prints:** the bytes a copy moves, a bound on each MMA's operand extents, and the size
+   of the SMEM window. The search takes a copy's bytes and an operand's extent to be one stage of the buffer that
+   the address starts in. The buffers and the window size come from the certificate; for a ring that names no buffer,
+   that is its declared bytes per stage, placed by its first copy. Nothing compares the bytes with the copy's tensor
+   map, or an extent with the M, N and K of the MMA's instruction descriptor.
+6. **The launch domain:** a 1 KiB-aligned SMEM window in the first 256 KiB; lanes numbered so that a lane's warp is
+   `%tid.x / 32` and its `%laneid` is `%tid.x % 32`, which PTX does not promise; an `elect.sync` that always picks
+   the same lane of a warp; and parameters and `%ctaid` that read the same in every lane.
 7. **ptxas, the driver and the GPU** implement PTX.
+
+Some instructions have no effect in the semantics:
+
+| Instructions | Why they may be ignored |
+| --- | --- |
+| `membar`, `fence.acq_rel`, `fence.sc`, `fence.mbarrier_init`, other `fence.proxy` forms | They only add order. Without them the check sees more races, never fewer. |
+| `bar.warp.sync`, `barrier.sync` on a barrier other than 0 | The same, and nobody waits there: lanes interleave more freely than on the GPU. A rendezvous that hangs is a liveness failure, which is [not claimed](#not-claimed). |
+| `setmaxnreg.dec`, `setmaxnreg.inc` | They move registers between warps. That no live register is given up is up to the compiler; `wdcheck` does not check it. `setmaxnreg.try_inc` writes a predicate and is refused. |
+| `tcgen05.relinquish_alloc_permit`, `tcgen05.dealloc` | They concern the TMEM allocation's lifetime, which is [not claimed](#not-claimed). |
+| `st.global` | Global memory is not claimed. |
+
+Those that are `.aligned` must still be run by a whole warp together.
 
 The certificate, the exporter and the search are not trusted. An error there can cause a refusal, or a
 verdict about different storage than intended: `Profile` takes the channel's offsets from the certificate.
@@ -107,6 +129,7 @@ process start and decoding; GEMM's two channels run in parallel.
 **One lap.** GEMM's epilogue releases `acc` before its `tcgen05.wait::ld` (L2684 and L2687 of
 [the fixture](fixtures/gemm-default.ptx), which a fresh compile still matches byte for byte). That would race
 if the MMA warp took the stage again. It never does, and the checker proves that, so no return is awaited.
+The race proof for this case does not go through `certContract` ([above](#the-theorem)).
 
 A vector `ld.param` counts once per register. From scratch, the default `lake build` takes 100 s and `wdcheck` 41 s more. Each takes 0.13 s with nothing to do.
 
@@ -123,6 +146,8 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | No EMPTY arrive | the consumer's next wait | waits again while it holds a stage |
 | `mbarrier.init` at offset 128, in stage 0 | that init | overlaps the channel's stages |
 | `ld.shared.b16` at an odd offset (`second` only) | the `ld.shared` | not aligned to 2 bytes |
+| One more `shfl.sync` that is guarded, from lane 1 or in `.up` mode (`second` only) | that `shfl.sync` | guarded, or unmodeled instruction |
+| A guarded `vote.sync`, or `setmaxnreg.try_inc` (`second` only) | that instruction | guarded, or unmodeled instruction |
 
 | Change to `Gemm()` | Channel | Reason |
 | --- | --- | --- |
@@ -144,6 +169,10 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | That guard comes from `ld.global` | both | cannot show that the lanes agree |
 | `ld.shared.b32` at offset 66, `st.shared.b32` at 74, `mbarrier.init` at 76 | both | not aligned |
 | `mbarrier.init` at offset 1024, in the first A stage | `ab` | overlaps the channel's stages |
+| Third MMA's A at +36, +56 or +7 descriptor units instead of +4, or its B at +32 (one unit is 16 bytes) | both | its 32-byte K slice is not in row 0 |
+| Commit to the next stage's EMPTY word, "repaired" in a nested block that declares its own `%r159` | `ab` | signals another mbarrier than its stage's |
+| The same with `.reg .b32 %r<2000>` in the nested block | module | parameterized declaration in a nested block |
+| The wrong word computed by a statement behind `.reg` or `.pragma`, or before a label, on one line | module | cannot read the line |
 
 ## Not claimed
 
@@ -168,7 +197,7 @@ Of the 19 kernels in `test_formal_cert.py`, only `gemm` is verified. What stops 
 
 | Kernels | Blocking pattern |
 | --- | --- |
-| 11 GDN and KDA kernels | Inline assembly on one line, such as `{ .reg .b16 l, h; mov.b32 {l, h}, %r280; ... }`: the decoder wants one statement per line. `mul.f32x2` and more `.shared` accesses wait behind it. |
+| 11 GDN and KDA kernels | Inline assembly on one line, such as `{ .reg .b16 l, h; mov.b32 {l, h}, %r280; ... }`: the decoder wants one statement per line. `mul.f32x2`, other `shfl.sync` and `vote.sync` forms and more `.shared` accesses wait behind it. |
 | `gdn_tinv` | Text after the first entry. |
 | `pgemm_clc_pair`, `sparse_mla` | Clusters. The semantics has one CTA. |
 | 4 FA4 kernels | Not run: `flash_attn` is not installed in this environment. |
