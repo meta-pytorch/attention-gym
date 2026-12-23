@@ -22,7 +22,12 @@ from attn_gym.linear.kda import (
     recurrent_kda,
     recurrent_kda_decode,
 )
-from attn_gym.linear.short_conv import causal_conv1d, causal_conv1d_decode, paged_causal_conv1d
+from attn_gym.linear.short_conv import (
+    causal_conv1d,
+    causal_conv1d_decode,
+    is_causal_conv1d_available,
+    paged_causal_conv1d,
+)
 from attn_gym.linear.types import (
     GateTransform,
     Impl,
@@ -69,6 +74,7 @@ GENERIC_OPS = [
     "causal_conv1d_decode",
     "copy_replay_tails",
     "gate_transform",
+    "is_causal_conv1d_available",
     "l2norm",
     "paged_causal_conv1d",
     "mask_inactive_token_gradients",

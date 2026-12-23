@@ -15,7 +15,12 @@ from attn_gym.linear._lazy import lazy_exports
 # Registers the torch-only operator schemas; the CuTeDSL backend stays unimported
 # until a fused call or a backend export first needs it.
 from attn_gym.linear.short_conv import ops as _ops
-from attn_gym.linear.short_conv.api import causal_conv1d, causal_conv1d_decode, paged_causal_conv1d
+from attn_gym.linear.short_conv.api import (
+    causal_conv1d,
+    causal_conv1d_decode,
+    is_causal_conv1d_available,
+    paged_causal_conv1d,
+)
 from attn_gym.linear.short_conv.types import (
     ShortConvConfig,
     ShortConvDecodeKernelOptions,
@@ -46,6 +51,7 @@ __all__ = sorted(  # noqa: PLE0605 -- backend exports resolve lazily
         "ShortConvPagedKernelOptions",
         "causal_conv1d",
         "causal_conv1d_decode",
+        "is_causal_conv1d_available",
         "paged_causal_conv1d",
         *_BACKEND_EXPORTS,
     ]

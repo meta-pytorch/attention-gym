@@ -488,7 +488,9 @@ without using them. With the default `impl="fused"`, each operation has two back
 | `"fused"` | Triton | Triton |
 | `"warpdrive"` | CuTeDSL | raises `ValueError` |
 
-Other devices need `impl="reference"`. No backend falls back to another.
+Other devices need `impl="reference"`. No backend falls back to another. These functions import
+without either backend, so a missing one raises on the first call. To find out earlier, for example
+when a model is built, call `is_causal_conv1d_available(device)`.
 
 The portable Triton backend supports the activations `None` and `"silu"`; activations added with
 `register_activation` run on warpdrive only. All three operations sum each output's taps in FP32
@@ -544,6 +546,8 @@ validates and ignores it.
 ::: attn_gym.linear.paged_causal_conv1d
 
 ::: attn_gym.linear.causal_conv1d_decode
+
+::: attn_gym.linear.is_causal_conv1d_available
 
 ::: attn_gym.linear.short_conv.ShortConvKernelOptions
 
