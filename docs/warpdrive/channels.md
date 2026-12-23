@@ -126,6 +126,8 @@ identically: an absent exchange advances neither end. A predicate may read loop 
 kernel arguments, elements of kernel-argument tensors, and words that another ring broadcasts. A
 published but unused epoch still needs `consume_unread()`. The check also accepts a leading
 `if i > 0` wait for the previous iteration, paired with an `if n > 0` drain after `range(n)`.
+[GDN recompute](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/linear/_delta_rule/warpdrive/gdn_recompute.py)
+uses six of these rings.
 
 ## Wait mode
 

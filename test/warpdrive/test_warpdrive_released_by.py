@@ -12,6 +12,7 @@ from cutlass import cute
 from kernel_ptx import compile_ptx
 from protocol_probe import compile_probe
 
+from attn_gym.linear._delta_rule.warpdrive.gdn_recompute import GdnRecompute, compile_gdn_recompute
 from attn_gym.testing.warpdrive import raises_protocol
 from attn_gym.warpdrive import (
     Consumer,
@@ -28,6 +29,8 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
+from attn_gym.warpdrive.ptx_check import check_bulk_copies, check_cluster_arrivals, check_tcgen05_sync
 
 
 @pytest.fixture(autouse=True)
@@ -942,3 +945,21 @@ def test_producer_may_acquire_but_not_access_before_the_carrier_wait(touch):
 def test_broken_seed(config, reason):
     op = Seeded(**config, alias_check="off", liveness_check="off")
     raises_protocol(f"released_by state: .*{reason}", lambda: compile_probe.__wrapped__(op))
+
+
+@pytest.mark.parametrize("seed", [False, True])
+def test_gdn_recompute_rings(seed, tmp_path):
+    op = GdnRecompute("bf16", 128, 128, seed, state_dtype="fp32" if seed else None, alias_check="strict")
+    ptx = compile_ptx(tmp_path, compile_gdn_recompute, op)
+    text = op.describe()
+    assert "Raw barriers" not in text
+    for name in op.tmem_plan.regions:
+        assert f"checked for TMEM {name}\n" in text
+        with pytest.raises(ValueError, match="no EMPTY"):
+            op.barrier_offset(name, "empty")
+    # One 8-byte FULL barrier per handoff, as raw one-way barriers would take.
+    assert op._barrier_plan()[1] * 8 == 272
+    assert op.barrier_offset("ckpt", "full") - op.barrier_offset("state_in", "full") == 48
+    assert not check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
+    assert not check_bulk_copies(ptx)
+    assert not check_cluster_arrivals(ptx)
