@@ -457,7 +457,7 @@ theorem step_init {x n} (hi : k.code[pc]? = some (.init x n)) (h : C.step k t le
 
 /-- Instructions that `Instr.act` describes. -/
 def Instr.acts : Instr → Bool
-  | .copy .. | .bulkStore .. | .mma .. | .commit _ | .fence _ | .tmemLoad _ | .tmemStore | .load .. | .store .. => true
+  | .copy .. | .bulkStore .. | .mma .. | .commit _ | .fence _ | .group | .drain _ | .tmemLoad _ | .tmemStore | .load .. | .store .. => true
   | _ => false
 
 theorem step_act {i} (hi : k.code[pc]? = some i) (ha : i.acts = true) (h : C.step k t lead pc a = .ok next) :
@@ -561,7 +561,7 @@ theorem perform_word {t sd g g' b w} (F : 0 < C.depth) (h : C.perform t sd g b =
   rcases perform_cases h with ⟨-, -, -, h⟩ | ⟨s, -, h⟩
   · exact .inl (h w e)
   cases h with
-  | fence => cases e
+  | fence cp => cases b <;> cases cp <;> cases e
   | use nw => rw [nw] at e; cases e
   | @copy bs b g1 _ mech hd td bm us fin =>
     cases e

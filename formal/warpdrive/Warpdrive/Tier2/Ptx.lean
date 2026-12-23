@@ -531,8 +531,7 @@ races), end a resource's lifetime, change a register budget or touch global memo
 def inert : List String := ["setmaxnreg.dec.", "setmaxnreg.inc.", "fence.mbarrier_init.", "fence.proxy.",
   "fence.acq_rel.", "fence.sc.",
   "membar.", "barrier.sync", "barrier.cta.sync", "bar.sync", "bar.cta.sync", "st.global.",
-  "tcgen05.relinquish_alloc_permit.", "tcgen05.dealloc.", "griddepcontrol.", "cp.async.bulk.commit_group",
-  "cp.async.bulk.wait_group"]
+  "tcgen05.relinquish_alloc_permit.", "tcgen05.dealloc.", "griddepcontrol."]
 
 def bits (op : String) : Option Nat :=
   match op.splitOn "." |>.getLast? with
@@ -665,6 +664,8 @@ def effectful (n : Names) (op : String) (args : List Operand) : Option (List Ins
   | "bar.warp.sync", [.atom "-1"] => return [.rally, .disperse]
   -- Of a part of the warp nothing is known, and nothing is concluded.
   | "bar.warp.sync", _ => return [.nop]
+  | "cp.async.bulk.commit_group", [] => return [.group]
+  | "cp.async.bulk.wait_group", [.atom n] | "cp.async.bulk.wait_group.read", [.atom n] => return [.drain (← literal 32 n)]
   | "fence.proxy.async", [] | "fence.proxy.async.shared::cta", [] => return [.fence .smemAsync]
   | "tcgen05.fence::after_thread_sync", [] => return [.tfence true]
   | "tcgen05.fence::before_thread_sync", [] => return [.tfence false]

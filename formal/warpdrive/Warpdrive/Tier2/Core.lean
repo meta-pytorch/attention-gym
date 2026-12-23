@@ -24,6 +24,7 @@ def Does (t : Nat) (s : Side) (e : Effect) (i : Nat) : Act → Prop
   | .mma x nx y ny => (C.crew s).mech = .umma ∧ ((C.tmem = true ∧ e = ⟨.tmem, .umma, true⟩) ∨
       (C.tmem = false ∧ e = ⟨.smem, .umma, false⟩ ∧ (C.inStage i x nx = true ∨ C.apart x nx = true) ∧
         (C.inStage i y ny = true ∨ C.apart y ny = true)))
+  | .bulkStore x n => e = ⟨.smem, .tma, false⟩ ∧ (C.crew s).mech.manual = true ∧ C.inStage i x n = true ∧ s = .consumer
   | .copy x n w => e = fill ∧ (C.crew s).mech = .tma ∧ w = C.word s i ∧ ∃ f ∈ C.fills, x = f.at i ∧ n = f.bytes
   | _ => False
 
@@ -39,7 +40,8 @@ def Means (t : Nat) (s : Side) (x : Cert.Event) (a : Act) : Prop :=
       | .warps => ∃ n, a = .rally n
   | .use s' e => s' = s ∧ C.Does t s e (x.epoch % C.depth) a
   | .fence (.run k) => C.once = true ∨ a = .fence k
-  | .fence _ => False
+  | .fence .bulkCommit => a = .group
+  | .fence (.bulkWait n) => a = .drain n
 
 def Shows (tr : List Event) (i : Nat) (x : Cert.Event) : Prop :=
   ∃ s, ∃ t ∈ C.lanes l s, x.who = C.part s t ∧ ∃ a, tr[i]? = some (.step t a) ∧ C.Means t s x a
@@ -122,6 +124,7 @@ theorem Edge.mono {P : Cert.Policy} {tr tr' : List Event} (h : tr <+: tr') {x y 
   | po a b c => exact .po (up a) (up b) c
   | issue a b c => exact .issue (up a) (up b) c
   | warp p w a b c => exact .warp p w (up a) (up b) c
+  | drain a b c => exact .drain (up a) (up b) (by rwa [groups_append (Nat.le_of_lt (lt_of_get b))])
   | arrive a => exact .arrive (up a)
   | expect a => exact .expect (up a)
   | fill a => exact .fill (up a)

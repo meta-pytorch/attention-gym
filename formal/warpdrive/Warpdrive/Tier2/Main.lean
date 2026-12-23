@@ -31,8 +31,10 @@ def effect (j : Json) : Except String Cert.Effect := do
     | "smem" => pure Storage.smem | "tmem" => pure .tmem | s => .error s!"storage {s}"
   return ⟨storage, ← agent (← field j "agent"), ← field j "write"⟩
 
-def fence : String → Except String Cert.Fence
-  | "smem_async" => .ok (.run .smemAsync) | "tmem_store" => .ok (.run .tmemStore) | "tmem_load" => .ok (.run .tmemLoad)
+def fence (j : Json) : Except String Cert.Fence := do
+  match (← field j "fence" : String) with
+  | "smem_async" => return .run .smemAsync | "tmem_store" => return .run .tmemStore | "tmem_load" => return .run .tmemLoad
+  | "bulk_commit" => return .bulkCommit | "bulk_wait" => return .bulkWait (← field j "groups")
   | s => .error s!"fence {s}"
 
 partial def stmt (j : Json) : Except String Cert.Stmt := do
@@ -41,7 +43,7 @@ partial def stmt (j : Json) : Except String Cert.Stmt := do
   | "block" => return .block (← items j "body" stmt)
   | "loop" => return .loop (.block (← items j "body" stmt))
   | "maybe" => return .branch (.block (← items j "body" stmt)) .skip
-  | "fence" => return .op (.fence (← fence (← field j "fence")))
+  | "fence" => return .op (.fence (← fence j))
   | _ =>
     let s ← side (← field j "side")
     match kind with
@@ -138,22 +140,27 @@ structure Accepted (text : String) (k : Program) where
 def judge {text : String} {k : Program} (read : Ptx.decode text = .ok k) (bufs : Search.Buffers) (T : Search.Ties)
     (S : Search.Sites) (shared : List Nat)
     (script : Except (Nat × String) (Script × Bool)) (fresh : Search.Fresh) (c : Channel) :
-    Except (List String) (Accepted text k) :=
+    Except (String × List String) (Accepted text k) :=
+  let refused (why : List String) := .error ("refused", why)
   if !(c.plan.view.check c.plan.policy) then
-    .error ((c.plan.view.explain c.plan.policy).map ("the certificate itself fails: " ++ ·)) else
+    refused ((c.plan.view.explain c.plan.policy).map ("the certificate itself fails: " ++ ·)) else
   if !c.plan.tmem && c.plan.bufs.isEmpty && c.tx.isNone then
-    .error ["the certificate names no storage for this channel, so a verdict would cover none"] else
+    refused ["the certificate names no storage for this channel, so a verdict would cover none"] else
   match script with
-  | .error (pc, why) => .error [at_ k pc, s!"lane 0: {why}"]
+  | .error (pc, why) => refused [at_ k pc, s!"lane 0: {why}"]
   | .ok (script, steady) =>
   match attempt bufs T S steady shared k fresh c with
-  | .error (pc, t, why) => .error [at_ k pc, s!"lane {t}: {why}"]
+  | .error (pc, t, why) =>
+    if why == Search.layouts then
+      let mech := if c.plan.producer.mech == .warps then "Warps" else "Threads"
+      .error ("uncovered", [s!"its producer side signals through {mech}, and {why}", at_ k pc])
+    else refused [at_ k pc, s!"lane {t}: {why}"]
   | .ok f =>
     if h : script.ok k f.plan.steady = true ∧ f.plan.shared.all (script.shares k) = true then
       if ok : f.plan.sane = true ∧ f.plan.ok k = true then
         .ok ⟨f.plan, f.states, wdcheck_sound read h.1 h.2 ok.1 ok.2 f.closed⟩
-      else .error ["Plan.ok rejects the layout"]
-    else .error ["Script.ok rejects the script"]
+      else refused ["Plan.ok rejects the layout"]
+    else refused ["Script.ok rejects the script"]
 
 /-- The storage a claim is about. -/
 def coverage (C : Plan) : List String :=
@@ -231,16 +238,15 @@ def main (args : List String) : IO UInt32 := do
     let sites := Search.sites k ties shared
     let tasks ← channels.mapIdxM fun i c => IO.asTask do
       let start ← IO.monoMsNow
-      let (good, out) := match judge read bufs ties sites shared script (fresh text source i) c with
-        | .ok A => (true, s!"{c.name}: verified" :: A.report.map ("  " ++ ·))
-        | .error why => (false, s!"{c.name}: refused" :: why.map ("  " ++ ·))
-      return (good, out ++ [s!"  {(← IO.monoMsNow) - start} ms"])
-    let mut verified := 0
+      let (verdict, out) := match judge read bufs ties sites shared script (fresh text source i) c with
+        | .ok A => ("verified", A.report)
+        | .error e => e
+      return (verdict, s!"{c.name}: {verdict}" :: out.map ("  " ++ ·) ++ [s!"  {(← IO.monoMsNow) - start} ms"])
+    let mut verdicts := uncovered.map fun _ => "uncovered"
     for t in tasks do
-      let (good, out) ← IO.ofExcept t.get
-      if good then verified := verified + 1
+      let (verdict, out) ← IO.ofExcept t.get
+      verdicts := verdict :: verdicts
       out.forM IO.println
     for (name, why) in uncovered do IO.println s!"{name}: uncovered\n  {why}"
-    let refused := channels.length - verified
-    IO.println s!"{verified} verified, {refused} refused, {uncovered.length} uncovered"
-    return if refused == 0 then 0 else 1
+    IO.println (", ".intercalate ((["verified", "refused", "uncovered"] : List String).map fun v => s!"{verdicts.count v} {v}"))
+    return if verdicts.contains "refused" then 1 else 0

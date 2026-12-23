@@ -31,17 +31,17 @@ theorem Core.close (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p 
     (man : (C.crew s).mech.manual = true) (hd : (gh t).held = true) (len : tr.length = p + 1) (last : tr[p]? = some (.step t a))
     (cl : C.close s (gh t) = .ok g) (owe : C.head l s t = t → due ≠ 0)
     (mean : ∀ tm, C.Means t s ⟨tm, C.part s t, .close s, R.shut s t⟩ a) :
-    ∃ cs' pos' R', Core C l tr word fl (setg gh t { g with due }) cs' pos' R' ∧ Ext cs pos cs' pos' ∧
+    ∃ cs' pos' R', Core C l tr word fl (setg gh t { g with due }) cs' pos' R' ∧ Ext cs pos cs' pos' ∧ Calm cs cs' ∧
       R'.shut = set2 R.shut s t (R.shut s t + 1) ∧ R'.sent = R.sent ∧
       ∀ x ∈ cs'.tr, ∀ s', x.act = .close s' → x ∈ cs.tr ∨
         (s' = s ∧ x.who = C.part s t ∧ x.epoch = R.shut s t ∧ pos' x.time = p) := by
   have nt : (C.crew s).mech ≠ .tma := fun h => by rw [h] at man; cases man
-  obtain ⟨cs', pos', B', ex, cx⟩ := B.finish F (g := g) (k1 := (gh t).cont) (td := (gh t).todo) (due := due) m hd len last
+  obtain ⟨cs', pos', B', ex, cm, cx⟩ := B.finish F (g := g) (k1 := (gh t).cont) (td := (gh t).todo) (due := due) m hd len last
     (fun _ _ => rfl) B.log (B.good.close (s := s) man m (B.stage F m hd).2.1 rfl) (word' := word) B.wired B.air B.kinds rfl rfl rfl
     List.prefix_rfl (fun h _ => owe h) (by simp [nt]) B.reach
     (by rw [← (B.ties s t m).cont]; funext q; split <;> simp [*]) rfl rfl cl B.ledger Ext.refl (fun _ h => .inl h)
     (fun _ h _ _ => h) mean (fun h => by rw [man] at h; cases h)
-  exact ⟨cs', pos', _, B', ex, rfl, rfl, cx⟩
+  exact ⟨cs', pos', _, B', ex, cm, rfl, rfl, cx⟩
 
 /-- The signal of head `t` for the stage that it and its lanes gave back. -/
 theorem Core.send (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t} (m : t ∈ C.lanes l s)
@@ -139,7 +139,7 @@ theorem Core.arrive (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p
   have self : ∀ u, C.head l s u = u := fun u => by unfold Plan.head; rw [mech]; rfl
   have ow := (B.ties s t m).owes
   have even := ow.even (self t) man (ow.held hd)
-  obtain ⟨cs', pos', R1, B1, ex, sh, sn, cx⟩ := B.close F m man hd len last (due := 1) cl (fun _ => by simp)
+  obtain ⟨cs', pos', R1, B1, ex, cm, sh, sn, cx⟩ := B.close F m man hd len last (due := 1) cl (fun _ => by simp)
     (fun tm => ⟨rfl, by rw [mech]; dsimp only; rw [← ph, wd]⟩)
   have st : R1.sent s t = R.shut s t := by rw [sn, even]
   obtain ⟨R2, B2, sh2⟩ := B1.send F m man (self t) (by rw [setg_self]; simp)
@@ -154,7 +154,7 @@ theorem Core.arrive (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p
   have : ({ g with due := 0 } : Ghost) = g := by
     have := close_due cl; rw [ow.held hd] at this; cases g; simp_all
   dsimp only at B2; rw [this] at B2
-  exact ⟨cs', pos', R2, B2, .other ex (by simp [mech]) (sh2.trans sh) fun x xm s' xa => (cx x xm s' xa).imp id And.left⟩
+  exact ⟨cs', pos', R2, B2, (.other ex (by simp [mech]) (sh2.trans sh) (fun x xm s' xa => (cx x xm s' xa).imp id And.left) cm)⟩
 
 /-- A new flight toward a stage's barrier. -/
 theorem air_push (F : C.Fit l T) (B : Core C l tr word fl gh cs pos R) {s i x} {f : Flight} (hi : i < C.depth)
@@ -194,7 +194,7 @@ theorem Core.commit (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t g
     B.log F.depth (.step t (.commit (C.word s (R.shut s t % C.depth))))
     (by simp; intro f h; rcases h with h | rfl; exact .inl h; exact .inr rfl)
     (fun _ _ _ => .inl rfl) (by simp) (by simp)
-  obtain ⟨cs', pos', B', ex, cx⟩ := B.finish F (g := g) (due := g.due) (k1 := (gh t).cont) (td := (gh t).todo) (p := tr.length)
+  obtain ⟨cs', pos', B', ex, cm, cx⟩ := B.finish F (g := g) (due := g.due) (k1 := (gh t).cont) (td := (gh t).todo) (p := tr.length)
     (a := .commit (C.word s (R.shut s t % C.depth))) m hd (by simp) (by simp)
     (fun x xm => List.getElem?_append_left (B.ledger.bound (B.ledger.time x xm))) (B.log.step t _) G
     (word' := word) B.wired (air_push F B hi (by simp [Act.due]) rfl) (fun f fm s' i' hi' h => by
@@ -206,7 +206,7 @@ theorem Core.commit (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t g
     (fun _ h => by rw [mech] at h; cases h) (by simp [mech]) B.reach
     (by rw [← (B.ties s t m).cont]; funext q; split <;> simp [*]) rfl rfl cl led Ext.refl (fun _ h => .inl h)
     (fun _ h _ _ => h) (fun tm => by refine ⟨rfl, ?_⟩; rw [mech]) (fun _ => ph)
-  exact ⟨cs', pos', _, B', .other ex (by simp [mech]) rfl fun x xm s' xa => (cx x xm s' xa).imp id And.left⟩
+  exact ⟨cs', pos', _, B', (.other ex (by simp [mech]) rfl (fun x xm s' xa => (cx x xm s' xa).imp id And.left) cm)⟩
 
 /-! ## TMA fills -/
 
@@ -399,21 +399,22 @@ theorem Core.copy (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t bs 
     rcases List.mem_cons.mp xm with rfl | xm
     · cases xa
     · exact xm
+  have cm1 : Calm cs cs1 := .one dd.tr rfl (Nat.le_refl _)
   by_cases z : bs.erase b = []
   · rw [if_pos z] at fin
     rw [if_pos (zero.mpr z), if_pos (zero.mpr z)] at G
-    obtain ⟨cs', pos', B', ex, cx⟩ := B.finish F (g := g) (due := g.due) (k1 := k) (td := (gh t).todo)
+    obtain ⟨cs', pos', B', ex, cm, cx⟩ := B.finish F (g := g) (due := g.due) (k1 := k) (td := (gh t).todo)
       (word' := word) m hd len last old L' G B.wired air kinds rfl rfl rfl
       (List.prefix_append ..) (fun _ h => by rw [mech] at h; cases h) (by simp [mech]) r1 dd.cont t1 h1 fin led1 ex1
       (fun _ _ => .inr (.inl mech)) nc1
       (fun tm => by refine ⟨rfl, ?_⟩; rw [mech]; exact ⟨_, _, act.symm⟩) (fun _ => ph)
-    exact ⟨cs', pos', _, B', .other (ex1.trans ex) (by simp [mech]) rfl fun x xm s' xa =>
-      (cx x xm s' xa).imp (fun h => nc1 x h s' xa) And.left, _, ex.1 new1, (ex.2 _ new1).trans (if_pos rfl), _, _, rfl⟩
+    exact ⟨cs', pos', _, B', .other (ex1.trans ex) (by simp [mech]) rfl (fun x xm s' xa =>
+      (cx x xm s' xa).imp (fun h => nc1 x h s' xa) And.left) (cm1.trans cm), _, ex.1 new1, (ex.2 _ new1).trans (if_pos rfl), _, _, rfl⟩
   · rw [if_neg z] at fin; cases fin
     have z' := fun h => z (zero.mp h)
     rw [if_neg z', if_neg z'] at G
     refine ⟨cs1, _, _, ⟨L', G, B.wired, air, kinds, r1, ?_, ?_, fun h => absurd mech h, ?_, ?_, led1, ?_, B.once,
-      fun s' h t' m' x xm xa xw xe => ?_⟩, ⟨ex1, fun _ _ => rfl, fun s' _ x xm xa => nc1 x xm s' xa⟩,
+      fun s' h t' m' x xm xa xw xe => ?_⟩, ⟨ex1, fun _ _ => rfl, fun s' _ x xm xa => nc1 x xm s' xa, cm1⟩,
       _, new1, if_pos rfl, _, _, rfl⟩
     · obtain ⟨u1, u2, u3, u4, u5, u6⟩ := tie
       exact ties_update F m B.ties ⟨by rw [dd.cont]; simp, by rw [t1]; exact u2, u3, by rw [h1]; exact u4, by simp [hd],

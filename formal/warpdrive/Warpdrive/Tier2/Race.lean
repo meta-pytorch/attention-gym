@@ -1,4 +1,4 @@
-import Warpdrive.Tier2.Acts
+import Warpdrive.Tier2.Groups
 
 /-! # Tier 1 order becomes PTX order -/
 namespace Warpdrive.Tier2
@@ -66,7 +66,7 @@ theorem hb_mem {P V g es} {e f : Cert.Event} (h : Cert.HB P V g es e f) : e ∈ 
   | trans _ _ _ ih _ => exact ih
 
 /-- **Transfer.** Each step of Tier 1 order is an order of the PTX trace. -/
-theorem Core.transfer (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {g : Bool} {e f : Cert.Event}
+theorem Core.transfer (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (D : Drains C l tr cs pos) {g : Bool} {e f : Cert.Event}
     (h : Cert.HB C.policy C.view g cs.tr e f) : ∀ y, Img C tr pos R f y →
     ∃ x, Img C tr pos R e x ∧ (x = y ∨ HB C.policy tr x y) := by
   induction h with
@@ -77,7 +77,7 @@ theorem Core.transfer (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {g :
     obtain ⟨s, t, m, w, a, ga, ma⟩ := id she
     obtain ⟨s', t', m', w', a', ga', ma'⟩ := id shf
     obtain ⟨rfl, rfl⟩ := B.same_lane F m m' (by rw [← w, ← w', who])
-    rcases fo with ⟨as, ns, rel⟩ | ⟨as, sg, ep, s1, x1, ue, cf⟩ | ⟨⟨s1, x1, ue, br⟩, -⟩
+    rcases fo with ⟨as, ns, rel⟩ | ⟨as, sg, ep, s1, x1, ue, cf⟩ | ⟨⟨s1, x1, ue, br⟩, -, -, n, fa, h⟩
     · have ne : ¬ Late C e := fun h => by rw [(late_iff F she).mpr h] at ns; cases ns
       refine ⟨.at (pos e.time), .inl ⟨as, ne, rfl⟩, ?_⟩
       cases y with
@@ -133,9 +133,18 @@ theorem Core.transfer (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {g :
     · unfold Plan.Means at ma
       rw [ue] at ma
       obtain ⟨rfl, dz⟩ := ma
-      exfalso
-      simp only [Cert.Effect.isBulkRead, beq_iff_eq] at br; subst br
-      cases a <;> simp [Plan.Does, fill] at dz
+      have as : e.async = true := by
+        simp only [Cert.Effect.isBulkRead, beq_iff_eq] at br; subst br
+        unfold Cert.Event.async; rw [ue]; rfl
+      unfold Plan.Means at ma'; rw [fa] at ma'; dsimp only at ma'; subst ma'
+      obtain ⟨d, j, a', b, g', h'⟩ := D _ _ m' f fm n fa w' e em ⟨_, _, ue, br⟩ who lt h
+      refine ⟨.at j, .inr ⟨as, _, _, _, h'⟩, .inr ?_⟩
+      cases y with
+      | «at» i =>
+        rcases hy with ⟨-, -, rfl⟩ | ⟨q, -⟩
+        · exact .one (.drain h' ga' d)
+        · simp [Cert.Event.async, fa] at q
+      | phase => obtain ⟨s2, cf, -⟩ := hy; rw [fa] at cf; cases cf
   | @sync e f em fm sy =>
     intro y hy
     obtain ⟨sd, ce, tf, aw, -⟩ := sy
@@ -243,6 +252,7 @@ theorem Core.used (B : Core C l tr word fl gh cs pos R) (V : Covers C tr cs pos)
     · obtain ⟨rfl, -⟩ := dz; rfl
     · obtain ⟨rfl, -⟩ := dz; rfl
     · obtain ⟨rfl, -⟩ := dz; rfl
+    · obtain ⟨rfl, -⟩ := dz; rfl
     · rcases dz.2 with ⟨-, rfl⟩ | ⟨-, rfl, -⟩ <;> rfl
   cases ev with
   | step t a =>
@@ -294,6 +304,11 @@ theorem does_cell (F : C.Fit l T) {t s e i a c} (dz : C.Does t s e i a) (ha : a.
     cases c
     · exact ha.elim
     · exact ⟨rfl, by simp [Act.writes], fun y e => by cases e⟩
+  case bulkStore x n =>
+    obtain ⟨rfl, -, h, -⟩ := dz
+    cases c
+    · exact ⟨rfl, by simp [Act.writes], fun y e => by cases e; exact stage h ha⟩
+    · exact ha.elim
   case copy x n w =>
     obtain ⟨rfl, -, -, f, fm, rfl, rfl⟩ := dz
     cases c
@@ -391,7 +406,7 @@ theorem clash_unique {q q' i i' s s' e e' a a'} {t t' k k' g g' : Nat} {x y : Ev
     exact ⟨two d m hx u hu (q'.trans q.symm), two d' m' hy v hv ((c.1.symm.trans q').trans (q.symm.trans cl.1))⟩
 
 /-- Tier 1's protection of a pair orders its PTX events. -/
-theorem Core.orders (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {i j ei ej c x s t e a y s' t' e' a'}
+theorem Core.orders (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (D : Drains C l tr cs pos) {i j ei ej c x s t e a y s' t' e' a'}
     (hi : tr[i]? = some ei) (hj : tr[j]? = some ej) (ne : i ≠ j) (U : Used C l tr pos R cs.tr i ei c x s t e a)
     (U' : Used C l tr pos R cs.tr j ej c y s' t' e' a') (cl : Cert.Clash e e')
     (nf : C.once = true → e.access.agent ≠ .threads)
@@ -409,7 +424,7 @@ theorem Core.orders (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {i j e
     | phase => obtain ⟨_, h, -⟩ := hn; rw [xa] at h; cases h
   have ord : ∀ {g}, Cert.HB C.policy C.view g cs.tr x y → HB C.policy tr (.at i) (.at j) := by
     intro g h
-    obtain ⟨n, hn, h⟩ := B.transfer F h _ U'.image
+    obtain ⟨n, hn, h⟩ := B.transfer F D h _ U'.image
     rw [fun_ hn] at h
     rcases h with h | h
     · injection h with h; exact absurd h ne
@@ -447,7 +462,7 @@ theorem Core.orders (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {i j e
   · rcases Nat.lt_or_eq_of_le le with h | h
     · exact h
     · rw [← h, U.issued] at gf; cases gf; exact U.does.elim
-  · obtain ⟨n, hn, h⟩ := B.transfer F hb _ U'.image
+  · obtain ⟨n, hn, h⟩ := B.transfer F D hb _ U'.image
     have : n = .at (pos f.time) := by
       cases n with
       | «at» j' =>
@@ -471,8 +486,8 @@ theorem touch (F : C.Fit l T) (e : Effect) : 0 ∈ C.view.chan.touches e 0 := by
   · split <;> exact .head _
 
 /-- **V2 on one trace.** Two accesses of a covered cell, one of them a write, are ordered. -/
-theorem Core.raceFree (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V : Covers C tr cs pos) {i j ei ej c}
-    (hi : tr[i]? = some ei) (hj : tr[j]? = some ej) (ne : i ≠ j) (cov : C.profile.cover.has c)
+theorem Core.raceFree (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V : Covers C tr cs pos) (D : Drains C l tr cs pos)
+    {i j ei ej c} (hi : tr[i]? = some ei) (hj : tr[j]? = some ej) (ne : i ≠ j) (cov : C.profile.cover.has c)
     (ai : ei.reads c ∨ ei.writes c) (aj : ej.reads c ∨ ej.writes c) (w : ei.writes c ∨ ej.writes c) :
     Orders C.policy tr i j ∨ Orders C.policy tr j i := by
   obtain ⟨x, s, t, e, a, U, wi⟩ := B.used V hi cov ai
@@ -538,6 +553,7 @@ theorem Core.raceFree (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V :
     · exact .inr (.inr rfl)
     · cases c <;> exact h.elim
     · exact .inl d.2.1
+    · cases c <;> exact h.elim
     · exact .inr (.inl rfl)
   have away : ¬(s = s' ∧ x.epoch = y.epoch) := by
     rintro ⟨rfl, ep⟩
@@ -639,7 +655,7 @@ theorem Core.raceFree (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V :
       have ex : x.who.cta = 0 := by rw [U.who]; rfl
       have ey : y.who.cta = 0 := by rw [U'.who]; rfl
       have lk := Cert.linked F.check ax.1 ay.1 cl (rk .producer) (rk .consumer) (r := 0) (touch F _) (touch F _)
-      refine B.orders F hi hj ne U U' cl (fun _ h => ?_)
+      refine B.orders F D hi hj ne U U' cl (fun _ h => ?_)
         (Cert.opposite seat inv (k := 0) U.mem U'.mem U.act U'.act cl (by rw [ex, ey]; exact lk) (by
         show x.epoch + 0 * _ = y.epoch; omega))
       have d := U.does
@@ -653,6 +669,7 @@ theorem Core.raceFree (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V :
       · exact nt d.2.1
       · exact nt d.2.1
       · rw [d.1] at h; cases h
+      · exact nt d.2.1
       · rcases d.2 with ⟨-, rfl⟩ | ⟨-, rfl, -⟩ <;> cases h
     cases s <;> cases s'
     · exact absurd ⟨rfl, by
@@ -666,6 +683,6 @@ theorem Core.raceFree (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V :
     have ey : y.who.cta = 0 := by rw [U'.who]; rfl
     exact ((Cert.certContract _ _ F.check).raceFree cs B.reach x U.mem y U'.mem 0 s s' e e'
       ⟨U.act, U'.act, cl, slot, away, by rw [ex]; exact touch F _, by rw [ey]; exact touch F _⟩).imp
-      (B.orders F hi hj ne U U' cl fun h => absurd h o) (B.orders F hj hi ne.symm U' U cl' fun h => absurd h o)
+      (B.orders F D hi hj ne U U' cl fun h => absurd h o) (B.orders F D hj hi ne.symm U' U cl' fun h => absurd h o)
 
 end Warpdrive.Tier2

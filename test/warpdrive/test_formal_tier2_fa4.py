@@ -37,8 +37,10 @@ VERDICTS = {
             "q[1]": "asyncRelay, mmaReuse, freshParity, uniformWait",
             "stats[0]": "freshParity, uniformWait",
             "stats[1]": "freshParity, uniformWait",
+            "epi[0]": "freshParity, uniformWait",
+            "epi[1]": "freshParity, uniformWait",
         },
-        {"kv", "s[0]", "s[1]", "p_last[0]", "p_last[1]", "epi[0]", "epi[1]"},
+        {"kv", "s[0]", "s[1]", "p_last[0]", "p_last[1]"},
     ),
 }
 
@@ -127,6 +129,14 @@ def mma_fences(ptx: str) -> str:
 
 DPSUM_LATE = past(r"ld\.shared\.v2\.b64 .*\+1376\]", r"mbarrier\.arrive\.shared\.b64 %rd\d+, \[%r1\+120\]")
 STATS_LATE = past(r"ld\.shared\.b32 \t%r64, \[%r16\+224\]", r"mbarrier\.arrive\.shared")
+# The bulk stores of the forward kernel's two output slots, a group each, and the wait before each signal.
+COMMIT, STORES = r"\tcp\.async\.bulk\.commit_group;\n", r"(?:\tcp\.async\.bulk\.tensor.*\n)"
+EPI = [
+    r"\tcp\.async\.bulk\.wait_group\.read \t1;\n(?:.*\n){2}",
+    r"\tcp\.async\.bulk\.wait_group\.read \t0;\n.*\+200\].*\n",
+]
+EPI_COMMIT = STORES + COMMIT + r"(?=\tcp\.async\.bulk\.wait_group\.read \t1)"
+EPI_LATE = past(r"cp\.async\.bulk\.tensor.* \[%r1\+52224\]", r"mbarrier\.arrive\.shared\.b64 %rd\d+, \[%r1\+200\]")
 K_COPY = edit(r"\tcp\.async\.bulk\.tensor.* \[%r1\+83968\]", "83968", "100352")
 MUTANTS = {
     # The elected lane signals for its warp. Without its `bar.warp.sync`, an earlier one would have to do.
@@ -158,6 +168,10 @@ MUTANTS = {
     "q_expected_bytes": ("q[0]", expects("%r3032"), "expect_tx", "expects 16384 bytes, but its copies bring 32768"),
     "stats_read_past_release": ("stats[0]", STATS_LATE, "+224]", UNHELD),
     "stats_misaligned": ("stats[0]", edit(STATS_READ, "224", "226"), "+226]", "is not aligned to 4 bytes"),
+    "epi_no_group_wait": ("epi[0]", edit(EPI[0], r".*wait_group.*\n", ""), "+192]", OWED),
+    "epi_wait_leaves_one": ("epi[1]", edit(EPI[1], r"\t0;", r"\t1;"), "+200]", OWED),
+    "epi_no_commit": ("epi[1]", edit(EPI_COMMIT, COMMIT, ""), "+200]", OWED),
+    "epi_store_past_release": ("epi[1]", EPI_LATE, "+52224]", "copies the channel's stage out without holding it"),
     "stats_lanes_overlap": ("stats[1]", edit(STATS_WRITE, "%r16", "%r1"), "+1760]", "another lane also stores"),
 }
 
