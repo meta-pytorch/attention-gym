@@ -52,6 +52,7 @@ COMPILE = {
     "kda_prep_prefill": "compile_kda_prep_prefill",
     "kda_recompute": "compile_kda_recompute",
     "kda_summary": "compile_kda_summary",
+    "mamba2_prefill": "compile_mamba2_prefill",
 }
 # Audit forward and backward at each supported (decay, solve) operand precision.
 TF32_FP16 = {"precision": OperandDtypes("tf32", "fp16")}
@@ -493,6 +494,17 @@ KERNELS = [
     ),
 ]
 KERNELS += [
+    ("mamba2_prefill", "Mamba2Prefill", ("bf16", "fp32", 128, 64, 1, False, True, False), {}),
+    ("mamba2_prefill", "Mamba2Prefill", ("bf16", "fp32", 128, 64, 1, True, True, False), {}),
+    ("mamba2_prefill", "Mamba2Prefill", ("fp16", "fp32", 64, 128, 1, True, False, False), {}),
+    ("mamba2_prefill", "Mamba2Prefill", ("bf16", "fp32", 128, 64, 2, True, True, False), {}),
+    # Paged, with the in-kernel D skip and silu(z) gate.
+    (
+        "mamba2_prefill",
+        "Mamba2Prefill",
+        ("bf16", "bf16", 128, 64, 1, True, True, True),
+        {"has_skip": True, "has_out_gate": True},
+    ),
     ("gdn_prefill", "GdnPrefillCompute", ("bf16", "bf16", 128, 128, 1, True, True, False), {}),
     ("gdn_prefill", "GdnPrefillCompute", ("bf16", "bf16", 128, 64, 2, True, True, False), {}),
     (
