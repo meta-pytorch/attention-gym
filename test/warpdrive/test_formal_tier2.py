@@ -474,6 +474,92 @@ def test_header_hides_nothing(kernel, tmp_path, mutant):
     assert why in result.stderr
 
 
+def into_function(body: str, linkage: str) -> Callable[[str], str]:
+    """Give the entry another body, and the one that wdcheck reads to a function with the same parameters."""
+
+    def edit(ptx: str) -> str:
+        parameters = re.search(r"\(\n(?:\t\.param .*\n)+\)\n", ptx)
+        assert parameters
+        return swap(REQNTID, f"{REQNTID}{body}\n{linkage} .func foo{parameters[0]}")(ptx)
+
+    return edit
+
+
+def declare(line: str) -> Callable[[str], str]:
+    return swap(SHMEM, f"{SHMEM}{line}\n")
+
+
+RACE = "{ .reg .b32 x; mov.b32 x, 128; st.shared.b32 [x], x; ld.shared.b32 x, [x]; st.shared.b32 [x], x; ret; }"
+OUT_OF_BOUNDS = "{ .reg .b32 x; mov.b32 x, 0x7ffffff0; st.shared.b32 [x], x; ret; }"
+FUNCTION = "line 24: functions are not modeled"
+BRACE = "line 23: a brace ahead of the entry's body"
+UNKNOWN = "line 15: cannot read ."
+ALLOW_LIST = {
+    # wdcheck took the function's body for the entry's.
+    "race": (into_function(RACE, ".visible"), FUNCTION),
+    "out_of_bounds": (into_function(OUT_OF_BOUNDS, ".visible"), FUNCTION),
+    "weak_function": (into_function(RACE, ".weak"), FUNCTION),
+    "function_after_form_feed": (into_function(RACE, ".visible\f"), FUNCTION),
+    "function_prototype": (declare(".extern .func foo();"), "line 15: functions are not modeled"),
+    "body_on_one_line": (swap(REQNTID, f"{REQNTID}{RACE}\n"), BRACE),
+    "statement_behind_brace": (swap(REQNTID + "{\n", REQNTID + "{ ret;\n{\n"), BRACE),
+    "closing_brace": (swap(REQNTID, REQNTID + "}\n"), BRACE),
+    # The count of windows missed the second one.
+    "form_feed": (declare(".extern\f.shared .align 4 .b8 other[];"), "expected one .extern.shared, not 2"),
+    "vertical_tab": (declare(".extern\v.shared .align 4 .b8 other[];"), "expected one .extern.shared, not 2"),
+    "shared_variable": (declare(".shared .align 4 .b8 other[4];"), UNKNOWN + "shared"),
+    "global_variable": (declare(".global .align 4 .b8 other[4];"), UNKNOWN + "global"),
+    "constant": (declare(".const .b32 other;"), UNKNOWN + "const"),
+    "module_parameter": (declare(".param .b32 other;"), UNKNOWN + "param"),
+    "behind_pragma": (declare('.pragma "nounroll"; .shared .b32 other;'), UNKNOWN + "pragma"),
+    "behind_file": (declare('.file 1 "a.py" .shared .b32 other;'), UNKNOWN + "file"),
+    "behind_version": (swap(".version 9.4\n", ".version 9.4 .shared .b32 other;\n"), "line 9: cannot read .version"),
+}
+
+
+@pytest.mark.parametrize("mutant", ALLOW_LIST)
+def test_header_allow_list(kernel, tmp_path, mutant):
+    edit, why = ALLOW_LIST[mutant]
+    ptx, cert = kernel("second")
+    result = wdcheck(tmp_path, edit(ptx), cert)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert why in result.stderr
+
+
+def test_known_header_lines(kernel, tmp_path):
+    ptx, cert = kernel("second")
+    ptx = declare('.file 1 "a.py", 0, 12\n.pragma "nounroll";')(ptx)
+    ptx = swap(REQNTID, REQNTID + ".maxntid 64, 1, 1\n.minnctapersm 1\n.maxnreg 128\n")(ptx)
+    result = wdcheck(tmp_path, ptx, cert)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_form_feed_in_statement(kernel, tmp_path):
+    """The first group signals the wrong EMPTY word. wdcheck took %r2 for the register that the statement writes."""
+    ptx, cert = kernel("gemm")
+    ptx = swap(EMPTY_WORD, EMPTY_WORD + "\tadd.s32\f%r159, %r2, 8;\n")(ptx)
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "ab", "add.s32", "unreadable operands of add.s32")
+
+
+DEALLOC = "\ttcgen05.dealloc.cta_group::1.sync.aligned.b32"
+OPCODES = {
+    # A guarded aligned instruction, without its .aligned.
+    "blank_before_modifier": (DEALLOC, "\t@!%p793 tcgen05.dealloc.cta_group::1.sync .aligned.b32"),
+    "form_feed_before_modifier": (DEALLOC, "\t@!%p793 tcgen05.dealloc.cta_group::1.sync \f.aligned.b32"),
+    # The first group signals the wrong EMPTY word. wdcheck took %r2 for the register that the statement writes.
+    "no_blank_before_operands": (EMPTY_WORD, EMPTY_WORD + "\tadd.s32%r159, %r2, 8;\n"),
+}
+
+
+@pytest.mark.parametrize("mutant", OPCODES)
+def test_opcode_is_read_whole(kernel, tmp_path, mutant):
+    old, new = OPCODES[mutant]
+    ptx, cert = kernel("gemm")
+    result = wdcheck(tmp_path, swap(old, new)(ptx), cert)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "cannot tell the opcode from the operands" in result.stderr
+
+
 def test_quotes_and_comments(kernel, tmp_path):
     """A comment may hold quotes, a string may stand before a comment, and a backslash escapes no quote."""
     ptx, cert = kernel("second")
