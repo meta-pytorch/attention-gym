@@ -183,7 +183,7 @@ def Warpdrive.Tier2.Instr.kind (i : Instr) (text : String) : String :=
   match i with
   | .alu .. | .havoc _ | .app .. | .fetch .. => if (text.splitOn ".global").length > 1 then "global memory" else "register"
   | .br .. | .steer .. | .ret => "control"
-  | .meet => "part of the next"
+  | .meet | .disperse => "part of another"
   | .nop => if (text.splitOn ".global").length > 1 then "global memory" else "no effect here"
   | .bad _ => "unmodeled"
   | _ => "synchronization and SMEM/TMEM"
@@ -223,7 +223,8 @@ def main (args : List String) : IO UInt32 := do
   | .error e, _ => IO.eprintln s!"{ptx}: {e}"; return 2
   | _, .error e => IO.eprintln s!"{cert}: {e}"; return 2
   | .ok k, .ok { bufs, channels, uncovered, steady } =>
-    IO.println s!"{k.code.countP (· != .meet)} instructions, {k.threads} lanes: {", ".intercalate (inventory k)}"
+    let size := k.code.countP fun i => i != .meet && i != .disperse
+    IO.println s!"{size} instructions, {k.threads} lanes: {", ".intercalate (inventory k)}"
     let ties := Search.ties k.code (Search.live k.code (Search.needs fun _ => true) Search.exact)
     let script := together k steady
     let shared := script.toOption.elim [] fun S => (List.range k.code.size).filter (S.1.shares k)

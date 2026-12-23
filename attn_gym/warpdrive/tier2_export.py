@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import subprocess
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from attn_gym.warpdrive import certify, tracing
@@ -35,11 +36,15 @@ def export(kernel, *, steady_loads: bool = False) -> dict:
     channels = []
     for view in cert.views:
         # An access or completion this adds is checked against the PTX like any other.
-        view = certify.assume_hand_fences(view)
+        view, name = certify.assume_hand_fences(view), _name(view)
+        if kernel._ws_chans[view.channel].buffers and _in_tmem(view):
+            # What the channel hands over in SMEM can be judged alone; the verdict says that it is a part.
+            uncovered[f"{name}.tmem"] = "TMEM is judged only for a channel that hands over nothing else"
+            view, name = _smem_part(view), f"{name}.smem"
         if why := _unsupported(kernel, view):
-            uncovered[_name(view)] = why
+            uncovered[name] = why
         else:
-            channels.append(_channel(kernel, view, offsets))
+            channels.append(_channel(kernel, view, name, offsets))
     return {
         "kernel": cert.kernel,
         "size": size,
@@ -58,6 +63,16 @@ def _name(view: View) -> str:
     return view.channel if view.slot is None else f"{view.channel}[{view.slot}]"
 
 
+def _in_tmem(view: View) -> bool:
+    return any(op.kind == "use" and op.effect.storage == "tmem" for role in view.roles for op in role.ops)
+
+
+def _smem_part(view: View) -> View:
+    """``view`` without its accesses to TMEM."""
+    keep = [[op for op in role.ops if op.kind != "use" or op.effect.storage != "tmem"] for role in view.roles]
+    return replace(view, roles=[replace(role, ops=ops) for role, ops in zip(view.roles, keep, strict=True)])
+
+
 def _bound(chan, side: str, view: View) -> list:
     """The roles on one side of the view's channel, or of its slot."""
     return [ri for ri, slot in chan.bound(side) if slot in (None, view.slot)]
@@ -66,28 +81,39 @@ def _bound(chan, side: str, view: View) -> list:
 def _unsupported(kernel, view: View) -> str | None:
     """Why ``wdcheck`` has no model for the channel, or None."""
     chan = kernel._ws_chans[view.channel]
+    why = _unmodeled(kernel, chan, view)
+    warps = [side for side in SIDES if any(_mech(chan, side, ri) == "Warps" for ri in _bound(chan, side, view))]
+    if why is None and warps and _in_tmem(view):
+        why = "wdcheck does not follow the TMEM accesses of the lanes that are not elected"
+    return why and "".join(f"its {side} side signals through Warps, and " for side in warps) + why
+
+
+def _mech(chan, side: str, ri) -> str:
+    return certify.alias.mech_name(chan.mechanism(side, ri.role))
+
+
+def _unmodeled(kernel, chan, view: View) -> str | None:
     ops = [op for role in view.roles for op in role.ops]
     if kernel.cluster.size > 1:
         return "clusters are outside the single-CTA PTX semantics"
-    for side, allowed in zip(SIDES, (("Tma", "Umma", "Threads"), ("Umma", "Threads")), strict=True):
+    for side, allowed in zip(SIDES, (("Tma", "Umma", "Threads", "Warps"), ("Umma", "Threads", "Warps")), strict=True):
         bound = _bound(chan, side, view)
         if len(bound) != 1 or (not chan.fixed and chan.epoch_walk(side, bound[0]) != (0, 1)):
             return f"its {side} side is not one role that joins every epoch"
         (ri,) = bound
-        mech = certify.alias.mech_name(chan.mechanism(side, ri.role))
+        mech = _mech(chan, side, ri)
         if mech not in allowed:
             return f"its {side} side signals through {mech}, which wdcheck does not follow"
-        if mech != "Threads" and ri.num_warps != 1:
+        if mech not in ("Threads", "Warps") and ri.num_warps != 1:
             return f"{ri.name} elects one lane in each of {ri.num_warps} warps"
     if any(op.kind == "retire" or op.lease for op in ops):
         return "a lane holds two stages or drops one without a signal"
     if any(op.kind == "fence" and op.fence not in _FENCE_KIND for op in ops):
         return "bulk-store groups are not in the PTX semantics"
-    if any(op.kind == "use" and op.effect.storage == "tmem" for op in ops):
-        if chan.buffers:
-            return "it hands over both SMEM and TMEM"
-        if chan.n != 1:
-            return f"the PTX semantics has one TMEM cell, which cannot tell its {chan.n} stages apart"
+    if _in_tmem(view) and chan.n != 1:
+        return f"the PTX semantics has one TMEM cell, which cannot tell its {chan.n} stages apart"
+    if not chan.buffers and not isinstance(chan.producer, Tma) and not _in_tmem(view):
+        return "the certificate names no storage for it"
     ours = {buf.name for buf in chan.buffers.values()}
     for name, buf in kernel._ws_smem_buffers.items():
         if name not in ours and any(kernel._ws_smem_buffers[b].root is buf.root for b in ours):
@@ -127,27 +153,27 @@ def _smem_layout(kernel) -> tuple[dict[str, int], int]:
     return offsets, end
 
 
-def _channel(kernel, view: View, offsets: dict[str, int]) -> dict:
+def _channel(kernel, view: View, name: str, offsets: dict[str, int]) -> dict:
     chan = kernel._ws_chans[view.channel]
     index = {role.name: i for i, role in enumerate(view.roles)}
     crews = {}
     for side in SIDES:
         (ri,) = _bound(chan, side, view)
-        mech = certify.alias.mech_name(chan.mechanism(side, ri.role)).lower()
+        mech = _mech(chan, side, ri).lower()
         crews[side] = {"role": index[ri.name], "first": 32 * ri.first_warp, "lanes": ri.num_threads, "mech": mech}
     tables = {name: json.loads(view.chan[name]) for name in ("depth", "fullTo", "emptyTo", "fill", "word", "pair")}
     # A slot is a ring of one stage.
     slot = view.slot or 0
     stages = [(offsets[buf.name], _stage_bytes(kernel._ws_results.smem[buf.name])) for buf in chan.buffers.values()]
     return {
-        "name": _name(view),
+        "name": name,
         "fresh": chan.wait != "reuse",
         "tx": chan.producer.tx_bytes if isinstance(chan.producer, Tma) and not chan.buffers else None,
         "full": kernel.barrier_offset(view.channel, "full") + 8 * slot,
         "empty": kernel.barrier_offset(view.channel, "empty") + 8 * slot,
         # Two buffers may be views of the same bytes.
         "bufs": [[start + slot * nbytes, nbytes] for start, nbytes in dict.fromkeys(stages)],
-        "tmem": any(op.kind == "use" and op.effect.storage == "tmem" for role in view.roles for op in role.ops),
+        "tmem": _in_tmem(view),
         **crews,
         "view": {
             "chan": {

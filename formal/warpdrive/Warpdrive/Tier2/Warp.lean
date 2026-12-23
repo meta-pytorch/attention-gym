@@ -289,7 +289,7 @@ theorem ite_ok {c : Prop} [Decidable c] {m : String}
 /-- A step that is no turn. -/
 theorem Follows.advance {t : Nat} {q q' : Lane} (F : S.Follows k l t q) (ok : S.ok k steady = true) {i : Instr}
     (code : k.code[q.pc]? = some i)
-    (plain : (∀ d a, i ≠ .cast d a) ∧ i ≠ .meet ∧ i ≠ .ret ∧ (∀ p b n, i ≠ .steer p b n) ∧ ∀ y, i ≠ .bad y)
+    (plain : (∀ d a, i ≠ .cast d a) ∧ (i ≠ .meet ∧ i ≠ .rally) ∧ i ≠ .ret ∧ (∀ p b n, i ≠ .steer p b n) ∧ ∀ y, i ≠ .bad y)
     (turns : q'.turns = q.turns) (casts : q'.casts = q.casts) (goes : q'.pc ∈ i.successors q.pc)
     (holds : ∀ {f : Fact} {P}, f.Holds l t P q → (f.step steady q.pc i).Holds l t P q') : S.Follows k l t q' := by
   obtain ⟨path, cs, f, hf, H⟩ := F
@@ -297,10 +297,11 @@ theorem Follows.advance {t : Nat} {q q' : Lane} (F : S.Follows k l t q) (ok : S.
   refine ⟨turns ▸ path, by rw [casts, turns]; exact cs, ?_⟩
   unfold step at st
   simp only [code] at st
-  obtain ⟨p1, p2, p3, p4, p5⟩ := plain
+  obtain ⟨p1, ⟨p2, p2'⟩, p3, p4, p5⟩ := plain
   split at st
   · contradiction
   · rename_i e; cases e; exact absurd rfl (p5 _)
+  · rename_i e; cases e; contradiction
   · rename_i e; cases e; contradiction
   · rename_i e; cases e; contradiction
   · rename_i e; cases e; exact absurd rfl (p1 _ _)
@@ -338,7 +339,7 @@ theorem enter {t : Nat} {q q' : Lane} {f g : Fact} {cast : Option Nat} {pc : Nat
 theorem Follows.turn {t : Nat} {q q' : Lane} (F : S.Follows k l t q) (ht : t < k.threads) (ok : S.ok k steady = true) {i : Instr}
     (code : k.code[q.pc]? = some i)
     (h : match i with
-      | .meet => q' = q.turn true (q.pc + 1)
+      | .meet | .rally => q' = q.turn true (q.pc + 1)
       | .cast d _ => q' = q.cast d (l.air (t / 32) q.casts)
       | .steer p b n => q' = q.turn (decide (q.reg p ≠ 0)) (if decide (q.reg p ≠ 0) = b then n else q.pc + 1)
       | _ => False) : S.Follows k l t q' := by
@@ -347,7 +348,7 @@ theorem Follows.turn {t : Nat} {q q' : Lane} (F : S.Follows k l t q) (ht : t < k
   unfold step at st
   simp only [code] at st
   cases i <;> try exact h.elim
-  case meet =>
+  case meet | rally =>
     subst h
     have st := ite_ok st
     simp only [Bool.and_eq_true, decide_eq_true_eq] at st
@@ -461,7 +462,8 @@ theorem follows (ok : S.ok k steady = true) (hs : steady = true → l.steady = t
     cases st with
     | loc ht c h => exact ⟨rfl, move ((ih _).local ht ok hs c h)⟩
     | sync _ c _ => exact ⟨rfl, move ((ih _).advance ok c (by simp) rfl rfl (.head _) fun H => ⟨H.env, H.reads⟩)⟩
-    | cast ht c _ => exact ⟨rfl, move ((ih _).turn ht ok c rfl)⟩
+    | cast ht c _ | rally ht c => exact ⟨rfl, move ((ih _).turn ht ok c rfl)⟩
+    | disperse _ c _ => exact ⟨rfl, move ((ih _).advance ok c (by simp) rfl rfl (.head _) fun H => ⟨H.env, H.reads⟩)⟩
     | init _ c => exact ⟨rfl, move ((ih _).advance ok c (by simp) rfl rfl (.head _) fun H => ⟨H.env, H.reads⟩)⟩
     | pass _ c _ =>
       exact ⟨rfl, move ((ih _).advance ok c (by simp) rfl rfl (.head _) fun H =>
@@ -503,11 +505,32 @@ theorem turned {s s' : State} {e : Event} (st : Step k s e s') (u : Nat) : (s'.l
     | meet | steer => exact .inr ⟨_, rfl, fun _ _ c' => by rw [c] at c'; cases c'⟩
     | havoc h | fetch h | elect h => exact .inl h.2.2.2.2.2.2.1
     | _ => exact .inl rfl
+  | rally _ c => exact move (.inr ⟨_, rfl, fun _ _ c' => by rw [c] at c'; cases c'⟩)
   | cast _ c air => exact move (.inr ⟨_, rfl, fun x a c' z => by rw [c] at c'; cases c'; have := air a rfl; rwa [if_pos z] at this⟩)
   | arrive _ _ h | expect _ _ h => exact move (.inl h.2.2.2.2.2.2.1)
   | act _ _ _ h => exact move (.inl h.2.2.2.2.2.2.1)
   | land => exact .inl rfl
   | _ => exact move (.inl rfl)
+
+/-- The turns of a step that is no `bar.warp.sync`. -/
+theorem unrallied {s s' : State} {e : Event} (st : Step k s e s') (ne : ∀ t n, e ≠ .step t (.rally n)) (u : Nat) :
+    (s'.lane u).turns = (s.lane u).turns ∨
+    ∃ y, (s'.lane u).turns = (s.lane u).turns ++ [y] ∧ k.code[y.1]? ≠ some .rally := by
+  rcases turned st u with h | ⟨d, h, -⟩
+  · exact .inl h
+  by_cases c : k.code[(s.lane u).pc]? = some .rally
+  · -- Then lane `u` did not move.
+    left
+    have off : ∀ {t q i}, k.code[(s.lane t).pc]? = some i → i ≠ .rally → (if u = t then q else s.lane u).turns = (s.lane u).turns := by
+      intro t q i c' n
+      rw [if_neg]; rintro rfl; rw [c] at c'; exact n (Option.some.inj c').symm
+    cases st with
+    | rally => exact absurd rfl (ne _ _)
+    | land => rfl
+    | loc _ c' h' => exact off c' (by rintro rfl; cases h')
+    | act _ c' h' => exact off c' (by intro e; rw [e] at h'; simp [Instr.act] at h')
+    | sync _ c' | cast _ c' | disperse _ c' | init _ c' | pass _ c' | arrive _ c' | expect _ c' => exact off c' (by simp)
+  · exact .inr ⟨_, h, c⟩
 
 theorem shares_even {pc x r i : Nat} {f : Fact} (h : S.shares k pc = true) (c : k.code[pc]? = some (.cast x (some r)))
     (at_ : S.fact i pc = some f) : ∃ e, f.env.lookup r = some e ∧ e.even k.threads = true := by
@@ -587,12 +610,18 @@ theorem shared (ok : S.ok k steady = true) (hs : steady = true → l.steady = tr
       rw [v, cs]
   · have := grow s'; omega
 
+theorem locked (ok : S.ok k steady = true) (hs : steady = true → l.steady = true) {decode F} {s : Program × State} {tr}
+    (reach : Verified.Reach (semantics decode F) k l s tr) {t u : Nat} (w : t / 32 = u / 32) :
+    (s.2.lane t).turns <+: (s.2.lane u).turns ∨ (s.2.lane u).turns <+: (s.2.lane t).turns := by
+  obtain ⟨-, -, all⟩ := follows ok hs reach
+  exact ((w ▸ (all t).path).comparable (all u).path).imp List.reverse_suffix.mp List.reverse_suffix.mp
+
 /-- At a turn, and at the return, the lanes of a warp agree. So `Script.ok` rules out the faults that compare turns. -/
 theorem sound (ok : S.ok k steady = true) (hs : steady = true → l.steady = true)
     {decode F} {s : Program × State} {tr} (reach : Verified.Reach (semantics decode F) k l s tr) {t} (ht : t < k.threads) :
     match k.code[(s.2.lane t).pc]? with
     | some .ret => ∀ u < k.threads, u / 32 = t / 32 → (s.2.lane u).turns <+: (s.2.lane t).turns
-    | some .meet | some (.cast ..) => ¬ Astray k s.2 t ((s.2.lane t).turns ++ [((s.2.lane t).pc, true)])
+    | some .meet | some (.cast ..) | some .rally => ¬ Astray k s.2 t ((s.2.lane t).turns ++ [((s.2.lane t).pc, true)])
     | some (.steer p _ _) => ¬ Astray k s.2 t ((s.2.lane t).turns ++ [((s.2.lane t).pc, decide ((s.2.lane t).reg p ≠ 0))])
     | _ => True := by
   obtain ⟨-, -, all⟩ := follows ok hs reach
@@ -633,6 +662,7 @@ theorem sound (ok : S.ok k steady = true) (hs : steady = true → l.steady = tru
         rw [ret t c] at n; cases n
   · rename_i c; exact turn _ ((all t).turn ht ok c rfl) (by simp [Lane.turn])
   · rename_i c; exact turn _ ((all t).turn ht ok c rfl) (by simp [Lane.cast])
+  · rename_i c; exact turn _ ((all t).turn ht ok c rfl) (by simp [Lane.turn])
   · rename_i c; exact turn _ ((all t).turn ht ok c rfl) (by simp [Lane.turn])
   · trivial
 

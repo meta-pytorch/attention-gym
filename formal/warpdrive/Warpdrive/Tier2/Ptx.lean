@@ -530,7 +530,7 @@ def carried : List String := ["addc", "subc", "madc"]
 races), end a resource's lifetime, change a register budget or touch global memory. -/
 def inert : List String := ["setmaxnreg.dec.", "setmaxnreg.inc.", "fence.mbarrier_init.", "fence.proxy.",
   "fence.acq_rel.", "fence.sc.",
-  "membar.", "bar.warp.sync", "barrier.sync", "barrier.cta.sync", "bar.sync", "bar.cta.sync", "st.global.",
+  "membar.", "barrier.sync", "barrier.cta.sync", "bar.sync", "bar.cta.sync", "st.global.",
   "tcgen05.relinquish_alloc_permit.", "tcgen05.dealloc.", "griddepcontrol.", "cp.async.bulk.commit_group",
   "cp.async.bulk.wait_group"]
 
@@ -662,6 +662,9 @@ def effectful (n : Names) (op : String) (args : List Operand) : Option (List Ins
     return [.wait (← n.reg p) (← n.addr a) (← n.src 32 x)]
   | "mbarrier.arrive.shared.b64", [d, a, c] => return [.arrive (← n.dests d) (← n.addr a) (← n.src 32 c)]
   | "mbarrier.arrive.expect_tx.shared.b64", [d, a, c] => return [.expect (← n.dests d) (← n.addr a) (← n.src 32 c)]
+  | "bar.warp.sync", [.atom "-1"] => return [.rally, .disperse]
+  -- Of a part of the warp nothing is known, and nothing is concluded.
+  | "bar.warp.sync", _ => return [.nop]
   | "fence.proxy.async", [] | "fence.proxy.async.shared::cta", [] => return [.fence .smemAsync]
   | "tcgen05.fence::after_thread_sync", [] => return [.tfence true]
   | "tcgen05.fence::before_thread_sync", [] => return [.tfence false]
@@ -891,7 +894,7 @@ def steer (code : Array Instr) : Except Nat (Array Instr) := do
   for i in [0:code.size] do
     for d in defs code[i]! do sets := sets.insert d (i :: sets.getD d [])
   let mut code := code
-  let mut work := (Array.range code.size).filter fun i => code[i]! matches .meet | .cast ..
+  let mut work := (Array.range code.size).filter fun i => code[i]! matches .meet | .rally | .cast ..
   let mut seen : Std.HashSet Nat := {}
   while !work.isEmpty do
     let out := returns code before work.back!

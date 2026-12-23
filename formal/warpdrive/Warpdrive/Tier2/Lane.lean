@@ -301,8 +301,8 @@ theorem step_wait {p x y} (hi : k.code[pc]? = some (.wait p x y)) (h : C.step k 
 theorem step_arrive {ds x n} (hi : k.code[pc]? = some (.arrive ds x n)) (h : C.step k t lead pc a = .ok next) :
     ∃ w, C.barrier t a x = .ok w ∧ ((C.free w = true ∧ next = [(pc + 1, a.kill ds)]) ∨
       (w ∈ C.words ∧ a.synced = true ∧ (C.tmem = true → a.loaded = false) ∧ ∃ s g, C.side t lead = some s ∧
-        (C.crew s).mech = .threads ∧ a.number t n = .ok 1 ∧ a.ghost.held = true ∧
-        w = C.word s (C.slot a.ghost) ∧ C.close s a.ghost = .ok g ∧ next = [(pc + 1, { a.kill ds with ghost := g })])) := by
+        (C.crew s).mech.manual = true ∧ a.number t n = .ok 1 ∧ C.send s lead a.ghost w = .ok g ∧
+        next = [(pc + 1, { a.kill ds with ghost := g })])) := by
   unfold Plan.step at h
   rw [hi] at h
   simp only [bind, Except.bind, pure, Except.pure] at h
@@ -326,16 +326,69 @@ theorem step_arrive {ds x n} (hi : k.code[pc]? = some (.arrive ds x n)) (h : C.s
   split at h; · cases h
   rename_i one
   split at h; · cases h
-  rename_i hd
-  split at h; · cases h
-  rename_i ww
-  split at h; · cases h
   rename_i g cl
   cases h
   have : v = 1 := by simpa using one
   subst this
-  exact .inr ⟨by simpa using m, by simpa using sy, fun h => by simpa [h] using nl, s, g, sd, by simpa using mc, hv,
-    by simpa using hd, by simpa using ww, cl, rfl⟩
+  exact .inr ⟨by simpa using m, by simpa using sy, fun h => by simpa [h] using nl, s, g, sd, by simpa using mc, hv, cl, rfl⟩
+
+/-- A signal is for the stage the lane holds, or for the one its warp gave back. -/
+theorem send_cases {s g g' w} (h : C.send s lead g w = .ok g') : w = C.word s (C.slot g) ∧
+    (((C.crew s).mech ≠ .warps ∧ g.held = true ∧ C.close s g = .ok g') ∨
+      ((C.crew s).mech = .warps ∧ lead = true ∧ 1 < g.due ∧ g' = { g with due := 0 })) := by
+  unfold Plan.send at h
+  dsimp only at h
+  split at h; · cases h
+  rename_i c1
+  split at h; · cases h
+  rename_i c2
+  split at h; · cases h
+  rename_i c3
+  split at h; · cases h
+  rename_i c4
+  split at h; · cases h
+  rename_i c5
+  refine ⟨Decidable.not_not.mp c5, ?_⟩
+  split at h
+  · rename_i w; cases h
+    refine .inr ⟨w, by simpa [w] using c1, ?_, rfl⟩
+    have : g.due ≠ 0 := fun e => c2 ⟨w, e⟩
+    have : g.due ≠ 1 := fun e => c3 ⟨w, e⟩
+    omega
+  · rename_i w
+    exact .inl ⟨w, by simpa [w] using c4, h⟩
+
+theorem step_rally (hi : k.code[pc]? = some .rally) (h : C.step k t lead pc a = .ok next) :
+    ∃ g, C.rally t lead pc a.ghost = .ok g ∧ next = [(pc + 1, { a with ghost := g })] := by
+  unfold Plan.step at h
+  rw [hi] at h
+  simp only [bind, Except.bind, pure, Except.pure] at h
+  split at h; · cases h
+  rename_i g hg
+  cases h; exact ⟨g, hg, rfl⟩
+
+theorem rally_cases {g g'} (h : C.rally t lead pc g = .ok g') :
+    (g' = g ∧ ∀ s, C.side t lead = some s → (C.crew s).mech = .warps → C.rallies.contains pc = false) ∨
+    ∃ s g1, C.side t lead = some s ∧ (C.crew s).mech = .warps ∧ C.rallies.contains pc = true ∧ g.held = true ∧
+      C.close s g = .ok g1 ∧ g' = { g1 with due := if lead then 1 else 0 } := by
+  unfold Plan.rally at h
+  split at h
+  · rename_i sd; cases h; exact .inl ⟨rfl, fun s e => by rw [sd] at e; cases e⟩
+  rename_i s sd
+  split at h
+  · rename_i c; cases h
+    refine .inl ⟨rfl, fun s' e w => ?_⟩
+    rw [sd] at e; cases e
+    simpa [w] using c
+  rename_i c
+  split at h; · cases h
+  rename_i hd
+  simp only [bind, Except.bind, pure, Except.pure] at h
+  split at h; · cases h
+  rename_i g1 cl
+  cases h
+  simp only [not_or, Bool.not_eq_true', Bool.not_eq_false] at c hd
+  exact .inr ⟨s, g1, sd, Decidable.not_not.mp c.1, c.2, hd, cl, rfl⟩
 
 theorem step_expect {ds x n} (hi : k.code[pc]? = some (.expect ds x n)) (h : C.step k t lead pc a = .ok next) :
     ∃ w, C.barrier t a x = .ok w ∧ ((C.free w = true ∧ next = [(pc + 1, a.kill ds)]) ∨
@@ -378,7 +431,7 @@ theorem step_expect {ds x n} (hi : k.code[pc]? = some (.expect ds x n)) (h : C.s
 theorem step_init {x n} (hi : k.code[pc]? = some (.init x n)) (h : C.step k t lead pc a = .ok next) :
     ∃ w, C.barrier t a x = .ok w ∧ ((C.free w = true ∧ next = [(pc + 1, a)]) ∨
       (w ∈ C.words ∧ a.synced = false ∧ w ∉ a.inited ∧ C.initBy.lookup w = some t ∧
-        a.number t n = .ok (if C.words.idxOf w < C.depth then C.crew .producer else C.crew .consumer).count ∧
+        a.number t n = .ok (if C.words.idxOf w < C.depth then C.crew .producer else C.crew .consumer).signals ∧
         next = [(pc + 1, { a with inited := C.words.filter fun v => v = w || a.inited.contains v })])) := by
   unfold Plan.step at h
   rw [hi] at h
@@ -396,7 +449,7 @@ theorem step_init {x n} (hi : k.code[pc]? = some (.init x n)) (h : C.step k t le
   rename_i v hv
   simp only [Bool.or_eq_true, not_or, Bool.not_eq_true, List.contains_eq_mem, decide_eq_false_iff_not, decide_eq_true_eq,
     Decidable.not_not, ne_eq] at q
-  have ct : v = (if C.words.idxOf w < C.depth then C.crew .producer else C.crew .consumer).count ∧
+  have ct : v = (if C.words.idxOf w < C.depth then C.crew .producer else C.crew .consumer).signals ∧
       next = [(pc + 1, { a with inited := C.words.filter fun v => v = w || a.inited.contains v })] := by
     split at h <;> (rename_i c; split at h) <;> try (split at h <;> cases h)
     all_goals rename_i ct; cases h; simp only [c, if_true, if_false]; exact ⟨by simpa using ct, trivial⟩
@@ -540,7 +593,7 @@ theorem perform_clear {t sd g g' b} (h : C.perform t sd g b = .ok g') :
 def Together (k : Program) (s : State) (t : Nat) : Prop :=
   match k.code[(s.lane t).pc]? with
   | some .ret => ∀ u < k.threads, u / 32 = t / 32 → (s.lane u).turns <+: (s.lane t).turns
-  | some .meet | some (.cast ..) => ¬ Astray k s t ((s.lane t).turns ++ [((s.lane t).pc, true)])
+  | some .meet | some (.cast ..) | some .rally => ¬ Astray k s t ((s.lane t).turns ++ [((s.lane t).pc, true)])
   | some (.steer p _ _) => ¬ Astray k s t ((s.lane t).turns ++ [((s.lane t).pc, decide ((s.lane t).reg p ≠ 0))])
   | _ => True
 
@@ -570,6 +623,8 @@ theorem step_safe {s : State} {g : Ghost} {t : Nat} {a : Abs} {lead next} (D : D
     rw [Together, hi] at warp
     rintro ⟨u, hu, uw, np⟩
     exact np (warp u hu uw)
+  · rename_i hi
+    rw [Together, hi] at warp; exact warp
   · rename_i hi
     rw [Together, hi] at warp; exact warp
   · rename_i hi
