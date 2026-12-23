@@ -69,6 +69,12 @@ Read [checklist.md](checklist.md) when planning a variant or reviewing a variant
 parity surface with its GDN/KDA precedent. A PR that must carry several steps lists the parity
 gaps it leaves in its description.
 
+## Host time
+
+Build the launchers and drivers from the
+[launch-path rules](../../../docs/developers/host-overhead.md#write-a-launch-path), and compare the variant's
+eager host time with the GDN call of the same shape before calling it done.
+
 ## Performance claims
 
 Several items here and in [numerics.md](numerics.md) come from the Mamba2 integration that lands

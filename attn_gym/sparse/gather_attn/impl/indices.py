@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from attn_gym._backends.device import on_tensor_device
 from attn_gym._backends.triton.utils import _document_ids, launch_addressed, ptr_offset
 
 
@@ -87,7 +88,7 @@ def build_gather_indices(
     indices = kv_indices.new_empty((batch, tokens, slots), dtype=torch.int32)
     if batch * tokens == 0:
         return indices
-    with torch.cuda.device(kv_indices.device):
+    with on_tensor_device(kv_indices):
         launch_addressed(
             _build_gather_indices_kernel[(tokens, triton.cdiv(slots, 256), batch)],
             kv_indices,

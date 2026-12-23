@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 
 from attn_gym._backends.autograd import apply_function
+from attn_gym._backends.device import on_tensor_device
 from attn_gym.linear.types import GateTransform, Impl, resolve_gate_transform, resolve_impl
 from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
 
@@ -52,14 +53,14 @@ def _triton_backend():
 # strides. They are imported inside the registered operator, so ``impl="reference"`` callers and
 # CPU-only installs never need Triton.
 def _gate_transform_fwd_cuda(raw_gate, A_log, dt_bias, kind, lower_bound, fastmath):
-    with torch.cuda.device(raw_gate.device):
+    with on_tensor_device(raw_gate):
         return _triton_backend()._gate_transform_fwd_cuda(
             raw_gate, A_log, dt_bias, lower_bound, fastmath, GateTransform(kind)
         )
 
 
 def _gate_transform_bwd_cuda(raw_gate, A_log, dt_bias, d_gate, kind, lower_bound, fastmath):
-    with torch.cuda.device(raw_gate.device):
+    with on_tensor_device(raw_gate):
         return _triton_backend()._gate_transform_bwd_cuda(
             raw_gate, A_log, dt_bias, d_gate, lower_bound, fastmath, GateTransform(kind)
         )

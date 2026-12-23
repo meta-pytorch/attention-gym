@@ -624,9 +624,9 @@ def launch_backward(
     num_sequences = sequence_count(x, cu_seqlens)
     # Grids are checked from shape metadata before anything is allocated.
     launchable_candidates(backward_programs, BACKWARD_CONFIGS, x)
-    state_block_c = min(triton.next_power_of_2(channels), 128)
-    state_grid = (num_sequences * triton.cdiv(channels, state_block_c),)
     if compute_state_grad:
+        state_block_c = min(triton.next_power_of_2(channels), 128)
+        state_grid = (num_sequences * triton.cdiv(channels, state_block_c),)
         check_grid("causal_conv1d", x.device, state_grid, STATE_GRAD_WARPS)
     if grad_output.stride(-1) != 1:
         grad_output = grad_output.contiguous()
@@ -634,6 +634,8 @@ def launch_backward(
     chunks = triton.cdiv(tokens, WEIGHT_GRAD_CHUNK)
     partials = x.new_empty((batch, chunks, channels, width), dtype=torch.float32)
     specialization = launch_specialization(x, weight, activation, grad_output)
+    weight_strides = strided_layout(weight)
+    state_strides = strided_layout(initial_state)
     launch_addressed(
         backward_tuner[functools.partial(backward_programs, *x.shape)],
         x,
@@ -649,8 +651,8 @@ def launch_backward(
         x.stride(1),
         grad_output.stride(0),
         grad_output.stride(1),
-        strided_layout(weight),
-        strided_layout(initial_state),
+        weight_strides,
+        state_strides,
         autotune=autotune,
         # The last chunk is padded to a full chunk and looks ahead W - 1 rows.
         int64_offsets=padded_rows_need_int64(x, WEIGHT_GRAD_CHUNK + width - 1),
@@ -677,8 +679,8 @@ def launch_backward(
             x.stride(1),
             grad_output.stride(0),
             grad_output.stride(1),
-            strided_layout(weight),
-            strided_layout(initial_state),
+            weight_strides,
+            state_strides,
             C=channels,
             W=width,
             SILU=specialization["SILU"],

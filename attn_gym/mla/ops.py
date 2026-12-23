@@ -12,6 +12,7 @@ import torch
 from torch import Tensor
 
 from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, get_device_properties, runs_sm100_kernels
+from attn_gym._backends.device import on_tensor_device
 from attn_gym._cu_seqlens import validate_paged_metadata
 
 from .impl import cute, fa3
@@ -140,7 +141,7 @@ def decode(
     capability = properties.major, properties.minor
     if runs_sm100_kernels(capability):
         # Autotuning allocates and captures graphs on the current device.
-        with torch.cuda.device(q_latent.device):
+        with on_tensor_device(q_latent):
             return cute.paged_mla_decode(
                 *args, **options, max_seqlen_k=max_seqlen_k, autotune=autotune, batch_invariant=batch_invariant
             )

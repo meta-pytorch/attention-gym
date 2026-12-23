@@ -431,12 +431,14 @@ def gather_forward(
     def cache(tensor):
         return None if tensor is None else tensor.permute(0, 2, 1, 3)
 
+    sparse_key = cache(sparse_kv)
+    local_key = cache(local_kv)
     _launch(
         query,
-        cache(sparse_kv),
-        cache(sparse_kv if sparse_v is None else sparse_v),
-        cache(local_kv),
-        cache(local_kv if local_v is None else local_v),
+        sparse_key,
+        sparse_key if sparse_v is None else cache(sparse_v),
+        local_key,
+        local_key if local_v is None else cache(local_v),
         rows,
         counts,
         sink,

@@ -14,6 +14,7 @@ from torch import Tensor
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from attn_gym._backends.arch import get_device_properties
+from attn_gym._backends.device import on_tensor_device
 from attn_gym._backends.triton.utils import (
     _document_ids,
     can_use_tensor_descriptors,
@@ -147,7 +148,7 @@ def launch(
     bn = 128
     while bn < keep and (2 * bn + bh) * bd * q.element_size() <= _TILE_SMEM_BUDGET:
         bn *= 2
-    with torch.cuda.device(q.device):
+    with on_tensor_device(q):
         q_desc = TensorDescriptor.from_tensor(q, [1, 1, bh, bd])
         k_desc = TensorDescriptor.from_tensor(k, [1, bn, bd])
         launch_addressed(
@@ -217,7 +218,7 @@ def prepare_candidate_bounds(
     bounds = cu_seqlens.new_empty((tokens, 2))
     if tokens == 0:
         return bounds
-    with torch.cuda.device(cu_seqlens.device):
+    with on_tensor_device(cu_seqlens):
         launch_addressed(
             _candidate_bounds_kernel[(triton.cdiv(tokens, 256),)],
             cu_seqlens,

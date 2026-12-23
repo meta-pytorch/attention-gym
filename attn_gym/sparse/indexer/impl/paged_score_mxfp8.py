@@ -42,7 +42,7 @@ from cutlass import Float8E8M0FNU, Float32, Int32, Uint32, cute
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 
 from attn_gym._backends.arch import get_device_properties
-from attn_gym._backends.cute.utils import cute_dtype
+from attn_gym._backends.cute.utils import cute_dtype, untracked
 from attn_gym.warpdrive import (
     Consumer,
     Local,
@@ -548,7 +548,7 @@ def get_paged_mxfp8_score_runner(
     )
     compiled = compile_paged_mxfp8_score(operation)
     slab = scores.view(-1, capacity)
-    query, key_cache, weights = query.detach(), key_cache.detach(), weights.detach()
+    query, key_cache, weights = untracked(query), untracked(key_cache), untracked(weights)
     resident_ctas = operation.resident_ctas(query.device)
 
     def run(start: int, rows: int) -> None:

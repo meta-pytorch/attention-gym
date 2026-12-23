@@ -34,7 +34,7 @@ import torch
 import triton
 import triton.language as tl
 
-from attn_gym._backends.cute.utils import initialized_cuda_device
+from attn_gym._backends.device import initialized_cuda_device
 from attn_gym._backends.triton.utils import launch_addressed, offset_strides
 from attn_gym._cu_seqlens import validate_cu_seqlens
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import assert_packed_offsets
@@ -566,7 +566,7 @@ def validate_bounds(bounds: torch.Tensor | None, device: torch.device) -> None:
 def _identity_maps(sequences: int, heads: int, v: int, k: int, device) -> torch.Tensor:
     """``[0; I]`` per sequence/head: every map of a call that launches no kernel."""
     maps = torch.zeros(sequences, heads, v + k, k, dtype=torch.float32, device=device)
-    maps[:, :, v:].diagonal(dim1=-2, dim2=-1).fill_(1)
+    maps.narrow(2, v, k).diagonal(dim1=-2, dim2=-1).fill_(1)
     return maps
 
 
@@ -607,7 +607,7 @@ class _ForwardMaps(NamedTuple):
         chain_rows = CHAIN_ROWS if fastmath else FP32_CHAIN_ROWS
         maps = _fp32(sequences, heads, dim_v + dim_k, dim_k, device=device)
         if not launch.split:
-            return cls(maps[:, :, :dim_v], maps[:, :, dim_v:], maps, chain_rows)
+            return cls(maps.narrow(2, 0, dim_v), maps.narrow(2, dim_v, dim_k), maps, chain_rows)
         bias = _fp32(launch.map_rows, heads, dim_v, dim_k, device=device)
         transition = _fp32(launch.map_rows, heads, dim_k, dim_k, device=device)
         return cls(bias, transition, maps, chain_rows)
@@ -678,7 +678,7 @@ def _reverse_maps(
         prefix = _fp32(launch.map_rows, heads, rows, dim_k, device=device)
     else:
         # The reverse kernels write C for every work item, zero for an empty one.
-        entry, prefix = maps[:, :, :dim_v], None
+        entry, prefix = maps.narrow(2, 0, dim_v), None
     suffix = None if local is None else _fp32(launch.map_rows, heads, rows, dim_k, device=device)
     summarized, composed = torch.cuda.Event(), torch.cuda.Event()
 
@@ -706,7 +706,7 @@ def _reverse_maps(
 
     # The side stream's work is queued first, so its events are recorded before the waits.
     fork_join_streams(torch.cuda.current_stream(device), _side_stream(device), side, current)
-    maps[:, :, dim_v:].copy_(forward.maps[:, :, dim_v:].transpose(-1, -2))
+    maps.narrow(2, dim_v, dim_k).copy_(forward.maps.narrow(2, dim_v, dim_k).transpose(-1, -2))
     return maps, suffix
 
 
@@ -744,7 +744,8 @@ def build_state_summaries(
         launch = _Launch.prepare(cu_seqlens, k.shape[1], heads, bounds, KDA_B_T, cost)
         forward = _ForwardMaps.allocate(launch, sequences, heads, dim_v, dim_k, k.device, fastmath=fastmath)
         _forward_summary(
-            k[0], v[0], gate[0], beta[0], forward.bias, forward.transition, launch,
+            k.select(0, 0), v.select(0, 0), gate.select(0, 0), beta.select(0, 0),
+            forward.bias, forward.transition, launch,
             fastmath=fastmath, intra_chunk_dtypes=intra_chunk_dtypes,
         )  # fmt: skip
         forward.compose(launch)
@@ -794,11 +795,14 @@ def build_state_grad_summaries(
         split = transpose_forward_transition and not batch_invariant
         cost = KDA_SUMMARY_COST if split else None
         launch = _Launch.prepare(cu_seqlens, q.shape[1], heads, bounds, KDA_B_T, cost)
-        operands = (q[0], k[0], gate[0], beta[0])
+        q, k, gate, beta, d_output = (t.select(0, 0) for t in (q, k, gate, beta, d_output))
 
         def reverse(entry: torch.Tensor, d_out: torch.Tensor, exit_cotangent=None) -> None:
             _reverse_summary(
-                *operands,
+                q,
+                k,
+                gate,
+                beta,
                 d_out,
                 cu_seqlens,
                 scale,
@@ -814,19 +818,19 @@ def build_state_grad_summaries(
 
             def forward_summary(bias: torch.Tensor, transition: torch.Tensor) -> None:
                 _forward_summary(
-                    k[0], v[0], gate[0], beta[0], bias, transition, launch, fastmath=fastmath,
+                    k, v.select(0, 0), gate, beta, bias, transition, launch, fastmath=fastmath,
                     intra_chunk_dtypes=intra_chunk_dtypes,
                 )  # fmt: skip
 
-            maps, _ = _reverse_maps(launch, forward, forward_summary, lambda entry: reverse(entry, d_output[0]))
+            maps, _ = _reverse_maps(launch, forward, forward_summary, lambda entry: reverse(entry, d_output))
         else:
             # An empty item passes its exit cotangent through: C = 0 and R = I.
             maps = _fp32(sequences, heads, dim_v + dim_k, dim_k, device=q.device)
-            reverse(maps[:, :, :dim_v], d_output[0])
+            reverse(maps.narrow(2, 0, dim_v), d_output)
             identity = (
                 torch.eye(dim_k, dtype=torch.float32, device=q.device).expand(sequences, heads, -1, -1).contiguous()
             )
-            reverse(maps[:, :, dim_v:], torch.zeros_like(d_output[0]), identity)
+            reverse(maps.narrow(2, dim_v, dim_k), torch.zeros_like(d_output), identity)
         return _summary_rows(maps, cu_seqlens, bounds)
 
 
@@ -900,7 +904,7 @@ def build_gdn_state_summaries(
         if not _launches(k.shape[1], bounds):
             maps = _identity_maps(sequences, heads, dim_v, dim_k, k.device)
             return _summary_rows(maps, cu_seqlens, bounds)
-        k, v, gate, beta = k[0], v[0], gate[0], beta[0]
+        k, v, gate, beta = (t.select(0, 0) for t in (k, v, gate, beta))
         cost = None if batch_invariant else GDN_SUMMARY_COST
         launch, tinv = _gdn_launch(k, gate, beta, cu_seqlens, bounds, cost)
         forward = _ForwardMaps.allocate(launch, sequences, heads, dim_v, dim_k, k.device)
@@ -944,7 +948,7 @@ def build_gdn_state_grad_summaries(
         if not _launches(q.shape[1], bounds):
             maps = _identity_maps(sequences, heads, dim_v, dim_k, q.device)
             return _summary_rows(maps, cu_seqlens, bounds)
-        q, k, v, gate, beta, d_output = (t[0] for t in (q, k, v, gate, beta, d_output))
+        q, k, v, gate, beta, d_output = (t.select(0, 0) for t in (q, k, v, gate, beta, d_output))
         cost = None if batch_invariant else GDN_SUMMARY_COST
         launch, tinv = _gdn_launch(k, gate, beta, cu_seqlens, bounds, cost)
         items = (launch.work_items, launch.work_count)

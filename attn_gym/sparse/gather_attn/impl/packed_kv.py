@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from attn_gym._backends.device import on_tensor_device
 from attn_gym._backends.triton.utils import _document_ids, launch_addressed, ptr_offset
 
 
@@ -93,7 +94,7 @@ def _launch_pack_kv(
     local_tokens, head_dim = local.shape[2:]
     sparse_tokens = sparse.shape[2]
     num_documents = cu_seqlens.numel() - 1
-    with torch.cuda.device(local.device):
+    with on_tensor_device(local):
         launch_addressed(
             _pack_kv_kernel[(max(local_tokens + sparse_tokens, num_documents + 2),)],
             local,

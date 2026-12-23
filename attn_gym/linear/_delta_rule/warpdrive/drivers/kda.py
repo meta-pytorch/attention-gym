@@ -16,7 +16,7 @@ from functools import partial
 import torch
 
 from attn_gym._backends.cuda_graph_if import is_capturing
-from attn_gym._backends.cute.utils import align_tensor_base
+from attn_gym._backends.cute.utils import align_tensor_base, untracked
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.linear.types import StateCheckpoints
 
@@ -152,13 +152,13 @@ def kda_forward(
     if paged:
         if initial_state is None or output_final_state or split:
             raise ValueError("paged KDA needs a state pool and no final state or split schedule")
-        initial_state = initial_state.detach()
+        initial_state = untracked(initial_state)
     else:
         if state_checkpoints is not None:
             raise ValueError("state_checkpoints requires paged state_indices")
         if commit_boundary:
             raise ValueError("commit_boundary requires paged state_indices")
-        initial_state = None if initial_state is None else align_tensor_base(initial_state.detach())
+        initial_state = None if initial_state is None else align_tensor_base(untracked(initial_state))
     tokens, heads_out, dim_k = q.shape
     dim_v = v.shape[-1]
     num_seqs = cu_seqlens.shape[0] - 1
@@ -417,8 +417,8 @@ def kda_backward(
     stores dq/dk/dv per output (gate) head; grouped q/k/v heads are summed over their groups.
     """
     q, k, v, gate, beta, d_output, cu_seqlens = kernel_operands(q, k, v, gate, beta, d_output, cu_seqlens)
-    initial_state = None if initial_state is None else align_tensor_base(initial_state.detach())
-    d_final_state = None if d_final_state is None else align_tensor_base(d_final_state.detach())
+    initial_state = None if initial_state is None else align_tensor_base(untracked(initial_state))
+    d_final_state = None if d_final_state is None else align_tensor_base(untracked(d_final_state))
     tokens, _, dim_k = q.shape
     heads_out = gate.shape[1]
     dim_v = v.shape[-1]

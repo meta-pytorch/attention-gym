@@ -48,8 +48,8 @@ def _kda_recurrent_decode_cuda(
     launch_recurrent_delta_rule_decode(
         packed_qkv,
         # The shared boundary takes token-major gates; drop KDA's leading unit token dim.
-        raw_gate[0],
-        raw_beta[0],
+        raw_gate.select(0, 0),
+        raw_beta.select(0, 0),
         A_log,
         dt_bias,
         state_cache,

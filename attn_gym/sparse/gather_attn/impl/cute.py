@@ -25,6 +25,7 @@ from functools import cache
 import torch
 
 from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, device_runs_sm100_kernels
+from attn_gym._backends.cute.utils import untracked
 
 # ---------------------------------------------------------------------------
 # Validation
@@ -179,7 +180,7 @@ def _prepare_inputs(
         return (
             _sequence_major(query, True),
             _sequence_major(sparse_kv, True),
-            indices[0],
+            indices.select(0, 0),
             cu_q,
             cu_kv,
         )
@@ -187,7 +188,7 @@ def _prepare_inputs(
         kv = torch.cat([local_kv, sparse_kv], dim=2).permute(0, 2, 1, 3)
         return query.permute(0, 2, 1, 3), kv, indices, None, None
     kv, cu_q, cu_kv = packed_kv.launch_pack_kv(local_kv, sparse_kv, cu_seqlens, cu_seqlens_k)
-    return query.squeeze(0).transpose(0, 1), kv, indices[0], cu_q, cu_kv
+    return query.squeeze(0).transpose(0, 1), kv, indices.select(0, 0), cu_q, cu_kv
 
 
 def _launch_forward(
@@ -227,16 +228,15 @@ def _launch_forward(
             kv_rope = torch.cat((local_rope, sparse_rope), dim=2).permute(0, 2, 1, 3)
         else:
             kv_rope, _, _ = packed_kv.launch_pack_kv(local_rope, sparse_rope, cu_seqlens, cu_seqlens_k)
-    operands = _sparse_mla_operands(q, kv, q_rope, kv_rope)
-    operands = {name: None if tensor is None else tensor.detach() for name, tensor in operands.items()}
-    operands["qv"].requires_grad_(needs_backward)
+    q = q.detach().requires_grad_() if needs_backward else untracked(q)
+    operands = _sparse_mla_operands(q, untracked(kv), untracked(q_rope), untracked(kv_rope))
     out, lse, p, row_max, o_lo = interface._flash_attn_fwd(
         **operands,
         cu_seqlens_q=cu_q,
         cu_seqlens_k=cu_kv,
         gather_kv_indices=indices,
         softmax_scale=scale,
-        learnable_sink=None if attention_sink is None else attention_sink.detach(),
+        learnable_sink=untracked(attention_sink),
         causal=False,
         pack_gqa=True,
         return_lse=True,
@@ -354,8 +354,8 @@ def _launch_backward(
         if cu_seqlens is None:
             grad = grad.permute(0, 2, 1, 3)
             return (
-                grad[:, :, : local.shape[2]].clone(memory_format=torch.contiguous_format),
-                grad[:, :, local.shape[2] :].clone(memory_format=torch.contiguous_format),
+                grad.narrow(2, 0, local.shape[2]).clone(memory_format=torch.contiguous_format),
+                grad.narrow(2, local.shape[2], sparse.shape[2]).clone(memory_format=torch.contiguous_format),
             )
         return packed_kv.launch_unpack_kv(grad, local.shape, sparse.shape, cu_seqlens, cu_seqlens_k)
 

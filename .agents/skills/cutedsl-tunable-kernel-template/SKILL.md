@@ -264,7 +264,8 @@ Validate reachable inputs and static semantics once at the eager boundary used b
 public tune path or the private custom-op implementation. Validate again in `compile(...)`, because
 cache/compiler-worker calls can bypass both wrappers; downstream launch helpers may then rely on the
 allocated runtime ABI. Keep FakeTensor-incompatible checks such as `data_ptr()` alignment inside the
-opaque/eager launcher rather than a trace-time validator.
+opaque/eager launcher rather than a trace-time validator. Views, device guards and `detach` on the warm
+path follow [write a launch path](../../../docs/developers/host-overhead.md#write-a-launch-path).
 
 ## Tune Flow
 

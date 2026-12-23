@@ -22,7 +22,8 @@ from attn_gym._backends.cute import (
     TMA_ALIGNMENT_BYTES,
     tensor_supports_contiguous_dim,
 )
-from attn_gym._backends.cute.utils import cute_dtype, initialized_cuda_device, requires_int64_abi
+from attn_gym._backends.cute.utils import cute_dtype, requires_int64_abi, untracked
+from attn_gym._backends.device import initialized_cuda_device
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.cache import (
     compile_tvm_ffi,
@@ -295,8 +296,7 @@ def launch(
             score_kernel = _compile_scores(*score_args, weights.stride(-1) == 1, packed)
         topk_kernel = _compile_topk(topk, causal, compress_ratio, use_int64_offsets, deterministic, packed)
 
-    if q.requires_grad or k.requires_grad or weights.requires_grad:
-        q, k, weights = q.detach(), k.detach(), weights.detach()
+    q, k, weights = untracked(q), untracked(k), untracked(weights)
     scale = cutlass.Float32(1.0 / math.sqrt(heads * head_dim))
     total_pairs = batch * cdiv(tokens, 2)
     operands = (q, k, weights, q_scale, k_scale) if scaled else (q, k, weights)

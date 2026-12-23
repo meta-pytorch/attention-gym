@@ -11,6 +11,7 @@ import torch
 from torch import Tensor
 
 from attn_gym._backends.autotune import should_autotune
+from attn_gym._backends.device import on_tensor_device
 from attn_gym._cu_seqlens import validate_cu_seqlens_pair
 
 from . import cute
@@ -332,7 +333,7 @@ def gather_attn_forward(
     batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     """Run the forward operator on operands that passed ``_check_forward_operands``."""
-    with torch.cuda.device(query.device):
+    with on_tensor_device(query):
         if sliding_window_size == 0 and kv_indices.shape[-1] == 0:
             output = _output_buffer(query, backend).zero_()
             lse = _lse_buffer(query, backend)
@@ -449,7 +450,7 @@ def _gather_attn_bwd_cuda(
             "Fused gather_attn backward does not support batch_invariant=True. "
             "Disable batch_invariant in the forward call to compute gradients."
         )
-    with torch.cuda.device(query.device):
+    with on_tensor_device(query):
         if sliding_window_size == 0 and kv_indices.shape[-1] == 0:
             return tuple(
                 None if tensor is None else tensor.new_zeros(tensor.shape)

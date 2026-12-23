@@ -656,7 +656,11 @@ def get_paged_score_runner(
         checked=checked,
     )
     compiled = compile_paged_score(operation)
-    query, key_cache, weights = query.detach(), key_cache.detach(), weights.detach()
+    query, key_cache, weights = (
+        cute_utils.untracked(query),
+        cute_utils.untracked(key_cache),
+        cute_utils.untracked(weights),
+    )
     resident_ctas = operation.resident_ctas(query.device)
     score_scale = 1.0 / math.sqrt(heads * head_dim)
 
