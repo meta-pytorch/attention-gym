@@ -111,9 +111,13 @@ or two small terms that add up past the stage are not shown. Three cases need mo
 - **Swizzles.** A layout's swizzle applies to the offset from the tensor's first element, so only an offset that is a
   multiple of the swizzle's period is known to stay put. Any other address may be anywhere in its swizzle block, as may
   one that an XOR moved, and the access has to stay in the stage from the block's last byte.
-- **A thread's part of a tensor** (`partition_S`, `partition_D`, an MMA's `partition`) is inside the tensor only if whole
-  tiles fill it. CuTe rounds the number of tiles up: 24 threads over 32 elements get two tiles, 48 elements. Then the part
-  has no bound.
+- **A thread's part of a tensor** (`partition_S`, `partition_D`, an MMA's `partition`) is inside the tensor only if every
+  value of every thread is inside the tile and whole tiles fill the tensor. Otherwise the part has no bound.
+  - *Inside the tile.* A copy's atom may have more threads or values than the copy was asked for, and CuTe then widens the
+    layout past the tile. So the scan reads the tiled layout of the side that is partitioned (`layout_src_tv_tiled` or
+    `layout_dst_tv_tiled`) from CuTe, not `layout_copy_tv`. An MMA has to be one atom with no permutation
+    (`permutation_MNK` is `[_;_;_]`).
+  - *Whole tiles.* CuTe rounds their number up: 24 threads over 32 elements get two tiles, 48 elements.
 - **A loop index** is below the loop's end only if one more step does not wrap. With a step above 1, an end near
   `2**31`, or an unknown one, leaves the index with no bound.
 
@@ -317,8 +321,9 @@ PATH=$HOME/.elan/bin:$PATH pytest -n 6 test/warpdrive/test_formal_cert.py
 
 1. `Policy`, `Follows`, `HB` and `Protects` in [Spec.lean](Warpdrive/Cert/Spec.lean): are these the races that matter,
    and does `HB` under `{}` claim nothing beyond §8.9.1.1 and X2?
-2. `_payload`, `_body`, `_fills`, `_raw_buffers` and `_descriptors` in the emitter, and all of `raw_use.py` and
-   `int_range.py`: a missed access, or a range that is too narrow, is the way to a false `proved`.
+2. `_payload`, `_body`, `_fills`, `_raw_buffers` and `_descriptors` in the emitter, all of `raw_use.py` and
+   `int_range.py`, and the layouts that `kernel_ir.tiled_copy_layout` has CuTe compute: a missed access, or a range that
+   is too narrow, is the way to a false `proved`.
 3. `_unmodeled`: anything it lets through must be modeled.
 4. `Step`, `Wired` and `Counted` in [Compose.lean](Warpdrive/Cert/Compose.lean): is this what the barrier words do?
 
@@ -369,6 +374,20 @@ it, no control applied `coupled_race_free` to a run with accesses.
 
 `test_models` has 8 new uses that are now `conditional` and were `proved` at `b14346ee`, and 8 like them that stay in their
 stage and are `proved` in both. No shipped kernel's verdict changed, and `raw_buffer` is still named by 10 channels.
+
+### Parts that leave their tile
+
+A review of `a817b00e` found two more ways to a false `proved`. In both, the scan [took a part to be inside its
+tile](#whole-buffer-tensors) when it was not. Both are now `conditional` on `raw_buffer`.
+
+1. **A permuted MMA.** A permutation can put an atom's values anywhere, e.g. `(128, 2):(1, 256)` or `256:2` on M of a
+   256x128x16 MMA on two CTAs, whose last value of A is then past the `(256, 16)` tensor.
+2. **An atom with more threads or values than its copy.** A 128-bit copy of i32 with 32 threads and 2 values each stores 4
+   values per thread, past 64 elements. `stmatrix` with 16 threads over `(16, 4)`, and four-matrix `ldmatrix` with 4 values per
+   thread over `(32, 4)`, leave their tensors likewise.
+
+`PARTS` in the tests has 7 such parts, which were `proved` at `a817b00e`, and 5 like them that stay inside and are `proved` in
+both. No shipped kernel's verdict changed, and `raw_buffer` is still named by 10 channels.
 
 ## Changes since the review
 
