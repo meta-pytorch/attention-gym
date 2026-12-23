@@ -205,6 +205,8 @@ def gather_attn(
     denominator and LSE, not the numerator.
     Without a sink, s_h = -inf. When Z = 0, output is defined as zero and LSE as
     -inf. A row with no real keys returns zero even when a sink is present.
+    With finite scores and values, a +inf sink takes all the weight in the Triton
+    and reference implementations: output is zero and LSE is +inf.
 
     Args:
         query: A floating-point tensor shaped (batch_size, num_heads, sequence_length,
@@ -259,7 +261,8 @@ def gather_attn(
             start at zero, never decrease, may repeat for empty sequences, and may
             end before sequence_length. Output values and token-input gradients
             beyond that endpoint are undefined; fixed-capacity callers must mask
-            them. Offset values are a caller contract and are not inspected on the
+            them. Triton and the reference exclude inactive rows from the sink
+            gradient. Offset values are a caller contract and are not inspected on the
             host. Supply both offset tensors or neither.
 
         cu_seqlens_k: Packed offsets shaped [N + 1] for every sparse_kv component, as

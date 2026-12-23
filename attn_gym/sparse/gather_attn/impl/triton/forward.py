@@ -35,6 +35,74 @@ from .primitives import (
     store_bhsd,
 )
 
+
+@triton.jit
+def _local_window(
+    query,
+    local_kv,
+    local_strides,
+    batch,
+    head,
+    query_block,
+    query_start,
+    live_end,
+    softmax_state,
+    S,
+    D: tl.constexpr,
+    WINDOW: tl.constexpr,
+    SCALE: tl.constexpr,
+    NUM_LOCAL_TILES: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Merge the local window. Without strides, local_kv is a TMA descriptor."""
+    BLOCK_M: tl.constexpr = query.shape[0]
+    BLOCK_D: tl.constexpr = query.shape[1]
+    offsets_m = query_block * BLOCK_M + tl.arange(0, BLOCK_M)
+    offsets_d = tl.arange(0, BLOCK_D)
+    accumulator, running_max, running_sum = softmax_state
+    # A packed tile may contain many short documents. Skip whole key tiles before the earliest
+    # document, but don't shift the remaining tiles: that would change the softmax reductions.
+    first_local_position = query_block * BLOCK_M - WINDOW + 1
+    first_tile = 0
+    if query_start is not None:
+        earliest = tl.minimum(tl.min(query_start, axis=0), query_block * BLOCK_M)
+        first_tile = tl.maximum(0, (earliest - first_local_position) // BLOCK_N)
+    for local_tile in tl.range(
+        first_tile, NUM_LOCAL_TILES, num_stages=1, loop_unroll_factor=1 if query_start is not None else NUM_LOCAL_TILES
+    ):
+        local_start = first_local_position + local_tile.to(S.dtype) * BLOCK_N
+        offsets_n = local_start + tl.arange(0, BLOCK_N)
+        local_mask = (offsets_n >= 0) & (offsets_n < S)
+        if local_strides is None:
+            local_values = tl.reshape(local_kv.load([batch, head, local_start.to(tl.int32), 0]), (BLOCK_N, BLOCK_D))
+        else:
+            local_values = load_bhsd(
+                local_kv,
+                local_strides,
+                batch,
+                head,
+                offsets_n,
+                offsets_d,
+                local_mask[:, None] & (offsets_d[None, :] < D),
+            )
+        logits = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
+        valid = causal_window_mask(offsets_m, offsets_n, offsets_m < S, local_mask, WINDOW)
+        if query_start is not None:
+            valid &= offsets_n[None, :] >= query_start[:, None]
+            # Zero only NaNs and inactive capacity. An attended infinity must still
+            # propagate when its score is -inf (zero probability times infinite value).
+            local_values = tl.where(
+                (offsets_n < live_end)[:, None] & (tl.abs(local_values) <= float("inf")),
+                local_values,
+                tl.full((), 0, local_values.dtype),
+            )
+        logits = tl.where(valid, logits, -float("inf"))
+        accumulator, running_max, running_sum = online_softmax_update(
+            accumulator, running_max, running_sum, logits, local_values
+        )
+    return accumulator, running_max, running_sum
+
+
 # Counts drop only the multiple-of-16 hint; == 1 folds the single-document search.
 
 
@@ -147,36 +215,29 @@ def _gather_attn_fwd(
         logit = tl.where(valid, logit, -float("inf"))
         new_max = tl.maximum(running_max, logit)
         safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        alpha = tl.exp(running_max - safe_max)
+        alpha = tl.where(running_max == float("inf"), 1.0, tl.exp(running_max - safe_max))
         probability = tl.exp(logit - safe_max)
         accumulator = accumulator * alpha[:, None] + probability[:, None] * sparse_value
         running_sum = running_sum * alpha + probability
         running_max = new_max
 
-    # The local window is processed in tensor-core-friendly tiles.
-    first_local_position = query_block * BLOCK_M - WINDOW + 1
-    offsets_n_base = tl.arange(0, BLOCK_N)
-    for local_tile in tl.static_range(0, NUM_LOCAL_TILES):
-        local_start = first_local_position + local_tile * BLOCK_N
-        offsets_n = local_start + offsets_n_base
-        local_mask = (offsets_n >= 0) & (offsets_n < S)
-        local_values = load_bhsd(
+    if WINDOW:
+        accumulator, running_max, running_sum = _local_window(
+            query,
             local_kv_ptr,
             LOCAL_KV_STRIDES,
             batch,
             head,
-            offsets_n,
-            offsets_d,
-            local_mask[:, None] & dimension_mask[None, :],
-        )
-        logits = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
-        valid = causal_window_mask(offsets_m, offsets_n, query_mask, local_mask, WINDOW)
-        if HAS_CU_SEQLENS:
-            valid &= offsets_n[None, :] >= query_start[:, None]
-
-        logits = tl.where(valid, logits, -float("inf"))
-        accumulator, running_max, running_sum = online_softmax_update(
-            accumulator, running_max, running_sum, logits, local_values
+            query_block,
+            query_start if HAS_CU_SEQLENS else None,
+            tl.load(cu_seqlens_ptr + num_documents) if HAS_CU_SEQLENS else S,
+            (accumulator, running_max, running_sum),
+            S,
+            D,
+            WINDOW,
+            SCALE,
+            NUM_LOCAL_TILES,
+            BLOCK_N,
         )
 
     output = accumulator / tl.where(running_sum > 0, running_sum, 1.0)[:, None]
@@ -649,7 +710,7 @@ def _gather_attn_fwd_dense(
         logits = tl.where(selected, logits, -float("inf"))
         new_max = tl.maximum(running_max, tl.max(logits, axis=1))
         safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        alpha = tl.math.exp2(running_max - safe_max)
+        alpha = tl.where(running_max == float("inf"), 1.0, tl.math.exp2(running_max - safe_max))
         probabilities = tl.math.exp2(logits - safe_max[:, None])
         accumulator = tl.dot(probabilities.to(values.dtype), values, accumulator * alpha[:, None])
         running_sum = running_sum * alpha + tl.sum(probabilities, axis=1)
@@ -760,30 +821,29 @@ def _gather_attn_fwd_tma(
         logit = tl.where(valid, logit, -float("inf"))
         new_max = tl.maximum(running_max, logit)
         safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        alpha = tl.exp(running_max - safe_max)
+        alpha = tl.where(running_max == float("inf"), 1.0, tl.exp(running_max - safe_max))
         probability = tl.exp(logit - safe_max)
         accumulator = accumulator * alpha[:, None] + probability[:, None] * sparse_value
         running_sum = running_sum * alpha + probability
         running_max = new_max
 
-    first_local_position = query_block * BLOCK_M - WINDOW + 1
-    offsets_n_base = tl.arange(0, BLOCK_N)
-    for local_tile in tl.static_range(0, NUM_LOCAL_TILES):
-        local_start = first_local_position + local_tile * BLOCK_N
-        offsets_n = local_start + offsets_n_base
-        local_mask = (offsets_n >= 0) & (offsets_n < S)
-        local_values = tl.reshape(
-            local_desc.load([batch, head, local_start.to(tl.int32), 0]),
-            (BLOCK_N, BLOCK_D),
-        )
-        logits = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
-        valid = causal_window_mask(offsets_m, offsets_n, query_mask, local_mask, WINDOW)
-        if HAS_CU_SEQLENS:
-            valid &= offsets_n[None, :] >= query_start[:, None]
-
-        logits = tl.where(valid, logits, -float("inf"))
-        accumulator, running_max, running_sum = online_softmax_update(
-            accumulator, running_max, running_sum, logits, local_values
+    if WINDOW:
+        accumulator, running_max, running_sum = _local_window(
+            query,
+            local_desc,
+            None,
+            batch,
+            head,
+            query_block,
+            query_start if HAS_CU_SEQLENS else None,
+            tl.load(cu_seqlens_ptr + num_documents) if HAS_CU_SEQLENS else S,
+            (accumulator, running_max, running_sum),
+            S,
+            D,
+            WINDOW,
+            SCALE,
+            NUM_LOCAL_TILES,
+            BLOCK_N,
         )
 
     output_desc.store(

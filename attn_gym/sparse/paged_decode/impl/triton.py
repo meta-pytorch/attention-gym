@@ -35,7 +35,7 @@ from attn_gym._backends.triton.utils import (
 )
 
 from . import triton_tiles
-from ._triton_common import finish_attention, natural_lse, selection_budget, window_start
+from ._triton_common import finish_attention, natural_lse, selection_budget, sink_weight, window_start
 
 # log2(e) and ln(2) stay literals: Triton rechecks every module global a kernel reads on each
 # launch, and reading the shared LOG2_E/LN_2 constexprs added about 5 us of host time per call
@@ -440,7 +440,7 @@ def _merge_splits_kernel(
     weights = tl.math.exp2(maxima - m_safe)
     denominator = tl.sum(weights * sums, axis=0)
     if HAS_SINK:
-        denominator += tl.math.exp2(sink - m_safe)
+        denominator += sink_weight(sink, m_safe)
     partial = tl.load(
         PartialOut + partial_row[:, None] * HEAD_DIM_V + dims[None, :],
         mask=(splits < num_splits)[:, None],
@@ -579,6 +579,9 @@ def paged_sparse_decode(
         # A 512-block QSA budget already fills 128 sparse tiles; the incomplete block adds
         # one window tile. Capping at 128 splits gave one CTA two tiles and delayed the merge.
         num_splits = num_tiles if single_tile else min(num_tiles, 128)
+    elif num_heads > 65535:
+        # The merge kernel launches one program per query head on CUDA grid Y.
+        num_splits = 1
     else:
         num_splits = _choose_splits(num_programs, num_tiles, _cta_slots(query.device.index, smem_per_cta))
     use_pdl = num_splits > 1 and get_device_properties(query.device.index).major >= 9

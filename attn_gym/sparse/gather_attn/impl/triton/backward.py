@@ -23,6 +23,7 @@ from .primitives import (
     can_use_shared_kv_schedule,
     causal_window_mask,
     dense_tile_shape,
+    finite_operand,
     load_bhsd,
     load_document_bounds,
     optional_strides,
@@ -30,6 +31,7 @@ from .primitives import (
     prune_wide_backward_configs,
     resolve_selected_rows,
     select_tiles,
+    sink_probability,
     store_bhsd,
 )
 from .shared_backward import (
@@ -47,6 +49,27 @@ def _weighted_grad_dot(weights, values, PRECISION: tl.constexpr):
     if values.dtype == tl.float16:
         return tl.dot(weights, values.to(tl.float32), input_precision="ieee")
     return tl.dot(weights.to(values.dtype), values, input_precision=PRECISION)
+
+
+@triton.jit
+def _packed_value_gradient(probabilities, grad_output, positions, key_start, key_end, PRECISION: tl.constexpr):
+    """Separate V has no score-gradient term to propagate valid NaNs in dO.
+
+    If the dot is nonfinite, redo it with just the upstream gradients of each document.
+    """
+    weights = tl.trans(probabilities)
+    result = _weighted_grad_dot(weights, grad_output, PRECISION)
+    nonfinite = ~(tl.abs(result) < float("inf"))
+    if tl.max(tl.max(nonfinite.to(tl.int32), axis=1), axis=0):
+        end = tl.max(key_end, axis=0)
+        while end > 0:
+            rows = key_end == end
+            start = tl.max(tl.where(rows, key_start, 0), axis=0)
+            own_grad = tl.where(((positions >= start) & (positions < end))[:, None], grad_output, 0.0)
+            own_result = _weighted_grad_dot(weights, own_grad, PRECISION)
+            result = tl.where(rows[:, None], own_result, result)
+            end = tl.max(tl.where(key_end < end, key_end, 0), axis=0)
+    return result
 
 
 # Counts drop only the multiple-of-16 hint; == 1 folds the single-document search.
@@ -183,6 +206,9 @@ def _gather_attn_bwd_dq(
             probabilities = tl.where(valid, probabilities, 0.0)
             grad_probabilities = tl.dot(grad_output, tl.trans(local_values), input_precision="ieee")
             grad_scores = probabilities * (grad_probabilities - delta[:, None])
+            if HAS_CU_SEQLENS:
+                grad_scores = tl.where(valid, grad_scores, 0.0)
+                local_values = finite_operand(local_values)
             grad_query += _weighted_grad_dot(grad_scores, local_values, "ieee") * SCALE
 
     store_bhsd(
@@ -198,8 +224,9 @@ def _gather_attn_bwd_dq(
 
     if attention_sink_ptr is not None:
         sink = tl.load(attention_sink_ptr + head)
-        sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
-        sink_gradient = tl.where(query_mask, -sink_probability * delta, 0.0)
+        if HAS_CU_SEQLENS:
+            query_mask &= query_start < S
+        sink_gradient = tl.where(query_mask, -sink_probability(sink, lse) * delta, 0.0)
         # Output-owned per-block partials, reduced afterwards in a fixed order, keep the
         # sink gradient deterministic; atomics across query blocks would not be.
         tl.store(
@@ -323,7 +350,7 @@ def _gather_attn_bwd_dlocal_kv(
         grad_rope = tl.zeros((BLOCK_N, ROPE_DIM), tl.float32)
 
     if HAS_CU_SEQLENS:
-        _, key_end, _, _ = load_document_bounds(
+        key_start, key_end, _, _ = load_document_bounds(
             cu_seqlens_ptr, cu_seqlens_k_ptr, offsets_n, num_documents, S, USE_INT64_OFFSETS
         )
 
@@ -333,7 +360,13 @@ def _gather_attn_bwd_dlocal_kv(
     first_query = key_block * BLOCK_N
     offsets_m_base = tl.arange(0, BLOCK_M)
 
-    for query_tile in tl.range(0, NUM_QUERY_TILES):
+    query_tiles = NUM_QUERY_TILES
+    if HAS_CU_SEQLENS and not V_IS_K:
+        # No query beyond the last document end can contribute to this tile.
+        query_tiles = tl.minimum(
+            NUM_QUERY_TILES, tl.cdiv(tl.maximum(0, tl.max(key_end, axis=0) - first_query), BLOCK_M)
+        )
+    for query_tile in tl.range(0, query_tiles):
         query_start = first_query + query_tile.to(S.dtype) * BLOCK_M
         offsets_m = query_start + offsets_m_base
         query_mask = offsets_m < S
@@ -369,13 +402,24 @@ def _gather_attn_bwd_dlocal_kv(
         grad_probabilities = tl.dot(grad_output, tl.trans(local_v), input_precision=DOT_PRECISION)
         # A masked query may have a nonfinite delta from another document.
         grad_scores = tl.where(valid, probabilities * (grad_probabilities - delta[:, None]), 0.0)
-        grad_values += _weighted_grad_dot(tl.trans(probabilities), grad_output, DOT_PRECISION)
+        if HAS_CU_SEQLENS:
+            query = finite_operand(query)
+        if HAS_CU_SEQLENS and not V_IS_K:
+            grad_values += _packed_value_gradient(
+                probabilities, grad_output, offsets_m, key_start, key_end, DOT_PRECISION
+            )
+        else:
+            if HAS_CU_SEQLENS:
+                grad_output = finite_operand(grad_output)
+            grad_values += _weighted_grad_dot(tl.trans(probabilities), grad_output, DOT_PRECISION)
         grad_key_tile = _weighted_grad_dot(tl.trans(grad_scores), query, DOT_PRECISION) * SCALE
         if V_IS_K:
             grad_values += grad_key_tile
         else:
             grad_keys += grad_key_tile
         if ROPE_DIM:
+            if HAS_CU_SEQLENS:
+                query_rope = finite_operand(query_rope)
             grad_rope += (
                 tl.dot(
                     tl.trans(grad_scores.to(query_rope.dtype)),
@@ -501,6 +545,9 @@ def _gather_attn_bwd_dlocal_kv_tma(
         grad_probabilities = tl.dot(grad_output, tl.trans(local_values), input_precision="tf32x3")
         # A masked query may have a nonfinite delta from another document.
         grad_scores = tl.where(valid, probabilities * (grad_probabilities - delta[:, None]), 0.0)
+        if HAS_CU_SEQLENS:
+            query = finite_operand(query)
+            grad_output = finite_operand(grad_output)
         grad_values += _weighted_grad_dot(tl.trans(probabilities), grad_output, "tf32x3")
         grad_values += _weighted_grad_dot(tl.trans(grad_scores), query, "tf32x3") * SCALE
 
@@ -1509,6 +1556,12 @@ def _launch_grouped_backward(
     else:
         local_tile = select_tiles(GENERIC_DLOCAL_KV_TILES, block_d, query.element_size(), query.device)
         block_m, block_n, num_warps, num_stages, *_ = local_tile
+        # Keep dV operands live for the document retry without buffering multiple queries.
+        # GB300, 32/4 heads, W128, top-k 32: 4 warps and one stage cut packed D64
+        # backward from 1065 to 919 us; limit the query tile to 8K elements at D256.
+        if has_cu_seqlens and not v_is_k:
+            block_m = min(block_m, 8192 // block_d)
+            num_warps, num_stages = 4, 1
         partial_local_kv = torch.empty(query.shape, dtype=local_kv.dtype, device=local_kv.device)
         partial_local_v = (
             partial_local_kv if v_is_k else torch.empty(query.shape, dtype=local_kv.dtype, device=local_kv.device)

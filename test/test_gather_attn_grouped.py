@@ -10,6 +10,7 @@ from attn_gym.sparse.gather_attn import AuxRequest, Impl, gather_attn
 from attn_gym.testing import cumulative_sequence_offsets
 from attn_gym.testing.gather_attn import (
     assert_matches_low_precision_eager,
+    assert_numerics,
     assert_sink_gradient_fp32,
     make_gather_attn_test_inputs,
 )
@@ -1532,3 +1533,33 @@ def test_grouped_operator_contracts(case):
         ),
         {"autotune": True},
     )
+
+
+@pytest.mark.parametrize("dim", [64, 256])
+def test_local_value_gradient_isolates_nonfinite_upstream_gradient(dim):
+    inputs = make_gather_attn_test_inputs(
+        heads=16,
+        kv_heads=2,
+        head_dim=dim,
+        tokens=12,
+        sparse_tokens=12,
+        topk=1,
+        separate_values=True,
+        dtype=torch.bfloat16,
+    )
+    offsets = torch.tensor([0, 4, 8, 12], device="cuda", dtype=torch.int32)
+    inputs["kv_indices"].fill_(-1)
+    values = inputs["local_v"].requires_grad_()
+    grad = torch.randn_like(inputs["query"])
+    grad[:, :, 4:8, 0] = torch.nan
+    options = {"cu_seqlens": offsets, "cu_seqlens_k": offsets, "sliding_window_size": 4}
+    out = gather_attn(**inputs, **options, kernel_options={"backend": "triton"})
+    (dv,) = torch.autograd.grad(out, values, grad)
+    # Only the poisoned component in the middle document should be NaN.
+    expected = torch.zeros_like(dv, dtype=torch.bool)
+    expected[:, :, 4:8, 0] = True
+    assert torch.equal(dv.isnan(), expected)
+    wide = {k: x.double() if x.is_floating_point() else x for k, x in inputs.items()}
+    ref = gather_attn(**wide, **options, impl="reference")
+    (ref_dv,) = torch.autograd.grad(ref, wide["local_v"], grad.nan_to_num().double())
+    assert_numerics(dv[~expected], ref_dv[~expected], "unaffected dV")

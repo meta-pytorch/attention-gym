@@ -5,6 +5,7 @@ import os
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from attn_gym.sparse import AuxRequest, PagedKV, paged_sparse_decode
 from attn_gym.sparse.paged_decode.ops import decode_op, decode_with_lse_op
@@ -984,3 +985,53 @@ def test_scalar_checks_do_not_read_cuda_tensors():
             check_bound_types(value, None)
     finally:
         torch.cuda.set_sync_debug_mode(previous)
+
+
+@requires_cuda
+@pytest.mark.parametrize("seqlens,kv_heads", [([256], 1), ([64] * 8, 4)], ids=["split-merge", "single-split"])
+def test_posinf_sink_takes_all_the_weight(seqlens, kv_heads):
+    inputs = make_paged_sparse_decode_inputs(
+        seqlens, [1] * len(seqlens), heads=4, kv_heads=kv_heads, topk=32, head_dim=64, index_block_size=1
+    )
+    inputs["attention_sink"] = torch.tensor([0.5, torch.inf, -torch.inf, torch.inf], device="cuda")
+    request = AuxRequest(lse=True)
+    out, aux = paged_sparse_decode(**inputs, return_aux=request)
+    ref, ref_aux = paged_sparse_decode(**inputs, impl="reference", return_aux=request)
+    for output, lse in ((out, aux.lse), (ref, ref_aux.lse)):
+        assert (output[:, 1::2] == 0).all()
+        assert torch.isposinf(lse[:, 1::2]).all()
+    assert_relative_rms_within(out[:, ::2], ref[:, ::2], "finite heads", max_eps=2)
+    torch.testing.assert_close(out[:, ::2], ref[:, ::2], atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(aux.lse[:, ::2], ref_aux.lse[:, ::2], atol=1e-3, rtol=1e-3)
+
+
+@requires_cuda
+@pytest.mark.parametrize("batch_invariant,heads,kv_heads", [(False, 65536, 65536), (True, 65536 * 16, 32768)])
+@pytest.mark.parametrize("op", [decode_op, decode_with_lse_op], ids=["output", "lse"])
+def test_rejects_head_counts_past_the_cuda_grid(batch_invariant, heads, kv_heads, op):
+    """The operator and its fake reject what would exceed CUDA grid Y or Z."""
+    with FakeTensorMode():
+        query = torch.empty(1, heads, 16, device="cuda", dtype=torch.bfloat16)
+        cache = torch.empty(1, 16, kv_heads, 16, device="cuda", dtype=torch.bfloat16)
+        table, ids = (torch.empty(1, n, device="cuda", dtype=torch.int32) for n in (1, 4))
+        cu, used = (torch.empty(n, device="cuda", dtype=torch.int32) for n in (2, 1))
+        args = (query, cache, cache, table, ids, cu, used, None, None, None, None, None, 1, 0, 0.25)
+        # The same head counts require no grid for an empty batch.
+        source = PagedKV(cache, cache, table)
+        options = {"batch_invariant": batch_invariant}
+        assert paged_sparse_decode(query[:0], source, ids[:0], cu, used, kernel_options=options).shape == (0, heads, 16)
+        with pytest.raises(ValueError, match="65535"):
+            op(*args, batch_invariant=batch_invariant)
+        with pytest.raises(ValueError, match="65535"):
+            paged_sparse_decode(query, source, ids, cu, used, kernel_options=options)
+
+
+@requires_cuda
+def test_more_query_heads_than_the_merge_grid():
+    """The split merge has one program per query head on CUDA grid Y, so this shape must not split."""
+    inputs = make_paged_sparse_decode_inputs(
+        [4096], [1], heads=66560, kv_heads=130, topk=512, head_dim=16, page_size=64
+    )
+    # Split planning uses capacity; the oracle need only materialize one block per head.
+    inputs["topk_length"].fill_(1)
+    _assert_matches_reference(inputs)

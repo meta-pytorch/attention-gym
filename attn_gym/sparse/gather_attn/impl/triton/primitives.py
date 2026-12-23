@@ -189,15 +189,15 @@ def load_document_bounds(
     sequence_length,
     USE_INT64_OFFSETS: tl.constexpr,
 ):
-    """Find query and candidate bounds; inactive queries have no sparse candidates."""
+    """Find query and candidate bounds; inactive positions have neither local nor sparse candidates."""
     document = _document_ids(cu_seqlens_ptr, positions, num_documents, USE_INT64_OFFSETS)
     offset = document.to(tl.int64) if USE_INT64_OFFSETS else document
     # The right-sided search skips empty documents and returns N for tail/padded positions.
-    start = tl.load(cu_seqlens_ptr + offset)
+    start = tl.where(document < num_documents, tl.load(cu_seqlens_ptr + offset), sequence_length)
     end = tl.load(
         cu_seqlens_ptr + offset + 1,
         mask=document < num_documents,
-        other=sequence_length,
+        other=0,
     )
     candidate_start = tl.load(cu_seqlens_k_ptr + offset)
     candidate_end = tl.load(cu_seqlens_k_ptr + tl.minimum(offset + 1, num_documents))
@@ -245,6 +245,22 @@ def causal_window_mask(
 
 
 @triton.jit
+def finite_operand(x):
+    """Keep zero weights from spreading NaN or Inf across documents in a local dot.
+
+    Use the original operands for scores and their derivatives: a NaN on a valid pair
+    still propagates through its weight. Only clean the final weighted sum's RHS.
+    """
+    return tl.where(tl.abs(x) < float("inf"), x, tl.full((), 0, x.dtype))
+
+
+@triton.jit
+def sink_probability(sink, lse):
+    # Empty rows and rows dominated by a +inf sink both have zero sink gradient.
+    return tl.where(tl.abs(lse) == float("inf"), 0.0, tl.exp(sink - lse))
+
+
+@triton.jit
 def online_softmax_update(accumulator, running_max, running_sum, logits, values, WIDE_FP16_PV: tl.constexpr = False):
     """Merge one gather-attention tile into FP32 online-softmax state."""
     tile_max = tl.max(logits, axis=1)
@@ -252,7 +268,8 @@ def online_softmax_update(accumulator, running_max, running_sum, logits, values,
     # An empty prefix with no sink has max=-inf. Keep that state for later tiles,
     # but avoid -inf - -inf while computing this tile's zero contribution.
     safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-    alpha = tl.exp(running_max - safe_max)
+    # Once the sink is +inf its weight stays one, not exp(inf - inf).
+    alpha = tl.exp(tl.where(running_max == float("inf"), 0.0, running_max - safe_max))
     probabilities = tl.exp(logits - safe_max[:, None])
     accumulator *= alpha[:, None]
     if WIDE_FP16_PV and values.dtype == tl.float16:

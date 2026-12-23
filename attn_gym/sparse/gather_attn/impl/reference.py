@@ -9,10 +9,12 @@ def _softmax_with_sink(logits: Tensor, attention_sink: Tensor) -> tuple[Tensor, 
     sink = attention_sink.to(logits.dtype)[None, :, None, None]
     logits = torch.cat((logits, sink.expand(*logits.shape[:-1], 1)), dim=-1)
     empty = torch.isneginf(logits).all(dim=-1, keepdim=True)
-    # Avoid the undefined derivative of logsumexp(all -inf), even with zero dLSE.
-    safe_logits = torch.where(empty, 0, logits)
-    probabilities = torch.where(empty, 0, torch.softmax(safe_logits, dim=-1)[..., :-1])
-    lse = torch.where(empty.squeeze(-1), float("-inf"), torch.logsumexp(safe_logits, dim=-1))
+    # A +inf sink takes all the weight. Both special rows give every key zero weight and return the
+    # sink logit as LSE; replacing their logits also avoids undefined derivatives, even with zero dLSE.
+    special = empty | torch.isposinf(sink)
+    safe_logits = torch.where(special, 0, logits)
+    probabilities = torch.where(special, 0, torch.softmax(safe_logits, dim=-1)[..., :-1])
+    lse = torch.where(special.squeeze(-1), sink.detach().squeeze(-1), torch.logsumexp(safe_logits, dim=-1))
     return probabilities, lse
 
 
@@ -51,7 +53,9 @@ def gather_attn(
         sparse_indices = torch.where(sparse_valid, kv_indices, 0) + offset
     else:
         documents = torch.searchsorted(cu_seqlens[1:], positions, right=True)
-        starts = cu_seqlens[documents]
+        # Queries past the last document see no keys.
+        active = documents < cu_seqlens.shape[0] - 1
+        starts = torch.where(active, cu_seqlens[documents], tokens)
         local_valid = local_valid & (local_indices >= starts[None, :, None])
         sparse_starts = cu_seqlens_k[documents][None, :, None]
         sparse_ends = cu_seqlens_k[(documents + 1).clamp(max=cu_seqlens_k.shape[0] - 1)][None, :, None]
@@ -90,6 +94,10 @@ def gather_attn(
     logits = (logits * scale).permute(0, 1, 3, 2, 4).reshape(batch, heads, tokens, indices.shape[-1])
     logits = logits.masked_fill(~valid.squeeze(-1), float("-inf"))
     probabilities, lse = _softmax_with_sink(logits, attention_sink)
+    if cu_seqlens is not None:
+        # A NaN upstream gradient on an inactive row must not reach the shared sink via 0 * NaN.
+        probabilities = torch.where(active[None, None, :, None], probabilities, 0)
+        lse = torch.where(active, lse, lse.detach())
     grouped_probabilities = (
         probabilities.to(query.dtype)
         .reshape(batch, kv_heads, heads // kv_heads, tokens, indices.shape[-1])
