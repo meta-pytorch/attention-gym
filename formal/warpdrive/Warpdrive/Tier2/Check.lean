@@ -27,7 +27,7 @@ deriving instance DecidableEq for Program, Cert.Seat, Cert.Chan, Stmt, Cert.Role
 
 /-- How a value depends on the SMEM base. -/
 inductive Form where
-  | const | ptr | dsc | wide
+  | const | ptr | dsc | wide | oct | rank
   deriving DecidableEq, Repr
 
 inductive AVal where
@@ -38,12 +38,16 @@ inductive AVal where
   | dsc (c : Nat)
   /-- The low 14 bits, a descriptor's address field, are `base / 16 + c`. -/
   | wide (c : Nat)
+  /-- `base / 8 + c`, from which an address swizzle takes bits. -/
+  | oct (c : Nat)
+  /-- The low 32 bits are those of `ownRank`. -/
+  | rank
   /-- One of these. -/
   | any (f : Form) (cs : List Nat)
   deriving DecidableEq, Repr
 
 def Form.at : Form → Nat → AVal
-  | .const => .const | .ptr => .ptr | .dsc => .dsc | .wide => .wide
+  | .const => .const | .ptr => .ptr | .dsc => .dsc | .wide => .wide | .oct => .oct | .rank => fun _ => .rank
 
 /-- The values it stands for. -/
 def AVal.all : AVal → Form × List Nat
@@ -51,18 +55,30 @@ def AVal.all : AVal → Form × List Nat
   | .ptr c => (.ptr, [c])
   | .dsc c => (.dsc, [c])
   | .wide c => (.wide, [c])
+  | .oct c => (.oct, [c])
+  | .rank => (.rank, [0])
   | .any f cs => (f, cs)
 
 /-- The offset stays in the window. -/
 def AVal.fits (size : Nat) : AVal → Bool
-  | .const _ | .any .. => true
+  | .const _ | .rank | .any .. => true
   | .ptr c => c < size
+  | .oct c => 8 * c < size
   | .dsc c | .wide c => 16 * c < size
 
 def consts : List (Option AVal) → Option (List Nat)
   | [] => some []
   | some (.const n) :: xs => (consts xs).map (n :: ·)
   | _ => none
+
+/-- The steps of an SMEM swizzle: it takes bits of the address over 8, and flips some below 1024 by them. And whether a rank is
+this CTA's own. -/
+def Alu.swizzle : Alu → List (Option AVal) → Option AVal
+  | .shr w, [some (.ptr c), some (.const 3)] => if 32 ≤ w then some (.oct (c / 8)) else none
+  | .and, [some (.oct c), some (.const n)] => if n < 128 then some (.const (c % 128 &&& n)) else none
+  | .xor, [some (.const n), some (.ptr c)] => if n < 1024 then some (.ptr (c / 1024 * 1024 + (n ^^^ c % 1024))) else none
+  | .cmp .eq false 32, [some .rank, some .rank] => some (.const 1)
+  | _, _ => none
 
 def Alu.known : Alu → List (Option AVal) → Option AVal
   -- `consts` has the constants; a set of one is no constant to it, and may be too large for `w`.
@@ -77,13 +93,15 @@ def Alu.known : Alu → List (Option AVal) → Option AVal
   | .sub w, [some (.ptr c), some (.const n)] => if 32 ≤ w ∧ n ≤ c then some (.ptr (c - n)) else none
   | .shr w, [some (.ptr c), some (.const 4)] => if 32 ≤ w ∧ c % 16 = 0 then some (.dsc (c / 16)) else none
   | .and, [some (.dsc c), some (.const n)] =>
-    if (n = 16320 ∧ c % 64 = 0) ∨ (n = 16352 ∧ c % 32 = 0) ∨ (n = 16368 ∧ c % 16 = 0) then some (.dsc c) else none
+    if ((n = 16320 ∨ n = 32704) ∧ c % 64 = 0) ∨ (n = 16352 ∧ c % 32 = 0) ∨ (n = 16368 ∧ c % 16 = 0) then some (.dsc c)
+    else none
+
   | .or, [some (.dsc c), some (.const n)] => if n % 2 ^ 14 = 0 then some (.wide c) else none
   | .lo, [some (.wide c)] | .pack, [some (.wide c), _] | .pack, [some (.dsc c), _] => some (.wide c)
   | .pand, [some (.const 0), _] | .pand, [_, some (.const 0)] => some (.const 0)
   | .por, [some (.const n), _] | .por, [_, some (.const n)] => if n ≠ 0 then some (.const 1) else none
   | .sel, [x, y, some (.const p)] => if p ≠ 0 then x else y
-  | _, _ => none
+  | op, xs => op.swizzle xs
 
 def Alu.abs (size : Nat) (op : Alu) (xs : List (Option AVal)) : Option AVal :=
   match consts xs with
@@ -128,8 +146,8 @@ structure Plan where
   initBy : List (Nat × Nat) := []
   bytes : List (Nat × Nat) := []
   spans : List (Nat × Nat × Nat) := []
-  /-- What lane 0 of each warp broadcasts, in order. -/
-  casts : List (List AVal) := []
+  /-- The broadcasts of a register that the lanes of a warp agree on (`Script.shares`). -/
+  shared : List Nat := []
   /-- What the copies of one stage bring: a buffer, and an offset and a size within its stage. -/
   fills : List Fill := []
   /-- Which producer lane stores the 4 bytes at an offset over 4. -/
@@ -192,7 +210,6 @@ structure Abs where
   /-- Mbarriers this lane knows to have completed a phase. -/
   seen : List Nat := []
   inited : List Nat := []
-  casts : Nat := 0
   synced : Bool := false
   /-- A wait on the channel passed since the last `after_thread_sync`; a `tcgen05.ld` ran since the last
     `before_thread_sync`. -/
@@ -347,7 +364,7 @@ def Abs.val (a : Abs) (t : Nat) : Src → Option AVal
   | .base => some (.ptr 0)
   | .tid => some (.const t)
   | .laneid => some (.const (t % 32))
-  | .launch _ => none
+  | .launch x => if x = ownRank then some .rank else none
 
 def Abs.put (a : Abs) (d : Nat) (v : Option AVal) : Abs :=
   { a with env := match v with | some v => (d, v) :: a.env | none => a.env.filter (·.1 != d) }
@@ -412,13 +429,20 @@ def operands (t pc : Nat) (a : Abs) (x y desc : Src) : Except String (Nat × Nat
     | .error _ => !C.kMajor.contains pc
   return (← C.operandAt t a mn x, ← C.operandAt t a mn y)
 
+/-- `Launch.moved`: by the instruction, or by the plan. -/
+def moved (t pc : Nat) (a : Abs) : Option Src → Except String Nat
+  | some n => a.number t n
+  | none => match C.bytes.lookup pc with
+    | some n => .ok n
+    | none => .error "no size for this copy"
+
 /-- `Instr.act` on known values. -/
 def act (t pc : Nat) (a : Abs) : Instr → Except String Act
-  | .copy d w => do
-    let some n := C.bytes.lookup pc | .error "no size for this copy"
+  | .copy d w n => do
+    let n ← C.moved t pc a n
     return .copy (← C.offset t a d) n (← C.barrier t a w)
-  | .bulkStore x => do
-    let some n := C.bytes.lookup pc | .error "no size for this copy"
+  | .bulkStore x n => do
+    let n ← C.moved t pc a n
     return .bulkStore (← C.offset t a x) n
   | .mma x y desc => do
     if a.waited then .error "no tcgen05.fence::after_thread_sync since the channel's wait"
@@ -463,11 +487,7 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
       | some (.const v) => .ok [(if decide (v ≠ 0) = b then n else pc + 1, a)]
       | _ => .ok [(n, a), (pc + 1, a)]
     | .elect ds p => .ok [(pc + 1, (a.kill (p :: ds)).put p (some (.const (if lead then 1 else 0))))]
-    | .cast d r => match (C.casts.getD (t / 32) [])[a.casts]? with
-      | none => .ok [(pc + 1, a.put d none)]
-      | some v =>
-        if t % 32 = 0 && a.env.lookup r ≠ some v then .error "broadcasts another value than planned"
-        else .ok [(pc + 1, { a.put d (some v) with casts := a.casts + 1 })]
+    | .cast d r => .ok [(pc + 1, a.put d (if C.shared.contains pc then r.bind a.env.lookup else none))]
     | .sync =>
       if C.paid t a then .ok [(pc + 1, { a with synced := true })]
       else .error "reaches bar.sync before initializing its mbarriers"

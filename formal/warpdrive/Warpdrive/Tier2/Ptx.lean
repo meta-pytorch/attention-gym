@@ -554,7 +554,7 @@ def comparison : String → Option Cmp
   | _ => none
 
 /-- Special registers with one value in the whole CTA. -/
-def ctaWide : List String := ["%ctaid.x", "%ctaid.y", "%ctaid.z",
+def ctaWide : List String := [ownRank, "%ctaid.x", "%ctaid.y", "%ctaid.z",
   "%nctaid.x", "%nctaid.y", "%nctaid.z", "%ntid.x", "%ntid.y", "%ntid.z"]
 
 /-- Register operations modeled exactly. -/
@@ -608,6 +608,16 @@ def exact (n : Names) (op : String) (args : List Operand) : Option (List Instr) 
     bin (.cmp (← comparison c) (ty.startsWith "s") w) w d a b
   | ["cvt", "u64", "u32"], [d, a] => un (.mov 32) 32 d a
   | ["shfl", "sync", "idx", "b32"], [d, a, .atom "0", .atom "31", .atom "-1"] => return [.cast (← n.reg d) (← n.reg a)]
+  | "vote" :: "sync" :: _, [d, _, .atom "-1"] =>
+    guard (["vote.sync.all.pred", "vote.sync.any.pred", "vote.sync.uni.pred", "vote.sync.ballot.b32"].contains op)
+    return [.cast (← n.reg d) none]
+  -- An address of this CTA means the same in its cluster. One of another CTA is some function of the operands. The two
+  -- scratch registers are none that a name can stand for.
+  | ["mapa", "shared::cluster", "u32"], [d, a, r] =>
+    let a ← n.src 32 a
+    let r ← n.src 32 r
+    return [.app 14 op a r (.imm 0), .alu 30 (.cmp .eq false 32) [r, .launch ownRank],
+      .alu (← n.reg d) .sel [a, .reg 14, .reg 30]]
   | _, _ => none
 
 /-- `ld.param` from a constant address: each register gets a value of the launch. The address must be a parameter that no
@@ -617,7 +627,7 @@ def parameter (n : Names) (op : String) (args : List Operand) : Option (List Ins
   guard (op.startsWith "ld.param.")
   let [d, .address x disp] := args | none
   let w ← bits op
-  guard (n.params.contains x && (n.find x).isNone && !n.ranged x)
+  guard (n.params.contains x && (n.find x).isNone && !n.ranged x && disp.all fun d => (literal 32 d).isSome)
   guard (!["s8", "s16", "s32"].contains ((op.splitOn ".").getLast?.getD ""))
   let ds := match d with | .vector rs => rs.map Operand.atom | d => [d]
   let a := disp.elim x (s!"{x}+{·}")
@@ -662,10 +672,16 @@ def effectful (n : Names) (op : String) (args : List Operand) : Option (List Ins
   | _, _ =>
     if bulkCopy op then
       let (d :: _ :: w :: _) := args | none
-      return [.copy (← n.addr d) (← n.addr w)]
+      return [.copy (← n.addr d) (← n.addr w) none]
     if bulkStore op then
       let [_, a, _] := args | none
-      return [.bulkStore (← n.addr a)]
+      return [.bulkStore (← n.addr a) none]
+    if op == "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes" then
+      let [d, _, c, w] := args | none
+      return [.copy (← n.addr d) (← n.addr w) (some (← n.src 32 c))]
+    if op.startsWith "cp.reduce.async.bulk.global.shared::cta.bulk_group." then
+      let [_, a, c] := args | none
+      return [.bulkStore (← n.addr a) (some (← n.src 32 c))]
     if op.startsWith "tcgen05.mma.cta_group::1." then
       let (_ :: a :: b :: desc :: _) := args | none
       let b := Src.reg (← n.reg b)
@@ -727,10 +743,11 @@ def together (op : String) : Bool := (op.splitOn ".").contains "aligned" || op.s
 
 /-! ## The module -/
 
-/-- An instruction whose branch target is still a label. -/
+/-- An instruction whose branch target is still a label, or a branch over the next `n` items. -/
 inductive Item where
   | op (i : Instr)
   | jump (guard : Option (Nat × Bool)) (uni : Bool) (label : String)
+  | over (guard : Nat × Bool) (n : Nat)
 
 structure Body where
   items : Array (Item × Nat × String) := #[]
@@ -754,13 +771,17 @@ def Body.instruction (b : Body) (guard : Option (Nat × Bool)) (op : String) (ar
     let is := decodeOp b.names op args
     if together op then
       if guard.isNone then .op .meet :: is.map .op else [.op (.bad s!"guarded {op}, which a warp must run together")]
-    else if guard.isNone then is.map .op
-    -- A guarded register write may or may not happen; anything else guarded, a broadcast too, is not modeled.
-    else is.map fun
-      | .alu d .. | .app d .. => .op (.havoc [d])
-      | .havoc ds | .fetch ds _ => .op (.havoc ds)
-      | .nop => .op .nop
-      | _ => .op (.bad s!"guarded {op}")
+    else match guard with
+    | none => is.map .op
+    | some (p, b) =>
+      -- An MMA under a guard is one behind a branch.
+      if is.all (· matches .mma ..) then .over (p, !b) is.length :: is.map .op
+      -- A guarded register write may or may not happen; anything else guarded, a broadcast too, is not modeled.
+      else is.map fun
+        | .alu d .. | .app d .. => .op (.havoc [d])
+        | .havoc ds | .fetch ds _ => .op (.havoc ds)
+        | .nop => .op .nop
+        | _ => .op (.bad s!"guarded {op}")
 
 /-- Whether a nested block may declare the register `s`. The decoder reads the SMEM window and the special registers by
 name in every scope, so no declaration may take such a name. Of the names with a `%`, only those in `files` are known
@@ -811,8 +832,9 @@ def Body.step (b : Body) (l : Line) : Except String Body := do
     return { b with items := (b.instruction guard op args).foldl (fun a i => a.push (i, l.line, l.text)) b.items }
 
 def Body.link (b : Body) : Except String (Array Instr) :=
-  b.items.mapM fun (i, line, _) => match i with
+  b.items.zipIdx.mapM fun ((i, line, _), at_) => match i with
     | .op i => .ok i
+    | .over g n => .ok (.br (some g) false (at_ + 1 + n))
     | .jump g u l => match b.labels[l]? with
       | some n => .ok (.br g u n)
       | none => .error s!"line {line}: no label {l}"

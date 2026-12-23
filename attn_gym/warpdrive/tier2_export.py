@@ -37,7 +37,7 @@ def export(kernel, *, steady_loads: bool = False) -> dict:
         # An access or completion this adds is checked against the PTX like any other.
         view = certify.assume_hand_fences(view)
         if why := _unsupported(kernel, view):
-            uncovered[view.channel] = why
+            uncovered[_name(view)] = why
         else:
             channels.append(_channel(kernel, view, offsets))
     return {
@@ -54,19 +54,26 @@ def export(kernel, *, steady_loads: bool = False) -> dict:
     }
 
 
+def _name(view: View) -> str:
+    return view.channel if view.slot is None else f"{view.channel}[{view.slot}]"
+
+
+def _bound(chan, side: str, view: View) -> list:
+    """The roles on one side of the view's channel, or of its slot."""
+    return [ri for ri, slot in chan.bound(side) if slot in (None, view.slot)]
+
+
 def _unsupported(kernel, view: View) -> str | None:
     """Why ``wdcheck`` has no model for the channel, or None."""
     chan = kernel._ws_chans[view.channel]
     ops = [op for role in view.roles for op in role.ops]
     if kernel.cluster.size > 1:
         return "clusters are outside the single-CTA PTX semantics"
-    if chan.fixed:
-        return "wdcheck follows rings, not fixed slots"
     for side, allowed in zip(SIDES, (("Tma", "Umma", "Threads"), ("Umma", "Threads")), strict=True):
-        bound = chan.bound(side)
-        if len(bound) != 1 or chan.epoch_walk(side, bound[0][0]) != (0, 1):
+        bound = _bound(chan, side, view)
+        if len(bound) != 1 or (not chan.fixed and chan.epoch_walk(side, bound[0]) != (0, 1)):
             return f"its {side} side is not one role that joins every epoch"
-        ((ri, _),) = bound
+        (ri,) = bound
         mech = certify.alias.mech_name(chan.mechanism(side, ri.role))
         if mech not in allowed:
             return f"its {side} side signals through {mech}, which wdcheck does not follow"
@@ -81,6 +88,10 @@ def _unsupported(kernel, view: View) -> str | None:
             return "it hands over both SMEM and TMEM"
         if chan.n != 1:
             return f"the PTX semantics has one TMEM cell, which cannot tell its {chan.n} stages apart"
+    ours = {buf.name for buf in chan.buffers.values()}
+    for name, buf in kernel._ws_smem_buffers.items():
+        if name not in ours and any(kernel._ws_smem_buffers[b].root is buf.root for b in ours):
+            return f"its stages share bytes with {name}, which the channel does not hand over"
     for buf in chan.buffers.values():
         if _stage_bytes(kernel._ws_results.smem[buf.name]) is None:
             return f"the stages of {buf.name} are not contiguous static byte ranges"
@@ -121,17 +132,21 @@ def _channel(kernel, view: View, offsets: dict[str, int]) -> dict:
     index = {role.name: i for i, role in enumerate(view.roles)}
     crews = {}
     for side in SIDES:
-        ((ri, _),) = chan.bound(side)
+        (ri,) = _bound(chan, side, view)
         mech = certify.alias.mech_name(chan.mechanism(side, ri.role)).lower()
         crews[side] = {"role": index[ri.name], "first": 32 * ri.first_warp, "lanes": ri.num_threads, "mech": mech}
     tables = {name: json.loads(view.chan[name]) for name in ("depth", "fullTo", "emptyTo", "fill", "word", "pair")}
+    # A slot is a ring of one stage.
+    slot = view.slot or 0
+    stages = [(offsets[buf.name], _stage_bytes(kernel._ws_results.smem[buf.name])) for buf in chan.buffers.values()]
     return {
-        "name": view.channel,
+        "name": _name(view),
         "fresh": chan.wait != "reuse",
         "tx": chan.producer.tx_bytes if isinstance(chan.producer, Tma) and not chan.buffers else None,
-        "full": kernel.barrier_offset(view.channel, "full"),
-        "empty": kernel.barrier_offset(view.channel, "empty"),
-        "bufs": [[offsets[buf.name], _stage_bytes(kernel._ws_results.smem[buf.name])] for buf in chan.buffers.values()],
+        "full": kernel.barrier_offset(view.channel, "full") + 8 * slot,
+        "empty": kernel.barrier_offset(view.channel, "empty") + 8 * slot,
+        # Two buffers may be views of the same bytes.
+        "bufs": [[start + slot * nbytes, nbytes] for start, nbytes in dict.fromkeys(stages)],
         "tmem": any(op.kind == "use" and op.effect.storage == "tmem" for role in view.roles for op in role.ops),
         **crews,
         "view": {

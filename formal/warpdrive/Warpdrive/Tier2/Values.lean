@@ -15,12 +15,16 @@ def Form.holds (l : Launch) (size : Nat) (f : Form) (c v : Nat) : Prop :=
   | .ptr => v = l.base + c ∧ c < size
   | .dsc => v = l.base / 16 + c ∧ 16 * c < size
   | .wide => v % 2 ^ 14 = l.base / 16 + c ∧ 16 * c < size
+  | .oct => v = l.base / 8 + c ∧ 8 * c < size
+  | .rank => v % 2 ^ 32 = l.fixed ownRank % 2 ^ 32
 
 def AVal.holds (l : Launch) (size : Nat) : AVal → Nat → Prop
   | .const n, v => Form.const.holds l size n v
   | .ptr c, v => Form.ptr.holds l size c v
   | .dsc c, v => Form.dsc.holds l size c v
   | .wide c, v => Form.wide.holds l size c v
+  | .oct c, v => Form.oct.holds l size c v
+  | .rank, v => Form.rank.holds l size 0 v
   | .any f cs, v => ∃ c ∈ cs, f.holds l size c v
 
 /-- What is known of a value, if anything, is true. -/
@@ -44,7 +48,8 @@ theorem consts_sound : ∀ {as : List (Option AVal)} {vs ns : List Nat}, KnowsAl
   | [], _ :: _, _, h, _ | _ :: _, [], _, h, _ => h.elim
   | a :: as, v :: vs, ns, ⟨k, h⟩, c => by
     match a with
-    | none | some (.ptr _) | some (.dsc _) | some (.wide _) | some (.any ..) => simp [consts] at c
+    | none | some (.ptr _) | some (.dsc _) | some (.wide _) | some (.oct _) | some .rank | some (.any ..) =>
+      simp [consts] at c
     | some (.const n) =>
       simp only [consts, Option.map_eq_some'] at c
       obtain ⟨ms, e, rfl⟩ := c
@@ -95,6 +100,53 @@ private theorem wide_sound (W : Window l size) {w v n c : Nat} (hw : 32 ≤ w) (
   simp only [AVal.fits, decide_eq_true_eq, AVal.holds, Form.holds] at f k ⊢
   rw [mod14 hw]; omega
 
+theorem swizzle_sound (W : Window l size) {op : Alu} {as : List (Option AVal)} {vs : List Nat}
+    (h : KnowsAll l size as vs) {x : AVal} (e : op.swizzle as = some x) (f : x.fits size = true) :
+    x.holds l size (op.eval vs) := by
+  have al := W.aligned
+  have ft := W.fits
+  unfold Alu.swizzle at e
+  split at e
+  · -- the shift of a swizzle
+    obtain ⟨v, w, rfl, k, k'⟩ := two h
+    split at e <;> cases e
+    rename_i hw
+    have k := k _ rfl; have k' := k' _ rfl
+    simp only [AVal.holds, Form.holds, Alu.eval, AVal.fits, decide_eq_true_eq] at k k' f ⊢
+    subst k'
+    rw [small hw (by omega), Nat.shiftRight_eq_div_pow]; omega
+  · -- its mask
+    obtain ⟨v, w, rfl, k, k'⟩ := two h
+    split at e <;> cases e
+    rename_i hn
+    have k := k _ rfl; have k' := k' _ rfl
+    simp only [AVal.holds, Form.holds, Alu.eval] at k k' ⊢
+    subst k'
+    have lt : v &&& w < 2 ^ 7 := Nat.and_lt_two_pow _ hn
+    rw [← Nat.mod_eq_of_lt lt, Nat.and_mod_two_pow, Nat.mod_eq_of_lt (show w < 2 ^ 7 from hn)]
+    congr 1; omega
+  · -- its xor
+    rename_i c
+    obtain ⟨v, w, rfl, k, k'⟩ := two h
+    split at e <;> cases e
+    rename_i hn
+    have k := k _ rfl; have k' := k' _ rfl
+    simp only [AVal.holds, Form.holds, Alu.eval, AVal.fits, decide_eq_true_eq] at k k' f ⊢
+    subst k
+    refine ⟨?_, f⟩
+    have d := Nat.xor_div_two_pow (a := v) (b := w) (n := 10)
+    have m := Nat.xor_mod_two_pow (a := v) (b := w) (n := 10)
+    rw [Nat.mod_eq_of_lt (show v < 2 ^ 10 from hn), show w % 2 ^ 10 = c % 1024 by omega] at m
+    rw [Nat.div_eq_of_lt (show v < 2 ^ 10 from hn), Nat.zero_xor] at d
+    omega
+  · -- this CTA's rank against itself
+    obtain ⟨v, w, rfl, k, k'⟩ := two h
+    cases e
+    have k := k _ rfl; have k' := k' _ rfl
+    simp only [AVal.holds, Form.holds] at k k'
+    simp [AVal.holds, Form.holds, Alu.eval, ofBool, Cmp.holds, k, k']
+  · cases e
+
 theorem known_sound (W : Window l size) {op : Alu} {as : List (Option AVal)} {vs : List Nat}
     (h : KnowsAll l size as vs) (nc : consts as = none) {x : AVal} (e : op.known as = some x) (f : x.fits size = true) :
     x.holds l size (op.eval vs) := by
@@ -115,6 +167,8 @@ theorem known_sound (W : Window l size) {op : Alu} {as : List (Option AVal)} {vs
     · rw [small hw (by omega)]; exact k
     · rw [small hw (by omega)]; exact k
     · rw [mod14 hw]; exact k
+    · rw [small hw (by omega)]; exact k
+    · rw [Nat.mod_mod_of_dvd _ (Nat.pow_dvd_pow 2 hw)]; exact k
   · obtain ⟨v, w, rfl, k, k'⟩ := two h
     split at e <;> cases e
     have := k' _ rfl; simp only [AVal.holds, Form.holds] at this; subst this
@@ -176,8 +230,11 @@ theorem known_sound (W : Window l size) {op : Alu} {as : List (Option AVal)} {vs
     subst k'
     suffices v &&& w = v by omega
     rename_i hm
-    rcases hm with ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩
+    rcases hm with ⟨rfl | rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩
     · have table : ∀ y < 256, (64 * y) &&& 16320 = 64 * y := by decide +kernel
+      have := table (v / 64) (by omega)
+      rwa [show 64 * (v / 64) = v by omega] at this
+    · have table : ∀ y < 256, (64 * y) &&& 32704 = 64 * y := by decide +kernel
       have := table (v / 64) (by omega)
       rwa [show 64 * (v / 64) = v by omega] at this
     · have table : ∀ y < 512, (32 * y) &&& 16352 = 32 * y := by decide +kernel
@@ -239,7 +296,7 @@ theorem known_sound (W : Window l size) {op : Alu} {as : List (Option AVal)} {vs
     split at e
     · rw [if_pos ‹_›]; exact k1 _ e
     · rw [if_neg ‹_›]; exact k2 _ e
-  · cases e
+  · exact swizzle_sound W h e f
 
 theorem Alu.abs_sound (W : Window l size) (op : Alu) {as : List (Option AVal)} {vs : List Nat}
     (h : KnowsAll l size as vs) : Knows l size (op.abs size as) (op.eval vs) := by

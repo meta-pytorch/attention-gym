@@ -55,8 +55,7 @@ structure Fits (C : Plan) (l : Launch) (s : State) (g : Ghost) (t : Nat) (a : Ab
   seen : ∀ w ∈ a.seen, w ∈ C.words ∧ 1 ≤ (s.word w).phase
   inited : ∀ w ∈ C.words, C.initBy.lookup w = some t → (w ∈ a.inited ↔ (s.word w).count ≠ 0)
   synced : a.synced = true ↔ 0 < (s.lane t).syncs
-  casts : a.casts = (s.lane t).casts ∨
-    ((C.casts.getD (t / 32) []).length ≤ a.casts ∧ (C.casts.getD (t / 32) []).length ≤ (s.lane t).casts)
+
   fenced : Fenced C a (s.lane t)
   ghost : a.ghost = g
 
@@ -72,7 +71,7 @@ theorem Fits.split {s g t} : ∀ {rs : List Nat} {a : Abs}, Fits C l s g t a →
         simp only [Abs.put, List.lookup_cons] at e'
         split at e'
         · rename_i q; cases e'; rw [eq_of_beq q]; exact Form.at_holds.mpr h
-        · exact H.env _ _ e', H.seen, H.inited, H.synced, H.casts, ⟨H.fenced.1, H.fenced.2⟩, H.ghost⟩
+        · exact H.env _ _ e', H.seen, H.inited, H.synced, ⟨H.fenced.1, H.fenced.2⟩, H.ghost⟩
       exact ⟨b, List.mem_flatMap.mpr ⟨c, m, bm⟩, H'⟩
     · exact H.split
 
@@ -90,7 +89,7 @@ theorem Fits.covers {s g t} {a b : Abs} (H : Fits C l s g t b) (h : a.covers b =
     | none => simp [q] at c
     | some u => exact AVal.holds_covers (by simpa only [q, Option.any_some] using c) (H.env r u q)
   rw [e]
-  exact ⟨env, H.seen, H.inited, H.synced, H.casts, ⟨H.fenced.1, H.fenced.2⟩, H.ghost⟩
+  exact ⟨env, H.seen, H.inited, H.synced, ⟨H.fenced.1, H.fenced.2⟩, H.ghost⟩
 
 section
 variable {s : State} {g : Ghost} {t : Nat} {a : Abs}
@@ -100,7 +99,7 @@ theorem val_sound (sz : 0 < C.size) (H : Env.sound l C.size a.env (s.lane t)) (x
   intro v h
   cases x <;> simp only [Abs.val, Option.some.injEq] at h
   · exact H _ _ h
-  case launch => cases h
+  case launch => split at h <;> cases h; subst_vars; rfl
   all_goals subst h; first | rfl | exact ⟨rfl, sz⟩
 
 theorem vals_sound (sz : 0 < C.size) (H : Env.sound l C.size a.env (s.lane t)) :
@@ -430,26 +429,36 @@ end
 
 /-! ## Acts -/
 
+theorem moved_sound {s : State} {t : Nat} {a : Abs} {x : Option Src} {n : Nat}
+    (D : Domain C.size C.steady C.bytes C.spans l) (sz : 0 < C.size)
+    (H : Env.sound l C.size a.env (s.lane t)) (h : C.moved t (s.lane t).pc a x = .ok n) : l.moved t (s.lane t) x = n := by
+  cases x with
+  | some x => exact number_sound sz H h
+  | none =>
+    simp only [Plan.moved] at h
+    split at h <;> cases h
+    rename_i hn; exact D.copies _ (lookup_mem hn)
+
 theorem act_sound {s : State} {t : Nat} {a : Abs} {i : Instr} {b : Act} (D : Domain C.size C.steady C.bytes C.spans l)
     (sz : 0 < C.size)
     (H : Env.sound l C.size a.env (s.lane t)) (h : C.act t (s.lane t).pc a i = .ok b) : i.act l t (s.lane t) = some b := by
   have W : Window l C.size := ⟨D.aligned, D.fits⟩
   cases i <;> simp only [Plan.act, bind, Except.bind, pure, Except.pure, reduceCtorEq] at h
-  case copy d w =>
-    split at h <;> try cases h
+  case copy d w n =>
+    split at h; · cases h
     rename_i n hn
-    split at h <;> try cases h
+    split at h; · cases h
     rename_i x hx
     split at h <;> cases h
     rename_i y hy
     simp only [Instr.act, (offset_sound W sz H hx).2.1, (offset_sound W sz H (barrier_sound W sz H hy).1).2.1,
-      D.copies _ (lookup_mem hn)]
-  case bulkStore x =>
-    split at h <;> try cases h
+      moved_sound D sz H hn]
+  case bulkStore x n =>
+    split at h; · cases h
     rename_i n hn
     split at h <;> cases h
     rename_i y hy
-    simp only [Instr.act, (offset_sound W sz H hy).2.1, D.copies _ (lookup_mem hn)]
+    simp only [Instr.act, (offset_sound W sz H hy).2.1, moved_sound D sz H hn]
   case mma x y desc =>
     split at h; · cases h
     split at h <;> try cases h
@@ -626,27 +635,27 @@ theorem step_safe {s : State} {g : Ghost} {t : Nat} {a : Abs} {lead next} (D : D
     split at hb; · cases hb
     rename_i nw
     exact H.fenced.waited (eq_false_of_ne_true nw) w h m
-  · rename_i x hi
+  · rename_i x _ hi
     obtain ⟨b, g', hb, hg, -, -⟩ := step_act hi rfl h
     simp only [Plan.act, bind, Except.bind, pure, Except.pure] at hb
-    split at hb <;> try cases hb
+    split at hb; · cases hb
     rename_i n hn
     split at hb <;> cases hb
     rename_i y hy
-    rw [sl, D.copies _ (lookup_mem hn)]
+    rw [sl, moved_sound D sz H.env hn]
     exact clear_span (offset_sound W sz H.env hy).1 (perform_clear hg)
-  · rename_i d x hi
+  · rename_i d x _ hi
     obtain ⟨b, g', hb, hg, sy, -⟩ := step_act hi rfl h
     simp only [Plan.act, bind, Except.bind, pure, Except.pure] at hb
-    split at hb <;> try cases hb
+    split at hb; · cases hb
     rename_i n hn
-    split at hb <;> try cases hb
+    split at hb; · cases hb
     rename_i y hy
     split at hb <;> cases hb
     rename_i w hw
     rintro (h | h)
     · exact good hw ((perform_word dp hg rfl).imp id fun c => ⟨c.1, sy c.2⟩) h
-    · rw [sl, D.copies _ (lookup_mem hn)] at h
+    · rw [sl, moved_sound D sz H.env hn] at h
       exact clear_span (offset_sound W sz H.env hy).1 (perform_clear hg) h
   · rename_i x y desc hi
     obtain ⟨b, g', hb, hg, -, -⟩ := step_act hi rfl h
