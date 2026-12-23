@@ -809,9 +809,112 @@ def unpacked(n, x, z, h):
     raw_store(cutlass.Int64(x.iterator.toint()), code)
 
 
+def offset_in(shape, stride, coordinate):
+    return cute.crd2idx(coordinate, cute.make_layout(shape, stride=stride))
+
+
+@cute.jit
+def digits(n, x, z, h):  # 4 * [0, 6) in base 7: up to 6 + 2 * 8, and not a multiple of 4
+    x[offset_in((7, 3), (1, 8), tid() % 6 * 4) + 9, h.index] = cutlass.Int32(0)
+
+
+@cute.jit
+def digits_past_the_stage(n, x, z, h):
+    x[offset_in((7, 3), (1, 8), tid() % 6 * 4) + 10, h.index] = cutlass.Int32(0)
+
+
+def store_part(x, h, threads, shape, start=0):
+    """Store the last element of a thread's part of a tensor of ``shape``, ``start`` elements into the stage. The
+    copy's tile has one element per thread. CuTe rounds up the number of tiles that cover the tensor."""
+    whole = cute.make_tensor(x.iterator + 32 * h.index + start, cute.make_layout(shape))
+    atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Int32)
+    values = cute.make_layout((1,) * len(threads))
+    copy = cute.make_tiled_copy_tv(atom, cute.make_layout(threads), values)
+    part = copy.get_slice(tid() % cute.size(threads)).partition_D(whole)
+    part[cute.size(part.layout) - 1] = cutlass.Int32(0)
+
+
+@cute.jit
+def sixteen_threads(n, x, z, h):
+    store_part(x, h, (16,), (32,))
+
+
+@cute.jit
+def twenty_four_threads(n, x, z, h):
+    store_part(x, h, (24,), (32,))
+
+
+@cute.jit
+def eight_threads(n, x, z, h):
+    store_part(x, h, (8,), (8,), start=24)
+
+
+@cute.jit
+def eight_threads_over_twelve(n, x, z, h):
+    store_part(x, h, (8,), (12,), start=20)
+
+
+@cute.jit
+def two_columns_of_threads(n, x, z, h):
+    store_part(x, h, (8, 2), (8, 4))
+
+
+@cute.jit
+def three_columns_of_threads(n, x, z, h):
+    store_part(x, h, (8, 3), (8, 4))
+
+
+@cute.jit
+def two_rows_of_threads(n, x, z, h):
+    store_part(x, h, (2, 8), (4, 8))
+
+
+@cute.jit
+def three_rows_of_threads(n, x, z, h):
+    store_part(x, h, (3, 8), (4, 8))
+
+
+@cute.jit
+def loop_by_four(n, x, z, h):
+    for i in cutlass.range(0, 32, 4, unroll=1):
+        x[i, h.index] = cutlass.Int32(0)
+
+
+@cute.jit
+def loop_past_the_largest_integer(n, x, z, h):
+    first = 2**31 - 3  # the next index wraps to a negative one, below the loop's end again
+    for i in cutlass.range(first, first + 2, 4, unroll=1):
+        x[i - first, h.index] = cutlass.Int32(0)
+
+
+def bulk_store(n, address, h):
+    h.access(read=True, by="tma")
+    code = "cp.async.bulk.global.shared::cta.bulk_group [$0], [$1], 64;"
+    inline_ptx(code, read_only_args=[cutlass.Int64(n), address])
+    bulk_commit_group()
+    bulk_wait_group(0)
+
+
+@cute.jit
+def bulk_from_first_half(n, x, z, h):
+    bulk_store(n, x.iterator.toint() + 128 * h.index ^ (tid() & 48), h)
+
+
+@cute.jit
+def bulk_from_second_half(n, x, z, h):
+    bulk_store(n, x.iterator.toint() + 128 * h.index + 64 ^ (tid() & 48), h)
+
+
+@cute.jit
+def swizzled_element(n, x, z, h):  # the tensor starts at byte 16, and its swizzle moves element 4 to 6: byte 40
+    layout = cute.make_composed_layout(cute.make_swizzle(1, 1, 1), 0, cute.make_layout(8))
+    cute.make_tensor(x.iterator + 32 * h.index + 4, layout)[4] = cutlass.Int32(0)
+
+
 STAYS_IN_STAGE = (
     *(remainder, tab, branch_bounds, seven_steps, byte_124),
     *(sign_extended_shift, zero_extended_remainder, wrapped_divisor_in_stage),
+    *(digits, sixteen_threads, eight_threads, two_columns_of_threads, two_rows_of_threads, loop_by_four),
 )
 MAY_LEAVE_STAGE = (
     *(eight_steps, n_steps, stage_plus_quotient, address_plus_quotient, quotient_of_another_role, unbounded),
@@ -819,6 +922,8 @@ MAY_LEAVE_STAGE = (
     *(vector_across_stages, byte_128, byte_before),
     *(zero_extended_shift, zero_extended_quotient, truncated_numerator),
     *(wrapped_divisor, wrapped_wide_divisor, wrapped_shift),
+    *(digits_past_the_stage, loop_past_the_largest_integer),
+    *(twenty_four_threads, eight_threads_over_twelve, three_columns_of_threads, three_rows_of_threads),
 )
 AFTER_RELEASE = (
     *(assigned_in_a_loop, assigned_for_the_next_trip, assigned_in_a_while, assigned_in_a_nest, rotated),
@@ -829,6 +934,11 @@ AFTER_RELEASE = (
 def padded():
     """Two 64-byte stages, 128 bytes apart. The bytes after each one may be another buffer's."""
     return cute.make_layout((16, 2), stride=(1, 32))
+
+
+def nine():
+    """Two 36-byte stages, 128 bytes apart."""
+    return cute.make_layout((9, 2), stride=(1, 32))
 
 
 def shifted():
@@ -849,6 +959,7 @@ def single():
 # or start past the buffer's first byte.
 STAGE_EDGES = (
     *((padded, 2, byte_60, True), (padded, 2, byte_64, False)),
+    *((None, 2, swizzled_element, True), (nine, 2, swizzled_element, False)),
     *((single, 1, byte_124, True), (single, 1, byte_128, False)),
     *((shifted, 1, byte_124, True), (shifted, 1, byte_128, False), (shifted, 1, byte_before, False)),
     *((backward, 1, byte_60, False),),
@@ -859,10 +970,10 @@ class RawAddress(RawBuffer):
     """The reader also runs ``held`` before it returns its stage and ``late`` after. ``layout`` is X's, of ``depth``
     stages."""
 
-    def __init__(self, held=None, late=None, layout=None, depth=2):
+    def __init__(self, held=None, late=None, layout=None, depth=2, commit_fence=None):
         super().__init__("")
         self.held, self.late, self.layout = held, late, layout
-        self.ring = Ring(depth, Threads, Threads, buffer=self.smem_plan["X"])
+        self.ring = Ring(depth, Threads, Threads, buffer=self.smem_plan["X"], commit_fence=commit_fence)
 
     def layouts(self):
         if self.layout is None:
@@ -972,6 +1083,13 @@ OPERAND = "async_relay mma_reuse"
             (partial(RawAddress, held=use, layout=layout, depth=depth), *expected, "")
             for layout, depth, use, inside in STAGE_EDGES
             for expected in [("proved", "") if inside else ("conditional", "raw_buffer")]
+        ),
+        *(
+            (partial(RawAddress, held=use, commit_fence="smem_async"), *expected, "")
+            for use, *expected in [
+                (bulk_from_first_half, "proved", ""),
+                (bulk_from_second_half, "conditional", "raw_buffer"),
+            ]
         ),
         (lambda: StoresForAsyncReader(Umma, None), "conditional", OPERAND, ""),
         (lambda: StoresForAsyncReader(Umma, ()), "refused", "", "write: producer signal at .*still owing smem_async"),
@@ -1187,7 +1305,7 @@ def test_contract_axioms():
         for f in ("Controls", "ComposeControls")
     )
     assert {"async_relay", "elected_lane", "mma_reuse", "wait_st", "contract_discriminates"} <= set(controls)
-    assert {"wraps", "miscounted", "unheard"} <= set(coupled)
+    assert {"wraps", "laps_with_accesses", "miscounted", "unheard"} <= set(coupled)
     composed = ("reach_cert", "every_take_granted", "coupled_race_free", "counted_programmed", "counted_arrivals")
     names = [
         *("certContract", "grant_of_words", "ring_grant", "ring_grant_single"),

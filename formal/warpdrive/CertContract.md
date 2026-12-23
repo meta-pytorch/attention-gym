@@ -1,6 +1,6 @@
 # The channel certificate: one theorem, instantiated by every compile
 
-**[Grade M](Verified.md), instantiated from each kernel's trace. Review: [accepted](#final-sign-off) at `e28d4196` for the traced role-program channel model, with explicit `Policy` flags, a trusted emitter and the `Grant` binding open. The [Step 2a changes](#step-2a-pending-re-review) came later and are not reviewed.**
+**[Grade M](Verified.md), instantiated from each kernel's trace. Review: [accepted](#final-sign-off) at `e28d4196` for the traced role-program channel model, with explicit `Policy` flags, a trusted emitter and the `Grant` binding open. The [Step 2a changes](#step-2a-pending-re-review) came later. A review of them required changes, which are made and not re-reviewed.**
 [Statement](Warpdrive/Cert/Spec.lean) · [Checker](Warpdrive/Cert/Check.lean) · [Proof](Warpdrive/Cert/Proof.lean) ·
 [Grant rule](Warpdrive/Cert/Grant.lean) · [Coupled words](Warpdrive/Cert/Compose.lean) ·
 [Controls](Warpdrive/Cert/Controls.lean) · [Coupled controls](Warpdrive/Cert/ComposeControls.lean) ·
@@ -106,7 +106,16 @@ its tables, an address it cannot follow, or a kernel without IR. The scan is par
 **Offsets have to be bounded.** The scan does not assume that a coordinate is in range. It computes the exact range of
 each integer ([`int_range.py`](../../attn_gym/warpdrive/int_range.py)) from constants, remainders, masks, trip counts and
 the branches around the access. The offset is the sum of all terms but `h.index * stage_stride`, so `h.index + tid // 32`
-or two small terms that add up past the stage are not shown.
+or two small terms that add up past the stage are not shown. Three cases need more than a sum of ranges:
+
+- **Swizzles.** A layout's swizzle applies to the offset from the tensor's first element, so only an offset that is a
+  multiple of the swizzle's period is known to stay put. Any other address may be anywhere in its swizzle block, as may
+  one that an XOR moved, and the access has to stay in the stage from the block's last byte.
+- **A thread's part of a tensor** (`partition_S`, `partition_D`, an MMA's `partition`) is inside the tensor only if whole
+  tiles fill it. CuTe rounds the number of tiles up: 24 threads over 32 elements get two tiles, 48 elements. Then the part
+  has no bound.
+- **A loop index** is below the loop's end only if one more step does not wrap. With a step above 1, an end near
+  `2**31`, or an unknown one, leaves the index with no bound.
 
 **Integers have the width and sign of their type.** A range is of the value the hardware computes: constants, divisors and
 shift amounts are wrapped to their width, `extui` reads its operand as unsigned, and `trunci` drops the high bits. A result
@@ -118,6 +127,10 @@ point into gets an access that proves nothing. One that moves inside its buffer 
 
 **Inline PTX is parsed into statements**, whatever whitespace or comments separate their parts. Code with a branch,
 a predicate operand or an operand that is read and written is unknown, as is any instruction outside the tables.
+
+**An index past the end of an unbound buffer is silent.** The scan reports the accesses of the buffers that a channel's
+stages may overlap, by name. If no channel binds Z, `z[n, 0]` with `n` out of range can land in X, and X's channel is still
+`proved`; `Report.boundaries` does not mention Z either. Bounds of such an access rest on its author.
 
 The scan assumes the launch that `launch_config` does: `tid.x` is below the kernel's thread count, `tid.y` and `tid.z` are
 0, and a CTA's rank is below the cluster's size. An indexed `h.data` is not in the scan. It still rests on its author
@@ -285,7 +298,9 @@ Each flag of `Policy` has a control on one fixed view, which checks with the fla
 `load_then_store`.
 
 [ComposeControls.lean](Warpdrive/Cert/ComposeControls.lean) runs the coupled machine: `wraps` completes three laps on two
-CTAs with arrivals landing out of order, and `miscounted` and `unheard` each break one hypothesis and reach a wait that
+CTAs with arrivals landing out of order. `laps_with_accesses` runs two laps of a view that checks under `{}`, with stores,
+bulk stores, fences, both arms of each branch and a retired lease, and applies `coupled_race_free` to a bulk store and the
+next lap's store to its stage. `miscounted` and `unheard` each break one hypothesis and reach a wait that
 passes without its grant.
 
 ## Run
@@ -309,7 +324,8 @@ PATH=$HOME/.elan/bin:$PATH pytest -n 6 test/warpdrive/test_formal_cert.py
 
 ## Step 2a (pending re-review)
 
-Changed after the [final sign-off](#final-sign-off), and not reviewed. `Spec.lean` changes only in docstrings.
+Changed after the [final sign-off](#final-sign-off). An independent review of `b14346ee` required changes to the scan; the
+[fixes](#fixes-after-the-step-2a-review) are not re-reviewed. `Spec.lean` changes only in docstrings.
 
 - **`raw_buffer`: 81 channels before, 10 after.** The emitter reads whole-buffer accesses
   [from the IR](#whole-buffer-tensors). `RAW_ANYWHERE` in the tests lists 13 accesses outside a lease, each still
@@ -333,6 +349,26 @@ Changed after the [final sign-off](#final-sign-off), and not reviewed. `Spec.lea
   is now the step from that machine to the PTX.
 - **From the sign-off's open list:** the docstrings of `Follows` and `HB`, and `issuer_reuse` in
   [Mutations](#mutations).
+
+### Fixes after the Step 2a review
+
+The review of `b14346ee` found four more ways to a false `proved`, each with an access that leaves its stage. All four are now
+`conditional` on `raw_buffer`.
+
+1. **A digit of a coordinate.** `4 * k % 7` was taken for a multiple of 4. It is a multiple only of the largest power of two
+   that divides both 4 and 7.
+2. **A thread's part of a tensor that whole tiles do not fill** was taken to be inside the tensor: 24 threads over 32
+   elements, 8 over 12, `(8, 3)` over `(8, 4)` and `(3, 8)` over `(4, 8)`.
+3. **An access longer than its alignment, from an XORed address.** The scan added its length to the address before the
+   XOR. It now adds it to the end of the XOR's block.
+4. **A swizzled tensor that starts inside a swizzle period.** The scan compared the address with the period, and not the
+   offset in the tensor.
+
+A loop index with a step above 1 may also wrap near `2**31`, which the scan did not consider. `laps_with_accesses` is new: before
+it, no control applied `coupled_race_free` to a run with accesses.
+
+`test_models` has 8 new uses that are now `conditional` and were `proved` at `b14346ee`, and 8 like them that stay in their
+stage and are `proved` in both. No shipped kernel's verdict changed, and `raw_buffer` is still named by 10 channels.
 
 ## Changes since the review
 

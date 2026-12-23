@@ -178,6 +178,8 @@ class Address:
 
     ``cases`` has one entry for each way the branches before it went. Its ``None`` is the range of the bytes past
     ``root``, and its ``(index, k)`` the range of what is left of them without the term ``k * index``, for a stage index.
+    Each covers wherever a swizzle has moved the address, if ``block`` divides ``k`` and the alignment of ``root``. ``block``
+    also counts a swizzle that the instruction applies to each address it touches.
     """
 
     root: str
@@ -453,11 +455,11 @@ class _Scan:
                 if len(todo) + len(cases) > 64:
                     return None
                 continue
-            ranges: dict[tuple[str, int] | None, Range] = {None: self.bounds(case)}
+            left: dict[tuple[str, int] | None, Linear] = {None: case}
             for name, k in case.terms:
                 if name in self.indices:
-                    ranges[name, k] = self.bounds(case.plus(Linear(terms=((name, 1),)), -k))
-            cases.append(ranges)
+                    left[name, k] = case.plus(Linear(terms=((name, 1),)), -k)
+            cases.append({key: int_range.blocks(self.bounds(rest), value.block) for key, rest in left.items()})
         return Address(value.root, value.shift, max(value.block, block), tuple(cases))
 
     # Regions
@@ -503,7 +505,8 @@ class _Scan:
         most = None  # trips
         if bits is not None and "unsignedCmp" not in op.text:
             start, stop, step = (self.exact(name, bits) for name in op.operands[:3])
-            if step[0] > 0:
+            # The index after the last must not wrap: it would be below ``stop`` again.
+            if step[0] > 0 and stop[1] - 1 + step[1] <= int_range.full(bits)[1]:
                 most = max(0, -((start[0] - stop[1]) // step[0]))
                 if start[0] < stop[1]:
                     self.ranges[index] = start[0], stop[1] - 1
@@ -767,13 +770,12 @@ class _Scan:
 
     def moved_in(self, kind: str, address: Value, offset: Linear | None) -> Value:
         """``address`` moved by a coordinate's ``offset`` in the layout of the tensor type ``kind``."""
-        swizzle = _layout_swizzle(kind)
-        moved = None
-        if isinstance(address, Linear) and offset is not None:
-            # A layout's swizzle counts its blocks from the tensor's first element.
-            if swizzle[0] == 1 or offset == Linear() or self.on_block(address, swizzle[0]):
-                moved = address.plus(offset)
-        return Lost(_roots(address)) if moved is None else self.swizzled(moved, swizzle)
+        block, period = _layout_swizzle(kind)
+        moved = address.plus(offset) if isinstance(address, Linear) and offset is not None else None
+        # A layout's swizzle applies to the offset: it leaves multiples of the period alone, wherever the tensor starts.
+        if moved is not None and any(k % period for k in (offset.const, *(k for _, k in offset.terms))):
+            moved = replace(moved, block=block) if self.on_block(address, block) else None
+        return Lost(_roots(address)) if moved is None else moved
 
     def unrooted(self, op: Op, inputs: list[Value]) -> None:
         """An operation that takes no address."""
@@ -787,7 +789,8 @@ class _Scan:
                 self.convert(op, inputs[0])
 
     def partition(self, op: Op, whole: Linear) -> None:
-        """A thread's part of a tile starts inside it, if the thread is one of those that the copy or the MMA names."""
+        """A thread's part of a tensor is inside the tensor if the thread is one of those that the copy or the MMA names,
+        and whole tiles fill the tensor. CuTe rounds their number up, so otherwise a part may end past the tensor."""
         out, (tiler, kind, *_), (part,) = op.results[0], *op.types
         ends = _extent_of(kind), _extent_of(part)
         parties = _parties(tiler)
@@ -796,6 +799,7 @@ class _Scan:
             and ends[0] >= ends[1]
             and _layout_swizzle(part)[0] == 1
             and parties is not None
+            and _fills(_tile(tiler, op.attribute("operand_id")), _layout(kind)[0])
             and len(op.operands) == 3
         ):
             thread = self.leaf(op.operands[2], op.types[0][2])
@@ -852,8 +856,8 @@ class _Scan:
         most, out, grain = 0, 1 << 32, self.grain(value)
         for n, d in modes:  # a digit in base n, times d
             most += min(hi, n - 1) * d
-            if grain % n:
-                out = min(out, self.grain(Linear(grain * d)))
+            if grain % n:  # else the digit is 0
+                out = min(out, self.grain(Linear((grain if hi < n else math.gcd(grain, n)) * d)))
             grain = max(grain // n, 1) if n & (n - 1) == 0 else 1
             hi //= n
         return most, out
@@ -880,7 +884,8 @@ class _Scan:
             return self.lose(op, roots)
         if name in ("arith.shrsi", "arith.shrui"):
             if x.shift == 0 and (n := self.shift(other, bits)) is not None:
-                return self.set(out, replace(x, shift=n, block=max(x.block, 1 << n)))
+                dropped = 1 if self.on_block(x, 1 << n) else 1 << n  # the low bits, unless they are 0
+                return self.set(out, replace(x, shift=n, block=max(x.block, dropped)))
             return self.lose(op, roots)
         constant = self.fixed_at(other, bits)
         if name == "arith.andi" and constant is not None:
@@ -1180,6 +1185,45 @@ def _parties(tiler: str) -> int | None:
         return math.prod(threads) if threads and all(type(n) is int for n in threads) else None
     found = re.search(r'num_cta = (\d+).*atom_layout_MNK = <"\(1,1,1\):\(0,0,0\)">', tiler)
     return int(found[1]) if found else None
+
+
+def _tile(tiler: str, operand: str | None) -> list[list[tuple]] | None:
+    """The tile of a tiled copy, or of an MMA for its ``operand``: for each mode of a tensor, the ``(size, stride)`` pairs
+    of the coordinates it takes. None if a thread's value may be outside it."""
+    if found := re.search(r"\bmma<(\d+)x(\d+)x(\d+), num_cta", tiler):
+        m, n, k = map(int, found.groups())
+        modes = {"0": (m, k), "1": (n, k), "2": (m, n)}.get(operand)
+        return modes and [[(size, 1)] for size in modes]
+    found = re.search(r'layout_copy_tv = <"([^":]*):([^":]*)">, tiler_mn = <"\[([^"]*)\]">', tiler)
+    modes = [mode.split(":") for mode in found[3].split(";")] if found else []
+    if not modes or any(len(mode) != 2 for mode in modes):
+        return None
+    tile = [list(_modes(_tree(shape), _tree(stride))) for shape, stride in modes]
+    sizes = [n for mode in tile for n, _ in mode]
+    last = _extent(_tree(found[1]), _tree(found[2]), 1)
+    if last is None or any(type(n) is not int for n in sizes) or last >= math.prod(sizes):
+        return None
+    return tile
+
+
+def _fills(tile: list[list[tuple]] | None, shape) -> bool:
+    """Whether copies of ``tile`` fill a tensor of ``shape`` and end where it does."""
+    modes = shape if isinstance(shape, tuple) else (shape,)
+    if tile is None or len(tile) > len(modes):
+        return False
+    for taken, mode in zip(tile, modes, strict=False):  # the tile has one element in the tensor's other modes
+        sizes = [n for n, _ in _modes(mode, None)]
+        taken = [(d, n) for n, d in taken if n != 1]
+        if any(type(x) is not int or x < 1 for x in (*sizes, *(x for pair in taken for x in pair))):
+            return False
+        span = 1  # how many coordinates the tile takes so far, with the copies that fill its gaps
+        for d, n in sorted(taken):
+            if d % span:
+                return False
+            span = d * n
+        if math.prod(sizes) % span:
+            return False
+    return True
 
 
 def _layout(kind: str) -> tuple | None:
