@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from attn_gym.warpdrive import ProtocolError, WarpSpecialized
+from attn_gym.warpdrive.fences import FENCE_KINDS
 from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
 from attn_gym.warpdrive.ptx_check import (
     capture_ptx,
@@ -66,6 +67,12 @@ def assert_checked_pipeline(op: WarpSpecialized, *, tma: tuple[str, ...] = ()) -
         assert checks.channels[name].tma == "verified", op.describe()
     assert "potential hazard" not in checks.aliases.values(), op.describe()
     assert "missing fence" not in checks.fences.values(), op.describe()
+    report = op._ws_results.fences
+    for side in report.results if report else ():
+        assert not side.umma_generic, side.describe()
+        assert not any(
+            reason.startswith((*FENCE_KINDS, "raw access by ", "TMEM use by ")) for reason in side.unverified
+        ), side.describe()
     assert checks.liveness not in (None, "error", "possible deadlock"), op.describe()
 
 

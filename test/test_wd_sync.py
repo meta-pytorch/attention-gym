@@ -52,7 +52,9 @@ COMPILE = {
     "kda_prep_prefill": "compile_kda_prep_prefill",
     "kda_recompute": "compile_kda_recompute",
     "kda_summary": "compile_kda_summary",
+    "mamba2_bprop128": "compile_mamba2_bprop128",
     "mamba2_bprop_summary": "compile_mamba2_bprop_summary",
+    "mamba2_gate_grad": "compile_mamba2_gate_grad",
     "mamba2_prefill": "compile_mamba2_prefill",
     "mamba2_recompute": "compile_mamba2_recompute",
 }
@@ -532,6 +534,32 @@ KERNELS += [
         {"has_bias": True, "dt_softplus": True},
     ),
     ("mamba2_bprop_summary", "Mamba2BpropSummary", ("fp16",), {}),
+    ("mamba2_gate_grad", "Mamba2GateGrad", ("bf16",), {}),
+    ("mamba2_gate_grad", "Mamba2GateGrad", ("fp16",), {}),
+    (
+        "mamba2_bprop128",
+        "Mamba2Bprop128",
+        ("bf16",),
+        {"has_d": True, "has_seed": True, "write_dstate": True, "final_bc": False, "range_safe": True},
+    ),
+    (
+        "mamba2_bprop128",
+        "Mamba2Bprop128",
+        ("fp16",),
+        {"has_d": True, "scalar_d": True, "final_bc": True, "range_safe": False},
+    ),
+    (
+        "mamba2_bprop128",
+        "Mamba2RowDotBprop128",
+        ("bf16",),
+        {"has_d": True, "has_seed": True, "write_dstate": True, "final_bc": False, "range_safe": True},
+    ),
+    (
+        "mamba2_bprop128",
+        "Mamba2RowDotBprop128",
+        ("fp16",),
+        {"final_bc": True, "range_safe": False},
+    ),
     ("gdn_prefill", "GdnPrefillCompute", ("bf16", "bf16", 128, 128, 1, True, True, False), {}),
     ("gdn_prefill", "GdnPrefillCompute", ("bf16", "bf16", 128, 64, 2, True, True, False), {}),
     (
@@ -724,6 +752,26 @@ FENCE_UNVERIFIED = {
     ),
     ("kda_bprop", "dgate commit_fence smem_async"): _GENERIC_TO_TMA,
     ("kda_bprop", "dv commit_fence smem_async"): _GENERIC_TO_UMMA + " and by a TMA store",
+    ("mamba2_gate_grad", "r release_fence tmem_load"): (
+        "epilogue holds R across a chunk's heads while acquiring/releasing Z per head; R loads are "
+        "covered and inner Z loads are ordered by z's own tmem_load release"
+    ),
+    ("mamba2_bprop128", "dx_out commit_fence smem_async"): (
+        "cg1's generic DX writes for TMA store are verified; concurrent dv/dk TMEM accesses inside "
+        "the hold are ordered by their own dv/dqk channels"
+    ),
+    ("mamba2_bprop128", "dq_out commit_fence smem_async"): (
+        "cg0's generic DR writes for TMA store are verified; concurrent dq/score/m TMEM accesses "
+        "inside the hold are ordered by dqk/scores/m_weight"
+    ),
+    ("mamba2_bprop128", "dk_out commit_fence smem_async"): (
+        "cg2's generic DK writes for TMA store are verified; concurrent dk TMEM reads inside the "
+        "hold are ordered by dqk"
+    ),
+    ("mamba2_bprop128", "dq_inter release_fence tmem_load+tmem_store"): (
+        "covered when cg0 rescales inter-chunk dQ in place; row-dot configs without an inter-chunk "
+        "rescale record no cg0 TMEM access on dq_inter"
+    ),
 }
 
 
