@@ -13,7 +13,8 @@ open FencePolicy (Kind)
 
 /-! ## Lexing -/
 
-def blank (c : Char) : Bool := c.isWhitespace
+/-- A form feed separates tokens for `ptxas`, though not for `Char.isWhitespace`. -/
+def blank (c : Char) : Bool := c.isWhitespace || c == '\x0c' || c == '\x0b'
 
 /-- Split at top-level commas: `{..}` and `[..]` keep theirs. -/
 def operands (s : String) : List String :=
@@ -270,7 +271,13 @@ def Body.instruction (b : Body) (line : Nat) (text : String) : Except String Bod
       | none => .error s!"line {line}: unknown guard {p}"
     else pure (none, text)
   let op := rest.takeWhile (!blank ·)
-  let args := operands (rest.drop op.length)
+  let tail := rest.drop op.length
+  -- `ptxas` takes `bar.sync .aligned` and `add.s32%r1, ...`.
+  -- Split at the blank, they would lose a modifier or an operand.
+  let joint (c : Char) := c == '.' || c == ':'
+  if joint op.back || joint (tail.dropWhile blank).front || !op.all fun c => c.isAlphanum || c == '_' || joint c then
+    .error s!"line {line}: cannot tell the opcode from the operands of {text}"
+  let args := operands tail
   let push (is : List Item) := { b with items := is.foldl (fun a i => a.push (i, line, text)) b.items }
   match op, args with
   | "bra", [l] => return push [.jump guard false (scopeLabel b.blocks l)]
@@ -326,6 +333,10 @@ def Body.declare (b : Body) (k : Nat) (s : String) : Except String Body := do
 def pragma (s : String) : Bool :=
   (inside ".pragma" ";" s).any fun a => (inside "\"" "\"" a).any fun a => !a.any (· == '"')
 
+/-- `.loc` with numbers only. -/
+def loc (s : String) : Bool :=
+  s.takeWhile (!blank ·) == ".loc" && (s.drop 4).all fun c => c.isDigit || blank c
+
 def Body.line (b : Body) (k : Nat) (s : String) : Except String Body := do
   if b.closed then .error s!"line {k}: text after the entry" else
   -- Ahead of every other case, or a declaration or a label could hide a statement.
@@ -337,7 +348,7 @@ def Body.line (b : Body) (k : Nat) (s : String) : Except String Body := do
     | [] => return { b with closed := true }
     | _ :: rest => return { b with blocks := rest }
   if head == ".reg" && s.endsWith ";" then return ← b.declare k s
-  if pragma s || head == ".loc" && (s.drop 4).all (fun c => c.isDigit || blank c) then return b
+  if pragma s || loc s then return b
   if s.endsWith ":" && (s.dropRight 1).all (fun c => c.isAlphanum || c == '_' || c == '$' || c == '%') then
     let l := scopeLabel b.blocks (s.dropRight 1)
     if b.labels.contains l then .error s!"line {k}: duplicate label {l}"
@@ -424,24 +435,61 @@ def threads (s : String) : Option Nat := do
   guard (y == 1 && z == 1 && 0 < x)
   return x
 
+def window : String := s!".extern .shared .align 1024 .b8 {shmem}[];"
+
+/-- `.param .u32 name` or `.param .align 64 .b8 name[128]`, with or without a comma. -/
+def param (s : String) : Bool :=
+  let number (n : String) := (literal 32 n).isSome
+  let named (type name : String) := (type.splitOn ".").length == 2 && type.startsWith "." && (bits type).isSome &&
+    match name.splitOn "[" with
+    | [x] => identifier x
+    | [x, n] => identifier x && (inside "" "]" n).any number
+    | _ => false
+  match (((inside "" "," s).getD s).split blank).filter (!·.isEmpty) with
+  | [".param", type, name] => named type name
+  | [".param", ".align", n, type, name] => number n && named type name
+  | _ => false
+
+/-- `.visible .entry name(`, with or without `.visible`. -/
+def entry (s : String) : Bool :=
+  (inside ".entry" "" ((inside ".visible" "" s).getD s)).any fun rest =>
+    ["", "(", "()"].any fun r => (inside "" r rest).any identifier
+
+/-- The lines that may stand ahead of the entry's `{`. Each form covers its whole line and has room for one directive
+only, so nothing can follow it unread. -/
+def header (s : String) : Bool :=
+  let head := s.takeWhile (!blank ·)
+  let rest := s.drop head.length
+  let plain (s : String) := s.all fun c => c.isAlphanum || c == '_' || c == ',' || blank c
+  if [".target", ".address_size", ".reqntid", ".maxntid", ".minnctapersm", ".maxnreg"].contains head then plain rest
+  else if head == ".version" then rest.all fun c => c.isDigit || c == '.' || blank c
+  else if head == ".file" then
+    match rest.split (· == '"') with
+    | [n, _, stamp] => plain n && plain stamp
+    | _ => false
+  else s == window || entry s || param s || pragma s || loc s || ["(", ")", ",", ";"].contains s
+
 def decode (text : String) : Except String Program := do
   if (text.splitOn "/*").length > 1 then .error "block comments are not modeled"
   let ls ← lines text
   let head := ls.takeWhile (·.2 != "{")
   -- `ptxas` takes a second `.reqntid` or window. Count without blanks, so that no layout hides one.
-  let flat := "".intercalate (head.flatMap fun l => l.2.split blank)
-  let count (directive : String) := (flat.splitOn directive).length - 1
+  let count (directive : String) (ls := head) :=
+    (("".intercalate (ls.flatMap fun l => l.2.split blank)).splitOn directive).length - 1
   for directive in [".entry", ".reqntid", ".extern.shared"] do
     if count directive != 1 then .error s!"expected one {directive}, not {count directive}"
   if count ".maxntid" > 1 then .error "expected at most one .maxntid"
-  if ls.any fun l => l.2.startsWith ".func" then .error "functions are not modeled"
+  -- With one entry, no function and no earlier brace, the body read below is the entry's.
+  if let some (k, _) := ls.find? fun l => count ".func" [l] != 0 then .error s!"line {k}: functions are not modeled"
+  if let some (k, s) := head.find? (·.2.any fun c => c == '{' || c == '}') then
+    .error s!"line {k}: a brace ahead of the entry's body: {s}"
   let some n := head.findSome? fun l => if l.2.startsWith ".reqntid " then threads l.2 else none
     | .error "no one-dimensional .reqntid"
-  let window := s!".extern .shared .align 1024 .b8 {shmem}[];"
   if !(head.any (·.2 == window)) then .error "no 1 KiB-aligned dynamic SMEM window"
   -- A parameter or a variable of the module could also take a name that the decoder reads by itself.
   if let some (k, s) := head.find? fun l => l.2.any (· == '%') || (l.2 != window && (l.2.splitOn shmem).length > 1) then
     .error s!"line {k}: takes the name of a register or of the SMEM window: {s}"
+  if let some (k, s) := head.find? (!header ·.2) then .error s!"line {k}: cannot read {s} in the module header"
   let body ← (ls.drop (head.length + 1)).foldlM (fun b (k, s) => b.line k s) ({} : Body)
   if !body.closed then .error "the entry is not closed"
   let source := body.items.map (·.2)

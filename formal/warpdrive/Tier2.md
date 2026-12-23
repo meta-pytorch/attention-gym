@@ -6,7 +6,7 @@ undefined step (V1) and no unordered conflict on its storage (V2), for every lau
 every interleaving and every trip count. No kernel has Lean of its own.
 
 **Stop-rule verdict: go, for `Gemm()`.** Both managed channels of the shipped GEMM pass in 3.4 s with zero
-lines of GEMM-specific Lean, and 33 broken copies of its PTX are refused with a line of the module. The result
+lines of GEMM-specific Lean, and 37 broken copies of its PTX are refused with a line of the module. The result
 is conditional on four named assumptions, and it is not yet broad: no other shipped kernel in the survey
 [below](#beyond-the-three-kernels) is verified.
 
@@ -26,8 +26,28 @@ registers and `%r7` by name in every scope, so it accepts only:
   leading zeros. An inner `%r7` is a register of its own. The window's name is refused, and so is every other `%` name.
 
 Any other declaration in the body, such as `.shared` or `.param`, is unreadable, and so is a parameter or a variable
-of the module that takes one of these names. The module must have one `.entry`, one `.reqntid`, one `.extern .shared`
-and at most one `.maxntid`. A string that holds `//` or a line break is unreadable.
+of the module that takes one of these names. A string that holds `//` or a line break is unreadable. So is an instruction
+with a blank inside its opcode, such as `bar.sync .aligned`, or none behind it, such as `add.s32%r1, ...`.
+
+The module header is every line ahead of the first line that is only `{`. That line must open the entry's body, so
+these rules apply, and breaking one is exit 2:
+
+- No `{` or `}` stands in the header, not even in a string.
+- `.func` stands nowhere in the module, whatever its linkage. A prototype such as `.extern .func __assertfail` counts.
+- The header has one `.entry`, one `.reqntid`, one `.extern .shared` and at most one `.maxntid`, counted with all
+  blanks removed. A form feed is a blank, as it is for `ptxas`, and so is a vertical tab.
+- Each header line has one of these forms from start to end. Any other line is unreadable, such as `.global`, `.const`
+  or a `.shared` variable, and so is a second directive on a line.
+
+| Header line | Form |
+| --- | --- |
+| `.version` | digits and dots |
+| `.target`, `.address_size`, `.reqntid`, `.maxntid`, `.minnctapersm`, `.maxnreg` | words, numbers and commas |
+| `.file`, `.loc`, `.pragma` | `.file 1 "a.py"` with an optional time stamp and size, `.loc` with numbers, `.pragma "...";` with one string |
+| the SMEM window | exactly `.extern .shared .align 1024 .b8 __dynamic_shmem__0[];` |
+| the entry | `.visible .entry name(`; `.visible` and the parenthesis are optional, and `()` may follow the name |
+| a parameter | `.param .u32 name` or `.param .align 64 .b8 name[128]`, with or without a comma |
+| punctuation | `(`, `)`, `,` or `;` alone |
 
 ## The theorem
 
@@ -184,6 +204,9 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | Commit to the next stage's EMPTY word, "repaired" in a nested block that declares its own `%r159` | `ab` | signals another mbarrier than its stage's |
 | The same with `.reg .b32 %r<2000>` in the nested block | module | parameterized declaration in a nested block |
 | The wrong word computed by a statement behind `.reg` or `.pragma`, or before a label, on one line | module | cannot read the line |
+| A write to the EMPTY word's register, with a form feed for the blank behind `add.s32` | both | unreadable operands |
+| `@p` on `tcgen05.dealloc`, with a blank ahead of its `.aligned` | module | cannot tell the opcode from the operands |
+| A write to the EMPTY word's register with no blank behind `add.s32` | module | cannot tell the opcode from the operands |
 | Commit through `%r2000`, with `%r2000` and `%r02000` declared one by one in the entry | module | the entry may declare only ranges |
 
 | Declaration added to `reuse-second` (exit 2) | Reason |
@@ -193,6 +216,10 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | `__dynamic_shmem__0` as a `.shared` variable of the entry, or `%laneid` behind a label, where no lane passes | cannot read the line |
 | `__dynamic_shmem__0` as a parameter | takes the name of the SMEM window |
 | A second `.reqntid`, `.maxntid`, `.extern .shared` or `.entry` | expected one |
+| The checked body given to a `.visible .func` or `.weak .func`, behind an entry whose one-line body races or stores out of bounds | functions are not modeled |
+| A one-line body, or a line with a brace, ahead of the entry's `{` | a brace ahead of the entry's body |
+| A second window written `.extern\f.shared` | expected one |
+| `.shared`, `.global`, `.const` or `.param` at module scope, alone or behind `.version`, `.pragma` or `.file` | cannot read the line in the module header |
 | `.reqntid` or `.shared` behind `.pragma "//";` or `.file 1 "//"` on one line | cannot read the line |
 
 ## Not claimed
@@ -219,7 +246,7 @@ Of the 19 kernels in `test_formal_cert.py`, only `gemm` is verified. What stops 
 | Kernels | Blocking pattern |
 | --- | --- |
 | 11 GDN and KDA kernels | Inline assembly on one line, such as `{ .reg .b16 l, h; mov.b32 {l, h}, %r280; ... }`: the decoder wants one statement per line. `mul.f32x2`, other `shfl.sync` and `vote.sync` forms and more `.shared` accesses wait behind it. |
-| `gdn_tinv` | A call block with a `.param` declaration, and text after the first entry. |
+| `gdn_tinv` | A `.func` prototype and `.global` strings in the header, a call block with a `.param` declaration, and text after the first entry. |
 | `pgemm_clc_pair`, `sparse_mla` | Clusters. The semantics has one CTA. |
 | 4 FA4 kernels | Not run: `flash_attn` is not installed in this environment. |
 
