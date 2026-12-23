@@ -57,7 +57,8 @@ def Names.reg (n : Names) (s : String) : Option Nat :=
   files.findSome? fun (pre, i) => do
     guard (s.startsWith pre)
     let ds := s.drop pre.length
-    guard (!ds.isEmpty && ds.all Char.isDigit)
+    -- `%r07` is another name than `%r7` and may not share its number.
+    guard (!ds.isEmpty && ds.all Char.isDigit && (ds == "0" || !ds.startsWith "0"))
     return 16 * (← ds.toNat?) + i
 
 def Names.isPred (n : Names) (s : String) : Bool := (n.locals.lookup s).isSome || ((n.reg s).any (· % 16 == 5))
@@ -287,6 +288,44 @@ def Body.instruction (b : Body) (line : Nat) (text : String) : Except String Bod
       | .nop => .op .nop
       | _ => .op (.bad s!"guarded {op}"))
 
+/-- An identifier (PTX ISA 9.5 §4.4). -/
+def identifier (s : String) : Bool :=
+  let follow (c : Char) := c.isAlphanum || c == '_' || c == '$'
+  match s.toList with
+  | [] => false
+  | c :: cs => cs.all follow && (c.isAlpha || ((c == '_' || c == '$' || c == '%') && !cs.isEmpty))
+
+/-- `%r<N>`, for a prefix in `files`. -/
+def range (s : String) : Bool :=
+  files.any fun (pre, _) => (inside (pre ++ "<") ">" s).any fun n => (literal 32 n).isSome
+
+/-- Whether a nested block may declare the register `s`. The decoder reads the SMEM window and the special registers by
+name in every scope, so no declaration may take such a name. Of the names with a `%`, only those in `files` are known
+to be no special register. -/
+def declarable (s : String) : Bool :=
+  identifier s && s != shmem && (!s.startsWith "%" || (({} : Names).reg s).isSome)
+
+/-- `.reg .type name, ...;`. The entry may declare ranges only: `Names.reg` numbers their registers by name. A nested
+block may declare single registers only: a range there would shadow the entry's. -/
+def Body.declare (b : Body) (k : Nat) (s : String) : Except String Body := do
+  let words := ((s.dropRight 1).splitOn ",").flatMap fun x => (x.split blank).filter (!·.isEmpty)
+  let _ :: type :: names := words | .error s!"line {k}: cannot read {s}"
+  if !type.startsWith "." || names.isEmpty then .error s!"line {k}: cannot read {s}"
+  match b.blocks with
+  | [] =>
+    if let some r := names.find? (!range ·) then
+      .error s!"line {k}: the entry may declare only register ranges like %r<8>, not {r}"
+    return b
+  | (id, regs) :: rest =>
+    if s.any (· == '<') then .error s!"line {k}: a parameterized register declaration in a nested block is not modeled"
+    if let some r := names.find? (!declarable ·) then .error s!"line {k}: a nested block may not declare {r}"
+    let fresh := names.mapIdx fun i r => (r, 16 * (1000000 * id + regs.length + i) + 15)
+    return { b with blocks := (id, fresh ++ regs) :: rest }
+
+/-- `.pragma "...";` with one string. -/
+def pragma (s : String) : Bool :=
+  (inside ".pragma" ";" s).any fun a => (inside "\"" "\"" a).any fun a => !a.any (· == '"')
+
 def Body.line (b : Body) (k : Nat) (s : String) : Except String Body := do
   if b.closed then .error s!"line {k}: text after the entry" else
   -- Ahead of every other case, or a declaration or a label could hide a statement.
@@ -297,21 +336,16 @@ def Body.line (b : Body) (k : Nat) (s : String) : Except String Body := do
     match b.blocks with
     | [] => return { b with closed := true }
     | _ :: rest => return { b with blocks := rest }
-  if head == ".reg" && s.endsWith ";" then
-    let words := (((s.dropRight 1).splitOn ",").flatMap fun x => (x.split blank).filter (!·.isEmpty)).drop 2
-    match b.blocks with
-    | [] => return b
-    | (id, regs) :: rest =>
-      -- `%r<N>` would shadow the entry's `%r0`, `%r1`, ..., which `Names.reg` resolves by number.
-      if s.any (· == '<') then .error s!"line {k}: a parameterized register declaration in a nested block is not modeled"
-      let fresh := words.mapIdx fun i r => (r, 16 * (1000000 * id + regs.length + i) + 15)
-      return { b with blocks := (id, fresh ++ regs) :: rest }
-  if head == ".pragma" && s.endsWith ";" || head == ".loc" && (s.drop 4).all (fun c => c.isDigit || blank c) then return b
+  if head == ".reg" && s.endsWith ";" then return ← b.declare k s
+  if pragma s || head == ".loc" && (s.drop 4).all (fun c => c.isDigit || blank c) then return b
   if s.endsWith ":" && (s.dropRight 1).all (fun c => c.isAlphanum || c == '_' || c == '$' || c == '%') then
     let l := scopeLabel b.blocks (s.dropRight 1)
     if b.labels.contains l then .error s!"line {k}: duplicate label {l}"
     return { b with labels := b.labels.insert l b.items.size }
-  if s.endsWith ";" then b.instruction k (s.dropRight 1).trim
+  -- Anything else, such as `.shared` or a `.reg` behind a label, may declare a name. As an unmodeled instruction it would
+  -- pass where no lane reaches it, and the name would be lost.
+  if s.endsWith ";" && (s.front == '@' || s.front.isLower) && !(s.replace "::" "").any (· == ':') then
+    b.instruction k (s.dropRight 1).trim
   else .error s!"line {k}: cannot read {s}"
 
 def Body.link (b : Body) : Except String (Array Instr) :=
@@ -381,7 +415,11 @@ def decode (text : String) : Except String Program := do
   if ls.any fun l => l.2.startsWith ".func" then .error "functions are not modeled"
   let some n := head.findSome? fun l => if l.2.startsWith ".reqntid " then threads l.2 else none
     | .error "no one-dimensional .reqntid"
-  if !(head.any (·.2 == s!".extern .shared .align 1024 .b8 {shmem}[];")) then .error "no 1 KiB-aligned dynamic SMEM window"
+  let window := s!".extern .shared .align 1024 .b8 {shmem}[];"
+  if !(head.any (·.2 == window)) then .error "no 1 KiB-aligned dynamic SMEM window"
+  -- A parameter or a variable of the module could also take a name that the decoder reads by itself.
+  if let some (k, s) := head.find? fun l => l.2.any (· == '%') || (l.2 != window && (l.2.splitOn shmem).length > 1) then
+    .error s!"line {k}: takes the name of a register or of the SMEM window: {s}"
   let body ← (ls.drop (head.length + 1)).foldlM (fun b (k, s) => b.line k s) ({} : Body)
   if !body.closed then .error "the entry is not closed"
   let source := body.items.map (·.2)

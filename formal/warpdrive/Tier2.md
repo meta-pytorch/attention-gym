@@ -6,7 +6,7 @@ undefined step (V1) and no unordered conflict on its storage (V2), for every lau
 every interleaving and every trip count. No kernel has Lean of its own.
 
 **Stop-rule verdict: go, for `Gemm()`.** Both managed channels of the shipped GEMM pass in 3.4 s with zero
-lines of GEMM-specific Lean, and 30 broken copies of its PTX are refused with a line of the module. The result
+lines of GEMM-specific Lean, and 33 broken copies of its PTX are refused with a line of the module. The result
 is conditional on four named assumptions, and it is not yet broad: no other shipped kernel in the survey
 [below](#beyond-the-three-kernels) is verified.
 
@@ -17,8 +17,16 @@ CUTE_DSL_ARCH=sm_100a CUDA_VISIBLE_DEVICES= pytest test/warpdrive/test_formal_ti
 
 `tier2_export.run(ptx, op)` writes the certificate and runs the binary. Exit 0 means that no channel is
 refused; an `uncovered` channel is not verified, so read the count line. Exit 1 is a refusal and exit 2 an
-unreadable input. That includes PTX the decoder cannot read line by line: two statements on one line, or a
-`%r<N>` declaration in a nested block, which would shadow the entry's registers.
+unreadable input. That includes PTX the decoder cannot read line by line, such as two statements on one line, and
+declarations that could give a name another meaning than the decoder does. It reads `__dynamic_shmem__0`, the special
+registers and `%r7` by name in every scope, so it accepts only:
+
+- in the entry, ranges such as `.reg .b32 %r<41>;`, with a prefix that NVVM uses;
+- in a nested block, single registers with a plain name such as `P1`, or with such a prefix and a number without
+  leading zeros. An inner `%r7` is a register of its own. The window's name is refused, and so is every other `%` name.
+
+Any other declaration in the body, such as `.shared` or `.param`, is unreadable, and so is a parameter or a variable
+of the module that takes one of these names.
 
 ## The theorem
 
@@ -84,7 +92,9 @@ instruction inside a loop of unknown length is refused.
    of the SMEM window. The search takes a copy's bytes and an operand's extent to be one stage of the buffer that
    the address starts in. The buffers and the window size come from the certificate; for a ring that names no buffer,
    that is its declared bytes per stage, placed by its first copy. Nothing compares the bytes with the copy's tensor
-   map, or an extent with the M, N and K of the MMA's instruction descriptor.
+   map, or an extent with the M, N and K of the MMA's instruction descriptor. Each MMA's operands are also taken to be
+   K-major with 128-byte swizzle, which the [row 0 rule](#what-counts-as-undefined-v1) needs. Nothing reads the
+   major-ness from the instruction descriptor or the swizzle mode from the operand descriptors.
 6. **The launch domain:** a 1 KiB-aligned SMEM window in the first 256 KiB; lanes numbered so that a lane's warp is
    `%tid.x / 32` and its `%laneid` is `%tid.x % 32`, which PTX does not promise; an `elect.sync` that always picks
    the same lane of a warp; and parameters and `%ctaid` that read the same in every lane.
@@ -173,6 +183,14 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | Commit to the next stage's EMPTY word, "repaired" in a nested block that declares its own `%r159` | `ab` | signals another mbarrier than its stage's |
 | The same with `.reg .b32 %r<2000>` in the nested block | module | parameterized declaration in a nested block |
 | The wrong word computed by a statement behind `.reg` or `.pragma`, or before a label, on one line | module | cannot read the line |
+| Commit through `%r2000`, with `%r2000` and `%r02000` declared one by one in the entry | module | the entry may declare only ranges |
+
+| Declaration added to `reuse-second` (exit 2) | Reason |
+| --- | --- |
+| `__dynamic_shmem__0` or `%laneid` as a register of a nested block | a nested block may not declare it |
+| `__dynamic_shmem__0` as a register of the entry | the entry may declare only ranges |
+| `__dynamic_shmem__0` as a `.shared` variable of the entry, or `%laneid` behind a label, where no lane passes | cannot read the line |
+| `__dynamic_shmem__0` as a parameter | takes the name of the SMEM window |
 
 ## Not claimed
 
@@ -198,7 +216,7 @@ Of the 19 kernels in `test_formal_cert.py`, only `gemm` is verified. What stops 
 | Kernels | Blocking pattern |
 | --- | --- |
 | 11 GDN and KDA kernels | Inline assembly on one line, such as `{ .reg .b16 l, h; mov.b32 {l, h}, %r280; ... }`: the decoder wants one statement per line. `mul.f32x2`, other `shfl.sync` and `vote.sync` forms and more `.shared` accesses wait behind it. |
-| `gdn_tinv` | Text after the first entry. |
+| `gdn_tinv` | A call block with a `.param` declaration, and text after the first entry. |
 | `pgemm_clc_pair`, `sparse_mla` | Clusters. The semantics has one CTA. |
 | 4 FA4 kernels | Not run: `flash_attn` is not installed in this environment. |
 
