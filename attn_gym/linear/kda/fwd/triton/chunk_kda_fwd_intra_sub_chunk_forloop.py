@@ -28,6 +28,7 @@ from attn_gym.linear.kda.utils import (
     exp2,
     gather,
 )
+from attn_gym.utils import cdiv, next_power_of_2
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
@@ -238,8 +239,8 @@ def chunk_kda_fwd_intra_diagonal(
         raise ValueError(f"the dense diagonal KDA stage requires complete chunks, got T={tokens}")
 
     subchunk_size = 16
-    subchunks = triton.cdiv(chunk_size, subchunk_size)
-    capacity = triton.cdiv(tokens, chunk_size) if metadata is None else metadata.capacity
+    subchunks = cdiv(chunk_size, subchunk_size)
+    capacity = cdiv(tokens, chunk_size) if metadata is None else metadata.capacity
     grid_chunks = min(get_device_properties(k.device).multi_processor_count, capacity)
     Aqk = torch.empty(
         (batch, tokens, heads, chunk_size),
@@ -274,7 +275,7 @@ def chunk_kda_fwd_intra_diagonal(
         K=key_dim,
         BT=chunk_size,
         BC=subchunk_size,
-        BK=triton.next_power_of_2(key_dim),
+        BK=next_power_of_2(key_dim),
         num_sequences=0 if metadata is None else metadata.cu_seqlens.shape[0] - 1,
         USE_GATHER=IS_GATHER_SUPPORTED,
         CAUSAL_NORMREF=True,

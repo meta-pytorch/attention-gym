@@ -25,6 +25,7 @@ from attn_gym.linear._delta_rule.paged_state import tensors_overlap, validate_pa
 from attn_gym.linear._delta_rule.replay_ops import check_replay_pack, check_replay_unpack
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import assert_packed_offsets
 from attn_gym.linear.types import ReplayState
+from attn_gym.utils import cdiv, next_power_of_2
 
 # Host arithmetic on this value yields ``tl.constexpr`` objects, which Triton treats as
 # compile-time constants even in runtime argument slots; cast such sizes with ``int()``.
@@ -406,7 +407,7 @@ def pack_paged_chunk_replay(
     # The pack kernel searches the requests over a power-of-two capacity and tests its last
     # 2 ** _SEARCH_TAIL_STEPS candidates at once, so the capacity must cover that tail. The
     # floor also lets decode batch sizes up to 128 share one variant.
-    search_capacity = triton.next_power_of_2(max(1 << _SEARCH_TAIL_STEPS, num_sequences))
+    search_capacity = next_power_of_2(max(1 << _SEARCH_TAIL_STEPS, num_sequences))
     search_offsets = replay_count.new_empty((search_capacity + 1,))
     output_route = q.new_empty((output_capacity,), dtype=torch.int64)
     tail_route = torch.empty_like(output_route)
@@ -414,7 +415,7 @@ def pack_paged_chunk_replay(
     row_layouts = _row_layouts(replay_caches, packs)
     route_block = 512
     launch_addressed(
-        _plan_kernel[(1 + triton.cdiv(output_capacity, route_block),)],
+        _plan_kernel[(1 + cdiv(output_capacity, route_block),)],
         replay_count,
         state_indices,
         has_initial_state if has_initial_state is not None else state_indices,
@@ -495,7 +496,7 @@ def unpack_paged_chunk_replay(
     launch_addressed(
         # One CTA per output row and per cache row hides latency on small steps. Past 1024
         # input tokens most rows commit no tail, so one CTA per token copies all five caches.
-        _unpack_kernel[(tokens + triton.cdiv(num_sequences, count_block), len(packs) + 1 if tokens <= 1024 else 2)],
+        _unpack_kernel[(tokens + cdiv(num_sequences, count_block), len(packs) + 1 if tokens <= 1024 else 2)],
         pack_output,
         out,
         output_route,

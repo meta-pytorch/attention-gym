@@ -31,6 +31,7 @@ from triton.language.extra import libdevice
 
 from attn_gym._backends.triton.utils import LN_2, LOG2_E, ptr_offset, reflect_ftz_option
 from attn_gym.linear.types import GateTransform
+from attn_gym.utils import cdiv, next_power_of_2
 
 # Matches ``torch.nn.functional.softplus``: above this input the identity is exact in FP32.
 SOFTPLUS_THRESHOLD = tl.constexpr(20.0)
@@ -285,7 +286,7 @@ def _element_stride(tensor: torch.Tensor) -> int:
 
 def _launch_config(channels: int, elements_per_program: int) -> tuple[int, int]:
     """Pick ``(BLOCK_ROWS, BLOCK_C)`` so one program covers ``elements_per_program`` elements."""
-    block_channels = min(triton.next_power_of_2(channels), MAX_BLOCK_CHANNELS)
+    block_channels = min(next_power_of_2(channels), MAX_BLOCK_CHANNELS)
     return max(1, elements_per_program // block_channels), block_channels
 
 
@@ -307,7 +308,7 @@ def _gate_transform_fwd_cuda(
     gate = torch.empty(shape, device=raw_gate.device, dtype=torch.float32)
     elements_per_program, num_warps = FWD_PROGRAM
     block_rows, block_channels = _launch_config(channels, elements_per_program)
-    gate_transform_fwd_kernel[(triton.cdiv(rows, block_rows), triton.cdiv(channels, block_channels))](
+    gate_transform_fwd_kernel[(cdiv(rows, block_rows), cdiv(channels, block_channels))](
         raw_gate,
         A_log,
         dt_bias,
@@ -350,7 +351,7 @@ def _gate_transform_bwd_cuda(
     d_raw_gate = torch.empty_like(raw_gate, memory_format=torch.contiguous_format)
     elements_per_program, num_warps = BWD_PROGRAM
     block_rows, block_channels = _launch_config(channels, elements_per_program)
-    row_blocks = triton.cdiv(rows, block_rows)
+    row_blocks = cdiv(rows, block_rows)
     d_gate_element_stride = _element_stride(d_gate)
     # Both parameter partials share one buffer so a single row reduction finishes them; the
     # separate `view(rb, H, D).sum((0, 2))` pattern was a slow strided reduce (2x the time).
@@ -358,7 +359,7 @@ def _gate_transform_bwd_cuda(
     # fake implementation describes.
     partials = torch.empty(2, row_blocks, channels, device=raw_gate.device, dtype=torch.float32)
     d_dt_bias_partial, d_A_log_partial = partials.unbind(0)
-    gate_transform_bwd_kernel[(row_blocks, triton.cdiv(channels, block_channels))](
+    gate_transform_bwd_kernel[(row_blocks, cdiv(channels, block_channels))](
         raw_gate,
         A_log,
         dt_bias,

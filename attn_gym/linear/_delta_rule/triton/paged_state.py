@@ -11,6 +11,7 @@ import triton.language as tl
 
 from attn_gym._backends.triton.utils import ptr_offset
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
+from attn_gym.utils import cdiv
 
 _BLOCK = 1024
 
@@ -95,7 +96,7 @@ def gather_paged_states(
     """Gather into contiguous ``out[N,H,V,K]``, converting to its dtype. A non-positive route
     or a zero entry in the optional bool/uint8 ``has_initial_state`` mask gathers zeros."""
     size = out.shape[1:].numel()
-    grid = (len(state_indices) * triton.cdiv(size, _BLOCK),)
+    grid = (len(state_indices) * cdiv(size, _BLOCK),)
     _move_state_tile[grid](
         state_cache, state_indices, has_initial_state, out, None, None, state_cache.stride(0), (), size, 1, 1, _BLOCK
     )
@@ -115,7 +116,7 @@ def scatter_paged_states(
     and zero the ``[T, H, V]`` output rows of sequences with a null route. Leave resumed slots
     untouched for empty sequences, or in boundary mode for any sequence without a full chunk."""
     size = final_state.shape[1:].numel()
-    grid = (len(state_indices) * triton.cdiv(size, _BLOCK),)
+    grid = (len(state_indices) * cdiv(size, _BLOCK),)
     _move_state_tile[grid](
         state_cache,
         state_indices,

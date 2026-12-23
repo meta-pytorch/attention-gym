@@ -26,6 +26,7 @@ from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
 )
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.linear._delta_rule.validation import validate_chunk_grid_y
+from attn_gym.utils import cdiv
 
 
 @triton.jit
@@ -526,7 +527,7 @@ def chunk_gdn_bwd_wy(
         raise ValueError("h and dh must have layout [chunk, H, K, V] (optionally prefixed by B=1)")
 
     groups = value_heads // key_heads
-    key_tiles = triton.cdiv(key_dim, block_key)
+    key_tiles = cdiv(key_dim, block_key)
     device = q.device
     d_q_expanded = torch.empty((batch, tokens, value_heads, key_dim), dtype=torch.float32, device=device)
     d_k_direct = torch.empty_like(d_q_expanded)

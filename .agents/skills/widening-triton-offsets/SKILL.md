@@ -59,7 +59,7 @@ element offsets to widen.
    with an int64 `base` and tile-local `key`/`value`.
 6. **Do not reject large layouts instead of addressing them.** Two limits are not addressing and
    stay: counts with an int32 ABI (tokens, sequences and documents in `cu_seqlens` and routing
-   tensors, CUDA grid dimensions), and TMA descriptors (`descriptor_extents_fit`: each size below
+   tensors, CUDA grid dimensions), and TMA descriptors (`can_use_tma`: each size below
    `2**31`). Where host code builds such a count from shapes, raise a `ValueError` from the shape
    metadata, as `dense_cu_seqlens` in `attn_gym/linear/_delta_rule/span.py` does.
 7. **Host code sizes its index tensors from counts, not from operand shapes**: pick `int32` or

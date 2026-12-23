@@ -40,6 +40,7 @@ from attn_gym._backends.triton.utils import (
     ptr_offset,
 )
 from attn_gym.linear.short_conv.validation import validate_inputs, validate_triton_activation
+from attn_gym.utils import cdiv, next_power_of_2
 
 # Rows per weight-gradient partial. Fixed, not tuned: it sets where the FP32 reduction splits.
 WEIGHT_GRAD_CHUNK = 64
@@ -439,11 +440,11 @@ def check_grid(op_name: str, device: torch.device, grid: tuple[int, ...], num_wa
 
 
 def forward_programs(batch: int, tokens: int, channels: int, meta) -> tuple[int]:
-    return (batch * triton.cdiv(tokens, meta["BLOCK_T"]) * triton.cdiv(channels, meta["BLOCK_C"]),)
+    return (batch * cdiv(tokens, meta["BLOCK_T"]) * cdiv(channels, meta["BLOCK_C"]),)
 
 
 def backward_programs(batch: int, tokens: int, channels: int, meta) -> tuple[int]:
-    return (batch * triton.cdiv(tokens, WEIGHT_GRAD_CHUNK) * triton.cdiv(channels, meta["BLOCK_C"]),)
+    return (batch * cdiv(tokens, WEIGHT_GRAD_CHUNK) * cdiv(channels, meta["BLOCK_C"]),)
 
 
 class Candidates(list):
@@ -477,7 +478,7 @@ def launchable_candidates(programs, configs: Candidates, x: torch.Tensor) -> lis
     if all(violations):
         raise ValueError(f"causal_conv1d(backend='fused') needs {violations[0]}; split the call")
     fitting = [config for config, violation in zip(configs, violations, strict=True) if violation is None]
-    width = max(triton.next_power_of_2(x.shape[2]), configs.smallest["BLOCK_C"])
+    width = max(next_power_of_2(x.shape[2]), configs.smallest["BLOCK_C"])
     return [config for config in fitting if config.kwargs["BLOCK_C"] <= width] or fitting
 
 
@@ -488,7 +489,7 @@ def candidate_tuner(kernel, programs, configs: Candidates) -> TritonTuner:
         x = args["x"]
         fits = tuple(violation is None for violation in grid_violations(programs, configs, x))
         # The winner moves with grid fill, so rows are bucketed by power of two.
-        rows = min(triton.next_power_of_2(x.shape[0] * x.shape[1]), 1 << 20)
+        rows = min(next_power_of_2(x.shape[0] * x.shape[1]), 1 << 20)
         presence = (args["cu_seqlens"] is not None, args["state"] is not None)
         return (x.dtype, args["C"], args["W"], args["SILU"], *presence, rows, fits)
 
@@ -625,13 +626,13 @@ def launch_backward(
     # Grids are checked from shape metadata before anything is allocated.
     launchable_candidates(backward_programs, BACKWARD_CONFIGS, x)
     if compute_state_grad:
-        state_block_c = min(triton.next_power_of_2(channels), 128)
-        state_grid = (num_sequences * triton.cdiv(channels, state_block_c),)
+        state_block_c = min(next_power_of_2(channels), 128)
+        state_grid = (num_sequences * cdiv(channels, state_block_c),)
         check_grid("causal_conv1d", x.device, state_grid, STATE_GRAD_WARPS)
     if grad_output.stride(-1) != 1:
         grad_output = grad_output.contiguous()
     grad_input = x.new_empty(x.shape)
-    chunks = triton.cdiv(tokens, WEIGHT_GRAD_CHUNK)
+    chunks = cdiv(tokens, WEIGHT_GRAD_CHUNK)
     partials = x.new_empty((batch, chunks, channels, width), dtype=torch.float32)
     specialization = launch_specialization(x, weight, activation, grad_output)
     weight_strides = strided_layout(weight)
@@ -684,7 +685,7 @@ def launch_backward(
             C=channels,
             W=width,
             SILU=specialization["SILU"],
-            BLOCK_H=triton.next_power_of_2(width - 1),
+            BLOCK_H=next_power_of_2(width - 1),
             BLOCK_C=state_block_c,
             num_warps=STATE_GRAD_WARPS,
             **LAUNCH_OPTIONS,

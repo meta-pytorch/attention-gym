@@ -21,6 +21,7 @@ from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     load_ragged_chunk_work,
 )
 from attn_gym.linear._delta_rule.validation import validate_chunk_grid_y
+from attn_gym.utils import cdiv
 
 
 @triton.jit(do_not_specialize=["T", "num_sequences"])
@@ -187,7 +188,7 @@ def chunk_gdn_fwd_output(
     output = torch.empty(v.shape, dtype=v.dtype, device=v.device)
 
     def grid(meta):
-        return (triton.cdiv(value_dim, meta["BV"]), chunks, value_heads)
+        return (cdiv(value_dim, meta["BV"]), chunks, value_heads)
 
     launch_addressed(
         _chunk_fwd_o[grid],

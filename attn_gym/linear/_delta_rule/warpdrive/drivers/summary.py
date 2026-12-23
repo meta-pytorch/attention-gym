@@ -39,7 +39,7 @@ from attn_gym._backends.triton.utils import launch_addressed, offset_strides
 from attn_gym._cu_seqlens import validate_cu_seqlens
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import assert_packed_offsets
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS
-from attn_gym.utils import cdiv, fork_join_streams
+from attn_gym.utils import cdiv, fork_join_streams, next_power_of_2
 
 from .. import (
     gdn_bprop_summary,
@@ -281,7 +281,7 @@ def split_sequence_block(sequences: int, device) -> int:
     """The power of two covering any split plan's ``sequences``, one per device so the per-piece
     kernels compile once: a split plan has at most half an SM count of them (NOTE [Summary split
     cost])."""
-    block = triton.next_power_of_2(_num_sm(device) // 2)
+    block = next_power_of_2(_num_sm(device) // 2)
     assert sequences <= block, "a split plan has at most half an SM count of sequences"
     return block
 
@@ -320,7 +320,7 @@ def _summary_rows(maps: torch.Tensor, cu_seqlens: torch.Tensor, bounds: torch.Te
             selected,
             sequences,
             heads,
-            triton.next_power_of_2(sequences),
+            next_power_of_2(sequences),
             rows - k,
             k,
             block,
@@ -367,7 +367,7 @@ class _Launch:
         device = cu_seqlens.device
         sequences = cu_seqlens.shape[0] - 1
         rows = 0 if bounds is None else bounds.shape[0]
-        row_block = max(1, triton.next_power_of_2(rows))
+        row_block = max(1, next_power_of_2(rows))
         span = summary_span(tokens, sequences, heads, device, b_t=chunk, cost=cost) if cost else 0
         work_count = int32(1, device)
         if not span:
@@ -404,7 +404,7 @@ class _Launch:
             capacity,
             heads,
             row_block,
-            triton.next_power_of_2(per_sequence),
+            next_power_of_2(per_sequence),
             WORK_ITEM_FIELDS,
             chunk,
             destinations,

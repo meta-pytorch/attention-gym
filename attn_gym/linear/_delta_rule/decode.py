@@ -49,6 +49,7 @@ from attn_gym.linear._delta_rule.triton.paged_state import resolve_paged_state
 
 # The in-kernel transform shares its definition with the standalone ``gate_transform`` op.
 from attn_gym.linear.types import GateTransform
+from attn_gym.utils import cdiv, next_power_of_2
 
 
 class DecodeLaunch(NamedTuple):
@@ -74,7 +75,7 @@ def _decode_launch_config(
 ) -> DecodeLaunch:
     """Select the launch for one-token decode."""
     if value_dim <= 32:
-        return DecodeLaunch(min(triton.next_power_of_2(value_dim), 8), 4)
+        return DecodeLaunch(min(next_power_of_2(value_dim), 8), 4)
 
     measured_shape = qkv_dtype is torch.bfloat16 and key_dim == value_dim == 128
     tuned_major = capability[0] if measured_shape else None
@@ -118,7 +119,7 @@ def _decode_launch_config(
     else:
         block_v = 16
         num_warps = 2 if sequence_heads <= 8 else 1
-    return DecodeLaunch(min(triton.next_power_of_2(value_dim), block_v), num_warps)
+    return DecodeLaunch(min(next_power_of_2(value_dim), block_v), num_warps)
 
 
 def _spec_decode_launch_config(
@@ -132,11 +133,11 @@ def _spec_decode_launch_config(
 ) -> tuple[int, int]:
     """Select (value tile, warps) for speculative decode."""
     if value_dim <= 32:
-        return min(triton.next_power_of_2(value_dim), 8), 4
+        return min(next_power_of_2(value_dim), 8), 4
     measured_shape = qkv_dtype is torch.bfloat16 and key_dim == value_dim == 128
     sequence_heads = sequences * heads
     if not measured_shape or capability != (10, 0):
-        return min(triton.next_power_of_2(value_dim), 16), 2 if sequence_heads <= 8 else 1
+        return min(next_power_of_2(value_dim), 16), 2 if sequence_heads <= 8 else 1
     # B200, L2-cold state, FP32 pool: BV8 once the grid is full, BV4 below that, BV2 for a
     # handful of multi-token sequence-heads. Crossovers follow sequence_heads and
     # sequence_heads * speculative_width identically across measured H/HK (32/16, 16/8, 8/4).
@@ -550,7 +551,7 @@ def launch_recurrent_delta_rule_decode(
         gate_kind,
         supports_maxnreg=torch.version.hip is None,
     )
-    grid = (triton.cdiv(value_dim, block_v * value_tiles) * batch * heads,)
+    grid = (cdiv(value_dim, block_v * value_tiles) * batch * heads,)
     _recurrent_delta_rule_decode_kernel[grid](
         packed_qkv,
         raw_gate,
@@ -571,7 +572,7 @@ def launch_recurrent_delta_rule_decode(
         HK=key_heads,
         K=key_dim,
         V=value_dim,
-        BK=triton.next_power_of_2(key_dim),
+        BK=next_power_of_2(key_dim),
         BV=block_v,
         USE_LOWER_BOUND=gate_transform is GateTransform.BOUNDED,
         SCALAR_GATE=gate_kind is GateKind.SCALAR,
@@ -634,7 +635,7 @@ def launch_recurrent_delta_rule_spec_decode(
         packed_qkv.dtype,
         (device.major, device.minor),
     )
-    grid = (triton.cdiv(value_dim, block_v) * num_sequences * heads,)
+    grid = (cdiv(value_dim, block_v) * num_sequences * heads,)
     launch_addressed(
         _recurrent_delta_rule_spec_decode_kernel[grid],
         packed_qkv,
@@ -661,7 +662,7 @@ def launch_recurrent_delta_rule_spec_decode(
         HK=key_heads,
         K=key_dim,
         V=value_dim,
-        BK=triton.next_power_of_2(key_dim),
+        BK=next_power_of_2(key_dim),
         BV=block_v,
         BATCH_INVARIANT=batch_invariant,
         num_warps=num_warps,

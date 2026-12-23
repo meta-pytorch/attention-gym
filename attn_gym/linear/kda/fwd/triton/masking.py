@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from attn_gym.utils import cdiv
+
 
 @triton.jit
 def _mask_inactive_rows_kernel(x, active_mask, out, cols, BLOCK: tl.constexpr):
@@ -27,7 +29,7 @@ def mask_inactive_rows(x: torch.Tensor, active_mask: torch.Tensor) -> torch.Tens
         return torch.empty_like(x)
     cols = x.numel() // tokens
     block = 2048
-    column_tiles = triton.cdiv(cols, block)
+    column_tiles = cdiv(cols, block)
     if tokens >= 2**31 or column_tiles >= 2**16:
         # CUDA grid X and Y cannot represent these row/tile counts.
         return torch.where(active_mask.view(1, tokens, *((1,) * (x.ndim - 2))), x, 0)

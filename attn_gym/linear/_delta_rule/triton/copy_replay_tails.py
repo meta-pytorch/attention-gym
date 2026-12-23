@@ -19,6 +19,7 @@ from attn_gym.linear._delta_rule.validation import (
     validate_replay_state,
 )
 from attn_gym.linear.types import ReplayState
+from attn_gym.utils import cdiv
 
 
 # Triton specializes integers inside tuples even under do_not_specialize. Any input stride
@@ -209,8 +210,8 @@ def copy_replay_tails_cuda(
     widths = tuple(t.stride(1) for t in replay[:-1])
     dims = tuple(t.shape[3] if t.ndim == 4 else 1 for t in inputs)
     block_t, block_f = 8, 64
-    feature_tiles = triton.cdiv(max(widths), block_f)
-    grid = (num_sequences * feature_tiles, triton.cdiv(DEFAULT_CHUNK_SIZE, block_t))
+    feature_tiles = cdiv(max(widths), block_f)
+    grid = (num_sequences * feature_tiles, cdiv(DEFAULT_CHUNK_SIZE, block_t))
     input_strides = (*q.stride()[1:], *k.stride()[1:], *v.stride()[1:], *_token_strides(gate)[1:], *beta.stride()[1:])
     _copy_replay_tails_kernel[grid](
         inputs,

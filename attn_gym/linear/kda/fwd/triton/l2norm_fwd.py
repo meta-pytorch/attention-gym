@@ -13,6 +13,7 @@ from attn_gym._backends.triton.utils import fixed_tree_sum, ptr_offset
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear.types import L2NORM_OPTION_SPEC, L2NormKernelOptions
 from attn_gym.types import validate_kernel_options
+from attn_gym.utils import cdiv, next_power_of_2
 
 # A Triton pointer does not carry tensor shape or stride metadata. The registered-operator
 # boundary keeps runtime stride tuples opaque to Dynamo while preserving ptr_offset indexing.
@@ -124,7 +125,7 @@ def _l2norm_fwd_cuda(
     rows = x.numel() // head_dim
     output = torch.empty(rows, head_dim, dtype=x.dtype, device=x.device)
     rstd = torch.empty(rows, dtype=torch.float32, device=x.device)
-    block_dim = triton.next_power_of_2(head_dim)
+    block_dim = next_power_of_2(head_dim)
     major = get_device_properties(x.device).major
     has_decode_metadata_shape = cu_seqlens is not None and cu_seqlens.shape[0] == tokens + 1
     measured_decode_shape = x.dtype is torch.bfloat16 and head_dim == 128 and has_decode_metadata_shape
@@ -133,7 +134,7 @@ def _l2norm_fwd_cuda(
         tuned_major = major
     block_tokens, num_warps = _l2norm_launch_config(rows, tuned_major)
     row_stride = _l2norm_row_stride(x)
-    l2norm_fwd_kernel[(triton.cdiv(rows, block_tokens),)](
+    l2norm_fwd_kernel[(cdiv(rows, block_tokens),)](
         x,
         output,
         rstd,
@@ -195,8 +196,8 @@ def _l2norm_bwd_cuda(
     _, tokens, heads, head_dim = x.shape
     rows = x.numel() // head_dim
     d_input = torch.empty(rows, head_dim, dtype=x.dtype, device=x.device)
-    block_dim = triton.next_power_of_2(head_dim)
-    grid = lambda meta: (triton.cdiv(rows, meta["BT"]),)
+    block_dim = next_power_of_2(head_dim)
+    grid = lambda meta: (cdiv(rows, meta["BT"]),)
     row_stride = _l2norm_row_stride(x)
     dy_row_stride = _l2norm_row_stride(d_output)
     L2NORM_BWD[grid](

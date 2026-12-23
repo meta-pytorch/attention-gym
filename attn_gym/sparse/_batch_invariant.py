@@ -19,6 +19,7 @@ from attn_gym._backends.triton.utils import (
     offset_strides,
     ptr_offset,
 )
+from attn_gym.utils import cdiv, next_power_of_2
 
 from .gather_attn.impl.triton.primitives import online_softmax_update, resolve_selected_rows
 
@@ -357,14 +358,14 @@ def _launch(
         *((0, 0, 0) if lse is None else lse.stride()),
     )
     shared_memory = get_device_properties(query.device.index).shared_memory_per_block_optin
-    block_d = max(16, triton.next_power_of_2(dim))
-    block_v = max(16, triton.next_power_of_2(dim_v))
+    block_d = max(16, next_power_of_2(dim))
+    block_v = max(16, next_power_of_2(dim_v))
     block_n = _key_tile(query.dtype, block_d, block_v, shared_memory)
     wide_counts = tokens + indices.shape[-1] + block_n - 1 >= 2**31
     if table is not None:
         wide_counts |= max(table.shape[1] * key.shape[1], window_table.shape[1] * local_key.shape[1]) >= 2**31
     head_tile = _head_tile(query.dtype, dim, dim_v, shared_memory)
-    head_tiles = kv_heads * triton.cdiv(heads // kv_heads, head_tile)
+    head_tiles = kv_heads * cdiv(heads // kv_heads, head_tile)
     # CUDA grid Y is limited to 65535; keep the full token range on grid X.
     for batch_start in range(0, batch, 65535):
         grid = (tokens, min(65535, batch - batch_start), head_tiles)
@@ -385,7 +386,7 @@ def _launch(
             DR=dim_r,
             BD=block_d,
             BV=block_v,
-            BR=max(16, triton.next_power_of_2(dim_r)),
+            BR=max(16, next_power_of_2(dim_r)),
             BN=block_n,
             BH=head_tile,
             WINDOW=window,
