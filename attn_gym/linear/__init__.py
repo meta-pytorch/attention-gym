@@ -24,6 +24,7 @@ from attn_gym.linear.kda import (
 )
 from attn_gym.linear.short_conv import causal_conv1d, causal_conv1d_decode, paged_causal_conv1d
 from attn_gym.linear.types import (
+    DecodeKernelOptions,
     GateTransform,
     Impl,
     RecurrentKernelOptions,
@@ -56,6 +57,7 @@ GDN_OPS = [
 
 # Model-agnostic building blocks.
 GENERIC_OPS = [
+    "DecodeKernelOptions",
     "GateTransform",
     "Impl",
     "KernelOptions",

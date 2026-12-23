@@ -18,9 +18,10 @@ from attn_gym.linear._delta_rule.recurrent_ops import (
     recurrent_fwd_no_state_fake,
     recurrent_fwd_paged_fake,
 )
-from attn_gym.linear._delta_rule.validation import require_inference_only
+from attn_gym.linear._delta_rule.validation import require_inference_only, unpack_spec_decode, validate_decode_op
 from attn_gym.linear._lazy import register_lazy_cuda_impls
 from attn_gym.linear.kda.validation import validate_persistent_schedule
+from attn_gym.linear.types import SpecDecodeCheckpoints
 
 # Fixed-arity schema pairs avoid optional outputs on hot paths. ``fastmath`` is the trailing
 # defaulted argument so positional callers of the original schema keep working.
@@ -92,10 +93,11 @@ torch.library.define(
     " bool batch_invariant) -> Tensor",
 )
 torch.library.define(
-    "attn_gym::kda_recurrent_decode",
+    "attn_gym::kda_recurrent_decode_v2",
     "(Tensor packed_qkv, Tensor raw_gate, Tensor raw_beta, Tensor A_log, Tensor dt_bias,"
     " Tensor(a!) state_cache, Tensor state_indices, Tensor? has_initial_state, Tensor(b!) out,"
-    " float lower_bound, bool use_lower_bound, float scale, bool batch_invariant=False) -> ()",
+    ' float lower_bound, bool use_lower_bound, float scale, bool batch_invariant=False, str backend="auto",'
+    " Tensor? cu_seqlens=None, Tensor? checkpoint_slots=None) -> ()",
 )
 
 _DELTA_H_ARGS = (
@@ -160,8 +162,11 @@ register_lazy_cuda_impls(
         "kda_recurrent_fwd": "_kda_recurrent_fwd_cuda",
         "kda_recurrent_fwd_no_state": "_kda_recurrent_fwd_no_state_cuda",
         "kda_recurrent_fwd_paged": "_kda_recurrent_fwd_paged_cuda",
-        "kda_recurrent_decode": "_kda_recurrent_decode_cuda",
     },
+)
+register_lazy_cuda_impls(
+    lambda: importlib.import_module("attn_gym.linear.kda.impl.decode"),
+    {"kda_recurrent_decode_v2": "decode_cuda"},
 )
 register_lazy_cuda_impls(
     _delta_h_backend,
@@ -382,7 +387,7 @@ torch.library.register_fake("attn_gym::kda_recurrent_fwd_no_state", recurrent_fw
 torch.library.register_fake("attn_gym::kda_recurrent_fwd_paged", recurrent_fwd_paged_fake)
 
 
-@torch.library.register_fake("attn_gym::kda_recurrent_decode")
+@torch.library.register_fake("attn_gym::kda_recurrent_decode_v2")
 def _recurrent_decode_fake(
     packed_qkv: torch.Tensor,
     raw_gate: torch.Tensor,
@@ -397,8 +402,13 @@ def _recurrent_decode_fake(
     use_lower_bound: bool,
     scale: float,
     batch_invariant: bool = False,
+    backend: str = "auto",
+    cu_seqlens: torch.Tensor | None = None,
+    checkpoint_slots: torch.Tensor | None = None,
 ) -> None:
-    del (
+    """Validate operands and options while tracing; the op returns nothing and mutates preallocated buffers."""
+    del batch_invariant
+    validate_decode_op(
         packed_qkv,
         raw_gate,
         raw_beta,
@@ -408,10 +418,14 @@ def _recurrent_decode_fake(
         state_indices,
         has_initial_state,
         out,
-        lower_bound,
-        use_lower_bound,
-        scale,
-        batch_invariant,
+        scalar_gate=False,
+        use_lower_bound=use_lower_bound,
+        lower_bound=lower_bound,
+        scale=scale,
+        backend=backend,
+        cu_seqlens=cu_seqlens,
+        checkpoint_slots=checkpoint_slots,
+        op_name="recurrent_kda_decode",
     )
 
 
@@ -488,7 +502,7 @@ chunk_bwd_with_state_grad_op = torch.ops.attn_gym.kda_chunk_bwd_with_state_grad.
 recurrent_fwd_op = torch.ops.attn_gym.kda_recurrent_fwd.default
 recurrent_fwd_no_state_op = torch.ops.attn_gym.kda_recurrent_fwd_no_state.default
 recurrent_fwd_paged_op = torch.ops.attn_gym.kda_recurrent_fwd_paged.default
-recurrent_decode_op = torch.ops.attn_gym.kda_recurrent_decode.default
+recurrent_decode_op = torch.ops.attn_gym.kda_recurrent_decode_v2.default
 delta_h_op = torch.ops.attn_gym.kda_delta_h.default
 delta_h_with_state_op = torch.ops.attn_gym.kda_delta_h_with_state.default
 delta_h_paged_op = torch.ops.attn_gym.kda_delta_h_paged.default
@@ -557,13 +571,15 @@ def recurrent_decode_forward(
     state_cache: torch.Tensor,
     state_indices: torch.Tensor,
     has_initial_state: torch.Tensor | None,
+    spec_decode: SpecDecodeCheckpoints | None,
     out: torch.Tensor,
     lower_bound: float,
     use_lower_bound: bool,
     scale: float,
     batch_invariant: bool,
+    backend: str,
 ) -> torch.Tensor:
-    """Invoke the lazily loaded fused decode implementation."""
+    """Run either decode mode through the same mutable operator."""
     if not packed_qkv.is_cuda:
         raise ValueError("recurrent_kda_decode requires CUDA tensors")
     require_inference_only(
@@ -571,6 +587,7 @@ def recurrent_decode_forward(
         "recurrent_kda_decode is inference-only and has no backward; "
         "call under torch.no_grad() / torch.inference_mode()",
     )
+    cu_seqlens, checkpoint_slots = unpack_spec_decode(spec_decode)
     recurrent_decode_op(
         packed_qkv,
         raw_gate,
@@ -585,6 +602,9 @@ def recurrent_decode_forward(
         use_lower_bound,
         scale,
         batch_invariant,
+        backend,
+        cu_seqlens,
+        checkpoint_slots,
     )
     return out
 

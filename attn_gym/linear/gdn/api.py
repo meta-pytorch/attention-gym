@@ -14,11 +14,11 @@ from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.replay import copy_replay_tails
 from attn_gym.linear._delta_rule.state_checkpoints import validate_state_checkpoints
 from attn_gym.linear._delta_rule.validation import (
+    allocate_decode_out,
     resolve_chunk_backend,
     resolve_chunk_kernel_options,
-    resolve_decode_out,
+    resolve_decode_scale,
     resolve_scale,
-    validate_decode_inputs,
 )
 from attn_gym.linear.gdn.impl.reference import chunk_forward, recurrent_forward
 from attn_gym.linear.gdn.impl.warpdrive import chunk_forward as warpdrive_chunk_forward
@@ -29,8 +29,10 @@ from attn_gym.linear.gdn.ops import recurrent_decode_forward
 from attn_gym.linear.gdn.ops import recurrent_forward as fused_recurrent_forward
 from attn_gym.linear.gdn.validation import cast_to_kernel_dtypes, validate_gdn_inputs
 from attn_gym.linear.types import (
+    DECODE_OPTION_SPEC,
     GDN_KERNEL_OPTION_SPEC,
     RECURRENT_OPTION_SPEC,
+    DecodeKernelOptions,
     Impl,
     RecurrentKernelOptions,
     ReplayState,
@@ -39,7 +41,7 @@ from attn_gym.linear.types import (
     resolve_impl,
 )
 from attn_gym.linear.types import GDNKernelOptions as KernelOptions
-from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
+from attn_gym.types import validate_kernel_options
 
 
 def chunk_gdn(
@@ -90,7 +92,7 @@ def chunk_gdn(
             and equal ``K = V`` of 64 or 128; ``"reference"`` uses eager PyTorch.
         kernel_options: Passed unchanged to registered handlers. On CUDA, ``"backend": "auto"``
             (default) uses warpdrive on supported SM100-family
-            GPUs with CuTeDSL installed, and Triton elsewhere. Select ``"fused"`` or
+            GPUs with CuTeDSL and TVM-FFI installed, and Triton elsewhere. Select ``"fused"`` or
             ``"warpdrive"`` to require that backend (see "Chunk backend selection" in
             ``docs/linear.md``). With an explicit warpdrive backend,
             ``split_forward`` and ``split_backward`` enable approximate forgetting-horizon
@@ -470,11 +472,11 @@ def recurrent_gdn_decode(
     spec_decode: SpecDecodeCheckpoints | None = None,
     scale: float | None = None,
     out: torch.Tensor | None = None,
-    kernel_options: BatchInvariantOptions | None = None,
+    kernel_options: DecodeKernelOptions | None = None,
 ) -> torch.Tensor:
     """Run ordinary or speculative paged GDN decode with fused preprocessing.
 
-    One Triton kernel slices the post-convolution QKV buffer, computes the gate as
+    One kernel slices the post-convolution QKV buffer, computes the gate as
     ``-exp(A_log) * softplus(raw_gate + dt_bias)`` and the write gate as
     ``sigmoid(raw_beta)``, L2-normalizes q and k, and advances the selected cache
     slots in place, so serving callers launch no separate elementwise kernels.
@@ -493,7 +495,7 @@ def recurrent_gdn_decode(
             Slots may have padding between them but each ``[H, V, K]`` row must be dense.
             Recurrence math remains FP32 and the updated state is cast to the pool dtype.
             ``K`` must be at most 256.
-        state_indices: Contiguous int32 slot indices, one per sequence: ``[B]`` for
+        state_indices: Int32 slot indices (possibly strided), one per sequence: ``[B]`` for
             ordinary decode, ``[N]`` read slots for speculative decode. Non-positive indices
             are padding/null entries: they produce zero output and leave the cache
             untouched. Every positive index must be in ``[1, num_slots)``. Positive slots
@@ -514,8 +516,12 @@ def recurrent_gdn_decode(
         out: Optional caller-owned contiguous output buffer shaped ``[1, T, H, V]`` in
             ``packed_qkv.dtype`` on the same device. When supplied, the kernel writes
             into and returns this exact tensor. It must not alias any input.
-        kernel_options: Set ``{"batch_invariant": True}`` to keep output and checkpoint bits
-            independent of batch size and neighbors. This does not match chunked GDN arithmetic.
+        kernel_options: ``"backend": "auto"`` uses warpdrive on SM100-family GPUs with
+            CuTeDSL and TVM-FFI when ``K >= 64`` and ``K % 8 == 0`` (any ``V >= 1``),
+            Triton otherwise. Set ``"warpdrive"`` (any ``1 <= K <= 256``, NVIDIA SM80+)
+            or ``"fused"`` (Triton) to require that backend. On either backend, set
+            ``"batch_invariant": True`` to keep output and checkpoint bits independent
+            of batch size and neighbors, not to match another backend or chunked GDN.
 
     Returns:
         Decode output shaped ``[1, T, H, V]`` in ``packed_qkv.dtype``, where ``T`` is
@@ -523,37 +529,9 @@ def recurrent_gdn_decode(
         ``out`` itself when supplied. The operation is inference-only and advances
         ``state_cache`` in place, retaining speculative prefix checkpoints.
     """
-    options = validate_kernel_options(kernel_options, BATCH_INVARIANT_OPTION_SPEC, op_name="recurrent_gdn_decode")
-    cu_seqlens, checkpoint_slots = (None, None) if spec_decode is None else spec_decode
-    num_tokens, heads, value_dim, key_dim = validate_decode_inputs(
-        packed_qkv,
-        raw_gate,
-        raw_beta,
-        A_log,
-        dt_bias,
-        state_cache,
-        state_indices,
-        has_initial_state,
-        op_name="recurrent_gdn_decode",
-        cu_seqlens=cu_seqlens,
-        checkpoint_slots=checkpoint_slots,
-    )
-    qk_channels = packed_qkv.shape[1] - heads * value_dim
-    key_heads = qk_channels // (2 * key_dim)
-    if qk_channels <= 0 or key_heads < 1 or qk_channels != 2 * key_heads * key_dim or heads % key_heads != 0:
-        raise ValueError(
-            f"packed_qkv must have shape [T, 2*HK*{key_dim} + {heads}*{value_dim}] with HK a "
-            f"positive divisor of {heads} value heads, got {tuple(packed_qkv.shape)}"
-        )
-    for name, tensor in (("raw_gate", raw_gate), ("raw_beta", raw_beta)):
-        if tensor.shape != (1, num_tokens, heads) or tensor.stride(2) != 1:
-            raise ValueError(f"{name} must have shape {(1, num_tokens, heads)} with contiguous heads")
-    if dt_bias.shape != (heads,) or dt_bias.dtype != torch.float32 or not dt_bias.is_contiguous():
-        raise ValueError(f"dt_bias must be contiguous float32 with shape ({heads},)")
-
-    scale = resolve_scale(scale, key_dim)
-
-    out = resolve_decode_out(packed_qkv, out, (1, num_tokens, heads, value_dim))
+    options = validate_kernel_options(kernel_options, DECODE_OPTION_SPEC, op_name="recurrent_gdn_decode")
+    scale = resolve_decode_scale(scale, state_cache)
+    out = allocate_decode_out(packed_qkv, state_cache, out)
     return recurrent_decode_forward(
         packed_qkv,
         raw_gate,
@@ -567,6 +545,7 @@ def recurrent_gdn_decode(
         out,
         scale,
         options["batch_invariant"],
+        options["backend"],
     )
 
 
