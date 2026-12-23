@@ -24,7 +24,7 @@ CUTE_DSL_ARCH=sm_100a CUDA_VISIBLE_DEVICES= pytest test/warpdrive/test_formal_ti
 ```
 
 `tier2_export.run(ptx, op)` writes the certificate and runs the binary. Exit 0 means that no channel is
-refused; an `uncovered` channel is not verified, so read the count line. Exit 1 is a refusal and exit 2 an
+refused; an `uncovered` channel is not verified and may even have a race, so read the count line. Exit 1 is a refusal and exit 2 an
 unreadable input.
 
 `run(ptx, op, steady_loads=True)` lets a verdict assume [`steadyLoads`](#assumptions). A kernel whose work schedule sits in
@@ -77,7 +77,8 @@ The module may hold one entry and nothing else that matters to it:
 
 ```lean
 theorem wdcheck_sound (read : Ptx.decode text = .ok k)
-    (script : S.ok k C.steady = true) (sane : C.sane = true) (lay : C.ok k = true)
+    (script : S.ok k C.steady = true) (shared : C.shared.all (S.shares k) = true)
+    (sane : C.sane = true) (lay : C.ok k = true)
     (closed : ∀ t < k.threads, ∀ lead, ∃ T, C.closed k t lead split T = true) :
     ptx text = some k ∧ (∃ l, Domain C.size C.steady C.bytes C.spans l) ∧
       Verified.Defined  k (contract ptx C.profile C.bytes C.spans) ∧
@@ -116,8 +117,9 @@ every lane of the warp has come. What each lane did before the first is ordered 
 behind the second. PTX gives the instruction this order; a verdict that uses it names `electedLane`.
 
 To Tier 1 every lane gives its stage back at that `bar.warp.sync`. So each lane, not only the elected one, must have made its
-last access and its completions by then, and the elected lane then owes exactly one arrival before it waits again. A
-`bar.warp.sync` with another mask has no effect here. Which `bar.warp.sync` belongs to an arrival is found by the search and
+last access and its completions by then, and the elected lane then owes exactly one arrival before it waits again. The mask
+counts by its value, so `0xffffffff` and `4294967295` are `-1`. With any other mask, or one in a register, the instruction is
+[refused](#what-counts-as-undefined-v1). Which `bar.warp.sync` belongs to an arrival is found by the search and
 checked, for each lane.
 
 ### Bulk-store groups
@@ -146,6 +148,13 @@ Beside barrier misuse and accesses outside the window:
   not rule it out: "Barriers exclusively waiting on arrivals from exited threads are always released" (PTX ISA 9.5
   §9.7.14.7, `exit`), and `ret` in an entry ends the thread too. So `bar.sync` passes when every lane of the CTA has reached
   it or has returned, and a lane that still owes an `mbarrier.init` may neither pass it nor return ahead of it.
+- **Part of a warp at `bar.warp.sync`.** It "is undefined if the executing thread is not in the membermask" (§9.7.15.2). The
+  check knows the lanes of a whole warp only, so any mask but the literal -1 is undefined to reach.
+- **Barriers of the CTA.** They are `bar.sync` and `barrier.sync`, with or without `.cta` and, for `barrier`, `.aligned`. The
+  barrier counts by its value: `0x0` is barrier 0, where all lanes of the CTA wait. A register, a number above 15, barrier 0 with
+  a thread count, and a thread count that is no literal multiple of 32 are undefined to reach.
+- **Size of a bulk copy.** The size operand of `cp.async.bulk` and `cp.reduce.async.bulk` must be a multiple of 16
+  (§9.7.10.28.4.1 and .2). This holds for every copy a lane runs, whichever channel it belongs to.
 - **Natural alignment.** An `ld.shared` or `st.shared` of `n` bytes needs an address that `n` divides, and an
   mbarrier one that 8 divides.
 - **MMA operands in row 0.** One MMA reads 32 bytes along K of each 128-byte row, from 1 KiB swizzle atoms
@@ -168,7 +177,11 @@ A loop of unknown length may hold aligned instructions if its guard is such a fo
    It also finds the branches that decide about aligned instructions, and rejects code from which no path returns.
    Lanes that part at any other branch are taken to rejoin before the next aligned instruction, as they do
    after an `elect.sync` block; PTX does not promise where. `shfl.sync.idx.b32 d, a, 0, 31, -1` is lane 0's broadcast to its
-   warp; the other `shfl.sync` forms it knows give an arbitrary value. The comparison of the tree with the text does not cover
+   warp; the other `shfl.sync` forms it knows give an arbitrary value. `vote.sync` in its `.all`, `.any`, `.uni` and `.ballot` forms
+   with mask -1 gives every lane of the warp the same value, and nothing says which. PTX says so for the first three, and that
+   `.ballot` copies each lane's predicate into its bit. `mapa.shared::cluster.u32 d, a, r` gives `a` itself, the same number, if `r` is
+   the CTA's own `%cluster_ctarank`, and else an unknown function of `a` and `r`. PTX says only that `d` is the address in
+   CTA `r` that corresponds to `a`. The comparison of the tree with the text does not cover
    the lexer.
 3. **The Lean kernel** (4.19.0) and the three axioms.
 4. **The Lean compiler and runtime**, with the C compiler that builds the binary. The premises are
@@ -192,7 +205,7 @@ Some instructions have no effect in the semantics:
 | Instructions | Why they may be ignored |
 | --- | --- |
 | `membar`, `fence.acq_rel`, `fence.sc`, `fence.mbarrier_init`, other `fence.proxy` forms | They only add order. Without them the check sees more races, never fewer. |
-| `bar.warp.sync` with a mask other than -1, `barrier.sync` on a barrier other than 0 | The same, and nobody waits there: lanes interleave more freely than on the GPU. A rendezvous that hangs is a liveness failure, which is [not claimed](#not-claimed). |
+| `bar.sync` and `barrier.sync` on barriers 1 to 15, given as a literal | They only make lanes wait and add order. Nobody waits there, so lanes interleave more freely than on the GPU. A rendezvous that hangs is a liveness failure, which is [not claimed](#not-claimed). Barrier 0 is modeled, and every other form is [undefined](#what-counts-as-undefined-v1), as is a `bar.warp.sync` with a mask other than -1. |
 | `setmaxnreg.dec`, `setmaxnreg.inc` | They move registers between warps. That no live register is given up is up to the compiler; `wdcheck` does not check it. `setmaxnreg.try_inc` writes a predicate and is refused. |
 | `tcgen05.relinquish_alloc_permit`, `tcgen05.dealloc` | They concern the TMEM allocation's lifetime, which is [not claimed](#not-claimed). |
 | `st.global`, `tensormap.replace` on a descriptor in global memory | Global memory is not claimed. |
@@ -283,6 +296,9 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | One more `shfl.sync` that is guarded, from lane 1 or in `.up` mode (`second` only) | that `shfl.sync` | guarded, or unmodeled instruction |
 | A guarded `vote.sync`, or `setmaxnreg.try_inc` (`second` only) | that instruction | guarded, or unmodeled instruction |
 | Warp 0 returns before its `mbarrier.init` if a parameter is 7 (`second` only) | the `ret` | returns before `bar.sync` without initializing its mbarriers |
+| Warp 0 waits at barrier 0 once more, ahead of its inits: `bar.sync 0x0`, `barrier.sync.aligned 0`, `barrier.cta.sync.aligned 0` (`second` only) | the `mbarrier.init` | initializes an mbarrier after `bar.sync` |
+| The same with `bar.sync %r16` where `%r16` is 0, `bar.sync 0, 64`, `bar.sync 16` or `bar.sync 1, 5` (`second` only) | that `bar.sync` | no literal, barrier 0 with a thread count, no such barrier, or a wrong thread count |
+| `.multicast::cluster` on the copy (`second` only) | the copy | unmodeled instruction |
 
 | Change to `Gemm()` | Channel | Reason |
 | --- | --- | --- |
@@ -345,8 +361,11 @@ The lines are those of the compiled `fa4_bwd` and `fa4_fwd`.
 
 | Change to `fa4_bwd` | Channel | Refused at | Reason |
 | --- | --- | --- | --- |
-| No `bar.warp.sync` before the release | `lse`, `ds.smem` | the next `bar.warp.sync`, L993, L1403 | an access or a completion it owes is missing |
-| That `bar.warp.sync` has mask 65535 | `dpsum` | the next one, L1394 | the same |
+| No `bar.warp.sync` before the release | `lse`, `ds.smem` | the `bar.warp.sync` before it, L993, L1403 | an access or a completion it owes is missing |
+| That `bar.warp.sync` has mask 65535 | `dpsum` | the one before it, L1394 | the same |
+| One more `bar.warp.sync` with mask 65535, 0, 1, `0xfffffffe` or a register that holds -1 | `dpsum` | that one | a mask other than -1 |
+| One more with mask `0xffffffff` or 4294967295, which lane 0 branches around | `dpsum` | that branch | the warp's lanes part |
+| A `cp.async.bulk` of 511 or 520 bytes instead of 512, or a `cp.reduce.async.bulk` of 16,383 instead of 16,384 | `k`, `dpsum` | that copy | no multiple of 16 |
 | Lane 0 branches around it | `dpsum` | that branch, L1408 | the warp's lanes part |
 | Every lane signals, not the elected one | `dpsum` | the arrive, L1407 | signals without being elected |
 | No signal | `dpsum` | the next wait, L1067 | waits again while it holds a stage |
@@ -399,9 +418,9 @@ operands and guards from a tree and check that the comparison with the text noti
 - **Barrier publication.** `fence.mbarrier_init` has no effect here, and dropping it is accepted.
 - **Liveness.** Dropping the last signal of a channel hangs the kernel and is accepted.
 - **The uncovered channels.** No claim about `fa4_bwd` or `fa4_fwd` as a whole follows from the verdicts on their parts.
-- **The order that other `bar.warp.sync` masks give.** They have no effect here.
 - **Bytes whose lane changes between epochs.** The check gives each byte of a stage that threads fill one lane for all
-  epochs. Two lanes that store it at one instruction are refused. If they store it at different ones, the channel is uncovered.
+  epochs. Two lanes that store it at one instruction are refused. If they store it at different ones, the channel is uncovered
+  and the exit status stays 0. The two stores may race in one epoch, and the message says that this is possible.
 - **TMEM lifetime.** `tcgen05.alloc` and `dealloc` have no TMEM effect, so dropping the teardown `wait::ld` or
   rendezvous is accepted. [TmemRetire.md](TmemRetire.md) covers it.
 - **Global memory, output values, tile coordinates** and the rest of V3–V5. A copy of the wrong source tile passes.

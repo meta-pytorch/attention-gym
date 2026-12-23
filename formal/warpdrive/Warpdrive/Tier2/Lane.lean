@@ -484,13 +484,23 @@ end
 
 theorem moved_sound {s : State} {t : Nat} {a : Abs} {x : Option Src} {n : Nat}
     (D : Domain C.size C.steady C.bytes C.spans l) (sz : 0 < C.size)
-    (H : Env.sound l C.size a.env (s.lane t)) (h : C.moved t (s.lane t).pc a x = .ok n) : l.moved t (s.lane t) x = n := by
+    (H : Env.sound l C.size a.env (s.lane t)) (h : C.moved t (s.lane t).pc a x = .ok n) :
+    l.moved t (s.lane t) x = n ∧ ¬ Uneven l t (s.lane t) x := by
   cases x with
-  | some x => exact number_sound sz H h
+  | some x =>
+    simp only [Plan.moved, bind, Except.bind, pure, Except.pure] at h
+    split at h; · cases h
+    rename_i m hm
+    split at h <;> cases h
+    rename_i even
+    have e := number_sound sz H hm
+    refine ⟨e, ?_⟩
+    rintro ⟨_, ⟨⟩, odd⟩
+    exact even (e ▸ odd)
   | none =>
     simp only [Plan.moved] at h
     split at h <;> cases h
-    rename_i hn; exact D.copies _ (lookup_mem hn)
+    rename_i hn; exact ⟨D.copies _ (lookup_mem hn), nofun⟩
 
 theorem act_sound {s : State} {t : Nat} {a : Abs} {i : Instr} {b : Act} (D : Domain C.size C.steady C.bytes C.spans l)
     (sz : 0 < C.size)
@@ -505,13 +515,13 @@ theorem act_sound {s : State} {t : Nat} {a : Abs} {i : Instr} {b : Act} (D : Dom
     split at h <;> cases h
     rename_i y hy
     simp only [Instr.act, (offset_sound W sz H hx).2.1, (offset_sound W sz H (barrier_sound W sz H hy).1).2.1,
-      moved_sound D sz H hn]
+      (moved_sound D sz H hn).1]
   case bulkStore x n =>
     split at h; · cases h
     rename_i n hn
     split at h <;> cases h
     rename_i y hy
-    simp only [Instr.act, (offset_sound W sz H hy).2.1, moved_sound D sz H hn]
+    simp only [Instr.act, (offset_sound W sz H hy).2.1, (moved_sound D sz H hn).1]
   case mma x y desc =>
     split at h; · cases h
     split at h <;> try cases h
@@ -697,8 +707,9 @@ theorem step_safe {s : State} {g : Ghost} {t : Nat} {a : Abs} {lead next} (D : D
     rename_i n hn
     split at hb <;> cases hb
     rename_i y hy
-    rw [sl, moved_sound D sz H.env hn]
-    exact clear_span (offset_sound W sz H.env hy).1 (perform_clear hg)
+    obtain ⟨size, even⟩ := moved_sound D sz H.env hn
+    rw [sl, size]
+    exact fun h => h.elim (clear_span (offset_sound W sz H.env hy).1 (perform_clear hg)) even
   · rename_i d x _ hi
     obtain ⟨b, g', hb, hg, sy, -⟩ := step_act hi rfl h
     simp only [Plan.act, bind, Except.bind, pure, Except.pure] at hb
@@ -708,10 +719,12 @@ theorem step_safe {s : State} {g : Ghost} {t : Nat} {a : Abs} {lead next} (D : D
     rename_i y hy
     split at hb <;> cases hb
     rename_i w hw
-    rintro (h | h)
+    obtain ⟨size, even⟩ := moved_sound D sz H.env hn
+    rintro (h | h | h)
     · exact good hw ((perform_word dp hg rfl).imp id fun c => ⟨c.1, sy c.2⟩) h
-    · rw [sl, moved_sound D sz H.env hn] at h
+    · rw [sl, size] at h
       exact clear_span (offset_sound W sz H.env hy).1 (perform_clear hg) h
+    · rw [sl] at h; exact even h
   · rename_i x y desc hi
     obtain ⟨b, g', hb, hg, -, -⟩ := step_act hi rfl h
     simp only [Plan.act, bind, Except.bind, pure, Except.pure] at hb

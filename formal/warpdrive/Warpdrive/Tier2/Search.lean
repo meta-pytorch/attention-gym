@@ -543,8 +543,8 @@ def one (k : Program) (G : Guide) (C : Plan) (t : Nat) (lead : Bool) : Except St
   walk k G t (C.start t lead) C fun C pc a => let C := learn k C t pc a; (C, C.step k t lead pc a)
 
 /-- `owners` gives a byte one lane for all epochs. -/
-def layouts : String := "two of its lanes store the same bytes at different instructions, " ++
-  "where wdcheck gives every byte one lane for all epochs"
+def layouts : String := "two lanes store the same byte from different instructions (layout limit or possible race): " ++
+  "wdcheck gives every byte one lane for all epochs, and has not shown that these stores are in different ones"
 
 /-- Two lanes that store the same bytes at one instruction overlap. If the owner stores them at others only, the epochs
 may differ, and the plan is what cannot say so. -/
