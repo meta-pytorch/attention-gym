@@ -73,25 +73,44 @@ class SpecDecodeCheckpoints(NamedTuple):
     For a short convolution of width ``W`` and ``k`` drafts per row (``K = k + 1``), checkpoints
     are ``[W - 1, C]`` slots of the same pool layout. Its histories after consecutive tokens
     share ``W - 2`` rows, so ``causal_conv1d_decode`` also takes a sliding view of a vLLM-style
-    ``[num_blocks, L, C]`` buffer (``L = W - 1 + k``, rows contiguous) whose slots are one row
-    apart, and writes one row per checkpoint after the first when consecutive tokens' slots are
-    consecutive rows. Rows of block ``b`` are slots ``b * L .. b * L + L - W + 1``; with ``block =
-    state_table[:, 0]`` and null block zero, build both index tensors once per step, before the
-    layer loop::
+    buffer, whose blocks hold ``W - 1 + k`` contiguous rows and start ``P`` elements apart. ``P`` may
+    include padding: vLLM pads a hybrid model's state page to its attention page. A checkpoint one
+    row after the previous token's writes only its newest row. With ``block = state_table[:, 0]``
+    and null block zero, build both index tensors once per step, before the layer loop::
 
-        conv_state = conv_buffer.as_strided((num_blocks * L - (W - 2), W - 1, C), (C, C, 1))
+        S = math.gcd(P, C)            # slot spacing: C when P is a whole number of rows
+        page, row = P // S, C // S    # in slots; dividing first keeps block * page in int32
+        num_slots = (num_blocks - 1) * page + k * row + 1
+        conv_state = conv_buffer.as_strided((num_slots, W - 1, C), (S, C, 1))
         live = (block > 0)[:, None]
-        state_indices = torch.where(live[:, 0], block * L + num_accepted_tokens - 1, 0)
-        steps = torch.arange(k + 1, device=block.device, dtype=torch.int32)
-        checkpoint_slots = torch.where(live, block[:, None] * L + steps, 0)
+        state_indices = torch.where(live[:, 0], block * page + (num_accepted_tokens - 1) * row, 0)
+        steps = torch.arange(k + 1, device=block.device, dtype=torch.int32) * row
+        checkpoint_slots = torch.where(live, block[:, None] * page + steps, 0)
 
-    Blocks a page of ``P`` elements apart, where ``P`` is not a whole number of rows (vLLM pads
-    a hybrid model's state page to its attention page), take slots ``S = gcd(P, C)`` elements
-    apart: block ``b`` row ``j`` is slot ``(b * P + j * C) // S``, and the view is
-    ``conv_buffer.as_strided(((num_blocks - 1) * P // S + (L - W + 1) * C // S + 1, W - 1, C),
-    (S, C, 1))``.
+    In general the convolution's pool is ``[num_slots, W - 1, C]`` with strides ``(S, C, 1)``:
+    ``state[s, r, c]`` is element ``s * S + r * C + c``. ``S`` is the spacing of the places a slot
+    may start::
 
-    Sequences' blocks must be distinct, so no two rows touch the same pool rows.
+        S >= C * (W - 1)       ordinary pool: separate slots, packed end to end when equal
+        S == C                 sliding view: a slot may start at any row
+        S < C, C % S == 0      sliding view over padded blocks: S = gcd(P, C) reaches every row
+                               of every block, and most slot numbers go unused
+
+    Any two slots ``a`` and ``b`` that one sequence reads or writes must be either::
+
+        disjoint               abs(a - b) * S >= C * (W - 1)
+        whole rows apart       (a - b) * S % C == 0
+
+    so an element they share is the same channel in both. With ``W = 3`` and ``C = 4``::
+
+        element          0  1  2  3 | 4  5  6  7 | 8  9 10 11
+        slot a          c0 c1 c2 c3  c0 c1 c2 c3
+        one row on                   c0 c1 c2 c3  c0 c1 c2 c3     ok
+        half a row on         c0 c1  c2 c3 c0 c1  c2 c3           not allowed: threads race
+
+    Where a sequence's checkpoint slots overlap, the later token's history wins. A slot one
+    sequence writes must not overlap any slot another reads or writes, so sequences need distinct
+    blocks. These device values are not checked.
     """
 
     cu_seqlens: torch.Tensor

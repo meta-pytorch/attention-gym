@@ -548,11 +548,12 @@ zero, as in GDN. Speculative decode runs on CuTeDSL (`backend="auto"` on NVIDIA,
 `"warpdrive"`) and `impl="reference"`; the Triton backend raises `ValueError`.
 `batch_invariant=True` covers each row's output and checkpoints, as in ordinary decode.
 
-The pool may also be a sliding view whose slots are one row apart, which keeps vLLM's
-`[num_blocks, L, C]` conv buffer (`L = W - 1 + k`) in place: slot `b * L + t` is the history
-after token `t` of the row that owns block `b`. A checkpoint in the slot right after the
-previous token's writes only its newest row, so a row stores `W - 1 + k` rows. Build both index
-tensors once per step, before the layer loop (`SpecDecodeCheckpoints` shows the code):
+The pool may also be a sliding view with overlapping slots, which keeps vLLM's
+`[num_blocks, L, C]` conv buffer (`L = W - 1 + k`) in place, also when vLLM pads its blocks to a
+page. A checkpoint one row after the previous token's writes only its newest row, so a row stores
+`W - 1 + k` rows. Build both index tensors once per step, before the layer loop.
+`SpecDecodeCheckpoints` shows the code and which slots a sequence may use together. With blocks
+packed end to end, slot `b * L + t` is the history after token `t` of the row that owns block `b`:
 
 ```
 block b (W = 4, k = 3)   [h1 h2 x0 x1 x2 x3]   last step verified x0..x3 and accepted 2

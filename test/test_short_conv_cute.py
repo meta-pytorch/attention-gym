@@ -3750,6 +3750,13 @@ def _sliding_inputs(
     )
 
 
+def _clone_pool(state, base):
+    """Copy the storage behind ``base`` and return both views of it; cloning a view would drop its
+    overlaps or page padding."""
+    storage = base.as_strided((base.untyped_storage().nbytes() // base.element_size(),), (1,), 0).clone()
+    return storage.as_strided(state.shape, state.stride()), storage.as_strided(base.shape, base.stride())
+
+
 def _sliding_reference(x, weight, buffer, blocks, accepted, cu_seqlens, activation):
     """vLLM's sliding-history semantics in float64, independent of checkpoint slots.
 
@@ -3864,28 +3871,30 @@ def test_short_conv_spec_decode_zeroes_padding_longer_than_the_batch(determinist
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
 
 
-def test_short_conv_spec_decode_sliding_view_writes_tokens_in_order():
+@pytest.mark.parametrize("page_padding", [0, 40])
+def test_short_conv_spec_decode_sliding_view_writes_tokens_in_order(page_padding):
     """Non-consecutive checkpoints of a sliding view take full writes, and where they overlap the
     later token wins, bitwise as the reference: a null slot between slots two apart and between
     consecutive ones (``[s, 0, s + 1]``, whose third token must not assume the second wrote the
     rows they share), a slot two rows on, and a slot before the previous one."""
     width, channels = 4, 64
     x, weight, buffer, _, _, state, state_indices, spec_decode = _sliding_inputs(
-        dtype=torch.bfloat16, width=width, num_drafts=3, channels=channels
+        dtype=torch.bfloat16, width=width, num_drafts=3, channels=channels, page_padding=page_padding
     )
+    row = channels // state.stride(0)
     table = spec_decode.checkpoint_slots.clone()
     table[0, 1] = 0
-    table[2, 2] = table[2, 1] + 2
-    table[3, 3] = table[3, 2] - 1
-    table[4, 1], table[4, 2] = 0, table[4, 0] + 1
+    table[2, 2] = table[2, 1] + 2 * row
+    table[3, 3] = table[3, 2] - row
+    table[4, 1], table[4, 2] = 0, table[4, 0] + row
     spec_decode = SpecDecodeCheckpoints(spec_decode.cu_seqlens, table)
-    reference_buffer = buffer.clone()
-    reference_state = reference_buffer.as_strided(state.shape, state.stride())
+    reference_state, reference_buffer = _clone_pool(state, buffer)
     kwargs = {"activation": "silu", "state_indices": state_indices, "spec_decode": spec_decode}
     expected = causal_conv1d_decode(x, weight, reference_state, impl="reference", **kwargs)
     actual = causal_conv1d_decode(x, weight, state, **kwargs)
     torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
-    assert_bitwise((buffer,), (reference_buffer,), "buffer")
+    # The slots also cover any page padding.
+    assert_bitwise((buffer, state), (reference_buffer, reference_state), "pool")
 
 
 @pytest.mark.parametrize(
@@ -4020,38 +4029,33 @@ def test_short_conv_spec_decode_reuses_compile_across_counts():
         assert compile_fn.cache_info().currsize == specializations, sequences
 
 
-def _spec_pool(sliding: bool, *, sequences: int = 8, seed: int = 0):
-    """Verify rows over a padded pool or a sliding view, plus the buffer that owns the pool."""
+def _spec_pool(page_padding: int | None, *, sequences: int = 8, seed: int = 0):
+    """Verify rows over a sliding view, or a padded pool for ``page_padding=None``, plus the buffer
+    that owns the pool."""
     sizes = {"dtype": torch.bfloat16, "width": 4, "num_drafts": 3, "sequences": sequences, "seed": seed}
-    if sliding:
-        x, weight, base, _, _, state, state_indices, spec_decode = _sliding_inputs(**sizes)
-    else:
+    if page_padding is None:
         x, weight, state, base, state_indices, spec_decode = _spec_inputs(**sizes)
+    else:
+        x, weight, base, _, _, state, state_indices, spec_decode = _sliding_inputs(**sizes, page_padding=page_padding)
     return x, weight, state, base, state_indices, spec_decode
 
 
-def _clone_pool(state, base):
-    """Copy the owning buffer and view it as ``state``; cloning a sliding view would separate its slots."""
-    base = base.clone()
-    return base.as_strided(state.shape, state.stride()), base
-
-
-@pytest.mark.parametrize("sliding", [False, True])
-def test_short_conv_spec_decode_fullgraph(fresh_compile_cache, sliding):
+@pytest.mark.parametrize("page_padding", [None, 0, 40], ids=["padded", "sliding", "sliding-pages"])
+def test_short_conv_spec_decode_fullgraph(fresh_compile_cache, page_padding):
     """The speculative path traces into one dynamic graph that matches eager bitwise, also when the
     mutated pool's slots overlap."""
     compiled = torch.compile(causal_conv1d_decode, fullgraph=True, dynamic=True)
     with torch._dynamo.config.patch(error_on_recompile=True):
         for sequences in (7, 11):  # neither equals W - 1 or the table width, which duck sizing would tie
             x, weight, state, base, state_indices, spec_decode = _spec_pool(
-                sliding, sequences=sequences, seed=sequences
+                page_padding, sequences=sequences, seed=sequences
             )
             kwargs = {"activation": "silu", "state_indices": state_indices, "spec_decode": spec_decode}
             expected_state, expected_base = _clone_pool(state, base)
             expected = causal_conv1d_decode(x, weight, expected_state, **kwargs)
             actual = compiled(x, weight, state, **kwargs)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            assert_bitwise((base,), (expected_base,), "pool")
+            assert_bitwise((base, state), (expected_base, expected_state), "pool")
 
 
 @pytest.mark.parametrize("width", [2, 4])
@@ -4155,9 +4159,11 @@ def test_short_conv_spec_decode_cuda_graph_replays_new_routing():
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("sliding", [False, True])
-def test_short_conv_spec_decode_custom_op_registration(sliding):
-    x, weight, state, base, state_indices, (cu_seqlens, table) = _spec_pool(sliding)
+# opcheck's functionalization clones the pool, and cloning slots less than a row apart reorders its
+# strides, which the operator rejects. The fullgraph test covers that layout through Inductor.
+@pytest.mark.parametrize("page_padding", [None, 0], ids=["padded", "sliding"])
+def test_short_conv_spec_decode_custom_op_registration(page_padding):
+    x, weight, state, base, state_indices, (cu_seqlens, table) = _spec_pool(page_padding)
     checked_state, _ = _clone_pool(state, base)
     torch.library.opcheck(
         _spec_decode_op, (x, weight, checked_state, state_indices, cu_seqlens, table), {"activation": "silu"}
@@ -4189,10 +4195,11 @@ def test_short_conv_spec_decode_validates_inputs():
         _spec_decode_op(x, weight, state, state_indices, cu_seqlens, table, [48, 1, 1])
     with pytest.raises(ValueError, match="state must have shape"):
         causal_conv1d_decode(x, weight, state[:, :2], **kwargs)
-    # Only slots one row apart may overlap.
-    overlapping = storage.flatten()[: 10 * 2 * 80 + 80].as_strided((10, 3, 80), (160, 80, 1))
-    with pytest.raises(ValueError, match="must not overlap"):
-        causal_conv1d_decode(x, weight, overlapping, **kwargs)
+    # Overlapping slots must be a divisor of a row (80 channels) apart.
+    for slot_stride in (160, 48):
+        overlapping = storage.flatten()[: 10 * 2 * 80 + 80].as_strided((10, 3, 80), (slot_stride, 80, 1))
+        with pytest.raises(ValueError, match="must not overlap"):
+            causal_conv1d_decode(x, weight, overlapping, **kwargs)
     with pytest.raises(ValueError, match="must not alias"):
         causal_conv1d_decode(storage.flatten()[: x.numel()].view_as(x), weight, state, **kwargs)
     with pytest.raises(ValueError, match="activation"):

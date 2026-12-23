@@ -162,8 +162,8 @@ def validate_spec_decode_inputs(
     """Validate the speculative verify-row decode tensor contract.
 
     ``state_indices`` and ``checkpoint_slots`` may be strided. ``state`` may be a sliding view
-    whose slots are a divisor of a row apart. Backend implementations pass ``reject_aliasing=True`` to
-    reject a pool overlapping a read-only input.
+    whose slots are a divisor of a row apart. Backend implementations pass
+    ``reject_aliasing=True`` to reject a pool overlapping a read-only input.
     """
     _validate_decode_operands(x, weight, "tokens")
     if x.shape[0] > 2**31 - 1:
@@ -187,6 +187,8 @@ def validate_spec_decode_inputs(
         raise ValueError(
             f"state must have shape [num_slots, {expected_state[0]}, {expected_state[1]}], got {tuple(state.shape)}"
         )
+    if state.shape[0] > 2**31 - 1:
+        raise ValueError(f"state has {state.shape[0]} slots; int32 slot ids address at most {2**31 - 1}")
     _validate_state_pool(x, state, sliding=True)
     if reject_aliasing:
         _reject_aliasing(state, (x, weight, state_indices, cu_seqlens, checkpoint_slots))
