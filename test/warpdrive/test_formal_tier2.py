@@ -183,6 +183,24 @@ def test_broken_reuse_kernels(kernel, tmp_path, name, channel, mutant):
     refuses(wdcheck(tmp_path, ptx, cert), ptx, channel, site, why)
 
 
+UNMODELED = {
+    "guarded": ("@%p2 shfl.sync.idx.b32 %r11, %r10, 0, 31, -1;", "guarded shfl.sync.idx.b32"),
+    "other_lane": ("shfl.sync.idx.b32 %r11, %r10, 1, 31, -1;", "unmodeled instruction shfl.sync.idx.b32"),
+    "other_mode": ("shfl.sync.up.b32 %r11|%p2, %r10, 1, 31, -1;", "unmodeled instruction shfl.sync.up.b32"),
+    "guarded_vote": ("@%p2 vote.sync.any.pred %p2, %p1, -1;", "guarded vote.sync.any.pred"),
+    "register_grant": ("setmaxnreg.try_inc.sync.aligned.u32 %p2, 64;", "unmodeled instruction setmaxnreg.try_inc"),
+}
+
+
+@pytest.mark.parametrize("mutant", UNMODELED)
+def test_unmodeled_warp_operations(kernel, tmp_path, mutant):
+    """A lane that skips a broadcast meets the others at the wrong one later, so none may pass as a register write."""
+    line, why = UNMODELED[mutant]
+    ptx, cert = kernel("second")
+    ptx = before(r"fence\.mbarrier_init", line)(ptx)
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "tiles", line, why)
+
+
 def test_misaligned_load(kernel, tmp_path):
     ptx, cert = kernel("second")
     ptx = swap("+2314]", "+2315]")(ptx)
@@ -196,6 +214,18 @@ def test_gemm(kernel, tmp_path):
     assert "ab: verified\n  assumes asyncRelay, mmaReuse, freshParity, uniformWait\n" in result.stdout
     assert "acc: verified\n  assumes freshParity, uniformWait\n  one lap: " in result.stdout
     assert "2 verified, 0 refused, 0 uncovered" in result.stdout
+
+
+def third_mma(start: str, units: int) -> tuple[str, str]:
+    return f"\tadd.s32 \t{start}, 4;\n", f"\tadd.s32 \t{start}, {units};\n"
+
+
+EMPTY_WORD = "\tadd.s32 \t%r159, %r999, 24;\n"
+
+
+def wrong_word(repair: str) -> str:
+    """Signal the EMPTY word of the next stage, then run ``repair`` in a nested block."""
+    return EMPTY_WORD.replace("24", "32") + "{\n" + repair + "\n}\n"
 
 
 PARTS = "the warp's lanes part here, and this branch decides whether they run an aligned instruction"
@@ -276,6 +306,16 @@ GEMM = {
         *(cut(r"(\tcp\.async\.bulk\.tensor.*\n)", last=True), "ab", "try_wait"),
         "waits with parity 1 on an mbarrier that has completed no phase",
     ),
+    # The third MMA's A and B start 4 units (64 bytes) into their stage. 8 units are one row, 64 units one atom.
+    "a_in_row_4": (swap(*third_mma("%r1024, %r154", 36)), "ab", "tcgen05.mma", "starts at byte 576 of its 1 KiB"),
+    "a_in_row_7": (swap(*third_mma("%r1024, %r154", 56)), "ab", "tcgen05.mma", "starts at byte 896 of its 1 KiB"),
+    "b_in_row_4": (swap(*third_mma("%r1022, %r155", 32)), "ab", "tcgen05.mma", "starts at byte 512 of its 1 KiB"),
+    "a_crosses_row_0": (swap(*third_mma("%r1024, %r154", 7)), "ab", "tcgen05.mma", "starts at byte 112 of its 1 KiB"),
+    # The commit signals stage i + 1. A repair in a nested block writes another register of the same name.
+    "shadowed_repair": (
+        swap(EMPTY_WORD, wrong_word(".reg .b32 %r159;\nadd.s32 %r159, %r1, 24;")),
+        *("ab", "tcgen05.commit", "not its stage's"),
+    ),
 }
 
 
@@ -307,6 +347,28 @@ def test_unread_text_is_an_error(kernel, tmp_path):
     assert result.returncode == 2 and "cannot read" in result.stderr
     result = wdcheck(tmp_path, ptx.replace(FENCE, "\tatom.shared.add.b32 %r1, [%r2], 1;\n"), cert)
     assert result.returncode == 1 and "unmodeled instruction atom.shared.add.b32" in result.stdout
+
+
+HIDDEN = {
+    "register_range": (wrong_word(".reg .b32 %r<2000>;\nadd.s32 %r159, %r999, 24;"), "a parameterized register"),
+    "after_declaration": (EMPTY_WORD + "\t.reg .b32 x; add.s32 %r159, %r159, 8;\n", "cannot read"),
+    "after_pragma": (EMPTY_WORD + '\t.pragma "nounroll"; add.s32 %r159, %r159, 8;\n', "cannot read"),
+    "before_label": (EMPTY_WORD + "\tadd.s32 %r159, %r159, 8; HERE:\n", "cannot read"),
+}
+
+
+@pytest.mark.parametrize("mutant", HIDDEN)
+def test_declarations_hide_nothing(kernel, tmp_path, mutant):
+    """Each copy of ``Gemm()`` signals the wrong EMPTY word, in a way that a line-by-line reader can miss."""
+    text, why = HIDDEN[mutant]
+    ptx, cert = kernel("gemm")
+    ptx = swap(EMPTY_WORD, text)(ptx)
+    result = wdcheck(tmp_path, ptx, cert)
+    assert result.returncode == 2, result.stdout + result.stderr
+    found = re.search(rf"line (\d+): {why}", result.stderr)
+    assert found and int(found[1]) - 1 in range(
+        ptx[: ptx.index(text)].count("\n"), ptx[: ptx.index(text) + len(text)].count("\n")
+    )
 
 
 @pytest.mark.skipif(not shutil.which("lake"), reason="requires Lake on PATH")

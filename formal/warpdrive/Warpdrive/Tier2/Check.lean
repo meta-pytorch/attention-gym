@@ -347,7 +347,11 @@ def barrier (t : Nat) (a : Abs) (x : Addr) : Except String Nat := do
 
 def operandAt (t : Nat) (a : Abs) (x : Src) : Except String Nat :=
   match a.val t x with
-  | some (.wide c) | some (.dsc c) => if 16 * c < C.size then .ok (16 * c / 1024 * 1024) else .error "operand leaves the SMEM window"
+  | some (.wide c) | some (.dsc c) =>
+    if C.size ≤ 16 * c then .error "operand leaves the SMEM window" else
+    if OffRow (16 * c % 1024) then
+      .error s!"the MMA operand at offset {16 * c} starts at byte {16 * c % 1024} of its 1 KiB swizzle atom, so its 32-byte K slice is not in row 0"
+    else .ok (16 * c / 1024 * 1024)
   | _ => .error "cannot derive the SMEM address in this operand descriptor"
 
 /-- `Instr.act` on known values. -/
@@ -357,8 +361,10 @@ def act (t pc : Nat) (a : Abs) : Instr → Except String Act
     return .copy (← C.offset t a d) n (← C.barrier t a w)
   | .mma x y => do
     if a.waited then .error "no tcgen05.fence::after_thread_sync since the channel's wait"
+    let u ← C.operandAt t a x
+    let v ← C.operandAt t a y
     let some n := C.spans.lookup pc | .error "no operand extents for this MMA"
-    return .mma (← C.operandAt t a x) n.1 (← C.operandAt t a y) n.2
+    return .mma u n.1 v n.2
   | .commit w => return .commit (← C.barrier t a w)
   | .fence k => return .fence k
   | .tmemLoad _ => if C.tmem && a.waited then .error "no tcgen05.fence::after_thread_sync since the channel's wait" else .ok .tmemLoad

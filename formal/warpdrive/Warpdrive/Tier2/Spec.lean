@@ -262,6 +262,13 @@ swizzle atoms from there on, `Launch.span` bytes in all. -/
 def operand (v : Nat) : Nat := 16 * (v % 2 ^ 14) / 1024 * 1024
 def operandOff (l : Launch) (v : Nat) : Nat := operand v - l.base
 
+/-- Where in its first atom the operand starts. -/
+def inAtom (v : Nat) : Nat := 16 * (v % 2 ^ 14) % 1024
+/-- One MMA reads 32 bytes along K of each 128-byte row (`GemmOperand.md`). If the first slice, at byte `x` of its
+atom, is not in row 0, some row of every atom falls into the next one, and at the end past the atoms `operand` counts. -/
+def OffRow (x : Nat) : Prop := 128 < x + 32
+instance (x : Nat) : Decidable (OffRow x) := inferInstanceAs (Decidable (128 < x + 32))
+
 /-- The instructions that leave more than registers behind, other than the barrier's own. -/
 def Instr.act (l : Launch) (t : Nat) (q : Lane) : Instr → Option Act
   | .copy d w => some (.copy (d.off l t q) (l.bytes q.pc) (w.off l t q))
@@ -497,7 +504,8 @@ def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
   | some (.tmemLoad _) => F.cover.tmem = true ∧ Unfenced F q
   | some (.copy d w) => BadWord F s t w ∨ BadSpan F l (d.eval l t q) (l.bytes q.pc)
   | some (.mma a b) => BadSpan F l (operand (a.eval l t q)) (l.span q.pc).1 ∨
-      BadSpan F l (operand (b.eval l t q)) (l.span q.pc).2 ∨ Unfenced F q
+      BadSpan F l (operand (b.eval l t q)) (l.span q.pc).2 ∨ Unfenced F q ∨
+      OffRow (inAtom (a.eval l t q)) ∨ OffRow (inAtom (b.eval l t q))
   -- PTX requires natural alignment.
   | some (.load _ a n) | some (.store a n) => BadSpan F l (a.eval l t q) n ∨ a.eval l t q % n ≠ 0
   | _ => False
