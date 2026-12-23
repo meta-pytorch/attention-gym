@@ -91,9 +91,11 @@ These channels are not known to be broken. PTX does not justify them.
 [`raw_use.py`](../../attn_gym/warpdrive/raw_use.py) finds them in the kernel's IR: it follows the buffer's address to
 every instruction that takes it. The access is shown to be in a lease if
 
-- the address is `h.index * stage_stride` plus an offset that keeps every byte of the access in that stage, for a
-  handle `h` of this channel, or for one of several handles on the arms of a branch. For an MMA descriptor this
-  covers only where it starts, and the channel names `mma_extent`;
+- the address is `h.index * stage_stride` plus an offset that keeps every byte of the access in that stage's own
+  `stage_bytes`, for a handle `h` of this channel, or for one of several handles on the arms of a branch. Bytes that pad
+  a stage to its stride are outside it: another buffer may use them. The stage of a single-stage channel runs from the
+  tensor's pointer to its layout's end. For an MMA descriptor this covers only where it starts, and the channel names
+  `mma_extent`;
 - the instruction stands between that handle's wait and its release. A TMA fill must also complete on that handle's
   FULL barrier.
 
@@ -104,7 +106,12 @@ its tables, an address it cannot follow, or a kernel without IR. The scan is par
 **Offsets have to be bounded.** The scan does not assume that a coordinate is in range. It computes the exact range of
 each integer ([`int_range.py`](../../attn_gym/warpdrive/int_range.py)) from constants, remainders, masks, trip counts and
 the branches around the access. The offset is the sum of all terms but `h.index * stage_stride`, so `h.index + tid // 32`
-or two small terms that add up past the stage are not shown. Arithmetic that may wrap has no known range.
+or two small terms that add up past the stage are not shown.
+
+**Integers have the width and sign of their type.** A range is of the value the hardware computes: constants, divisors and
+shift amounts are wrapped to their width, `extui` reads its operand as unsigned, and `trunci` drops the high bits. A result
+that may wrap differently for different operands can be anything. Addresses are sums modulo 2**32, and such a sum stands in
+for a dividend only where both are shown to be the same number.
 
 **Loops are followed to a fixpoint.** A pointer that some trip may take from another buffer is lost: every buffer it may
 point into gets an access that proves nothing. One that moves inside its buffer is bounded by its step and the trip count.
@@ -313,6 +320,11 @@ Changed after the [final sign-off](#final-sign-off), and not reviewed. `Spec.lea
   bound, truncated integers, and stores wider than what is left of the stage. The scan now [bounds every offset and
   follows loops to a fixpoint](#whole-buffer-tensors). `MAY_LEAVE_STAGE` (13) and `AFTER_RELEASE` (11) in the tests are
   `conditional`, and the 4 of `STAYS_IN_STAGE` are `proved`. No shipped kernel's verdict or `raw_buffer` count changed.
+- **A second review found three more false `proved` verdicts**, now closed: a quotient of a zero-extended negative i32, taken
+  as a quotient of the i32; a divisor that wraps in i32, used unwrapped; and a store into the padding between stages, or past
+  a single stage that starts at an offset. Ranges now [follow each type's width and sign](#whole-buffer-tensors), and an
+  access has to end within its stage's own bytes. The tests add 8 uses to `MAY_LEAVE_STAGE`, 4 to `STAYS_IN_STAGE`, and
+  the 8 of `STAGE_EDGES`. Again no shipped kernel's verdict or `raw_buffer` count changed.
 - **`mma_extent`** is a new name for something the scan had assumed silently. All 56 channels were already `conditional`.
 - **Verdicts moved.** `gdn_prefill` `gate` and `kda_bprop` `da_diag` are `proved`, `gdn_prefill` `v` is
   [`refused`](#coverage), and `gdn_bprop` `v` and `kda_bprop` `raw` now need `async_relay`, because their generic

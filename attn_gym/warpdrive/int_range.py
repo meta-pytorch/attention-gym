@@ -1,7 +1,7 @@
 """Exact ranges of the integers that index a buffer, for ``raw_use.py``.
 
-A range ``(lo, hi)`` holds an operation's result as a signed integer of its width. An operation that may wrap has the
-full range of its width, so nothing is ever assumed about a value that overflows.
+A range ``(lo, hi)`` holds an operation's result as a signed integer of its width. A result that wraps the same number of
+times over its whole range is wrapped here too; one that may wrap differently has the full range of its width.
 """
 
 from __future__ import annotations
@@ -27,6 +27,30 @@ def width(kind: str) -> int | None:
 
 def full(bits: int) -> Range:
     return -(1 << bits - 1), (1 << bits - 1) - 1
+
+
+def wrap(x: Range, bits: int) -> Range:
+    """Range of the signed ``bits``-bit integers that are the numbers of ``x`` modulo ``2**bits``."""
+    if math.inf in (-x[0], x[1]):
+        return full(bits)
+    laps = [end - full(bits)[0] >> bits for end in x]
+    return (x[0] - (laps[0] << bits), x[1] - (laps[0] << bits)) if laps[0] == laps[1] else full(bits)
+
+
+def unsigned(x: Range, bits: int) -> Range:
+    """Range of the signed ``bits``-bit integers of ``x``, read as unsigned."""
+    if x[0] >= 0:
+        return x
+    return (x[0] + (1 << bits), x[1] + (1 << bits)) if x[1] < 0 else (0, (1 << bits) - 1)
+
+
+def cast(name: str, source: int, target: int, x: Range) -> Range:
+    """Range of a ``source``-bit integer in ``x`` once the operation ``name`` makes it ``target`` bits wide."""
+    if name == "arith.extui":
+        return wrap(unsigned(x, source), target)
+    if target > source and x[0] < 0 and name not in ("arith.extsi", "arith.index_cast"):
+        return full(target)  # it does not say how it extends the sign
+    return wrap(x, target)
 
 
 def within(inner: Range, outer: Range) -> bool:
@@ -69,9 +93,9 @@ def satisfying(predicate: int, y: Range) -> Range:
 def compute(name: str, bits: int, x: Range, y: Range) -> Range:
     """Range of ``arith.name x, y`` at ``bits`` bits, from finite ranges of its operands."""
     if name in _UNSIGNED:
-        x, y = (r if r[0] >= 0 else (0, (1 << bits) - 1) for r in (x, y))
+        x, y = unsigned(x, bits), unsigned(y, bits)
     out = _compute(name, bits, x, y)
-    return out if out is not None and within(out, full(bits)) else full(bits)
+    return full(bits) if out is None else wrap(out, bits)
 
 
 def _compute(name: str, bits: int, x: Range, y: Range) -> Range | None:

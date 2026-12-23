@@ -118,7 +118,9 @@ class StageView:
 class ResolvedBuffer:
     """A buffer's tensor and byte layout after ``begin_roles``.
 
-    ``nbytes`` and ``stage_span`` are ``None`` when their layout facts are not static.
+    ``nbytes``, ``tensor_bytes`` and ``stage_span`` are ``None`` when their layout facts are not static.
+    ``nbytes`` counts from the root buffer's first byte, ``tensor_bytes`` from the tensor's pointer, which a composed
+    layout's offset moves past it.
     ``stage_span(s)`` is a half-open byte range relative to the root buffer,
     or ``None`` for a stage outside the layout.
     """
@@ -129,6 +131,7 @@ class ResolvedBuffer:
     stage_stride: int | None = None  # bytes between consecutive stages
     stage_bytes: int | None = None
     channels: list = field(default_factory=list)  # channel names binding this buffer
+    tensor_bytes: int | None = None  # bytes from the tensor's pointer to the end of its last element
     base_ptr: object = None  # byte-0 pointer of the root allocation (unshifted when root has offset)
 
     def stage_span(self, stage: int) -> tuple[int, int] | None:
@@ -270,6 +273,8 @@ def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:
     stage_mode = cute.get(outer, mode=[axis])  # rank-1 layouts have int shape/stride, not tuples
     stride = _stage_stride(stage_mode.shape, stage_mode.stride)
     out = ResolvedBuffer(tensor, nbytes, stages if isinstance(stages, int) else None, base_ptr=base_ptr)
+    if isinstance(cosize, int) and (cosize - before) * width % 8 == 0:
+        out.tensor_bytes = (cosize - before) * width // 8
     if isinstance(stages, int) and stride is not None and nbytes is not None and offset == 0:
         stride_bits = stride * width
         stage_stride = stride_bits // 8

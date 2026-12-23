@@ -11,8 +11,10 @@ address it returns. An address is the buffer's first byte plus a constant plus t
 stage ``i`` when it holds ``i * stride`` and the ranges of its other terms (``int_range.py``) keep every byte of the
 access inside one stage. A coordinate is not assumed to be in range: its own operations have to bound it.
 
-Sums and products are taken modulo 2**32, the size of an SMEM address. Ranges are exact, and a value that may wrap has
-none, so a division, a shift or a comparison is only used where it is known not to have wrapped.
+Sums and products are taken modulo 2**32, the size of an SMEM address: a ``Linear`` says nothing about a value's higher
+bits or its sign. A range is of the value itself, a signed integer of its type's width, wrapped as the hardware wraps
+it. A division, a shift, a comparison or a digit of a coordinate depends on the value itself, so it uses ranges, and a
+``Linear`` only where both are known to be the same number.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ _OP = re.compile(r'(?:(%[^"]*?) = )?"([\w.$-]+)"\(([^()]*)\)(.*)$')
 _ELEMENT_BYTES = {"i8": 1, "bf16": 2, "f16": 2, "i16": 2, "f32": 4, "i32": 4, "f64": 8, "i64": 8}
 _DESCRIPTOR_BYTES = 16  # an MMA's SMEM descriptor counts addresses in these
 _BARRIER_BYTES = 8
+_WIDE = "?{i64"  # a dynamic leaf of a CuTe tuple with 64 bits: its ``Linear`` does not bound it
 
 
 @dataclass(eq=False)
@@ -206,7 +209,7 @@ class End:
 @dataclass(frozen=True)
 class Quotient:
     """``number // divisor``, rounded down. Each of ``forms`` is a number, modulo 2**32, and a divisor that also give it.
-    One that is the same wherever it is computed has no ``number``: its last form is the number itself."""
+    One that is the same wherever it is computed has no ``number``: its forms are not modulo anything."""
 
     number: str | None
     bits: int
@@ -340,7 +343,7 @@ class _Scan:
         lo, hi = self.ranges.get(name, UNBOUNDED)
         if name in self.steady and name in self.quotients:
             x, n = self.quotients[name].forms[-1]
-            least, most = self.bounds(x)  # finite: the ids are
+            least, most = self.bounds(x)  # finite: the ids are, and ``x`` is the number itself
             lo, hi = max(lo, least // n), min(hi, most // n)
         return lo, hi
 
@@ -361,11 +364,19 @@ class _Scan:
         known = self.known(name)
         out = max(known[0], limits[0]), min(known[1], limits[1])
         value = self.values.get(name)
-        if bits == 32 and isinstance(value, Linear) and value.root is None:
-            linear = self.bounds(value)
-            if int_range.within(linear, limits):  # so it did not wrap
-                out = max(out[0], linear[0]), min(out[1], linear[1])
+        if isinstance(value, Linear) and value.root is None and int_range.within(out, int_range.full(32)):
+            linear = int_range.wrap(self.bounds(value), 32)
+            out = max(out[0], linear[0]), min(out[1], linear[1])
         return out
+
+    def fixed_at(self, name: str, bits: int) -> int | None:
+        """The only number that ``name`` can be as a signed integer of ``bits`` bits."""
+        lo, hi = self.exact(name, bits)
+        return lo if lo == hi else None
+
+    def equals(self, name: str, bits: int, value: Linear) -> bool:
+        """Whether ``name`` is ``value``, given that it is modulo 2**32."""
+        return all(int_range.within(x, int_range.full(32)) for x in (self.exact(name, bits), self.bounds(value)))
 
     def end(self, name: str, kind: str) -> End:
         value, bits = self.number(name), int_range.width(kind)
@@ -417,9 +428,8 @@ class _Scan:
             else:
                 self.narrow(q.number, q.bits, limits, before)
         value = self.values.get(name)
-        if bits == 32 and isinstance(value, Linear) and value.root is None:
-            if int_range.within(self.bounds(value), int_range.full(bits)):  # equal, not only modulo 2**32
-                self.solve(value, (lo, hi), before)
+        if isinstance(value, Linear) and value.root is None and self.equals(name, bits, value):
+            self.solve(value, (lo, hi), before)
 
     def solve(self, value: Linear, limits: Range, before: dict[str, Range | None]) -> None:
         """Take ``value`` to be within ``limits``, if it depends on one name."""
@@ -645,9 +655,9 @@ class _Scan:
         text = op.attribute("value") or ""
         if text in ("true", "false"):
             self.conditions[op.results[0]] = ("constant", text == "true")
-        elif int_range.width(op.types[1][0]) is not None and re.fullmatch(r"-?\d+", text):
-            self.ranges[op.results[0]] = int(text), int(text)
-            self.set(op.results[0], Linear(int(text)))
+        elif (bits := int_range.width(op.types[1][0])) is not None and re.fullmatch(r"-?\d+", text):
+            self.ranges[op.results[0]] = number, _ = int_range.wrap((int(text), int(text)), bits)
+            self.set(op.results[0], Linear(number))
 
     def launched(self, op: Op, register: str) -> None:
         """A hardware id, below what the kernel is launched with. Every read of it is the same value."""
@@ -688,13 +698,15 @@ class _Scan:
             self.divisible(out, (max if name == "andi" else min)(self.grain(x), self.grain(y)))
         if name in ("addi", "subi"):
             self.sum(op, x, y, 1 if name == "addi" else -1)
-        elif name == "muli" or name == "shli" and self.shift(y, bits) is not None:
-            self.product(op, x, y, shift=name == "shli")
+        elif name == "muli":
+            self.product(op, x, y)
+        elif name == "shli" and (n := self.shift(op.operands[1], bits)) is not None:
+            self.product(op, x, Linear(1 << n))
         elif roots and name in ("shrsi", "shrui", "andi", "ori", "xori"):
             self.bits(op, x, y, bits)
         elif roots:
             self.unknown(op)
-        elif (divisor := self.divisor(name, y, bits)) is not None:
+        elif (divisor := self.divisor(name, op.operands[1], bits)) is not None:
             # Rounded down as a signed number, or as any other when it is not negative.
             if name in ("floordivsi", "shrsi") or self.exact(op.operands[0], bits)[0] >= 0:
                 self.divide(out, op.operands[0], bits, x, divisor)
@@ -708,23 +720,23 @@ class _Scan:
             # x // m // n is x // (m * n)
             forms += [(y, m * divisor) for y, m in self.quotients[x.terms[0][0]].forms]
         self.quotients[out] = Quotient(number, bits, divisor, tuple(forms))
-        if self.steady.issuperset(t for t, _ in x.terms) and int_range.within(self.bounds(x), int_range.full(32)):
+        if self.steady.issuperset(t for t, _ in x.terms) and self.equals(number, bits, x):
             y, n = forms[-1]
             shared = f"{y} // {n}"
             self.quotients[shared] = Quotient(None, bits, n, tuple(forms))
             self.steady.add(shared)
             self.set(out, self.number(shared))
 
-    @staticmethod
-    def shift(y: Value, bits: int) -> int | None:
+    def shift(self, y: str, bits: int) -> int | None:
         """The constant that a shift by ``y`` is by."""
-        return y.const if isinstance(y, Linear) and y == Linear(y.const) and 0 <= y.const < bits else None
+        n = self.fixed_at(y, bits)
+        return n if n is not None and 0 <= n < bits else None
 
-    def divisor(self, name: str, y: Value, bits: int) -> int | None:
+    def divisor(self, name: str, y: str, bits: int) -> int | None:
         if name in ("shrsi", "shrui"):
             return None if (n := self.shift(y, bits)) is None else 1 << n
         if name in ("floordivsi", "divsi", "divui"):
-            return y.const if y == Linear(y.const) and y.const > 0 else None
+            return n if (n := self.fixed_at(y, bits)) is not None and n > 0 else None
         return None
 
     def convert(self, op: Op, value: Value) -> None:
@@ -735,12 +747,8 @@ class _Scan:
         if op.name.startswith("arith.") and bits is None and wide is not None:  # of an i1
             self.ranges[out] = (0, 1) if op.name == "arith.extui" else (-1, 0)
         elif bits is not None and wide is not None:
-            known = self.exact(name, bits)
-            if op.name == "arith.extui" and known[0] < 0:
-                known = 0, (1 << bits) - 1
-            if int_range.within(known, int_range.full(wide)):
-                self.ranges[out] = known
-        if any(b is not None and b < 32 for b in (bits, wide)) or source == "i1":  # not the same modulo 2**32
+            self.ranges[out] = int_range.cast(op.name, bits, wide, self.exact(name, bits))
+        if any(b is not None and b < 32 for b in (bits, wide)) or "i1" in (source, target):  # not equal modulo 2**32
             return self.lose(op, _roots(value)) if _roots(value) else None
         swizzle = _pointer_swizzle(source)
         # A pointer that loses its swizzle may apply it here.
@@ -791,7 +799,8 @@ class _Scan:
             and len(op.operands) == 3
         ):
             thread = self.leaf(op.operands[2], op.types[0][2])
-            if thread is not None and int_range.within(self.bounds(thread), (0, parties - 1)):
+            bounded = thread is not None and _tree(_quoted(op.types[0][2])) != _WIDE
+            if bounded and int_range.within(self.bounds(thread), (0, parties - 1)):
                 self.ranges[f"+{out}"] = 0, ends[0] - ends[1]
         self.set(out, self.moved_in(kind, whole, Linear(terms=((f"+{out}", 1),))))
 
@@ -833,9 +842,11 @@ class _Scan:
             return None if None in parts else (sum(m for m, _ in parts), min((g for _, g in parts), default=1 << 32))
         value = Linear(coordinate) if isinstance(coordinate, int) else next(leaves, None)
         modes = list(_modes(shape, stride))
-        if not isinstance(value, Linear) or any(type(n) is not int or type(d) is not int or d < 0 for n, d in modes):
+        if not isinstance(value, Linear) or coordinate == _WIDE:
             return None
-        lo, hi = self.bounds(value)
+        if any(type(n) is not int or type(d) is not int or d < 0 for n, d in modes):
+            return None
+        lo, hi = int_range.wrap(self.bounds(value), 32)
         if lo < 0 or hi >= math.prod(n for n, _ in modes):
             return None
         most, out, grain = 0, 1 << 32, self.grain(value)
@@ -851,12 +862,12 @@ class _Scan:
         total = x.plus(y, sign) if isinstance(x, Linear) and isinstance(y, Linear) else None
         self.set(op.results[0], Lost(_roots(x, y)) if total is None and _roots(x, y) else total)
 
-    def product(self, op: Op, x: Value, y: Value, shift: bool = False) -> None:
+    def product(self, op: Op, x: Value, y: Value) -> None:
         if roots := _roots(x, y):
             return self.lose(op, roots)
-        if not y.terms and (not shift or 0 <= y.const < 64):
-            self.set(op.results[0], Linear().plus(x, 1 << y.const if shift else y.const))
-        elif not x.terms and not shift:
+        if not y.terms:
+            self.set(op.results[0], Linear().plus(x, y.const))
+        elif not x.terms:
             self.set(op.results[0], Linear().plus(y, x.const))
 
     def bits(self, op: Op, x: Value, y: Value, bits: int) -> None:
@@ -867,12 +878,15 @@ class _Scan:
             x, y, other = y, x, op.operands[0]
         if isinstance(x, Lost) or isinstance(y, Lost) or y.root is not None:
             return self.lose(op, roots)
-        constant = y == Linear(y.const)
-        if name in ("arith.shrsi", "arith.shrui") and self.shift(y, bits) is not None and x.shift == 0:
-            return self.set(out, replace(x, shift=y.const, block=max(x.block, 1 << y.const)))
-        if name == "arith.andi" and constant and y.const >= (1 << 18 >> x.shift) - 1 and y.const & (y.const + 1) == 0:
-            return self.set(out, x)  # an SMEM address has at most 18 bits
-        if name == "arith.ori" and x.shift == 4 and constant and y.const % (1 << 14) == 0:
+        if name in ("arith.shrsi", "arith.shrui"):
+            if x.shift == 0 and (n := self.shift(other, bits)) is not None:
+                return self.set(out, replace(x, shift=n, block=max(x.block, 1 << n)))
+            return self.lose(op, roots)
+        constant = self.fixed_at(other, bits)
+        if name == "arith.andi" and constant is not None:
+            if constant >= (1 << 18 >> x.shift) - 1 and constant & (constant + 1) == 0:
+                return self.set(out, x)  # an SMEM address has at most 18 bits
+        if name == "arith.ori" and x.shift == 4 and constant is not None and constant % (1 << 14) == 0:
             return self.set(out, x)  # the descriptor's other fields
         if name == "arith.xori" and x.shift == 0:
             lo, hi = self.exact(other, bits)
@@ -1108,13 +1122,15 @@ def _quoted(kind: str) -> str | None:
 
 
 def _tree(text: str):
-    """A CuTe tuple such as ``((8,_),?{div=2})``: ints, None for ``_`` and ``"?"``."""
+    """A CuTe tuple such as ``((8,_),?{div=2})``: ints, None for ``_``, and ``_WIDE`` or ``"?"``."""
     text = text.strip()
     if text.startswith("(") and text.endswith(")"):
         return tuple(_tree(part) for part in _split(text[1:-1]))
     if text == "_":
         return None
-    return int(text) if re.fullmatch(r"-?\d+", text) else "?"
+    if re.fullmatch(r"-?\d+", text):
+        return int(text)
+    return _WIDE if text.startswith(_WIDE) else "?"
 
 
 def _element_bytes(kind: str) -> int | None:
@@ -1238,9 +1254,10 @@ def _mode_index(coordinate, shape, stride, unit: int, leaves: Iterator[Value]) -
     inner = [(n, d) for n, d in inner if n != 1]
     if not inner:
         return Linear().plus(value, last * unit)
-    if value.terms or value.const < 0:
+    rest, _ = int_range.wrap((value.const, value.const), 32)
+    if value.terms or rest < 0 or coordinate == _WIDE:
         return None  # one number over several modes: not linear in it
-    rest, total = value.const, 0
+    total = 0
     for n, d in inner:
         rest, digit = divmod(rest, n)
         total += digit * d
@@ -1284,34 +1301,34 @@ class RawUses:
             return at, at
         return block.ops[0].position - 0.5, _last(block.ops[-1]) + 0.5
 
-    def holders(self, site: Site, held: list[tuple], stride: int | None) -> list:
+    def holders(self, site: Site, held: list[tuple], stride: int | None, size: int | None) -> list:
         """The handles of ``held``, pairs of a handle and its stage's index, that between them hold the stage ``site``
-        addresses in a buffer whose stages are ``stride`` bytes apart; none if that is not shown."""
+        addresses in a buffer whose stages have ``size`` bytes, ``stride`` apart; none if that is not shown."""
         address = site.address
-        if address is None or site.extent is None or not stride:
+        if address is None or site.extent is None or stride is None or size is None:
             return []
-        if stride % address.block or self.aligned[address.root] % address.block:
+        if any(n % address.block for n in (stride, size, self.aligned[address.root])):
             return []
-        return self._holders(address, held, stride, site.extent)
+        return self._holders(address, held, stride, size, site.extent)
 
     def completes(self, site: Site, handle, channel: str) -> bool:
         """Whether a TMA fill completes on the FULL barrier of ``handle``'s stage of ``channel``."""
         bar = site.barrier
         if bar is None or (bar.root, bar.shift, bar.block) != (f"full {channel}", 0, 1):
             return False
-        return bool(self._holders(bar, [(handle, handle.index)], _BARRIER_BYTES, _BARRIER_BYTES - 1))
+        return bool(self._holders(bar, [(handle, handle.index)], _BARRIER_BYTES, _BARRIER_BYTES, _BARRIER_BYTES - 1))
 
-    def _holders(self, address: Address, held: list[tuple], stride: int, extent: int) -> list:
+    def _holders(self, address: Address, held: list[tuple], stride: int, size: int, extent: int) -> list:
         """A handle for each case of ``address``, or none if a case has none."""
         found = []
         for ranges in address.cases:
-            handle = next((h for h, index in held if self._selects(ranges, h, index, stride, extent)), None)
+            handle = next((h for h, index in held if self._selects(ranges, h, index, stride, size, extent)), None)
             if handle is None:
                 return []
             found.append(handle)
         return list(dict.fromkeys(found))
 
-    def _selects(self, ranges: dict, handle, index: ValueRef | None, stride: int, extent: int) -> bool:
+    def _selects(self, ranges: dict, handle, index: ValueRef | None, stride: int, size: int, extent: int) -> bool:
         """Whether an access is within ``handle``'s stage from its first byte to its last."""
         start, name = 0, self.indices.get(index)
         if handle.slot is not None:
@@ -1320,7 +1337,7 @@ class RawUses:
             inside = next((span for key, span in ranges.items() if key is not None and key[0] == name), ranges[None])
         else:
             inside = ranges.get((name, stride), UNBOUNDED)
-        return start <= inside[0] and inside[1] + extent < start + stride
+        return start <= inside[0] and inside[1] + extent < start + size
 
 
 def scan(kernel) -> RawUses | None:
