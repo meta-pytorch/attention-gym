@@ -290,8 +290,11 @@ def _paged_chunk_state_forward(
     """Advance selected state-cache slots with the paged warpdrive GDN forward, storing into
     ``out`` or a fresh compact output."""
     output = value.new_empty(value.shape) if out is None else out
+    rows = output
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
+        # Dense batches pack their output rows into one token axis (``paged_output_rows``).
+        rows = output.view(1, -1, *output.shape[2:])
     chunk_gdn_warpdrive_packed_fwd_paged_op(
         q,
         k,
@@ -303,8 +306,7 @@ def _paged_chunk_state_forward(
         has_initial_state,
         cu_seqlens,
         scale,
-        # Dense batches pack their output rows into one token axis (``paged_output_rows``).
-        output.view(1, -1, *output.shape[2:]),
+        rows,
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),
         device_plan,

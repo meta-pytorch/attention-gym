@@ -48,6 +48,9 @@ A launch path is Python that runs on every call, so its small costs add up: spel
   often created the context.
 - **Build only what is used.** A view or tuple that every caller ignores still costs time. Bind a view
   that a function uses twice.
+- **Reshape inside the compiled launch.** A CuTeDSL launch can take the operator's `[1, T, H, D]` operands and
+  drop the leading mode in its `@cute.jit` host (`token_rows` in `_delta_rule/warpdrive/bundles/tvm_ffi.py`).
+  That costs nothing per call; the Python views it replaces cost about 1 us each.
 - **Normalize each operand once,** in the operator, and let the driver rely on that layout. Two helpers
   that promise different alignments are not duplicates: `normalize_scalar_rows` gives 4 bytes and
   `align_tensor_base` 16.

@@ -56,12 +56,15 @@ def validate_delta_rule_inputs(
     if batch == 0 or tokens == 0 or key_heads == 0 or key_dim == 0:
         raise ValueError(f"q must have nonempty dimensions, got {tuple(q.shape)}")
     if warpdrive_operator:
-        ranks = {"k": (k, 4), "v": (v, 4), gate_name: (gate, 4 if vector_gate else 3), "beta": (beta, 3)}
-        for name, (tensor, rank) in ranks.items():
-            if tensor.ndim != rank or 0 in tensor.shape or (cu_seqlens is None and tensor.shape[:2] != (batch, tokens)):
-                raise ValueError(
-                    f"{name} must have shape [{batch}, {tokens}, ...] of rank {rank}, got {tuple(tensor.shape)}"
-                )
+        for name, tensor, rank in (
+            ("k", k, 4),
+            ("v", v, 4),
+            (gate_name, gate, 4 if vector_gate else 3),
+            ("beta", beta, 3),
+        ):
+            shape = tensor.shape
+            if len(shape) != rank or 0 in shape or (cu_seqlens is None and shape[:2] != (batch, tokens)):
+                raise ValueError(f"{name} must have shape [{batch}, {tokens}, ...] of rank {rank}, got {tuple(shape)}")
         if initial_state is not None and initial_state.ndim != 4:
             raise ValueError(f"initial_state must have shape [N, H, V, K], got {tuple(initial_state.shape)}")
         return

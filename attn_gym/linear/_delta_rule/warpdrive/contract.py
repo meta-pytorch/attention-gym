@@ -40,6 +40,7 @@ _MAX_MEMOIZED_CHECKS = 256
 # ---- dtypes ----------------------------------------------------------------------------------
 
 
+@functools.cache
 def get_dtype(dtype):
     """Map an exact Torch dtype name to its CuTeDSL type."""
     name = str(dtype).removeprefix("torch.")

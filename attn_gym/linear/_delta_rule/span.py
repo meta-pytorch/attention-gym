@@ -30,7 +30,7 @@ def dense_cu_seqlens(batch: int, tokens: int, device: torch.device) -> torch.Ten
     """Pack equal-length dense sequences into the int32 boundary ABI."""
     if batch * tokens > torch.iinfo(torch.int32).max:
         raise ValueError("dense token count must fit int32 packed offsets")
-    return torch.arange(batch + 1, dtype=torch.int32, device=device) * tokens
+    return torch.arange(0, batch * tokens + 1, tokens, dtype=torch.int32, device=device)
 
 
 def pack_dense_batch(

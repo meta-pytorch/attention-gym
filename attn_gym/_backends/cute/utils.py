@@ -63,8 +63,12 @@ def requires_int64_abi(*tensors: torch.Tensor | None) -> bool:
         strides = tensor.stride()
         if not strides:
             continue
-        if max(strides) > 2**31 - 1:
+        largest = max(strides)
+        if largest > 2**31 - 1:
             return True
+        # Every reachable offset is below largest * numel, which settles ordinary tensors.
+        if largest * tensor.numel() < 2**31:
+            continue
         # The cosize is one past the largest reachable offset.
         if sum(map(operator.mul, tensor.shape, strides)) - sum(strides) >= 2**31 and tensor.numel():
             return True

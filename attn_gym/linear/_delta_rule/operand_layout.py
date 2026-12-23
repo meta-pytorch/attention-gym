@@ -74,14 +74,15 @@ def check_packed_forward(
         raise ValueError("device_plan excludes batch_invariant and the split forward")
     vector_gate = family == "KDA"
     head_dims = (128,) if vector_gate else HEAD_DIMS
-    if q.ndim != 4 or q.shape[0] != 1 or q.shape[-1] not in head_dims:
-        raise ValueError(f"q must have shape [1, T, HK, K] with K in {head_dims}, got {tuple(q.shape)}")
-    _, tokens, key_heads, key_dim = q.shape
-    if k.shape != q.shape:
+    q_shape, value_shape = q.shape, value.shape
+    if len(q_shape) != 4 or q_shape[0] != 1 or q_shape[-1] not in head_dims:
+        raise ValueError(f"q must have shape [1, T, HK, K] with K in {head_dims}, got {tuple(q_shape)}")
+    _, tokens, key_heads, key_dim = q_shape
+    if k.shape != q_shape:
         raise ValueError("k must match q")
-    heads = value.shape[2] if value.ndim == 4 else 0
+    heads = value_shape[2] if len(value_shape) == 4 else 0
     if (
-        value.shape != (1, tokens, heads, key_dim)
+        value_shape != (1, tokens, heads, key_dim)
         or not heads
         or not key_heads
         or heads % key_heads
@@ -92,20 +93,21 @@ def check_packed_forward(
     gate_shape = (1, tokens, heads, key_dim) if vector_gate else (1, tokens, heads)
     if gate.shape != gate_shape or beta.shape != (1, tokens, heads):
         raise ValueError(f"gate must have shape {gate_shape} and beta [1, T, H]")
-    if q.dtype not in IO_DTYPE_NAMES or k.dtype != q.dtype or value.dtype != q.dtype:
+    dtype, device = q.dtype, q.device
+    if dtype not in IO_DTYPE_NAMES or k.dtype != dtype or value.dtype != dtype:
         raise TypeError("q, k, and value must share dtype float16 or bfloat16")
     if gate.dtype != torch.float32 or beta.dtype != torch.float32:
         raise TypeError("gate and beta must be float32")
-    if any(tensor.device != q.device for tensor in (k, value, gate, beta)):
+    if k.device != device or value.device != device or gate.device != device or beta.device != device:
         raise ValueError("all inputs must be on q.device")
-    validate_packed_offsets(cu_seqlens, q.device)
+    validate_packed_offsets(cu_seqlens, device)
     if initial_state is not None:
         expected_state = (cu_seqlens.shape[0] - 1, heads, key_dim, key_dim)
         if initial_state.shape != expected_state:
             raise ValueError(f"initial_state must have shape {expected_state}, got {tuple(initial_state.shape)}")
         if initial_state.dtype != torch.float32:
             raise TypeError("initial_state must be float32")
-        if initial_state.device != q.device:
+        if initial_state.device != device:
             raise ValueError("initial_state must be on q.device")
     resolve_scale(scale, key_dim)
 

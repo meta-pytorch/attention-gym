@@ -344,8 +344,11 @@ def _paged_chunk_state_forward(
     dtype (FP32 Q/K/V compute in BF16)."""
     q, k, value, gate, beta = cast_to_kernel_dtypes(q, k, value, gate, beta)
     output = out if out is not None and out.dtype == value.dtype else value.new_empty(value.shape)
+    rows = output
     if cu_seqlens is None:
         cu_seqlens, q, k, value, gate, beta = pack_dense_batch(q, k, value, gate, beta)
+        # Dense batches pack their output rows into one token axis (``paged_output_rows``).
+        rows = output.view(1, -1, *output.shape[2:])
     chunk_warpdrive_packed_fwd_paged_op(
         q,
         k,
@@ -357,8 +360,7 @@ def _paged_chunk_state_forward(
         has_initial_state,
         cu_seqlens,
         scale,
-        # Dense batches pack their output rows into one token axis (``paged_output_rows``).
-        output.view(1, -1, *output.shape[2:]),
+        rows,
         intra_chunk_dtypes,
         batch_invariant,
         *state_checkpoint_op_args(state_checkpoints),

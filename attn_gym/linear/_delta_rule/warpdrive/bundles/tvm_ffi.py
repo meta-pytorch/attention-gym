@@ -40,6 +40,17 @@ def make_dynamic_signature_tensor(
     return make_fake_strided_tensor(dtype, tuple(sym_int() for _ in range(rank)), assumed_align=assumed_align)
 
 
+def make_packed_operand_signature(dtype: Any, rank: int, *, assumed_align: int = 16, use_int64_offsets: bool = False):
+    """A ``[1, T, ...]`` token operand: ``make_dynamic_signature_tensor`` with a static size-one leading mode."""
+    sym_int = cute.sym_int64 if use_int64_offsets else cute.sym_int
+    return make_fake_strided_tensor(dtype, (1, *(sym_int() for _ in range(rank - 1))), assumed_align=assumed_align)
+
+
+def token_rows(operand: cute.Tensor) -> cute.Tensor:
+    """The ``[T, ...]`` rows of a ``[1, T, ...]`` operand, inside a ``@cute.jit`` host."""
+    return operand[(0,) + (None,) * (cute.rank(operand) - 1)]
+
+
 def work_items_signature(rows: Any):
     return make_fake_compact_tensor(cutlass.Int32, (rows, WORK_ITEM_FIELDS))
 

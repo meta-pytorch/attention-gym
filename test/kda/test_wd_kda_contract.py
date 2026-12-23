@@ -72,9 +72,9 @@ def packed(*shape, dtype=torch.bfloat16):
 
 
 def run_kda_forward(tokens):
-    q, k, v = (packed(tokens, HEADS, DIM) for _ in range(3))
-    gate = packed(tokens, HEADS, DIM, dtype=torch.float32)
-    beta = packed(tokens, HEADS, dtype=torch.float32)
+    q, k, v = (packed(1, tokens, HEADS, DIM) for _ in range(3))
+    gate = packed(1, tokens, HEADS, DIM, dtype=torch.float32)
+    beta = packed(1, tokens, HEADS, dtype=torch.float32)
     cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
     kda.kda_forward(q, k, v, gate, beta, cu, scale=DIM**-0.5, intra_chunk_dtypes="tf32")
 
