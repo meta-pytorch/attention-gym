@@ -5,77 +5,86 @@
 undefined step (V1) and no unordered conflict on its storage (V2), for every launch in the domain below,
 every interleaving and every trip count. No kernel has Lean of its own.
 
-**Stop-rule verdict: go, for `Gemm()`.** Both managed channels of the shipped GEMM pass in 3.4 s with zero
-lines of GEMM-specific Lean, and 39 broken copies of its PTX are refused with a line of the module. The result
-is conditional on four named assumptions, and it is not yet broad: no other shipped kernel in the survey
-[below](#beyond-the-three-kernels) is verified.
+**Verdict: it carries over from `Gemm()` to a GDN kernel.** Four of the six channels of `gdn_recompute` (`k`, `tinv`, `v`
+and `gate`) pass in 12.5 s with zero lines of kernel-specific Lean. The other two, `sched` and `ckpt`, stay uncovered. Both
+channels of the shipped GEMM pass in 0.4 s. Of the 19 kernels in the survey [below](#beyond-the-three-kernels), four
+have verified channels, 11 in all. Every result is conditional on the named assumptions it prints.
 
 ```sh
 cd formal/warpdrive && lake build wdcheck   # the default `lake build` does not include it
-CUTE_DSL_ARCH=sm_100a CUDA_VISIBLE_DEVICES= pytest test/warpdrive/test_formal_tier2.py  # from the root
+CUTE_DSL_ARCH=sm_100a CUDA_VISIBLE_DEVICES= pytest test/warpdrive/test_formal_tier2*.py  # from the root
 ```
 
 `tier2_export.run(ptx, op)` writes the certificate and runs the binary. Exit 0 means that no channel is
 refused; an `uncovered` channel is not verified, so read the count line. Exit 1 is a refusal and exit 2 an
-unreadable input. That includes PTX the decoder cannot read line by line, such as two statements on one line, and
-declarations that could give a name another meaning than the decoder does. It reads `__dynamic_shmem__0`, the special
-registers and `%r7` by name in every scope, so it accepts only:
+unreadable input.
 
-- in the entry, ranges such as `.reg .b32 %r<41>;`, with a prefix that NVVM uses;
-- in a nested block, single registers with a plain name such as `P1`, or with such a prefix and a number without
-  leading zeros. An inner `%r7` is a register of its own. The window's name is refused, and so is every other `%` name.
+`run(ptx, op, steady_loads=True)` lets a verdict assume [`steadyLoads`](#assumptions). A kernel whose work schedule sits in
+global memory needs it. Without it such a kernel is refused.
 
-Any other declaration in the body, such as `.shared` or `.param`, is unreadable, and so is a parameter or a variable
-of the module that takes one of these names. A string that holds `//` or a line break is unreadable. So is an instruction
-with a blank inside its opcode, such as `bar.sync .aligned`, or none behind it, such as `add.s32%r1, ...`.
+### What it reads
+
+The decoder splits the text into tokens, parses them by a grammar, and gives a meaning to the syntax tree only. Before it uses
+the tree, it prints it and compares the result with the tokens of the text, one by one. Any difference is exit 2, so no
+rule of the grammar can drop or misread a token. Only the lexer can lose text, and it leaves out blanks and `//` comments.
+An operand with a form feed in it is kept as raw tokens, which no instruction can match.
+
+What the grammar does not know is exit 2. That covers block comments, `,,`, a missing comma, sums, a blank inside an
+opcode such as `bar.sync .aligned`, no blank behind one such as `add.s32%r1, ...`, and any character outside ASCII that is not
+in a comment or a string. A statement must end its line, except in a block that opens on the same line, such as
+`{ .reg .b16 l, h; mov.b32 {l, h}, %r280; }`.
+
+The decoder reads `__dynamic_shmem__0`, the special registers and `%r7` by name in every scope, so a declaration may not give
+such a name another meaning:
+
+- In the entry it accepts only ranges such as `.reg .b32 %r<41>;`, with a prefix that NVVM uses.
+- In a nested block it accepts single registers and short ranges such as `a<4>` with a plain name, or single ones with such
+  a prefix and a number without leading zeros. An inner `%r7` is a register of its own. The window's name is refused, and
+  so is every other `%` name.
+- Any other declaration in the body, such as `.shared` or `.param`, is unreadable. So is a parameter that takes one
+  of these names.
 
 An `ld.param` reads a value that every lane shares only if its address is a plain name that is no register, with or
-without an offset. From any other address, such as a register or a name with a form feed beside it, it reads an unknown
-value. No form feed or vertical tab is removed from an operand, so an operand that holds one is never taken for a
-register, a number or a name.
+without an offset. From any other address it reads an unknown value.
 
-The module header is every line ahead of the first line that is only `{`. That line must open the entry's body, so
-these rules apply, and breaking one is exit 2:
+The module may hold one entry and nothing else that matters to it:
 
-- No `{` or `}` stands in the header, not even in a string.
-- `.func` stands nowhere in the module, whatever its linkage. A prototype such as `.extern .func __assertfail` counts.
-- The header has one `.entry`, one `.reqntid`, one `.extern .shared` and at most one `.maxntid`, counted with all
-  blanks removed. A form feed is a blank, as it is for `ptxas`, and so is a vertical tab.
-- Each header line has one of these forms from start to end. Any other line is unreadable, such as `.global`, `.const`
-  or a `.shared` variable, and so is a second directive on a line.
-
-| Header line | Form |
-| --- | --- |
-| `.version` | digits and dots |
-| `.target`, `.address_size`, `.reqntid`, `.maxntid`, `.minnctapersm`, `.maxnreg` | words, numbers and commas |
-| `.file`, `.loc`, `.pragma` | `.file 1 "a.py"` with an optional time stamp and size, `.loc` with numbers, `.pragma "...";` with one string |
-| the SMEM window | exactly `.extern .shared .align 1024 .b8 __dynamic_shmem__0[];` |
-| the entry | `.visible .entry name(`; `.visible` and the parenthesis are optional, and `()` may follow the name |
-| a parameter | `.param .u32 name` or `.param .align 64 .b8 name[128]`, with or without a comma |
-| punctuation | `(`, `)`, `,` or `;` alone |
+- One `.entry`, one `.reqntid`, one SMEM window `.extern .shared .align 1024 .b8 __dynamic_shmem__0[];` and at most one
+  `.maxntid`. `.func` stands nowhere, not even as a prototype such as `.extern .func __assertfail`.
+- Ahead of the entry's body only `.version`, `.target`, `.address_size`, `.reqntid`, `.maxntid`, `.minnctapersm`,
+  `.maxnreg`, `.file` and `.pragma`, and the entry's `.param` list. A `.global`, `.const` or second `.shared` is
+  unreadable, and so is text behind the entry's body.
 
 ## The theorem
 
 [`wdcheck_sound`](Warpdrive/Tier2/Proof.lean):
 
 ```lean
-theorem wdcheck_sound (read : Ptx.decode text = .ok k) (ok : C.check k keep T = true) :
-    ptx text = some k ∧ (∃ l, Domain C.size C.bytes C.spans l) ∧
+theorem wdcheck_sound (read : Ptx.decode text = .ok k)
+    (script : S.ok k C.steady = true) (sane : C.sane = true) (lay : C.ok k = true)
+    (closed : ∀ t < k.threads, ∀ lead, ∃ T, C.closed k t lead split T = true) :
+    ptx text = some k ∧ (∃ l, Domain C.size C.steady C.bytes C.spans l) ∧
       Verified.Defined  k (contract ptx C.profile C.bytes C.spans) ∧
       Verified.RaceFree k (contract ptx C.profile C.bytes C.spans)
 ```
 
 `#print axioms`: `[propext, Classical.choice, Quot.sound]`. There is no `sorry` and no `native_decide`.
-[Main.lean](Warpdrive/Tier2/Main.lean) imports the proof, so the binary cannot be built without it, and
-prints `verified` only after it computed both premises.
+[Main.lean](Warpdrive/Tier2/Main.lean) can print `verified` only for an `Accepted` channel, a structure that holds the
+conclusion of this theorem for the text it read.
 
 | Step | Where |
 | --- | --- |
-| `Plan.check` re-runs the Tier 1 checker `Cert.View.check` and checks a table of abstract lane states closed under `Plan.step`. The search that finds the table is untrusted. | [Check](Warpdrive/Tier2/Check.lean), [Search](Warpdrive/Tier2/Search.lean) |
+| `Script.ok`: the lanes of each warp take the same turns, that is, run the same aligned instructions and go the same way at each branch that decides about one. It looks at the program alone, at no channel. | [Script](Warpdrive/Tier2/Script.lean), [Warp](Warpdrive/Tier2/Warp.lean) |
+| `Plan.ok` checks the layout and re-runs the Tier 1 checker `Cert.View.check`. `Plan.closed` checks, for each lane, a table of abstract lane states closed under `Plan.step`. | [Check](Warpdrive/Tier2/Check.lean) |
+| The search finds the script, the plan's tables and the lane states. It is untrusted. | [Search](Warpdrive/Tier2/Search.lean) |
 | Every reachable machine state has each lane in its table and a Tier 1 execution behind the whole CTA. | [Core](Warpdrive/Tier2/Core.lean), [Inv](Warpdrive/Tier2/Inv.lean), [Proof](Warpdrive/Tier2/Proof.lean) |
-| No accepted step is a fault (V1). | `step_safe` in [Lane](Warpdrive/Tier2/Lane.lean) |
-| Tier 1 order becomes PTX order; `certContract` orders the conflicts. A one-lap channel may skip the completion before its return, so its case shows that only accesses of one epoch conflict and orders them by the lemmas behind that theorem (`Cert.inv`, `Cert.linked`, `Cert.opposite`) directly. | [Race](Warpdrive/Tier2/Race.lean) |
+| No accepted step is a fault (V1). | `step_safe` in [Lane](Warpdrive/Tier2/Lane.lean), `Script.sound` in [Warp](Warpdrive/Tier2/Warp.lean) |
+| Tier 1 order becomes PTX order; `certContract` orders the conflicts. Two producer lanes never store the same bytes, and one lane's stores are in program order. A one-lap channel may skip the completion before its return, so its case shows that only accesses of one epoch conflict and orders them by the lemmas behind that theorem (`Cert.inv`, `Cert.linked`, `Cert.opposite`) directly. | [Race](Warpdrive/Tier2/Race.lean) |
 | Cell-level conflicts give `Verified.RaceFree`. | `raceFree_of_cells` in [Bridge](Warpdrive/Tier2/Bridge.lean) |
+
+**Channels it can check.** A ring in one CTA, each side one role that joins every epoch. The producer is a TMA warp, a
+tcgen05 warp, or a crew of threads that store into the stage they hold. The consumer is a tcgen05 warp or a crew of threads.
+Several copies may fill one stage, each with its own part.
 
 For a verified channel this also discharges the [grant premise](CertContract.md#grant) that Tier 1 leaves
 open: `Core.grant` derives it from the barrier words of the run.
@@ -88,19 +97,20 @@ Beside barrier misuse and accesses outside the window:
   Lanes interleave freely here, so `Astray` states it on histories: the lanes of a warp run the same aligned
   instructions in the same order, and go the same way at each branch that decides whether one runs. A branch
   decides when one side can return without the instruction and the other cannot (control dependence, closed
-  under itself; `steer` in the decoder). A guard `@p` on an aligned instruction is refused outright.
+  under itself; `steer` in the decoder). So does a branch that picks which instruction computes a value that such a guard
+  is made of. A guard `@p` on an aligned instruction is refused outright.
 - **Natural alignment.** An `ld.shared` or `st.shared` of `n` bytes needs an address that `n` divides, and an
   mbarrier one that 8 divides.
 - **MMA operands in row 0.** One MMA reads 32 bytes along K of each 128-byte row, from 1 KiB swizzle atoms
   ([GemmOperand.md](GemmOperand.md)). Its operand must start at most 96 bytes into an atom. From any later start its
-  rows would spill into the atom after the extent, which the check counts from the atom's first byte. This
-  takes both operands as K-major with 128-byte swizzle.
+  rows would spill into the atom after the extent, which the check counts from the atom's first byte. If the
+  instruction descriptor makes an operand MN-major, both must start with their atom. This takes 128-byte swizzle.
 - **Barrier words in a stage.** `mbarrier.init` writes the 8 bytes at its address. Those bytes, and the operand of
   every other barrier instruction, must miss each stage the channel covers.
 
-To verify, a deciding guard must be a constant or a formula over parameters and `%ctaid` that is the same for the
-whole warp. The guard around GEMM's TMEM loads is such a formula. The plan lists each warp's turns, so an aligned
-instruction inside a loop of unknown length is refused.
+To verify, a deciding guard must have a formula that is the same for the whole warp: over parameters, `%ctaid`, what lane 0
+broadcast, registers that were already equal at the last turn, and, with `steadyLoads`, loads from an equal address.
+A loop of unknown length may hold aligned instructions if its guard is such a formula.
 
 ## What you trust
 
@@ -109,18 +119,19 @@ instruction inside a loop of unknown length is refused.
 2. **The decoder**, [Ptx.lean](Warpdrive/Tier2/Ptx.lean). An instruction it does not model is undefined to reach.
    It also finds the branches that decide about aligned instructions, and rejects code from which no path returns.
    Lanes that part at any other branch are taken to rejoin before the next aligned instruction, as they do
-   after an `elect.sync` block; PTX does not promise where. Of the `shfl` and `vote` forms it models only an unguarded
-   `shfl.sync.idx.b32 d, a, 0, 31, -1`, lane 0's broadcast to its warp.
+   after an `elect.sync` block; PTX does not promise where. `shfl.sync.idx.b32 d, a, 0, 31, -1` is lane 0's broadcast to its
+   warp; the other `shfl.sync` forms it knows give an arbitrary value. The comparison of the tree with the text does not cover
+   the lexer.
 3. **The Lean kernel** (4.19.0) and the three axioms.
-4. **The Lean compiler and runtime**, with the C compiler that builds the binary. `C.check k keep T = true` is
+4. **The Lean compiler and runtime**, with the C compiler that builds the binary. The premises are
    evaluated by compiled code, not by the kernel. No Lean proof object exists for one PTX file.
 5. **The premises each verdict prints:** the bytes a copy moves, a bound on each MMA's operand extents, and the size
-   of the SMEM window. The search takes a copy's bytes and an operand's extent to be one stage of the buffer that
-   the address starts in. The buffers and the window size come from the certificate; for a ring that names no buffer,
-   that is its declared bytes per stage, placed by its first copy. Nothing compares the bytes with the copy's tensor
-   map, or an extent with the M, N and K of the MMA's instruction descriptor. Each MMA's operands are also taken to be
-   K-major with 128-byte swizzle, which the [row 0 rule](#what-counts-as-undefined-v1) needs. Nothing reads the
-   major-ness from the instruction descriptor or the swizzle mode from the operand descriptors.
+   of the SMEM window. The search takes a copy's bytes to be the part of a stage from its address to where another copy
+   starts, or to the end of the stage, and an operand's extent to reach the end of its stage. The buffers and the window size
+   come from the certificate; for a ring that names no buffer, that is its declared bytes per stage, placed by its first copy.
+   Nothing compares the bytes with the copy's tensor map, or an extent with the M, N and K of the MMA's instruction
+   descriptor. The major-ness is read from an instruction descriptor that is a literal. If it is a register, both operands are taken
+   to be K-major. Nothing reads the swizzle mode from the operand descriptors; it is taken to be 128 bytes.
 6. **The launch domain:** a 1 KiB-aligned SMEM window in the first 256 KiB; lanes numbered so that a lane's warp is
    `%tid.x / 32` and its `%laneid` is `%tid.x % 32`, which PTX does not promise; an `elect.sync` that always picks
    the same lane of a warp; and parameters and `%ctaid` that read the same in every lane.
@@ -134,14 +145,18 @@ Some instructions have no effect in the semantics:
 | `bar.warp.sync`, `barrier.sync` on a barrier other than 0 | The same, and nobody waits there: lanes interleave more freely than on the GPU. A rendezvous that hangs is a liveness failure, which is [not claimed](#not-claimed). |
 | `setmaxnreg.dec`, `setmaxnreg.inc` | They move registers between warps. That no live register is given up is up to the compiler; `wdcheck` does not check it. `setmaxnreg.try_inc` writes a predicate and is refused. |
 | `tcgen05.relinquish_alloc_permit`, `tcgen05.dealloc` | They concern the TMEM allocation's lifetime, which is [not claimed](#not-claimed). |
-| `st.global` | Global memory is not claimed. |
+| `st.global`, `tensormap.replace` on a descriptor in global memory | Global memory is not claimed. |
+| `griddepcontrol` | It orders grids, and one launch is claimed. |
+| `cp.async.bulk.commit_group`, `cp.async.bulk.wait_group` | They only order bulk copies out of SMEM. Such a copy from a covered stage is refused. |
 
 Those that are `.aligned` must still be run by a whole warp together.
 
 The certificate, the exporter and the search are not trusted. An error there can cause a refusal, or a
 verdict about different storage than intended: `Profile` takes the channel's offsets from the certificate.
 
-Verdicts name these assumptions when they use them:
+### Assumptions
+
+Verdicts name these when they use them:
 
 | Name | Meaning |
 | --- | --- |
@@ -149,25 +164,37 @@ Verdicts name these assumptions when they use them:
 | `mmaReuse` | An MMA's SMEM operand reads are done when its commit signals. |
 | `freshParity` | A parity-1 wait on a barrier with no completed phase is defined and passes. |
 | `uniformWait` | The guard of a `bra.uni` is uniform. |
+| `steadyLoads` | The lanes of a warp that run the same load from the same address after the same turns read the same value, in global memory and in SMEM. It holds if nobody writes the kernel's work schedule while it runs. The caller must allow it (`steady_loads=True`), and a verdict uses it only if the script needs it. In `gdn_recompute` it also stands for the uncovered `sched` channel: the compute lanes load the next row from its stage (L3568) and loop on it. |
 
 ## Results
 
-PTX from CuTeDSL 4.8.1 for `sm_100a`, compiled offline. Median wall time of five runs on Neoverse-V2, with
-process start and decoding; GEMM's two channels run in parallel.
+PTX from CuTeDSL 4.8.1 for `sm_100a`, compiled offline. Median of five runs on a 144-core Neoverse-V2 host, with
+process start and decoding. The channels run in parallel, and so do each channel's lanes, in 32 tasks.
 
 | Module | Verdict | Assumes | Wall | CPU |
 | --- | --- | --- | --- | --- |
-| `reuse-second.ptx`, 97 instructions, 64 lanes | `tiles` verified | nothing beyond the fragment | 0.09 s | 0.09 s |
-| `reuse-first.ptx`, 111 instructions, 64 lanes | `ld` verified | nothing beyond the fragment | 0.11 s | 0.11 s |
-| `Gemm()`, 2,687 instructions, 256 lanes | `ab` verified | all four | 3.4 s for both | 6.0 s for both |
+| `reuse-second.ptx`, 97 instructions, 64 lanes | `tiles` verified | nothing beyond the fragment | 0.05 s | 0.1 s |
+| `reuse-first.ptx`, 111 instructions, 64 lanes | `ld` verified | nothing beyond the fragment | 0.05 s | 0.1 s |
+| `Gemm()`, 2,687 instructions, 256 lanes | `ab` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait` | 0.4 s for both | 4.8 s for both |
 | | `acc` verified, one lap | `freshParity`, `uniformWait` | | |
+| `gdn_recompute`, 2,975 instructions, 256 lanes | `k`, `tinv` verified | all five | 1.5 s each | 366 s for all |
+| | `v` verified | `freshParity`, `uniformWait`, `steadyLoads` | 8.6 s | |
+| | `gate` verified | `freshParity`, `uniformWait`, `steadyLoads` | 9.9 s | |
+| | `sched`, `ckpt` uncovered | | | |
+
+All of `gdn_recompute` takes 12.5 s and 4 GB. On 8 cores it takes 46 s.
+
+`v` goes from the TMA to 128 compute lanes, and `gate` from 32 lanes that store it to the same 128. Why the last two
+stay uncovered: both signal once per warp, after a `bar.warp.sync`, which has no effect in this semantics. `sched` is also
+written by all 32 lanes of the load warp, each the same word, which V2 counts as a race. `ckpt` is read by bulk-store
+groups, which would need an order of their own.
 
 **One lap.** GEMM's epilogue releases `acc` before its `tcgen05.wait::ld` (L2684 and L2687 of
 [the fixture](fixtures/gemm-default.ptx), which a fresh compile still matches byte for byte). That would race
 if the MMA warp took the stage again. It never does, and the checker proves that, so no return is awaited.
 The race proof for this case does not go through `certContract` ([above](#the-theorem)).
 
-A vector `ld.param` counts once per register. From scratch, the default `lake build` takes 100 s and `wdcheck` 41 s more. Each takes 0.13 s with nothing to do.
+A vector `ld.param` counts once per register. From scratch, the default `lake build` takes 101 s and `wdcheck` 59 s more. Each takes 0.13 s with nothing to do.
 
 ### Refused mutations
 
@@ -215,6 +242,34 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | A write to the EMPTY word's register with no blank behind `add.s32` | module | cannot tell the opcode from the operands |
 | Commit through `%r2000`, with `%r2000` and `%r02000` declared one by one in the entry | module | the entry may declare only ranges |
 
+| Change to `gdn_recompute` | Channel | Refused at | Reason |
+| --- | --- | --- | --- |
+| No `fence.proxy.async` before V's EMPTY arrive | `v` | that arrive | a completion it owes is missing |
+| Last V read moved past that arrive | `v` | the `ldmatrix` | loads the stage without holding it |
+| No FULL wait before the V reads | `v` | the first `ldmatrix` | loads the stage without holding it |
+| No EMPTY arrive for V | `v` | the next wait | waits again while it holds a stage |
+| No phase flip in V's consumer | `v` | its second-lap wait | its next stage needs another parity |
+| `@p` on a V read | `v` | the `ldmatrix` | guarded aligned instruction |
+| Lane 0 branches around a V read | `v` | that branch | the warp's lanes part |
+| A V read 8 bytes further | `v` | the `ldmatrix` | not aligned to 16 bytes |
+| A V read one stage further | `v` | the `ldmatrix` | outside the held stage |
+| `expect_tx` of 8,192 bytes instead of 16,384 | `k` | the `expect_tx` | its copies bring 16384 |
+| The second half of a K fill lands 4 KiB early | `k` | the next wait | waits again while it holds a stage, which is never full |
+| No `after_thread_sync` between K's wait and the MMAs | `k` | the MMA | none since the channel's wait |
+| Last gate store moved past the FULL arrive | `gate` | the `st.shared` | outside the next stage |
+| No FULL arrive for the gate | `gate` | the next wait | waits for a phase that never completes |
+| A gate store past its stage, or at an address that is not a multiple of 4 | `gate` | the `st.shared` | outside the held stage; not aligned |
+| All 32 gate lanes store to one word | `gate` | the `st.shared` | another lane also stores these bytes |
+| `{ .reg .b32 x; mov.b32 x, 0; st.shared.b32 [%r1+2048], x; }` on one line in a compute lane | `k` | that line | generic store into the channel's stages |
+| No `steady_loads=True` | all | the first branch on a loaded value | cannot show that the lanes agree |
+
+K's wait has two `after_thread_sync` behind it, its own and that of the wait after it. Dropping one alone is accepted, and
+rightly so.
+
+[`test_formal_tier2_ptx.py`](../../test/warpdrive/test_formal_tier2_ptx.py) adds 48 modules with odd syntax that must be
+exit 2, and seven layouts that must change nothing. `#guard` commands in [Ptx.lean](Warpdrive/Tier2/Ptx.lean) drop statements,
+operands and guards from a tree and check that the comparison with the text notices.
+
 | Declaration added to `reuse-second` (exit 2) | Reason |
 | --- | --- |
 | `__dynamic_shmem__0` or `%laneid` as a register of a nested block | a nested block may not declare it |
@@ -232,6 +287,7 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 
 - **Barrier publication.** `fence.mbarrier_init` has no effect here, and dropping it is accepted.
 - **Liveness.** Dropping the last signal of a channel hangs the kernel and is accepted.
+- **The order of a warp's lanes.** `bar.warp.sync` gives none here, so a channel that relies on it is not verified.
 - **TMEM lifetime.** `tcgen05.alloc` and `dealloc` have no TMEM effect, so dropping the teardown `wait::ld` or
   rendezvous is accepted. [TmemRetire.md](TmemRetire.md) covers it.
 - **Global memory, output values, tile coordinates** and the rest of V3–V5. A copy of the wrong source tile passes.
@@ -247,18 +303,28 @@ A missing `tcgen05` thread-sync fence is a fault here (V1), where PTX only leave
 Other GEMM configurations, with no change to Lean: `ab_stages=2` and `ab_stages=4, tile_n=64` verify in full.
 With `acc_stages=2`, `ab` verifies and `acc` is uncovered, because TMEM is one cell.
 
-Of the 19 kernels in `test_formal_cert.py`, only `gemm` is verified. What stops the others:
+The 19 kernels in `test_formal_cert.py`, with `steady_loads=True`. All but `gdn_tinv` and the four that did not run decode, and
+no kernel takes longer than 13 s.
 
-| Kernels | Blocking pattern |
-| --- | --- |
-| 11 GDN and KDA kernels | Inline assembly on one line, such as `{ .reg .b16 l, h; mov.b32 {l, h}, %r280; ... }`: the decoder wants one statement per line. `mul.f32x2`, other `shfl.sync` and `vote.sync` forms and more `.shared` accesses wait behind it. |
-| `gdn_tinv` | A `.func` prototype and `.global` strings in the header, a call block with a `.param` declaration, and text after the first entry. |
-| `pgemm_clc_pair`, `sparse_mla` | Clusters. The semantics has one CTA. |
-| 4 FA4 kernels | Not run: `flash_attn` is not installed in this environment. |
+| Kernel | Verified | Refused | Uncovered | What stops the rest |
+| --- | --- | --- | --- | --- |
+| `gemm` | 2: `ab`, `acc` | 0 | 0 | |
+| `gdn_recompute` | 4: `k`, `tinv`, `v`, `gate` | 0 | 2 | One signal per warp. |
+| `gdn_summary` | 3: `k`, `tinv`, `v` | 2 | 1 | `trip_m`, `trip_h`: the MMAs of its loop do not follow the certified role on some abstract path. |
+| `gdn_bprop_summary` | 2: `tinv`, `a_tile` | 6 | 3 | Phases that depend on how two loop counts relate; threads that write the TMEM they hand over. |
+| `gdn_bprop` | 0 | 5 | 11 | SMEM addresses the value domain cannot derive; three unmodeled instructions (`cp.async.ca`, `cp.async.mbarrier.arrive.noinc`, an `shfl.sync.idx` form). |
+| `gdn_prefill` | 0 | 2 | 14 | Raw code that drives an end of eight rings; barrier addresses from a loaded count. |
+| `kda_bprop` | 0 | 6 | 13 | Ring cursors computed as a loaded count mod the depth; too many states. |
+| `kda_bprop_summary` | 0 | 2 | 7 | One signal per warp; an MN-major operand that starts in the middle of a 1 KiB atom. |
+| `kda_prep_prefill` | 0 | 1 | 4 | Too many states. |
+| `kda_recompute`, `kda_prefill`, `kda_summary` | 0 | 0 | 25 | One signal per warp, sides of more than one role, barrier pointers handed out. |
+| `gdn_tinv` | | | | Unreadable: a `.func` prototype. |
+| `pgemm_clc_pair`, `sparse_mla` | 0 | 0 | 18 | Clusters. The semantics has one CTA. |
+| 4 FA4 kernels | | | | Not run: `flash_attn` is not installed in this environment. |
 
-The single-CTA `PersistentGemm()`, which is not in that list, decodes but reaches `cp.async.bulk.wait_group.read`.
+A refusal here says that the checker found no proof, not that the kernel is wrong. The largest next steps are an order
+for `bar.warp.sync`, so that one lane may signal for its warp, and rings with several roles on a side.
 
-These need more PTX in the trusted decoder and semantics, not proofs about a kernel. Two things here were shaped
-by GEMM and may not carry over. The value domain knows the arithmetic that CuTe uses for tcgen05 SMEM
-descriptors (`>> 4`, `& 0x3fc0`, `| c·2^14` and the 32-bit halves), so another encoding is refused. The one-lap
-rule exists because `acc` is used once per CTA.
+The value domain knows the arithmetic that CuTe uses for tcgen05 SMEM descriptors (`>> 4`, `& 0x3fc0` or a wider mask,
+`| c·2^14` and the 32-bit halves), so another encoding is refused. The one-lap rule exists because GEMM's `acc` is used once
+per CTA.
