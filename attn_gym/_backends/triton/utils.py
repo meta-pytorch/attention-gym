@@ -1,6 +1,7 @@
 """Small utilities shared by hand-written Triton kernels."""
 
 import math
+import threading
 
 import torch
 import triton
@@ -245,13 +246,56 @@ def launch_addressed(launcher, *args, int64_offsets: bool = False, **kwargs) -> 
     ``launcher`` is ``kernel[grid]`` or ``tuner[grid]``. A hand-written tensor list is how a
     workspace allocated by the launcher gets left out, so the decision is made here from the
     launch's own arguments. ``int64_offsets`` adds what no argument's extent shows: an offset
-    the kernel forms from counts, such as rows times slots, that can pass INT32_MAX.
+    the kernel forms from counts, such as rows times slots, that can pass INT32_MAX. Inside a
+    ``bounded_launches`` block that fits int32, the arguments are not read again.
     """
     launcher(
         *args,
-        USE_INT64_OFFSETS=(force_int64_offsets or int64_offsets or requires_int64_offsets(*args, *kwargs.values())),
+        USE_INT64_OFFSETS=_launch_requires_int64(args, kwargs) or force_int64_offsets or int64_offsets,
         **kwargs,
     )
+
+
+class _LaunchBounds(threading.local):
+    def __init__(self) -> None:
+        self.entered: list[bounded_launches] = []
+
+
+_launch_bounds = _LaunchBounds()
+
+
+class bounded_launches:
+    """Settle the offset width of every ``launch_addressed`` in the block with one check.
+
+    ``elements`` must bound the extent of every tensor those launches receive besides ``operands``:
+    each workspace a launcher allocates, each intermediate and each result. If it and the operands
+    fit int32, every launch would pick int32 by itself, so none reads its tensors again. Otherwise
+    each launch decides alone. An explicit ``int64_offsets`` still widens its launch.
+
+    The block covers every launch on its thread, so run no other operation inside it. The tests
+    compare each launch with ``elements``
+    (``attn_gym.testing.triton_address_width.checked_launch_bounds``).
+    """
+
+    __slots__ = ("elements", "fits_int32", "operands")
+
+    def __init__(self, elements: int, *operands: torch.Tensor | None) -> None:
+        self.elements = elements
+        self.operands = operands
+        self.fits_int32 = elements < 2**31 and not requires_int64_offsets(*operands)
+
+    def __enter__(self) -> None:
+        _launch_bounds.entered.append(self)
+
+    def __exit__(self, *_exc) -> None:
+        _launch_bounds.entered.pop()
+
+
+def _launch_requires_int64(args: tuple, kwargs: dict) -> bool:
+    entered = _launch_bounds.entered
+    if entered and entered[-1].fits_int32:
+        return False
+    return requires_int64_offsets(*args, *kwargs.values())
 
 
 def _descriptor_outer_strides(tensor: torch.Tensor) -> list[int] | None:

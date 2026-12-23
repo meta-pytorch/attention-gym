@@ -9,6 +9,8 @@ import torch
 
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.chunk_ops import prepare_chunk_offsets_op
+from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
+from attn_gym.utils import cdiv
 
 
 class ScheduleRequest(Enum):
@@ -115,6 +117,20 @@ def chunk_capacity(tokens: int, num_sequences: int, chunk_size: int) -> int:
     return nonempty + (tokens - nonempty) // chunk_size
 
 
+def chunk_workspace_elements(q: torch.Tensor, v: torch.Tensor, metadata: RaggedChunkMetadata | None) -> int:
+    """Bound every tensor the fused chunk launches address besides the operands, in elements.
+
+    The largest holds one ``[K, V]`` state per head for each chunk or each sequence. Head dimensions
+    are at least 64, so a chunk's 64 tokens of any factor or gradient, and its ``Akk`` blocks, take no
+    more.
+    """
+    batch, tokens, _, key_dim = q.shape
+    heads, value_dim = v.shape[2:]
+    chunks = cdiv(tokens, DEFAULT_CHUNK_SIZE) if metadata is None else metadata.capacity
+    sequences = 1 if metadata is None else metadata.cu_seqlens.shape[0] - 1
+    return batch * max(chunks, sequences) * heads * key_dim * value_dim
+
+
 def prepare_ragged_chunk_metadata(
     cu_seqlens: torch.Tensor,
     tokens: int,
@@ -132,5 +148,6 @@ def prepare_ragged_chunk_metadata(
 __all__ = [
     "RaggedChunkMetadata",
     "chunk_capacity",
+    "chunk_workspace_elements",
     "prepare_ragged_chunk_metadata",
 ]

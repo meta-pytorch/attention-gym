@@ -13,6 +13,8 @@ from attn_gym._backends.cute import (
     tensor_supports_tma_rows,
 )
 from attn_gym._backends.profiler import profiler_range
+from attn_gym._backends.triton.utils import bounded_launches
+from attn_gym.linear._delta_rule.chunk_schedule import chunk_workspace_elements
 from attn_gym.linear._delta_rule.paged_state import PagedState
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoints_from_op_args
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import RaggedChunkMetadata, ScheduleRequest
@@ -223,20 +225,17 @@ def _chunk_kda_fwd_shared(
 ):
     """Keep the complete composed forward behind one compiler-opaque boundary."""
     q, k, v = _prepare_private_abi(q, k, v, cumulative_gate, beta, initial_state)
-    return _chunk_kda_fwd(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        initial_state,
-        None,
-        scale=scale,
-        output_final_state=output_final_state,
-        autotune=autotune,
-        schedule=ScheduleRequest(schedule),
-        fastmath=fastmath,
-    )
+    operands = (q, k, v, cumulative_gate, beta, initial_state)
+    with bounded_launches(chunk_workspace_elements(q, v, None), *operands):
+        return _chunk_kda_fwd(
+            *operands,
+            None,
+            scale=scale,
+            output_final_state=output_final_state,
+            autotune=autotune,
+            schedule=ScheduleRequest(schedule),
+            fastmath=fastmath,
+        )
 
 
 def _chunk_kda_fwd_cuda(
@@ -312,20 +311,17 @@ def _chunk_kda_fwd_ragged_shared(
     """Run ragged forward with caller-prepared routing and fixed-schema factors."""
     q, k, v = _prepare_private_abi(q, k, v, cumulative_gate, beta, initial_state)
     metadata = RaggedChunkMetadata.from_offsets(cu_seqlens, chunk_offsets, q.shape[1], _CHUNK_SIZE)
-    return _chunk_kda_fwd(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        initial_state,
-        metadata,
-        scale=scale,
-        output_final_state=output_final_state,
-        autotune=autotune,
-        schedule=ScheduleRequest(schedule),
-        fastmath=fastmath,
-    )
+    operands = (q, k, v, cumulative_gate, beta, initial_state)
+    with bounded_launches(chunk_workspace_elements(q, v, metadata), *operands):
+        return _chunk_kda_fwd(
+            *operands,
+            metadata,
+            scale=scale,
+            output_final_state=output_final_state,
+            autotune=autotune,
+            schedule=ScheduleRequest(schedule),
+            fastmath=fastmath,
+        )
 
 
 def _chunk_kda_fwd_ragged_cuda(
@@ -495,23 +491,16 @@ def _chunk_kda_bwd_shared(
         d_final_state,
         initial_state,
     )
-    return chunk_kda_bwd(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        Aqk,
-        Akk,
-        d_output,
-        d_final_state,
-        initial_state,
-        metadata,
-        scale=scale,
-        fastmath=fastmath,
-        autotune=autotune,
-        schedule=ScheduleRequest(schedule),
-    )
+    operands = (q, k, v, cumulative_gate, beta, Aqk, Akk, d_output, d_final_state, initial_state)
+    with bounded_launches(chunk_workspace_elements(q, v, metadata), *operands):
+        return chunk_kda_bwd(
+            *operands,
+            metadata,
+            scale=scale,
+            fastmath=fastmath,
+            autotune=autotune,
+            schedule=ScheduleRequest(schedule),
+        )
 
 
 def _chunk_kda_bwd_cuda(*args) -> tuple[torch.Tensor, ...]:

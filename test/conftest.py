@@ -174,7 +174,8 @@ def _check_real_kernel_reports(monkeypatch: pytest.MonkeyPatch, audited_tma_chan
 
 @pytest.fixture(autouse=True)
 def _checked_triton_addresses(request: pytest.FixtureRequest) -> Iterator[None]:
-    """Fail a test that compiles an ``attn_gym`` Triton kernel with int32 address products.
+    """Fail a test that compiles an ``attn_gym`` Triton kernel with int32 address products,
+    or launches one on a tensor larger than its ``bounded_launches`` block declares.
 
     ``--force-int64-offsets`` also makes every launch select its int64 specialization.
     """
@@ -182,11 +183,16 @@ def _checked_triton_addresses(request: pytest.FixtureRequest) -> Iterator[None]:
         yield
         return
     import attn_gym
-    from attn_gym.testing.triton_address_width import forced_int64_offsets, linted_compiles
+    from attn_gym.testing.triton_address_width import (
+        checked_launch_bounds,
+        forced_int64_offsets,
+        linted_compiles,
+    )
 
     forced = request.config.getoption("--force-int64-offsets")
     sources = forced or str(Path(attn_gym.__file__).parent)
-    with forced_int64_offsets(sources) if forced is not None else linted_compiles(sources):
+    lint = forced_int64_offsets(sources) if forced is not None else linted_compiles(sources)
+    with lint, checked_launch_bounds():
         yield
 
 

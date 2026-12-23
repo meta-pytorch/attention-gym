@@ -10,6 +10,7 @@ arithmetic that forms it and reports int32 multiplies whose result is not provab
 int32 specialization of a kernel that takes ``USE_INT64_OFFSETS``: a kernel without that
 parameter has one specialization, which must be safe at any size. ``forced_int64_offsets``
 also makes every launch select the int64 specialization, on inputs of any size.
+``checked_launch_bounds`` checks what ``bounded_launches`` promises, also on small inputs.
 """
 
 from __future__ import annotations
@@ -20,6 +21,10 @@ from collections import ChainMap, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
+
+import torch
+
+from attn_gym._backends.layout import storage_cosize
 
 _NAME = r"%[\w.$-]+(?:#\d+)?"
 _RESULT = rf"{_NAME}(?::\d+)?"
@@ -393,3 +398,47 @@ def forced_int64_offsets(source_prefix: str = "") -> Iterator[dict[str, list[str
             yield findings
     finally:
         utils.force_int64_offsets = previous
+
+
+@contextlib.contextmanager
+def checked_launch_bounds() -> Iterator[None]:
+    """Fail a launch that addresses a tensor larger than its ``bounded_launches`` block declares.
+
+    A block that leaves out a workspace gives wrong results only past ``2**31`` elements. The
+    declared bound scales with the inputs, so the omission shows here at any size where the
+    workspace is larger than the bound. Operands, and views of them, are exempt: the block reads
+    their extents itself.
+    """
+    from attn_gym._backends.triton import utils
+
+    previous = utils._launch_requires_int64
+
+    def check(args: tuple, kwargs: dict) -> bool:
+        if utils._launch_bounds.entered:
+            bound = utils._launch_bounds.entered[-1]
+            operands = {tensor.untyped_storage()._cdata for tensor in _tensors(bound.operands)}
+            for tensor in _tensors((*args, *kwargs.values())):
+                extent = storage_cosize(tensor.shape, tensor.stride())
+                if extent > bound.elements and tensor.untyped_storage()._cdata not in operands:
+                    raise AssertionError(
+                        f"a launch addresses {extent} elements (shape {tuple(tensor.shape)}), more than the "
+                        f"{bound.elements} its bounded_launches block declares"
+                    )
+        return previous(args, kwargs)
+
+    utils._launch_requires_int64 = check
+    try:
+        yield
+    finally:
+        utils._launch_requires_int64 = previous
+
+
+def _tensors(values) -> Iterator[torch.Tensor]:
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    for value in values:
+        value = value.base if isinstance(value, TensorDescriptor) else value
+        if isinstance(value, torch.Tensor):
+            yield value
+        elif isinstance(value, tuple | list):
+            yield from _tensors(value)

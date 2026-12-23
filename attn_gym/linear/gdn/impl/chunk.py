@@ -11,7 +11,9 @@ from attn_gym._backends.cute import (
     normalize_compact_tensor,
     normalize_tma_rows,
 )
+from attn_gym._backends.triton.utils import bounded_launches
 from attn_gym._cu_seqlens import validate_packed_offsets
+from attn_gym.linear._delta_rule.chunk_schedule import chunk_workspace_elements
 from attn_gym.linear._delta_rule.span import zero_state
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoints_from_op_args
 from attn_gym.linear._delta_rule.triton.chunk_scheduler import RaggedChunkMetadata
@@ -128,10 +130,12 @@ def chunk_gdn_fwd_dense(
         normalize_compact_tensor(tensor) for tensor in (cumulative_gate, beta, initial_state)
     )
 
-    factors = _prepare_chunk_gdn_fwd(k, v, cumulative_gate, beta, None, autotune=autotune)
-    output, final_state = _finish_chunk_gdn_fwd(
-        q, k, factors, cumulative_gate, initial_state, None, scale, autotune=autotune
-    )
+    operands = (q, k, v, cumulative_gate, beta, initial_state)
+    with bounded_launches(chunk_workspace_elements(q, v, None), *operands):
+        factors = _prepare_chunk_gdn_fwd(k, v, cumulative_gate, beta, None, autotune=autotune)
+        output, final_state = _finish_chunk_gdn_fwd(
+            q, k, factors, cumulative_gate, initial_state, None, scale, autotune=autotune
+        )
     return output, final_state, factors.inverse
 
 
@@ -194,18 +198,20 @@ def chunk_gdn_fwd_packed(
     if initial_state is not None:
         initial_state = normalize_compact_tensor(initial_state)
 
-    factors = _prepare_chunk_gdn_fwd(k, v, cumulative_gate, beta, metadata, autotune=autotune)
-    output, final_state = _finish_chunk_gdn_fwd(
-        q,
-        k,
-        factors,
-        cumulative_gate,
-        initial_state,
-        metadata,
-        scale,
-        store_final_state,
-        autotune=autotune,
-    )
+    operands = (q, k, v, cumulative_gate, beta, initial_state)
+    with bounded_launches(chunk_workspace_elements(q, v, metadata), *operands):
+        factors = _prepare_chunk_gdn_fwd(k, v, cumulative_gate, beta, metadata, autotune=autotune)
+        output, final_state = _finish_chunk_gdn_fwd(
+            q,
+            k,
+            factors,
+            cumulative_gate,
+            initial_state,
+            metadata,
+            scale,
+            store_final_state,
+            autotune=autotune,
+        )
     return output, final_state, factors.inverse
 
 
@@ -380,34 +386,28 @@ def chunk_gdn_bwd(
         d_final_state = normalize_compact_tensor(d_final_state)
     if initial_state is not None:
         initial_state = normalize_compact_tensor(initial_state)
-    prepared = _prepare_chunk_gdn_bwd(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        inverse,
-        initial_state,
-        metadata,
-        store_qg=False,
-        autotune=autotune,
-    )
-    return _finish_chunk_gdn_bwd(
-        q,
-        k,
-        v,
-        cumulative_gate,
-        beta,
-        inverse,
-        d_output,
-        d_final_state,
-        initial_state,
-        metadata,
-        prepared,
-        scale,
-        autotune=autotune,
-        batch_invariant=batch_invariant,
-    )
+    operands = (q, k, v, cumulative_gate, beta, inverse, d_output, d_final_state, initial_state)
+    with bounded_launches(chunk_workspace_elements(q, v, metadata), *operands):
+        prepared = _prepare_chunk_gdn_bwd(
+            q,
+            k,
+            v,
+            cumulative_gate,
+            beta,
+            inverse,
+            initial_state,
+            metadata,
+            store_qg=False,
+            autotune=autotune,
+        )
+        return _finish_chunk_gdn_bwd(
+            *operands,
+            metadata,
+            prepared,
+            scale,
+            autotune=autotune,
+            batch_invariant=batch_invariant,
+        )
 
 
 def _finish_chunk_gdn_bwd(
