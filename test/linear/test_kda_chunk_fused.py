@@ -941,6 +941,12 @@ def test_chunk_kda_validates_public_contract():
         chunk_kda(q.double(), k, v, gate, beta)
 
 
+def _pinned(backend: str, schedule: str) -> dict[str, object]:
+    """Untuned options; only Triton has a launch schedule to choose."""
+    options = {"backend": backend, "autotune": False}
+    return {**options, "schedule": schedule} if backend == "fused" else options
+
+
 @pytest.mark.parametrize(
     "num_sequences,tokens,heads,active",
     [
@@ -960,7 +966,7 @@ def test_paged_chunk_kda_replay_prefill_scaling(
         inputs = _inputs(batch=num_sequences, tokens=tokens, heads=heads, requires_grad=False)
         expected, _ = chunk_kda(
             *inputs,
-            kernel_options={"backend": checkpoint_backend, "schedule": "static", "autotune": False},
+            kernel_options=_pinned(checkpoint_backend, "static"),
         )
         state_indices = torch.arange(1, num_sequences + 1, device="cuda", dtype=torch.int32)
         num_slots = num_sequences + 1
@@ -990,7 +996,7 @@ def test_paged_chunk_kda_replay_prefill_scaling(
         state_cache,
         state_indices,
         cu_seqlens=cu_seqlens,
-        kernel_options={"backend": checkpoint_backend, "schedule": "persistent", "autotune": False},
+        kernel_options=_pinned(checkpoint_backend, "persistent"),
         replay_state=replay_state,
     )
 
@@ -1048,7 +1054,7 @@ def test_paged_chunk_kda_packed_replay_matches_independent_sequences(
             expected_state,
             state_indices[sequence : sequence + 1],
             has_initial_state=initial_flags[sequence : sequence + 1],
-            kernel_options={"backend": checkpoint_backend, "schedule": "static", "autotune": False},
+            kernel_options=_pinned(checkpoint_backend, "static"),
             replay_state=expected_replay,
         )
 
@@ -1062,7 +1068,7 @@ def test_paged_chunk_kda_packed_replay_matches_independent_sequences(
         state_indices,
         cu_seqlens=cu_seqlens,
         has_initial_state=initial_flags,
-        kernel_options={"backend": checkpoint_backend, "schedule": "static", "autotune": False},
+        kernel_options=_pinned(checkpoint_backend, "static"),
         replay_state=replay_state,
     )
 

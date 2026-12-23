@@ -482,6 +482,8 @@ graph. Changing the installed dependency requires retracing or restarting.
 Use `kernel_options={"backend": "cute"}` or `{"backend": "triton"}` to require a backend;
 launch errors propagate without retrying another backend. The CuTe backend defaults to
 `bwd_recompute_p=True`, recomputing probabilities in backward; set it to `False` to save them.
+Triton always recomputes, so `False` raises there when autograd records the call, even if Triton was
+the automatic choice (deterministic mode, grouped heads, or no eligible FA4).
 LSE can be requested with `return_aux=AuxRequest(lse=True)` and is nondifferentiable on fused
 backends. Selection itself remains nondifferentiable.
 

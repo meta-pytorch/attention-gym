@@ -131,7 +131,14 @@ REFERENCE_OPTIONS = {
     "chunk_kda": (
         linear.chunk_kda,
         kda_inputs,
-        {"autotune": False, "backend": "warpdrive", "exact_recompute": True, "device_plan": True},
+        {
+            "autotune": False,
+            "backend": "warpdrive",
+            "exact_recompute": True,
+            "device_plan": True,
+            "schedule": "persistent",
+            "intra_chunk_dtypes": "tf32",
+        },
     ),
     "recurrent_kda": (
         linear.recurrent_kda,
@@ -168,6 +175,41 @@ def test_kda_validates_exact_recompute(name, value):
     operation = getattr(kda, name)
     with pytest.raises(TypeError, match=r"kernel_options\['exact_recompute'\] must be a bool"):
         operation(*kda_inputs(), kernel_options={"exact_recompute": value})
+
+
+def paged_chunk_kda(*inputs, kernel_options):
+    pool, indices = torch.zeros(2, 1, 8, 8), torch.ones(1, dtype=torch.int32)
+    return linear.paged_chunk_kda(*inputs, pool, indices, kernel_options=kernel_options)
+
+
+@pytest.mark.parametrize("operation", ["chunk_kda", "chunk_kda_prepare", "paged_chunk_kda"])
+@pytest.mark.parametrize(
+    ("backend", "name", "value"),
+    [
+        ("warpdrive", "schedule", "static"),
+        ("warpdrive", "schedule", "persistent"),
+        ("fused", "intra_chunk_dtypes", "tf32+bf16"),
+        ("fused", "exact_recompute", True),
+        ("fused", "exact_recompute", False),
+        # "auto" resolves to Triton for these CPU tensors.
+        ("auto", "intra_chunk_dtypes", "tf32"),
+    ],
+)
+def test_kda_rejects_options_its_backend_cannot_honor(operation, backend, name, value):
+    """The error names the option and the backend that ran, before any tensor is checked."""
+    pytest.importorskip("triton")
+    run = paged_chunk_kda if operation == "paged_chunk_kda" else getattr(kda, operation)
+    resolved = "warpdrive" if backend == "warpdrive" else "fused"
+    with pytest.raises(
+        ValueError, match=rf"{operation}.*'{resolved}'.*kernel_options\['{name}'\]={value!r}".replace("+", r"\+")
+    ):
+        run(*kda_inputs(), kernel_options={"backend": backend, name: value})
+
+
+@pytest.mark.parametrize("backend", ["fused", "warpdrive"])
+def test_paged_kda_rejects_exact_recompute_on_every_backend(backend):
+    with pytest.raises(ValueError, match=rf"no backward.*'{backend}'.*'exact_recompute'"):
+        paged_chunk_kda(*kda_inputs(), kernel_options={"backend": backend, "exact_recompute": False})
 
 
 @pytest.mark.parametrize("op", [linear.recurrent_kda_decode, linear.recurrent_gdn_decode])

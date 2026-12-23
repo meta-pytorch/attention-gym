@@ -222,7 +222,8 @@ def chunk_forward(
     q, k, v, gate, beta = cast_to_kernel_dtypes(q, k, v, gate, beta)
     beta = beta.contiguous()
     batch, tokens = output_shape[:2]
-    if cu_seqlens is None and requires_packing(batch, tokens, batch_invariant):
+    packed_only = batch_invariant or schedule is ScheduleRequest.PERSISTENT
+    if cu_seqlens is None and requires_packing(batch, tokens, packed_only):
         cu_seqlens, q, k, v, gate, beta = pack_dense_batch(q, k, v, gate, beta)
     metadata = prepare_ragged_chunk_metadata(cu_seqlens, q.shape[1], _CHUNK_SIZE) if cu_seqlens is not None else None
     if initial_state is not None:

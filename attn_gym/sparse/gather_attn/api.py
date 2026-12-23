@@ -46,8 +46,10 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
 
     bwd_recompute_p: bool
     """Defaults to ``True``: CuTe backward recomputes attention probabilities. ``False`` saves
-    them in forward instead (BF16, tokens x heads x keys, with backend padding). Triton always
-    recomputes and ignores this option."""
+    them in forward instead (BF16, tokens x heads x keys, with backend padding), which can round
+    gradients differently. Triton always recomputes, so a call that autograd records raises for
+    ``False`` there, including when Triton is the automatic choice. Without autograd nothing is
+    saved on either backend."""
 
     batch_invariant: bool
     """Use fixed Triton forward arithmetic, independent of batching and packing.

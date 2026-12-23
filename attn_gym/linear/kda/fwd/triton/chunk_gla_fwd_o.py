@@ -578,7 +578,8 @@ def chunk_gla_fwd_o_gk(
             subtasks,
             q.device,
             eligible=ragged_tma,
-            requirement="the TMA path on packed inputs: batch=1, K=V=128, chunk_size=64, and TMA-capable tensors",
+            requirement="the 'fused' backend's TMA path on packed inputs: CUDA capability 9.0 or newer, batch=1, "
+            "K=V=128, chunk_size=64, and TMA-capable tensors",
             auto_persistent=False,  # heavy kernel; see GridScheduler.resolve_flat
         )
     if (

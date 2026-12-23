@@ -230,39 +230,45 @@ class KDAStagedOptions(SplitOptions, total=False):
     """KDA backend controls and experimental scheduling options."""
 
     schedule: Literal["auto", "static", "persistent"]
-    """Set ``"persistent"`` for CUDA graphs whose replays can carry far fewer tokens than the
+    """Launch grids of the packed Triton kernels. On packed inputs it changes speed only.
+    Set ``"persistent"`` for CUDA graphs whose replays can carry far fewer tokens than the
     captured capacity: the default static grid pays one CTA per capacity chunk even when empty,
     while the persistent grid strides over active work only and wins below ~1/4 of capacity
-    active. Outputs are bitwise identical. Hopper or newer for packed inputs. The warpdrive
-    backend accepts and ignores every value: its persistent grids follow the SM count and
-    always stride over the active work only."""
+    active. It covers the W/U and output kernels, needs Hopper or newer, and makes a dense call
+    run the packed kernels, which may round gradients differently. The warpdrive backend rejects
+    ``"static"`` and ``"persistent"``: its grids follow the SM count and always stride over the
+    active work only."""
 
     intra_chunk_dtypes: IntraChunkDtypes
-    """Operand precision inside each warpdrive KDA chunk, in forward and backward. The first
-    dtype is for products of decayed queries and keys; the second is for the triangular solve
-    and its contribution to the output. One dtype sets both. State products still use the
-    Q/K/V kernel dtype, and all matrix products accumulate in FP32.
+    """Operand precision inside each warpdrive KDA chunk, in forward and backward. Changes
+    rounding. The first dtype is for products of decayed queries and keys; the second is for the
+    triangular solve and its contribution to the output. One dtype sets both. State products still
+    use the Q/K/V kernel dtype, and all matrix products accumulate in FP32.
 
     BF16 kernels accept ``"tf32+bf16"`` (default), ``"tf32"`` or ``"bf16"``. FP16 kernels
     have one fixed set (TF32 decay products, FP16 solve and state operands) and reject the
-    option. Replay casts Q/K/V to BF16 before choosing. Triton and the reference
-    implementation validate the option but do not use it.
+    option. Replay casts Q/K/V to BF16 before choosing. Triton rejects the option; the reference
+    implementation validates and ignores it.
     See "Operand precision" in ``docs/linear.md``."""
 
     exact_recompute: bool
-    """Keep the forward off the shared-prep plan, whose states the backward's recompute does not
-    reproduce. Omit to infer from grad mode: ``True`` when autograd records the forward (under
-    ``torch.compile``, while tracing).
+    """Keep a warpdrive forward off the shared-prep plan, whose states the backward's recompute does
+    not reproduce. Changes rounding. Omit to infer from grad mode: ``True`` when autograd records the
+    forward (under ``torch.compile``, while tracing).
 
     With ``True`` the warpdrive KDA forward runs the per-tile kernels its backward recomputes,
     and an uncut forward hands a chain backward its FP32 states at the backward's piece starts,
-    so the recomputed states match the forward's bit for bit.
+    so the recomputed states match the forward's bit for bit. ``split_backward`` is the exception: it
+    rebuilds states approximately from a warmup window.
     With ``False`` a small pack may share one prep pass between its two value tiles even under
     autograd: faster, but that forward rounds its chunk states apart from the recompute, so its
-    gradients are not exactly those of its output. ``chunk_kda_prepare`` infers the option at
-    ``prepare``; a caller that differentiates ``run`` inside its own autograd function, where
-    grad mode is off, passes ``True`` (as ``context_parallel_kda`` does). Paged KDA has no
-    backward, and other backends ignore it. See "Operand precision" in ``docs/linear.md``."""
+    gradients are not exactly those of its output. ``split_forward`` never shares prep, and its
+    backward differentiates the unsplit recurrence, so there ``True`` changes nothing.
+
+    ``chunk_kda_prepare`` infers the option at ``prepare``; a caller that differentiates ``run``
+    inside its own autograd function, where grad mode is off, passes ``True`` (as
+    ``context_parallel_kda`` does). Triton rejects the option, and so does paged KDA, which has no
+    backward. See "Operand precision" in ``docs/linear.md``."""
 
 
 class KernelOptions(KDAStagedOptions, DevicePlanOptions, total=False):

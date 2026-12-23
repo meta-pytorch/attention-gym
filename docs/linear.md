@@ -231,7 +231,7 @@ opt-in and capture-only:
   it as an unknown option.
 - `chunk_kda` with `exact_recompute=True` (the default when autograd records it) keeps the
   host plan. A chain backward can rely on the uncut forward's saved piece entry states, which
-  a length-aware chain would not produce. Paged KDA has no backward and ignores that option.
+  a length-aware chain would not produce. Paged KDA has no backward and rejects that option.
 - With `replay_state` and `cu_seqlens`, the device chooses from the packed lengths including
   each replayed suffix. Either plan commits the last complete chunk boundary, not the exit state.
 - Under capture, on packs where the chain can win, the graph holds both plans. The work-table
@@ -648,8 +648,9 @@ worker grid only when its capacity task count exceeds a few waves of that grid.
 Persistent workers stride over the active chunk count built on device from
 `cu_seqlens`, so chunk-compute launch overhead tracks active work rather than captured
 capacity. Capacity-sized initialization and reduction work may remain. Exact or mildly
-padded shapes keep capacity-sized STATIC grids whose padding CTAs return immediately; there is no
-user-facing scheduling knob.
+padded shapes keep capacity-sized STATIC grids whose padding CTAs return immediately. Two options
+override that choice: `schedule` for Triton KDA and `persistent_tma_input_gradient` for warpdrive
+short convolution.
 
 Callers that use dynamic active lengths within fixed-capacity tensors must opt in to
 masking. Ragged primitives read only `[0, cu_seqlens[-1])` from token-shaped inputs,
@@ -924,10 +925,13 @@ Paged KDA does not support forgetting-horizon splits.
 tokens than the capacity they were captured for. The default static grid launches one CTA per
 capacity chunk, so a replay at 1/16 of capacity still pays for the empty CTAs; the persistent grid
 strides over only the active work. Persistent scheduling wins when only a small fraction of
-capacity is active (roughly below a quarter) and is slower at full capacity. Outputs are bitwise
-identical. For packed inputs it requires the TMA output path (Hopper or newer). The
-warpdrive backend accepts every `schedule` value and ignores it: its persistent grids follow the SM
-count and always stride over the active work only, so it needs no option for over-captured graphs.
+capacity is active (roughly below a quarter) and is slower at full capacity. On packed inputs the
+schedules are bitwise identical. It requires the TMA output path (Hopper or newer). A dense call that
+asks for it runs the packed kernels, which are not guaranteed to round gradients like the dense ones
+([Determinism](determinism.md)). `schedule` selects Triton grids, so the warpdrive backend rejects `"static"` and
+`"persistent"`: its grids follow the SM count and always stride over the active work only, so
+over-captured graphs need no option there. Under `"backend": "auto"` the GPU decides which backend
+runs; to force the persistent grid everywhere, set `"backend": "fused"` too.
 
 ### Operand precision
 
@@ -965,9 +969,15 @@ into shared records, while backward recomputes the per-tile formula and can roun
 - **`False`:** allows shared prep even under autograd, trading exact backward operand matching
   for faster small-pack execution.
 
+The option exists only where it can act: Triton rejects it, and `paged_chunk_kda`, which has no
+backward, rejects it on every backend. Triton likewise rejects `intra_chunk_dtypes`. An approximate
+`split_forward` already avoids shared prep, so `True` changes nothing there, and its gradient stays
+that of the unsplit recurrence.
+
 `chunk_kda_prepare` infers `exact_recompute` at `prepare`. Callers that differentiate `run`
 inside a custom autograd function (where grad mode is off) should pass
-`kernel_options={"exact_recompute": True}`; `context_parallel_kda` does so automatically. When
+`kernel_options={"backend": "warpdrive", "exact_recompute": True}`; `context_parallel_kda` sets it
+automatically when warpdrive runs. When
 autograd records an `exact_recompute` call whose backward uses a piece-chain plan (and for
 `chunk_gdn`), forward saves intermediate FP32 piece states on the tape so backward recomputes from
 the exact states forward produced (under `torch.compile`, that buffer is conservatively sized from
@@ -990,10 +1000,10 @@ Native FP16 has one fixed kernel set and rejects an explicit `intra_chunk_dtypes
 decay products because inverse decay can overflow FP16; its solve operands are FP16 without
 per-tile range scaling. Optimized `chunk_kda` and `paged_chunk_kda` cast mixed
 or FP32 Q/K/V to BF16. Paged replay uses BF16 even for FP16 inputs. In both cases, use a BF16
-choice. The staged `chunk_kda_prepare` requires matching FP16 or BF16 Q/K/V; pass the same
-precision to its backward preparation.
+choice. The staged `chunk_kda_prepare` requires matching FP16 or BF16 Q/K/V, and its backward
+inherits the precision.
 A precision choice incompatible with the kernel dtype raises
-`ValueError` before dispatch. Triton and `impl="reference"` validate but ignore the option.
+`ValueError` before dispatch. Triton rejects the option; `impl="reference"` validates and ignores it.
 For bitwise comparisons across calls, see [Determinism](determinism.md#warpdrive-chunk-kernels).
 
 ### Fast math and precision

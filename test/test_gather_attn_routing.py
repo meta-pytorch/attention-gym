@@ -127,9 +127,33 @@ def test_backend_request_is_forwarded(cuda_inputs, monkeypatch, backend):
     assert select.call_count == (1 if backend is None else 0)
 
 
+@pytest.mark.parametrize("recorded", [True, False], ids=["train", "no-grad"])
+@pytest.mark.parametrize("route", ["explicit", "missing-fa4", "deterministic", "grouped"])
+def test_triton_rejects_saved_probabilities_when_autograd_records(cuda_inputs, monkeypatch, route, recorded):
+    """Triton has no saved-P backward. A call without a tape saves nothing, so it still runs."""
+    options = {"bwd_recompute_p": False}
+    if route == "explicit":
+        options["backend"] = "triton"
+    elif route == "missing-fa4":
+        monkeypatch.setattr(cute, "_environment_supported", lambda *args: False)
+    elif route == "deterministic":
+        monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    else:
+        # Separate values run on the grouped schedule, which takes narrower heads.
+        narrow = {name: x[..., :256] for name, x in cuda_inputs.items() if name in ("query", "local_kv", "sparse_kv")}
+        values = {"local_v": narrow["local_kv"].clone(), "sparse_v": narrow["sparse_kv"].clone()}
+        cuda_inputs = {**cuda_inputs, **narrow, **values}
+    query = cuda_inputs["query"].requires_grad_()
+    with torch.set_grad_enabled(recorded):
+        if recorded:
+            with pytest.raises(ValueError, match=r"'triton' backend.*kernel_options\['bwd_recompute_p'\]=False"):
+                gather_attn(**cuda_inputs, kernel_options=options)
+        else:
+            assert gather_attn(**cuda_inputs, kernel_options=options).shape == query.shape
+
+
 @pytest.mark.parametrize("fallback", ["missing-fa4", "deterministic"])
-@pytest.mark.parametrize("recompute", [True, False])
-def test_auto_fallback_reserves_only_triton_tape(monkeypatch, fallback, recompute):
+def test_auto_fallback_reserves_only_triton_tape(monkeypatch, fallback):
     """A fallback must not retain the GB-sized FA4 tape it will never consume."""
     monkeypatch.setattr(cute, "_environment_supported", lambda *args: False)
     if fallback == "deterministic":
@@ -150,7 +174,6 @@ def test_auto_fallback_reserves_only_triton_tape(monkeypatch, fallback, recomput
             kv,
             indices,
             sliding_window_size=512,
-            kernel_options={"bwd_recompute_p": recompute},
         )
     maps = [t for t in saved if t.dtype == torch.int32 and t.ndim == 2]
     assert len(maps) == 2

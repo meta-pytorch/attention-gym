@@ -484,8 +484,18 @@ local dispatch rather than a general capability solver.
 Chunk operations with multiple optimized backends expose `kernel_options["backend"]`
 (`"auto"`, `"fused"` or `"warpdrive"`). The GDN and KDA chunk paths prefer warpdrive on supported
 SM100-family GPUs under `"auto"`. Triton-only recurrent operations do not expose a backend choice.
-Unsupported options raise, and each option reaches every path it affects (forward, backward,
-recomputation, staged execution).
+Callers have three levels of control through the same dict: nothing, literals such as
+`{"backend": "warpdrive"}`, and, where an operation supports it, the kernel's own typed config such as
+`ShortConvConfig`. Anything not named is still selected.
+
+In built-in optimized paths, an explicit choice takes effect or raises, and reaches every path it affects (forward,
+backward, recomputation, staged and paged execution, CUDA-graph capture). Backward and staged calls inherit the option
+policy their forward saved. Registered device handlers receive the caller's mapping unchanged, and the reference
+implementation validates options without using them.
+
+Internal plans are not options. A GDN or KDA plan depends on the packed shape, so a saved one stops fitting when the
+sequence count changes; improve the selector, or add a literal for a fact the caller knows and the host cannot see.
+Option names and literal values are public. Typed config fields are experimental.
 
 ### Variable-length inputs
 

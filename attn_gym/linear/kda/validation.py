@@ -17,7 +17,7 @@ from typing import Literal, NamedTuple
 
 import torch
 
-from attn_gym._backends.arch import get_device_properties
+from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, get_device_properties
 from attn_gym.linear._delta_rule.chunk_schedule import ScheduleRequest
 from attn_gym.linear._delta_rule.validation import (
     resolve_chunk_kernel_options,
@@ -67,9 +67,34 @@ def resolve_kernel_options(
             "BF16 (or FP32 or mixed) q/k/v take 'tf32+bf16' (default), 'tf32' or 'bf16'"
         )
     options = resolve_chunk_kernel_options(kernel_options, spec, op_name=op_name, saved=saved)
-    # warpdrive accepts every schedule and ignores it: its grids already stride over active work.
     options["schedule"] = ScheduleRequest(options["schedule"])
     return ResolvedKernelOptions(**options)
+
+
+def reject_unsupported_options(
+    options: ResolvedKernelOptions, backend: Literal["fused", "warpdrive"], *, op_name: str
+) -> None:
+    """Reject options the caller set that the built-in ``backend`` this call resolved to would ignore.
+
+    ``"schedule": "auto"`` and omitted options pin nothing. A staged backward's options include those it
+    inherited, which its forward checked against the same backend.
+    """
+    if backend == "warpdrive":
+        if options.schedule is not ScheduleRequest.AUTO:
+            raise ValueError(
+                f"{op_name}: this call runs on the 'warpdrive' backend, which cannot honor "
+                f"kernel_options['schedule']={options.schedule.value!r}: its grids always stride over the "
+                "active work only. Omit 'schedule', or set 'backend' to 'fused'"
+            )
+        return
+    for name in ("intra_chunk_dtypes", "exact_recompute"):
+        value = getattr(options, name)
+        if value is not None:
+            raise ValueError(
+                f"{op_name}: this call runs on the 'fused' backend, which cannot honor "
+                f"kernel_options[{name!r}]={value!r}. Omit {name!r}, or set 'backend' to 'warpdrive' on "
+                f"{SM100_KERNELS_REQUIREMENT}"
+            )
 
 
 def resolve_intra_chunk_dtypes(
@@ -184,6 +209,7 @@ __all__ = [
     "SUPPORTED_INPUT_DTYPES",
     "cast_to_kernel_dtypes",
     "kernel_dtype",
+    "reject_unsupported_options",
     "resolve_intra_chunk_dtypes",
     "resolve_kernel_options",
     "validate_kda_inputs",

@@ -40,6 +40,19 @@ Do not use `ghstack` here. Stack commits with `stack-pr` or `gh stack`.
   `attn_gym/linear/types.py`, `attn_gym/linear/short_conv/types.py`). Every implementation
   rejects unknown keys and wrong types through `validate_kernel_options`; `impl="reference"`
   then ignores the options, so one dict serves both.
+- In built-in optimized paths an explicit choice takes effect or raises. Resolve the backend, then reject what it cannot
+  honor and name that backend in the error. `"auto"` is not a pin; for `autotune` and `device_plan`, `True` permits and
+  `False` forbids. A backward-only option binds when autograd records the call; an operation without a backward rejects
+  it. Paged paths reject predictable errors before they change caller state. Two documented exceptions:
+  short-convolution decode ignores `ShortConvConfig.times_per_block`, and `exact_recompute=True` changes nothing under
+  `split_forward`.
+- Save the forward's option policy with its saved state. Backward and staged calls read it, not the caller's dict. An
+  omitted option inherits it and a contradicting one raises. Check deterministic mode live
+  (`docs/developers/tuned-kernels.md`).
+- Use bools and strings by default. A richer value must be the kernel's own frozen config, complete for one phase, with a
+  use no literal covers (`ShortConvConfig`). Do not expose internal plans.
+- State in each option's docstring whether it changes speed only, rounding, or the result. Speed only needs a
+  bit-identity test.
 - Use one spelling per option across operations. Breaking a public signature to restore this is
   acceptable; disclose it in the PR.
 - Add `## Upgrading` to the PR description when a caller must change code or options, and

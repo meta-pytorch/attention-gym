@@ -314,7 +314,7 @@ def chunk_gdn_prepare(
         )  # fmt: skip
         return ChunkGDNWarpdrivePrepared(saved, scale, pieces)
     q, k, v, beta, metadata, cu_seqlens, chunk_offsets, scale = prepare_span(
-        q, k, v, beta, cu_seqlens=cu_seqlens, scale=scale, batch_invariant=options["batch_invariant"]
+        q, k, v, beta, cu_seqlens=cu_seqlens, scale=scale, packed_only=options["batch_invariant"]
     )
     cumulative_gate = normalize_compact_tensor(
         _plain_gate_scan_op(gate.float().unsqueeze(-1), cu_seqlens, chunk_offsets, False).squeeze(-1)

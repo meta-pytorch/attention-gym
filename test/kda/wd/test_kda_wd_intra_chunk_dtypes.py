@@ -129,13 +129,13 @@ def test_omitted_option_runs_the_bf16_default() -> None:
 
 @pytest.mark.parametrize("backend", ["fused", "warpdrive"])
 def test_fp16_inputs_reject_every_explicit_value_before_any_launch(backend) -> None:
-    """FP16 Q/K/V have one fixed kernel set: any explicit choice raises before dispatch,
-    including during full-graph tracing."""
+    """FP16 Q/K/V have one fixed kernel set and Triton has one precision: any explicit choice raises
+    before dispatch, including during full-graph tracing."""
     q, k, v, gate, beta = make_gaussian_kda_inputs(64, 2, torch.float16)
     pool = torch.zeros(2, 2, 128, 128, device="cuda")
     slots = torch.ones(1, dtype=torch.int32, device="cuda")
     cu = cumulative_sequence_offsets([64])
-    message = "FP16 q/k/v have one fixed kernel set"
+    message = "FP16 q/k/v have one fixed kernel set" if backend == "warpdrive" else "the 'fused' backend"
     for value in VALUES:
         options = {"backend": backend, "intra_chunk_dtypes": value}
         with pytest.raises(ValueError, match=message):
@@ -181,15 +181,6 @@ def test_fp16_replay_resolves_the_option_as_its_bf16_cast() -> None:
             expected, _ = chunk_kda(*cast, gate, beta, initial_state=zero, kernel_options=options)
         assert torch.equal(output, expected.half()), value
         assert output[0, 0, 0, 0] != 0
-
-
-def test_fused_backend_ignores_intra_chunk_dtypes() -> None:
-    inputs = make_gaussian_kda_inputs(64, 2)
-    outputs = [
-        chunk_kda(*inputs, kernel_options={"backend": "fused", "intra_chunk_dtypes": value})[0] for value in VALUES
-    ]
-    for output in outputs[1:]:
-        assert torch.equal(output, outputs[0])
 
 
 def test_each_value_compiles_its_own_kernels_once_across_shapes() -> None:

@@ -13,13 +13,15 @@ from functools import partial
 import torch
 import torch.distributed as dist
 
+from attn_gym.linear._delta_rule.validation import resolve_chunk_backend
 from attn_gym.linear.context_parallel import (
     ContextParallelRouting,
     StagedOp,
     context_parallel_chunk,
 )
 from attn_gym.linear.kda.stages import chunk_kda_prepare, chunk_kda_prepare_backward
-from attn_gym.linear.types import KDAStagedOptions
+from attn_gym.linear.kda.validation import resolve_kernel_options
+from attn_gym.linear.types import KDA_STAGED_OPTION_SPEC, KDAStagedOptions
 
 
 def context_parallel_kda(
@@ -42,12 +44,14 @@ def context_parallel_kda(
     schedules or ``device_plan``.
     Forward, backward, and their summaries share the same math policy.
     ``"backend"`` selects the kernels of the local pass and summaries as in
-    ``chunk_kda_prepare``. ``"exact_recompute"`` defaults to ``True``: grad mode is off inside
-    the autograd function that runs the stages, so ``prepare`` cannot infer it.
+    ``chunk_kda_prepare``. On warpdrive, ``"exact_recompute"`` defaults to ``True``: grad mode is
+    off inside the autograd function that runs the stages, so ``prepare`` cannot infer it.
     """
-    forward_options = {"exact_recompute": True, **(kernel_options or {})}
+    options = resolve_kernel_options(kernel_options, KDA_STAGED_OPTION_SPEC, op_name="context_parallel_kda")
+    if options.exact_recompute is None and resolve_chunk_backend(options.backend, q) == "warpdrive":
+        kernel_options = {**(kernel_options or {}), "exact_recompute": True}
     stages = StagedOp(
-        partial(chunk_kda_prepare, scale=scale, fastmath=fastmath, kernel_options=forward_options),
+        partial(chunk_kda_prepare, scale=scale, fastmath=fastmath, kernel_options=kernel_options),
         chunk_kda_prepare_backward,  # inherits the forward's options from its tape
     )
     return context_parallel_chunk(stages, q, k, v, gate, beta, routing=routing, group=group)

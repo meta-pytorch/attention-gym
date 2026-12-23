@@ -48,7 +48,7 @@ def _replay(family: str, slots: int) -> ReplayState:
 
 
 # Pinned plans: GDN's batch-invariant one, and KDA's default non-invariant one (shared prep included).
-PINNED = {"gdn": {"batch_invariant": True}, "kda": {"schedule": "static", "autotune": False}}
+PINNED = {"gdn": {"batch_invariant": True}, "kda": {"autotune": False}}
 
 
 def _assert_stream_matches_chunk(

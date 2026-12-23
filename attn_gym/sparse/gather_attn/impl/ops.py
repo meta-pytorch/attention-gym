@@ -304,6 +304,12 @@ def _check_forward_operands(
     check_fused_inputs(
         query, sparse_kv, local_kv, sliding_window_size, backend, batch_invariant, query_rope, sparse_v, local_v
     )
+    # With no keys there are no probabilities to save or recompute.
+    if needs_backward and not bwd_recompute_p and backend == "triton" and (sliding_window_size or kv_indices.shape[-1]):
+        raise ValueError(
+            "gather_attn runs on the 'triton' backend here, which always recomputes probabilities in backward and "
+            "cannot honor kernel_options['bwd_recompute_p']=False. Omit it, or set 'backend' to 'cute'"
+        )
     # The kernels index unexpanded pools by query head, so a wrong flag reads past one-head pools.
     if share_kv != (sparse_kv.shape[1] == 1):
         raise ValueError(f"share_kv must be True exactly when sparse_kv has one KV head, got {share_kv}.")

@@ -70,6 +70,7 @@ from attn_gym.linear.kda.impl.warpdrive_ops import (
 )
 from attn_gym.linear.kda.validation import (
     kernel_dtype,
+    reject_unsupported_options,
     resolve_intra_chunk_dtypes,
     resolve_kernel_options,
     validate_kda_inputs,
@@ -401,16 +402,19 @@ def chunk_kda_prepare(
     dimension must be one so token offsets index one packed span (NOTE [Terminology] in
     ``attn_gym.linear.context_parallel``).
     ``fastmath`` follows ``chunk_kda`` and applies to preparation, summaries, and ``run``.
-    The backward inherits it and ``kernel_options`` from the handle's ``saved``. Backend selection, autotuning and
-    operand precision follow ``chunk_kda`` for both the local pass and summaries. The staged API
+    The backward inherits it and ``kernel_options`` from the handle's ``saved``. Backend selection,
+    autotuning and operand precision follow ``chunk_kda`` for both the local pass and summaries. The staged API
     does not accept split schedules or ``device_plan``. ``batch_invariant`` keeps
     a sequence's summaries and local ``run`` bitwise independent of its neighbors.
     ``exact_recompute`` is inferred from grad mode here, at ``prepare``. A caller that
     differentiates ``run`` inside its own autograd function, where grad mode is off, passes
-    ``"exact_recompute": True`` so the backward's recompute reproduces exactly what ``run`` ran.
+    ``"exact_recompute": True`` so the backward's recompute reproduces exactly what ``run`` ran. Only
+    warpdrive accepts that option.
     """
     options = resolve_kernel_options(kernel_options, KDA_STAGED_OPTION_SPEC, op_name="chunk_kda_prepare")
-    backend, autotune, schedule = options.backend, options.autotune, options.schedule
+    backend = resolve_chunk_backend(options.backend, q)
+    reject_unsupported_options(options, backend, op_name="chunk_kda_prepare")
+    autotune, schedule = options.autotune, options.schedule
     if options.split_backward or options.split_forward:
         raise ValueError("split schedules are not supported by chunk_kda_prepare")
     validate_kda_inputs(q, k, v, gate, beta, None, cu_seqlens, op_name="chunk_kda_prepare", gate_name="gate")
@@ -423,7 +427,6 @@ def chunk_kda_prepare(
     _validate_fused_constraints(q, v)
     if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
         raise TypeError("chunk_kda_prepare requires q, k, and v to share dtype float16 or bfloat16")
-    backend = resolve_chunk_backend(backend, q)
     if backend == "warpdrive":
         validate_warpdrive_available(q)
         if cu_seqlens is None:
@@ -453,7 +456,13 @@ def chunk_kda_prepare(
         saved = tape(q, k, v, gate, beta, cu_seqlens, *staged.plan_tables(launch))
         return ChunkKDAWarpdrivePrepared(saved, scale, fastmath, intra_chunk_dtypes, exact_recompute, pieces)
     q, k, v, beta, metadata, cu_seqlens, chunk_offsets, scale = prepare_span(
-        q, k, v, beta, cu_seqlens=cu_seqlens, scale=scale, batch_invariant=options.batch_invariant
+        q,
+        k,
+        v,
+        beta,
+        cu_seqlens=cu_seqlens,
+        scale=scale,
+        packed_only=options.batch_invariant or schedule is ScheduleRequest.PERSISTENT,
     )
     cumulative_gate = _plain_gate_scan_op(gate.float(), cu_seqlens, chunk_offsets, False)
     factors = _prepare_chunk_kda_fwd(
@@ -707,6 +716,7 @@ def chunk_kda_prepare_backward(
             **saved.policy,
         },
     )
+    reject_unsupported_options(options, "warpdrive" if warpdrive else "fused", op_name="chunk_kda_prepare_backward")
     if "fastmath" in saved.policy:
         fastmath = inherit_option("fastmath", fastmath, saved.policy["fastmath"], op_name="chunk_kda_prepare_backward")
     elif fastmath is None:
