@@ -51,9 +51,10 @@ class KernelIR:
 
 
 @cache
-def tiled_copy_layout(kind: str, side: str) -> str | None:
-    """Where CuTe puts each thread's values in the tile on one ``side``, "src" or "dst", of a ``cute.tiled_copy`` type: a
-    layout over ``(thread, value)``. The type prints only the layout asked for. None if CuTe cannot read the type."""
+def tiled_layout(kind: str, side: str) -> str | None:
+    """Where CuTe puts each thread's values in the tile on one ``side`` of a ``cute.tiled_copy`` type, "src" or "dst", or
+    each CTA's of a ``cute.tiled_mma`` type, "a", "b" or "c": a layout over ``(thread, value)``. A copy's type prints only
+    the layout asked for. None if CuTe cannot read the type."""
     try:
         return str(getattr(ir.Type.parse(kind, ir.Context()), f"layout_{side}_tv_tiled"))
     except (ir.MLIRError, AttributeError):

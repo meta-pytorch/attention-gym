@@ -793,18 +793,20 @@ class _Scan:
         and whole tiles fill the tensor. CuTe rounds their number up, so otherwise a part may end past the tensor."""
         out, (_, kind, *_), (part,) = op.results[0], *op.types
         ends = _extent_of(kind), _extent_of(part)
-        shared = _tile(op)
+        tiled = _tile(op)
         if (
             None not in ends
             and ends[0] >= ends[1]
             and _layout_swizzle(part)[0] == 1
-            and shared is not None
-            and _fills(shared[1], _layout(kind)[0])
+            and tiled is not None
+            and _inside(*tiled, _layout(kind)[0])
             and len(op.operands) == 3
         ):
             thread = self.leaf(op.operands[2], op.types[0][2])
             bounded = thread is not None and _tree(_quoted(op.types[0][2])) != _WIDE
-            if bounded and int_range.within(self.bounds(thread), (0, shared[0] - 1)):
+            _, ((threads, _), _) = tiled
+            last = math.prod(n for n, _ in _modes(threads, None)) - 1
+            if bounded and int_range.within(self.bounds(thread), (0, last)):
                 self.ranges[f"+{out}"] = 0, ends[0] - ends[1]
         self.set(out, self.moved_in(kind, whole, Linear(terms=((f"+{out}", 1),))))
 
@@ -1177,55 +1179,90 @@ def _layout_swizzle(kind: str) -> tuple[int, int]:
     return _swizzles(_quoted(kind) or "", _element_bytes(kind) or 1)
 
 
-def _tile(op: Op) -> tuple[int, list[list[tuple]]] | None:
-    """How many threads or CTAs share the tile that a tiled copy or an MMA partitions a tensor by, and that tile: for each
-    mode of the tensor, the ``(size, stride)`` pairs of the coordinates it takes. None if a value may be outside it."""
+def _tile(op: Op) -> tuple[list[list[tuple]], tuple] | None:
+    """The tile that a tiled copy or an MMA partitions a tensor by, and where the threads' or CTAs' values are in it. The
+    tile has the ``(size, stride)`` pairs of the coordinates it takes in each mode of the tensor. The values have a layout
+    over ``(thread, value)`` into the tile, whose first coordinate runs fastest."""
     tiler = op.types[0][0]
     if op.name == "cute.tiled.mma.partition":  # one atom, whose values are in their own order
         found = re.search(
-            r"\bmma<(\d+)x(\d+)x(\d+), num_cta = (\d+).*"
+            r"\bmma<(\d+)x(\d+)x(\d+), num_cta = \d+.*"
             r'atom_layout_MNK = <"\(1,1,1\):\(0,0,0\)">, permutation_MNK = <"\[_;_;_\]">',
             tiler,
         )
         if found is None:
             return None
-        m, n, k, ctas = map(int, found.groups())
-        modes = {"0": (m, k), "1": (n, k), "2": (m, n)}.get(op.attribute("operand_id"))
-        return modes and (ctas, [[(size, 1)] for size in modes])
-    side = {"cute.tiled.copy.partition_S": "src", "cute.tiled.copy.partition_D": "dst"}.get(op.name)
-    found = re.search(r'tiler_mn = <"\[([^"]*)\]">', tiler)
-    modes = [mode.split(":") for mode in found[1].split(";")] if found else []
+        m, n, k = map(int, found.groups())
+        side, sizes = {"0": ("a", (m, k)), "1": ("b", (n, k)), "2": ("c", (m, n))}.get(
+            op.attribute("operand_id"), ("", ())
+        )
+        tile = [[(size, 1)] for size in sizes]
+    else:
+        side = {"cute.tiled.copy.partition_S": "src", "cute.tiled.copy.partition_D": "dst"}.get(op.name)
+        found = re.search(r'tiler_mn = <"\[([^"]*)\]">', tiler)
+        modes = [mode.split(":") for mode in found[1].split(";")] if found else []
+        if any(len(mode) != 2 for mode in modes):
+            return None
+        tile = [list(_modes(_tree(shape), _tree(stride))) for shape, stride in modes]
     # Not ``layout_copy_tv``, the layout asked for: an atom with more threads or values than that has a larger one.
-    layout = _layout(kernel_ir.tiled_copy_layout(tiler, side) or "") if side else None
-    if layout is None or not modes or any(len(mode) != 2 for mode in modes):
-        return None
-    tile = [list(_modes(_tree(shape), _tree(stride))) for shape, stride in modes]
-    sizes = [n for mode in tile for n, _ in mode]
-    last = _extent(*layout, 1)
-    if last is None or any(type(n) is not int for n in sizes) or last >= math.prod(sizes):
-        return None
-    (threads, _), _ = layout
-    return math.prod(n for n, _ in _modes(threads, None)), tile
+    values = _layout(kernel_ir.tiled_layout(tiler, side) or "") if side else None
+    return (tile, values) if tile and values else None
 
 
-def _fills(tile: list[list[tuple]], shape) -> bool:
-    """Whether copies of ``tile`` fill a tensor of ``shape`` and end where it does."""
-    modes = shape if isinstance(shape, tuple) else (shape,)
-    if len(tile) > len(modes):
+def _inside(tile: list[list[tuple]], values: tuple, shape) -> bool:
+    """Whether every value of every thread is inside a tensor of ``shape``, in each of the copies of ``tile`` that cover it.
+
+    CuTe splits a coordinate over modes and multiplies each part by the stride of its mode. So parts that add up past a
+    mode do not carry into the next, and every mode is bounded by itself, also one inside a mode of the tensor."""
+    shape = shape if isinstance(shape, tuple) else (shape,)
+    values = list(_modes(*values))
+    if len(tile) > len(shape) or not _static(values):
         return False
-    for taken, mode in zip(tile, modes, strict=False):  # the tile has one element in the tensor's other modes
+    taken = []  # how many coordinates the tile takes, for each mode of the tensor that each of its own modes is split over
+    for pairs, mode in zip(tile, shape, strict=False):  # the tile has one element in the tensor's other modes
         sizes = [n for n, _ in _modes(mode, None)]
-        taken = [(d, n) for n, d in taken if n != 1]
-        if any(type(x) is not int or x < 1 for x in (*sizes, *(x for pair in taken for x in pair))):
+        if not _static([*pairs, *((n, 0) for n in sizes)]):
             return False
-        span = 1  # how many coordinates the tile takes so far, with the copies that fill its gaps
-        for d, n in sorted(taken):
-            if d % span:
-                return False
-            span = d * n
-        if math.prod(sizes) % span:
+        split = [_split_over(n, d, sizes) for n, d in pairs]
+        if None in split or not all(_fills(parts, size) for size, *parts in zip(sizes, *split, strict=True)):
             return False
-    return True
+        taken += [n for parts in split for n, _ in parts]
+    split = [_split_over(n, d, taken) for n, d in values]
+    return None not in split and all(
+        sum((n - 1) * d for n, d in parts) < size for size, *parts in zip(taken, *split, strict=True)
+    )
+
+
+def _static(pairs: list[tuple]) -> bool:
+    return all(type(n) is int and type(d) is int and n > 0 and d >= 0 for n, d in pairs)
+
+
+def _split_over(n: int, d: int, sizes: list[int]) -> list[tuple[int, int]] | None:
+    """``n`` steps of ``d`` over modes of ``sizes``, as CuTe composes them: the steps in each mode. None if a mode does not
+    divide them exactly, or if they go on past the last mode."""
+    out = [(1, 0)] * len(sizes)
+    for i, size in enumerate(sizes):
+        if (n - 1) * d < size:
+            out[i] = n, d
+            return out
+        if d % size == 0:
+            d //= size
+        elif size % d == 0 and n % (size // d) == 0:
+            out[i] = size // d, d
+            n, d = n // (size // d), 1
+        else:
+            return None
+    return None
+
+
+def _fills(taken: list[tuple[int, int]], size: int) -> bool:
+    """Whether copies of the ``taken`` coordinates of a tile fill a mode of ``size`` and end where it does."""
+    span = 1  # how many coordinates the tile takes so far, with the copies that fill its gaps
+    for d, n in sorted((d, n) for n, d in taken if n != 1):
+        if d == 0 or d % span:
+            return False
+        span = d * n
+    return size % span == 0
 
 
 def _layout(kind: str) -> tuple | None:

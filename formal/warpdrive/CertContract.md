@@ -116,8 +116,14 @@ or two small terms that add up past the stage are not shown. Three cases need mo
   - *Inside the tile.* A copy's atom may have more threads or values than the copy was asked for, and CuTe then widens the
     layout past the tile. So the scan reads the tiled layout of the side that is partitioned (`layout_src_tv_tiled` or
     `layout_dst_tv_tiled`) from CuTe, not `layout_copy_tv`. An MMA has to be one atom with no permutation
-    (`permutation_MNK` is `[_;_;_]`).
-  - *Whole tiles.* CuTe rounds their number up: 24 threads over 32 elements get two tiles, 48 elements.
+    (`permutation_MNK` is `[_;_;_]`), and its values have the layout that CuTe gives for the operand (`layout_a_tv_tiled`).
+  - *Each mode by itself.* CuTe splits each mode of that layout over the modes of the tile, and those over the modes inside
+    a mode of the tensor. A thread's and a value's coordinates then add up in each of them with no carry: in a tile of
+    `(4, 2)`, thread 3 and value 1 of `(4, 2):(1, 2)` are at coordinate `3 + 2` of the first mode, though `5 < 8`. So the
+    scan splits them as CuTe does and requires the last coordinates in every mode to add up to less than its size. A split
+    that is not exact has no bound.
+  - *Whole tiles.* CuTe rounds their number up: 24 threads over 32 elements get two tiles, 48 elements. This is also
+    checked for each mode inside a mode of the tensor.
 - **A loop index** is below the loop's end only if one more step does not wrap. With a step above 1, an end near
   `2**31`, or an unknown one, leaves the index with no bound.
 
@@ -322,7 +328,7 @@ PATH=$HOME/.elan/bin:$PATH pytest -n 6 test/warpdrive/test_formal_cert.py
 1. `Policy`, `Follows`, `HB` and `Protects` in [Spec.lean](Warpdrive/Cert/Spec.lean): are these the races that matter,
    and does `HB` under `{}` claim nothing beyond §8.9.1.1 and X2?
 2. `_payload`, `_body`, `_fills`, `_raw_buffers` and `_descriptors` in the emitter, all of `raw_use.py` and
-   `int_range.py`, and the layouts that `kernel_ir.tiled_copy_layout` has CuTe compute: a missed access, or a range that
+   `int_range.py`, and the layouts that `kernel_ir.tiled_layout` has CuTe compute: a missed access, or a range that
    is too narrow, is the way to a false `proved`.
 3. `_unmodeled`: anything it lets through must be modeled.
 4. `Step`, `Wired` and `Counted` in [Compose.lean](Warpdrive/Cert/Compose.lean): is this what the barrier words do?
@@ -377,17 +383,24 @@ stage and are `proved` in both. No shipped kernel's verdict changed, and `raw_bu
 
 ### Parts that leave their tile
 
-A review of `a817b00e` found two more ways to a false `proved`. In both, the scan [took a part to be inside its
-tile](#whole-buffer-tensors) when it was not. Both are now `conditional` on `raw_buffer`.
+A review of `a817b00e` found two more ways to a false `proved`, and a review of their fix, `0dd32572`, a third. In all
+three, the scan [took a part to be inside its tile](#whole-buffer-tensors) when it was not. All are now `conditional` on
+`raw_buffer`.
 
 1. **A permuted MMA.** A permutation can put an atom's values anywhere, e.g. `(128, 2):(1, 256)` or `256:2` on M of a
    256x128x16 MMA on two CTAs, whose last value of A is then past the `(256, 16)` tensor.
 2. **An atom with more threads or values than its copy.** A 128-bit copy of i32 with 32 threads and 2 values each stores 4
    values per thread, past 64 elements. `stmatrix` with 16 threads over `(16, 4)`, and four-matrix `ldmatrix` with 4 values per
    thread over `(32, 4)`, leave their tensors likewise.
+3. **Coordinates that add up past one mode of the tile.** The scan compared the last index in the tile with the size of the
+   whole tile, as if a sum past one mode carried into the next. CuTe does not carry. Over a `(4, 2):(2, 1)` tensor of 8
+   elements with the tile `[4:1;2:1]`, the layout `(4, 2):(1, 2)` reaches element 10, and `(2, 2):(3, 1)` element 8. Over
+   `(8, 2):(2, 1)` with `[8:1;2:1]`, `((2, 2), 2):((6, 2), 1)` reaches element 18 of 16. The same happens in the modes inside
+   a mode of the tensor: `(2, 2):(3, 1)` with the tile `[8:1;1:0]` over `((4, 2), 1):((2, 1), 1)` reaches element 8 of 8. There
+   the number of tiles was also rounded up unseen: tiles of 4 over `((6, 4), 1):((4, 1), 1)` reach element 31 of 24.
 
-`PARTS` in the tests has 7 such parts, which were `proved` at `a817b00e`, and 5 like them that stay inside and are `proved` in
-both. No shipped kernel's verdict changed, and `raw_buffer` is still named by 10 channels.
+`PARTS` in the tests has 7 parts of the first two kinds, which were `proved` at `a817b00e`, and 5 of the third, which were
+`proved` at `0dd32572`. It has 7 like them that stay inside and are `proved` before and after. No shipped kernel's verdict changed, and `raw_buffer` is still named by 10 channels.
 
 ## Changes since the review
 

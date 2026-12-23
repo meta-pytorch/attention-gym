@@ -971,8 +971,8 @@ STAGE_EDGES = (
 )
 
 
-def whole_stage(x, h, shape):
-    return cute.make_tensor(x.iterator + cute.size(shape) * h.index, cute.make_layout(shape))
+def whole_stage(x, h, shape, stride=None):
+    return cute.make_tensor(x.iterator + cute.size(shape) * h.index, cute.make_layout(shape, stride=stride))
 
 
 def mma_part(shape, operand, **permuted):
@@ -1009,9 +1009,25 @@ def copy_part(shape, side, op, threads, values, dtype=cutlass.BFloat16, **atom):
     return use
 
 
+def tile_part(shape, stride, tile, tv_shape, tv_stride):
+    """Store the last element of a thread's part of a tensor with a ``stride``, by a copy with this layout of its threads and
+    values in its ``tile``."""
+
+    @cute.jit
+    def use(n, x, z, h):
+        copy = cute.make_tiled_copy(
+            cute.make_copy_atom(CopyUniversalOp(), cutlass.Int32), cute.make_layout(tv_shape, stride=tv_stride), tile
+        ).get_slice(tid() % cute.size(tv_shape[0]))
+        store_last(copy.partition_D(whole_stage(x, h, shape, stride)))
+
+    return use
+
+
 # Parts of a tensor that fills X's stage: ``(elements, use, whether the part is inside)``. A permutation may put a value of
 # an MMA outside its tile. So may an atom with more threads or values than its copy was asked for: a 128-bit copy has 4
-# i32 values, and a matrix copy has 32 threads, with 2 values for each matrix.
+# i32 values, and a matrix copy has 32 threads, with 2 values for each matrix. And the coordinates of a thread and of its
+# value may add up past one mode of the tile, or of a mode of the tensor, with an index in the tile that is still below
+# the tile's size.
 PARTS = (
     (4096, mma_part((256, 16), "A"), True),
     (4096, mma_part((256, 16), "A", M=((128, 2), (1, 256))), False),
@@ -1025,6 +1041,13 @@ PARTS = (
     (64, copy_part((16, 4), "D", StMatrix8x8x16bOp(), (16, 1), (1, 4)), False),
     (256, copy_part((32, 8), "S", LdMatrix8x8x16bOp(num_matrices=4), (32, 1), (1, 8)), True),
     (128, copy_part((32, 4), "S", LdMatrix8x8x16bOp(num_matrices=4), (32, 1), (1, 4)), False),
+    (8, tile_part((4, 2), (2, 1), (4, 2), (4, 2), (1, 2)), False),
+    (8, tile_part((4, 2), (2, 1), (4, 2), (2, 2), (3, 1)), False),
+    (16, tile_part((8, 2), (2, 1), (8, 2), ((2, 2), 2), ((6, 2), 1)), False),
+    (8, tile_part((4, 2), (2, 1), (4, 2), (4, 2), (1, 4)), True),
+    (8, tile_part(((4, 2), 1), ((2, 1), 1), (8, 1), (2, 2), (3, 1)), False),
+    (24, tile_part(((6, 4), 1), ((4, 1), 1), (4, 1), (4, 1), (1, 1)), False),
+    (8, tile_part(((4, 2), 1), ((2, 1), 1), (8, 1), (4, 2), (1, 4)), True),
 )
 
 
