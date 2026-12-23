@@ -436,8 +436,8 @@ A missing `tcgen05` thread-sync fence is a fault here (V1), where PTX only leave
 Other GEMM configurations, with no change to Lean: `ab_stages=2` and `ab_stages=4, tile_n=64` verify in full.
 With `acc_stages=2`, `ab` verifies and `acc` is uncovered, because TMEM is one cell.
 
-The 19 kernels in `test_formal_cert.py`, with `steady_loads=True`. All but `gdn_tinv` decode. Totals: 22 channels verified, 29
-refused and 135 uncovered. The FA4 and MLA kernels need `flash_attn` to build.
+The 19 kernels in `test_formal_cert.py`, with `steady_loads=True`. All but `gdn_tinv` decode. Totals: 22 channels verified, 28
+refused and 136 uncovered. The FA4 and MLA kernels need `flash_attn` to build.
 
 | Kernel | Verified | Refused | Uncovered | Wall | What stops the rest |
 | --- | --- | --- | --- | --- | --- |
@@ -448,7 +448,7 @@ refused and 135 uncovered. The FA4 and MLA kernels need `flash_attn` to build.
 | `gdn_summary` | 3: `k`, `tinv`, `v` | 2 | 1 | 3.5 s | The MMAs of its loop do not follow the certified role on some abstract path. |
 | `gdn_bprop_summary` | 2: `tinv`, `a_tile` | 6 | 3 | 3.5 s | Phases that depend on how two loop counts relate; threads that write the TMEM they hand over. |
 | `gdn_bprop` | 0 | 3 | 13 | 4.6 s | Sides of more than one role; no named storage; operands that start inside a swizzle atom under a computed descriptor. |
-| `gdn_prefill` | 0 | 2 | 14 | 6.6 s | Raw code drives an end of eight rings; SMEM addresses the value domain cannot derive. |
+| `gdn_prefill` | 0 | 1 | 15 | 6.6 s | Raw code drives an end of eight rings; SMEM addresses the value domain cannot derive. |
 | `kda_bprop` | 0 | 5 | 14 | 4.7 s | Sides of more than one role; no named storage; ring cursors computed as a loaded count mod the depth. |
 | `kda_bprop_summary` | 0 | 6 | 3 | 1.8 s | Operands that start inside a swizzle atom, and may be MN-major. |
 | `kda_prefill` | 0 | 2 | 8 | 0.8 s | Sides of more than one role; a branch on which the lanes of a warp are not shown to agree. |
