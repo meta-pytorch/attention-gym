@@ -72,8 +72,11 @@ def _unsupported(kernel, view: View) -> str | None:
         return "a lane holds two stages or drops one without a signal"
     if any(op.kind == "fence" and op.fence not in _FENCE_KIND for op in ops):
         return "bulk-store groups are not in the PTX semantics"
-    if chan.buffers and any(op.kind == "use" and op.effect.storage == "tmem" for op in ops):
-        return "it hands over both SMEM and TMEM"
+    if any(op.kind == "use" and op.effect.storage == "tmem" for op in ops):
+        if chan.buffers:
+            return "it hands over both SMEM and TMEM"
+        if chan.n != 1:
+            return f"the PTX semantics has one TMEM cell, which cannot tell its {chan.n} stages apart"
     for buf in chan.buffers.values():
         if not _contiguous(kernel._ws_results.smem[buf.name]):
             return f"the stages of {buf.name} are not contiguous static byte ranges"
@@ -128,7 +131,10 @@ def _channel(kernel, view: View, offsets: dict[str, int]) -> dict:
             "chan": {
                 **tables,
                 "scope": chan.remote_scope,
-                **{f"{side}s": [{"role": c["role"], "first": 0, "stride": 1, "mech": c["mech"]}] for side, c in crews.items()},
+                **{
+                    f"{side}s": [{"role": c["role"], "first": 0, "stride": 1, "mech": c["mech"]}]
+                    for side, c in crews.items()
+                },
                 "writes": [_effect(e) for e in view.effects("producer")],
                 "reads": [_effect(e) for e in view.effects("consumer")],
             },
