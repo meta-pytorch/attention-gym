@@ -194,6 +194,7 @@ theorem Core.transfer (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {g :
 
 def Act.writes : Act → Cell → Prop
   | .store a n, .smem x | .copy a n _, .smem x => within a n x
+  | .init w, .smem x => within w 8 x
   | .mma .., .tmem => True
   | _, _ => False
 

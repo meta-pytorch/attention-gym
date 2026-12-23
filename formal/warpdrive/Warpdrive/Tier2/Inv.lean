@@ -99,7 +99,7 @@ theorem Inv.next (I : Inv C k l T s tr gh cs pos R) {e : Event} {t : Nat} {q : L
     · obtain ⟨b, bm, H⟩ := I.lanes u hu
       rw [off u eu, gne u eu]
       refine ⟨b, bm, by rw [off u eu]; exact H.env, fun w m => ⟨(H.seen w m).1, Nat.le_trans (H.seen w m).2 (mv.phase w (H.seen w m).1)⟩, ?_,
-        by rw [off u eu]; exact H.synced, by rw [off u eu]; exact H.casts, by rw [off u eu]; exact H.fenced, H.ghost⟩
+        by rw [off u eu]; exact H.synced, by rw [off u eu]; exact H.casts, by rw [off u eu]; exact H.fenced, H.ghost, H.planned⟩
       intro w m ib
       rcases mv.count w m with h | h
       · rw [ib] at h; exact absurd (Option.some.inj h) eu
@@ -118,43 +118,53 @@ theorem Inv.next (I : Inv C k l T s tr gh cs pos R) {e : Event} {t : Nat} {q : L
 
 theorem Fits.congr {g g' : Ghost} {t : Nat} {a a' : Abs} (H : Fits C l s g t a) (env : Env.sound l C.size a'.env (s'.lane t))
     (seen : a'.seen = a.seen) (inited : a'.inited = a.inited) (syn : a'.synced = a.synced) (cas : a'.casts = a.casts) (fenced : Fenced C a' (s'.lane t)) (ghost : a'.ghost = g')
+    (planned : C.Planned l (t / 32) a'.turns)
     (syncs : (s'.lane t).syncs = (s.lane t).syncs) (casts : (s'.lane t).casts = (s.lane t).casts)
     (phase : ∀ w ∈ C.words, (s.word w).phase ≤ (s'.word w).phase) (count : ∀ w ∈ C.words, (s'.word w).count = (s.word w).count) :
     Fits C l s' g' t a' :=
   ⟨env, fun w m => by rw [seen] at m; exact ⟨(H.seen w m).1, Nat.le_trans (H.seen w m).2 (phase w (H.seen w m).1)⟩,
-    fun w m ib => by rw [inited, count w m]; exact H.inited w m ib, by rw [syn, syncs]; exact H.synced, by rw [cas, casts]; exact H.casts, fenced, ghost⟩
+    fun w m ib => by rw [inited, count w m]; exact H.inited w m ib, by rw [syn, syncs]; exact H.synced, by rw [cas, casts]; exact H.casts, fenced, ghost, planned⟩
 
 /-! ## Local instructions -/
 
 theorem local_sound {t : Nat} {i : Instr} {q : Lane} {a : Abs} {next} {lead : Bool} (W : Window l C.size) (sz : 0 < C.size)
     (L : Local l t i (s.lane t) q) (hl : lead = l.lead t) (hi : k.code[(s.lane t).pc]? = some i)
-    (H : Env.sound l C.size a.env (s.lane t)) (Fe : Fenced C a (s.lane t)) (h : C.step k t lead (s.lane t).pc a = .ok next) :
+    (H : Env.sound l C.size a.env (s.lane t)) (Fe : Fenced C a (s.lane t))
+    (Pl : C.Planned l (t / 32) a.turns) (h : C.step k t lead (s.lane t).pc a = .ok next) :
     ∃ a', (q.pc, a') ∈ next ∧ Env.sound l C.size a'.env q ∧ Fenced C a' q ∧ a'.seen = a.seen ∧ a'.inited = a.inited ∧ a'.synced = a.synced ∧ a'.casts = a.casts ∧
-      a'.ghost = a.ghost ∧ q.syncs = (s.lane t).syncs ∧ q.casts = (s.lane t).casts := by
+      a'.ghost = a.ghost ∧ C.Planned l (t / 32) a'.turns ∧ q.syncs = (s.lane t).syncs ∧ q.casts = (s.lane t).casts := by
   by_cases wt : ∃ p x y, i = .wait p x y
   · obtain ⟨p, x, y, rfl⟩ := wt
     cases L
     have : (((s.lane t).put p 0).pc, a.put p (some (.const 0))) ∈ next := by
       obtain ⟨w, -, ⟨-, rfl⟩ | ⟨-, -, v, -, -, -, g, rfl, -⟩⟩ := step_wait hi h <;> exact .head _
-    exact ⟨_, this, put_sound H (fun x e => by cases e; rfl), ⟨Fe.1, Fe.2⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    exact ⟨_, this, put_sound H (fun x e => by cases e; rfl), ⟨Fe.1, Fe.2⟩, rfl, rfl, rfl, rfl, rfl, Pl, rfl, rfl⟩
   unfold Plan.step at h
   rw [hi] at h
   cases L with
   | alu =>
     cases h
-    exact ⟨_, .head _, put_sound H (Alu.abs_sound W _ (vals_sound sz H _)), ⟨Fe.1, Fe.2⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    exact ⟨_, .head _, put_sound H (Alu.abs_sound W _ (vals_sound sz H _)), ⟨Fe.1, Fe.2⟩, rfl, rfl, rfl, rfl, rfl, Pl, rfl, rfl⟩
   | havoc v =>
     cases h
-    obtain ⟨v1, v2, v3, v4, v5, v6⟩ := v
-    exact ⟨_, by rw [v1]; exact .head _, kill_sound H v4, ⟨by rw [v5]; exact Fe.1, by rw [v6]; exact Fe.2⟩, rfl, rfl, rfl, rfl, rfl, v2, v3⟩
-  | after => cases h; exact ⟨_, .head _, H, ⟨fun _ _ h => (by cases h), Fe.2⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  | before => cases h; exact ⟨_, .head _, H, ⟨Fe.1, rfl⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  | nop => cases h; exact ⟨_, .head _, H, ⟨Fe.1, Fe.2⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  | goto => cases h; exact ⟨_, .head _, H, ⟨Fe.1, Fe.2⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    obtain ⟨v1, v2, v3, v4, v5, v6, v7⟩ := v
+    exact ⟨_, by rw [v1]; exact .head _, kill_sound H v4, ⟨by rw [v5]; exact Fe.1, by rw [v6, v7]; exact Fe.2⟩, rfl, rfl, rfl, rfl, rfl, Pl, v2, v3⟩
+  | after => cases h; exact ⟨_, .head _, H, ⟨fun _ _ h => (by cases h), Fe.2⟩, rfl, rfl, rfl, rfl, rfl, Pl, rfl, rfl⟩
+  | before => cases h; exact ⟨_, .head _, H, ⟨Fe.1, rfl, Fe.2.2⟩, rfl, rfl, rfl, rfl, rfl, Pl, rfl, rfl⟩
+  | nop => cases h; exact ⟨_, .head _, H, ⟨Fe.1, Fe.2⟩, rfl, rfl, rfl, rfl, rfl, Pl, rfl, rfl⟩
+  | meet =>
+    obtain ⟨e, rfl⟩ := step_meet hi (show C.step k t lead (s.lane t).pc a = .ok next by unfold Plan.step; rw [hi]; exact h)
+    exact ⟨_, .head _, H, ⟨Fe.1, Fe.2.1, congrArg (· ++ _) Fe.2.2⟩, rfl, rfl, rfl, rfl, rfl, Pl.snoc (g := .const 1) e, rfl, rfl⟩
+  | @steer p b n _ =>
+    obtain ⟨g, hg, e, m⟩ := step_steer (l := l) hi (show C.step k t lead (s.lane t).pc a = .ok next by unfold Plan.step; rw [hi]; exact h)
+    have v := (show Knows l C.size (a.env.lookup p) ((s.lane t).reg p) from H p).sym_sound (Option.bind_eq_some.mp hg)
+    rw [v]
+    exact ⟨_, m, H, ⟨Fe.1, Fe.2.1, congrArg (· ++ _) Fe.2.2⟩, rfl, rfl, rfl, rfl, rfl, Pl.snoc e, rfl, rfl⟩
+  | goto => cases h; exact ⟨_, .head _, H, ⟨Fe.1, Fe.2⟩, rfl, rfl, rfl, rfl, rfl, Pl, rfl, rfl⟩
   | @jump p b u n _ e =>
     dsimp only at h
     split at h; · cases h
-    refine ⟨a, ?_, H, ⟨Fe.1, Fe.2⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    refine ⟨a, ?_, H, ⟨Fe.1, Fe.2⟩, rfl, rfl, rfl, rfl, rfl, Pl, rfl, rfl⟩
     split at h <;> cases h
     · rename_i v hv
       have := H p _ hv; simp only [AVal.holds] at this
@@ -163,7 +173,7 @@ theorem local_sound {t : Nat} {i : Instr} {q : Lane} {a : Abs} {next} {lead : Bo
   | @fall p b u n _ e =>
     dsimp only at h
     split at h; · cases h
-    refine ⟨a, ?_, H, ⟨Fe.1, Fe.2⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    refine ⟨a, ?_, H, ⟨Fe.1, Fe.2⟩, rfl, rfl, rfl, rfl, rfl, Pl, rfl, rfl⟩
     split at h <;> cases h
     · rename_i v hv
       have := H p _ hv; simp only [AVal.holds] at this
@@ -171,9 +181,9 @@ theorem local_sound {t : Nat} {i : Instr} {q : Lane} {a : Abs} {next} {lead : Bo
     · exact .tail _ (.head _)
   | @elect ds p _ _ v e =>
     cases h
-    obtain ⟨v1, v2, v3, v4, v5, v6⟩ := v
+    obtain ⟨v1, v2, v3, v4, v5, v6, v7⟩ := v
     refine ⟨(a.kill (p :: ds)).put p (some (.const (if lead then 1 else 0))), by rw [v1]; exact .head _, ?_,
-      ⟨by rw [v5]; exact Fe.1, by rw [v6]; exact Fe.2⟩, rfl, rfl, rfl, rfl, rfl, v2, v3⟩
+      ⟨by rw [v5]; exact Fe.1, by rw [v6, v7]; exact Fe.2⟩, rfl, rfl, rfl, rfl, rfl, Pl, v2, v3⟩
     intro r u hu
     simp only [Abs.put, List.lookup_cons] at hu
     split at hu

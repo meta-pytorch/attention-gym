@@ -5,8 +5,8 @@
 undefined step (V1) and no unordered conflict on its storage (V2), for every launch in the domain below,
 every interleaving and every trip count. No kernel has Lean of its own.
 
-**Stop-rule verdict: go, for `Gemm()`.** Both managed channels of the shipped GEMM pass in 2.9 s with zero
-lines of GEMM-specific Lean, and nine broken copies of its PTX are refused with a line of the module. The result
+**Stop-rule verdict: go, for `Gemm()`.** Both managed channels of the shipped GEMM pass in 3.4 s with zero
+lines of GEMM-specific Lean, and 21 broken copies of its PTX are refused with a line of the module. The result
 is conditional on four named assumptions, and it is not yet broad: no other shipped kernel in the survey
 [below](#beyond-the-three-kernels) is verified.
 
@@ -45,18 +45,39 @@ prints `verified` only after it computed both premises.
 For a verified channel this also discharges the [grant premise](CertContract.md#grant) that Tier 1 leaves
 open: `Core.grant` derives it from the barrier words of the run.
 
+### What counts as undefined (V1)
+
+Beside barrier misuse and accesses outside the window:
+
+- **Aligned instructions.** Every lane of a warp must run a `.sync.aligned` instruction, or `bar.sync`, together.
+  Lanes interleave freely here, so `Astray` states it on histories: the lanes of a warp run the same aligned
+  instructions in the same order, and go the same way at each branch that decides whether one runs. A branch
+  decides when one side can return without the instruction and the other cannot (control dependence, closed
+  under itself; `steer` in the decoder). A guard `@p` on an aligned instruction is refused outright.
+- **Natural alignment.** An `ld.shared` or `st.shared` of `n` bytes needs an address that `n` divides, and an
+  mbarrier one that 8 divides.
+- **Barrier words in a stage.** `mbarrier.init` writes the 8 bytes at its address. Those bytes, and the operand of
+  every other barrier instruction, must miss each stage the channel covers.
+
+To verify, a deciding guard must be a constant or a formula over parameters and `%ctaid` that is the same for the
+whole warp. The guard around GEMM's TMEM loads is such a formula. The plan lists each warp's turns, so an aligned
+instruction inside a loop of unknown length is refused.
+
 ## What you trust
 
 1. **The semantics**, [Spec.lean](Warpdrive/Tier2/Spec.lean): the instruction effects, barrier accounting,
    happens-before edges and faults. It is one reading of PTX ISA 9.5.
 2. **The decoder**, [Ptx.lean](Warpdrive/Tier2/Ptx.lean). An instruction it does not model is undefined to reach.
+   It also finds the branches that decide about aligned instructions, and rejects code from which no path returns.
+   Lanes that part at any other branch are taken to rejoin before the next aligned instruction, as they do
+   after an `elect.sync` block; PTX does not promise where.
 3. **The Lean kernel** (4.19.0) and the three axioms.
 4. **The Lean compiler and runtime**, with the C compiler that builds the binary. `C.check k keep T = true` is
    evaluated by compiled code, not by the kernel. No Lean proof object exists for one PTX file.
 5. **The premises each verdict prints:** the bytes a copy moves (its tensor map), a bound on each MMA's operand
    extents, and the size of the SMEM window. They come from the kernel's Python objects.
-6. **The launch domain:** a 1 KiB-aligned SMEM window in the first 256 KiB, and an `elect.sync` that always picks
-   the same lane of a warp.
+6. **The launch domain:** a 1 KiB-aligned SMEM window in the first 256 KiB, an `elect.sync` that always picks
+   the same lane of a warp, and parameters and `%ctaid` that read the same in every lane.
 7. **ptxas, the driver and the GPU** implement PTX.
 
 The certificate, the exporter and the search are not trusted. An error there can cause a refusal, or a
@@ -78,16 +99,16 @@ process start and decoding; GEMM's two channels run in parallel.
 
 | Module | Verdict | Assumes | Wall | CPU |
 | --- | --- | --- | --- | --- |
-| `reuse-second.ptx`, 97 instructions, 64 lanes | `tiles` verified | nothing beyond the fragment | 0.08 s | 0.08 s |
-| `reuse-first.ptx`, 111 instructions, 64 lanes | `ld` verified | nothing beyond the fragment | 0.10 s | 0.10 s |
-| `Gemm()`, 2,682 instructions, 256 lanes | `ab` verified | all four | 2.9 s for both | 5.1 s for both |
+| `reuse-second.ptx`, 97 instructions, 64 lanes | `tiles` verified | nothing beyond the fragment | 0.09 s | 0.09 s |
+| `reuse-first.ptx`, 111 instructions, 64 lanes | `ld` verified | nothing beyond the fragment | 0.11 s | 0.11 s |
+| `Gemm()`, 2,687 instructions, 256 lanes | `ab` verified | all four | 3.4 s for both | 6.0 s for both |
 | | `acc` verified, one lap | `freshParity`, `uniformWait` | | |
 
 **One lap.** GEMM's epilogue releases `acc` before its `tcgen05.wait::ld` (L2684 and L2687 of
 [the fixture](fixtures/gemm-default.ptx), which a fresh compile still matches byte for byte). That would race
 if the MMA warp took the stage again. It never does, and the checker proves that, so no return is awaited.
 
-From scratch, the default `lake build` takes 91 s and `wdcheck` 32 s more. Each takes 0.13 s with nothing to do.
+A vector `ld.param` counts once per register. From scratch, the default `lake build` takes 100 s and `wdcheck` 41 s more. Each takes 0.13 s with nothing to do.
 
 ### Refused mutations
 
@@ -100,6 +121,8 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | No first-lap guard | the producer's wait | parity 1 on a barrier with no completed phase |
 | No phase flip | the consumer's second-lap wait | its next stage needs parity 1 |
 | No EMPTY arrive | the consumer's next wait | waits again while it holds a stage |
+| `mbarrier.init` at offset 128, in stage 0 | that init | overlaps the channel's stages |
+| `ld.shared.b16` at an odd offset (`second` only) | the `ld.shared` | not aligned to 2 bytes |
 
 | Change to `Gemm()` | Channel | Reason |
 | --- | --- | --- |
@@ -112,6 +135,15 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | No phase flip | `ab` | its next stage needs parity 1 |
 | `expect_tx` of 32,768 bytes instead of 49,152 | `ab` | its copies bring 49152 |
 | No B copy | `ab` | the stage's phase never completes |
+| Lane 0 branches around the first `tcgen05.ld.sync.aligned` | both | the warp's lanes part |
+| Lane 0 runs that load in one loop iteration, the others in the next | both | the warp's lanes part |
+| `@p` on that load, or on `tcgen05.dealloc` | both | guarded aligned instruction |
+| Only the elected lane drains with `tcgen05.wait::ld` | both | the warp's lanes part |
+| Only lane 0 of warp 0 reaches `bar.sync` | both | the warp's lanes part |
+| The guard around the loads depends on `%tid` | both | the warp's lanes part |
+| That guard comes from `ld.global` | both | cannot show that the lanes agree |
+| `ld.shared.b32` at offset 66, `st.shared.b32` at 74, `mbarrier.init` at 76 | both | not aligned |
+| `mbarrier.init` at offset 1024, in the first A stage | `ab` | overlaps the channel's stages |
 
 ## Not claimed
 
@@ -120,7 +152,9 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 - **TMEM lifetime.** `tcgen05.alloc` and `dealloc` have no TMEM effect, so dropping the teardown `wait::ld` or
   rendezvous is accepted. [TmemRetire.md](TmemRetire.md) covers it.
 - **Global memory, output values, tile coordinates** and the rest of V3–V5. A copy of the wrong source tile passes.
-- **Storage outside the channel.** V2 covers the channel's stages, or the TMEM allocation as one cell.
+- **Storage outside the channel.** V2 covers the channel's stages, or the TMEM allocation as one cell. An
+  `mbarrier.init` over another channel's stage is refused for that channel, not for this one.
+- **Alignment of a bulk copy's SMEM address.** PTX asks more of it than this semantics does.
 - **MMA operands beyond their address field.** The upper descriptor bits are the extent premise.
 
 A missing `tcgen05` thread-sync fence is a fault here (V1), where PTX only leaves the pair unordered.
