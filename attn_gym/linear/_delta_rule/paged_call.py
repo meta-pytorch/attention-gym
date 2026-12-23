@@ -45,13 +45,14 @@ torch.library._register_effectful_op(_validate_paged_output_op, _EffectType.ORDE
 
 
 def paged_output_rows(out: torch.Tensor, like: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Return a caller-owned paged chunk output as ``[tokens, H, V]`` rows once its layout lets the
+    """Return a caller-owned paged chunk output as ``[1, tokens, H, V]`` rows once its layout lets the
     kernels store into it in place (it is never copied): ``like``'s shape in ``dtype`` on its device,
     not requiring grad, contiguous ``[H, V]`` token rows that do not overlap, and dense batch rows
     that pack into one token axis. A size-one axis carries no layout: one-token rows (decode) step by
     the batch stride, a single row's stride is unused, and so is a single head's. ``validate_paged_output_storage``
     checks the rest on the real tensor."""
-    if out.shape != like.shape:
+    shape = out.shape
+    if shape != like.shape:
         raise ValueError(f"out must have shape {tuple(like.shape)}, got {tuple(out.shape)}")
     if out.dtype != dtype:
         raise TypeError(f"out must use q.dtype ({dtype}), got {out.dtype}")
@@ -59,18 +60,21 @@ def paged_output_rows(out: torch.Tensor, like: torch.Tensor, dtype: torch.dtype)
         raise ValueError("out must be on q.device")
     if out.requires_grad:
         raise ValueError("out must not require grad: paged chunk calls are inference-only")
-    batch, tokens, heads, dim_v = out.shape
-    if out.stride(-1) != 1 or (heads > 1 and out.stride(-2) != dim_v):
+    batch, tokens, heads, dim_v = shape
+    batch_stride, row_stride, head_stride, value_stride = out.stride()
+    if value_stride != 1 or (heads > 1 and head_stride != dim_v):
         raise ValueError("out must be contiguous within each [H, V] token row")
-    if batch > 1 and tokens > 1 and out.stride(0) != tokens * out.stride(1):
+    if batch > 1 and tokens > 1 and batch_stride != tokens * row_stride:
         raise ValueError("dense-batch out must pack its batch rows into one token axis")
-    rows = out.view(batch * tokens, heads, dim_v)
-    token_stride = heads * dim_v if batch * tokens == 1 else rows.stride(0)
+    rows = out if batch == 1 else out.view(1, batch * tokens, heads, dim_v)
+    token_stride = heads * dim_v if batch * tokens == 1 else rows.stride(1)
     if token_stride < heads * dim_v:
         raise ValueError("out token rows must not overlap")
     strides = (token_stride, dim_v, 1)
-    # Size-one axes get the strides the kernels expect.
-    return rows if rows.stride() == strides else rows.as_strided(rows.shape, strides)
+    # Size-one axes get the strides the kernels expect; the leading one is never stepped.
+    if rows.stride()[1:] == strides:
+        return rows
+    return rows.as_strided(rows.shape, (batch * tokens * token_stride, *strides))
 
 
 def validate_paged_chunk_call(
@@ -137,7 +141,7 @@ def check_paged_operator_call(
 ) -> tuple[PagedState, torch.Tensor]:
     """Check a raw paged forward operator's pool, routes, checkpoints and ``out`` layout from their
     metadata (operands already checked), so the fakes run it too. Returns the paged state and
-    ``out``'s ``[tokens, H, V]`` rows once the kernels can store into them."""
+    ``out``'s ``[1, tokens, H, V]`` rows once the kernels can store into them."""
     checkpoints = state_checkpoints_from_op_args(checkpoint_states, checkpoint_positions, checkpoint_slots)
     validate_state_checkpoints(checkpoints, q, value, cu_seqlens)
     rows = paged_output_rows(out, value, q.dtype)
@@ -173,7 +177,7 @@ def validate_paged_operator_call(
 ) -> tuple[PagedState, torch.Tensor]:
     """Validate a raw paged forward operator's real operands before any is normalized into a copy:
     ``check_paged_operator_call``, then the alignment of ``out`` and the pool's aliasing, which read
-    data pointers. Returns the paged state and ``out``'s ``[tokens, H, V]`` rows; their aliasing is
+    data pointers. Returns the paged state and ``out``'s ``[1, tokens, H, V]`` rows; their aliasing is
     the caller's."""
     paged_state, rows = check_paged_operator_call(
         q,

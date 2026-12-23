@@ -392,7 +392,7 @@ def test_warpdrive_driver_rejects_paged_split_and_final_state(family, requires_b
     from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
     from attn_gym.linear.kda.validation import DEFAULT_INTRA_CHUNK_DTYPES
 
-    q, k, v, gate, beta = (x[0] for x in _inputs(family, 64, torch.bfloat16))
+    q, k, v, gate, beta = _inputs(family, 64, torch.bfloat16)
     gate, beta = gate.float(), beta.float()
     args = (q, k, v, gate, beta, cumulative_sequence_offsets([64]))
     if family == "kda":

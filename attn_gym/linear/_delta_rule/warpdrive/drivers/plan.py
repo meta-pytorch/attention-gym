@@ -265,7 +265,8 @@ def kernel_operands(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
     """The operands as the kernels read them: detached from autograd, which never differentiates
     them (inference operands arrive untracked and skip the alias), on 16-byte aligned bases
     (``align_tensor_base``)."""
-    return tuple(align_tensor_base(untracked(t)) for t in tensors)
+    # Test first: the two calls per operand cost each launch about 0.5 us more.
+    return tuple(align_tensor_base(untracked(t)) if t.requires_grad or t.data_ptr() % 16 else t for t in tensors)
 
 
 def int32(n: int, device) -> torch.Tensor:

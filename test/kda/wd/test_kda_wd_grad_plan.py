@@ -230,7 +230,7 @@ def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) ->
 
     lengths, heads, pieces = _paired(pool)
     tokens, num_seqs = sum(lengths), len(lengths)
-    q, k, v, gate, beta = (t[0] for t in make_gaussian_kda_inputs(tokens, heads, dtype, gate_scale=0.01))
+    q, k, v, gate, beta = make_gaussian_kda_inputs(tokens, heads, dtype, gate_scale=0.01)
     gen = torch.Generator(device="cuda").manual_seed(1)
     state = torch.randn(num_seqs, heads, 128, 128, device="cuda", generator=gen)
     cu = cumulative_sequence_offsets(lengths)
@@ -288,7 +288,7 @@ def test_entry_states_are_the_forward_states(pool, dtype, value, monkeypatch) ->
             stop = int(cu_pieces[slot])
             prefix = slice(start, stop)
             _, want = kda.kda_forward(
-                *(t[prefix] for t in (q, k, v, gate, beta)),
+                *(t[:, prefix] for t in (q, k, v, gate, beta)),
                 torch.tensor([0, stop - start], dtype=torch.int32, device="cuda"),
                 initial_state=state[seq : seq + 1].clone(),
                 batch_invariant=True,  # the reference is an uncut scan of this prefix
@@ -436,14 +436,15 @@ def test_seeded_backward_keeps_the_state_cotangent(pool) -> None:
 
     lengths, heads, pieces = _paired(pool)
     tokens, num_seqs = sum(lengths), len(lengths)
-    q, k, v, gate, beta = (t[0] for t in make_gaussian_kda_inputs(tokens, heads, gate_scale=0.01))
+    inputs = make_gaussian_kda_inputs(tokens, heads, gate_scale=0.01)
+    q, k, v, gate, beta = (t[0] for t in inputs)
     gen = torch.Generator(device="cuda").manual_seed(3)
     state, d_final = (torch.randn(num_seqs, heads, 128, 128, device="cuda", generator=gen) for _ in range(2))
     d_output = torch.randn(v.shape, device="cuda", generator=gen).to(v.dtype)
     cu = cumulative_sequence_offsets(lengths)
     common = {"scale": 128**-0.5, "initial_state": state, "intra_chunk_dtypes": "tf32+bf16"}
     entry = torch.empty(entry_state_shape(num_seqs * pieces, heads, 128, 128), device="cuda")
-    kda.kda_forward(q, k, v, gate, beta, cu, exact_recompute=True, entry_states=entry, **common)
+    kda.kda_forward(*inputs, cu, exact_recompute=True, entry_states=entry, **common)
 
     def backward(entry_states):
         return kda.kda_backward(
@@ -529,13 +530,14 @@ def test_entry_states_must_be_a_buffer_on_the_device() -> None:
     from attn_gym.linear._delta_rule.warpdrive.drivers import kda
 
     (tokens,), heads, pieces = _paired("one_sequence")
-    q, k, v, gate, beta = (t[0] for t in make_gaussian_kda_inputs(tokens, heads))
+    inputs = make_gaussian_kda_inputs(tokens, heads)
+    q, k, v, gate, beta = (t[0] for t in inputs)
     cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
     common = {"scale": 128**-0.5, "intra_chunk_dtypes": "bf16"}
     on_host = torch.empty(entry_state_shape(pieces, heads, 128, 128))
     for entry in (on_host, torch.empty((), device="cuda")):
         with pytest.raises(ValueError, match="entry_states"):
-            kda.kda_forward(q, k, v, gate, beta, cu, exact_recompute=True, entry_states=entry, **common)
+            kda.kda_forward(*inputs, cu, exact_recompute=True, entry_states=entry, **common)
         with pytest.raises(ValueError, match="entry_states"):
             kda.kda_backward(q, k, v, gate, beta, v, cu, entry_states=entry, **common)
 

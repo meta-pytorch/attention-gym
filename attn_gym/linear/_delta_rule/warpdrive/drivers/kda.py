@@ -115,7 +115,7 @@ def kda_forward(
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Packed [T,H,D] KDA; gate is a natural-log channel decay, state is [N,H,V,K].
+    """Packed [1,T,H,D] KDA; gate is a natural-log channel decay, state is [N,H,V,K].
     ``fastmath=False`` selects the non-flushing gate exponentials. ``intra_chunk_dtypes`` is
     the public operand-precision option (NOTE [KDA operand precision] in ``kda_common``).
     ``batch_invariant`` pins the plan (``ForwardPlan``) so a sequence's bits do not depend on
@@ -128,8 +128,8 @@ def kda_forward(
     place through the routes (non-positive routes are null; the optional uint8
     ``has_initial_state`` marks resumed slots, zero marks fresh ones) and no final state is
     returned. Paged calls use the uncut or value-dimension split plan when not running a piece
-    chain (NOTE [Paged piece chain]). ``out`` holds optional validated ``[T, H, V]`` output
-    rows (``paged_output_rows``) written in place of a fresh allocation.
+    chain (NOTE [Paged piece chain]). ``out`` holds an optional validated
+    ``[1, T, H, V]`` output (``paged_output_rows``) written in place of a fresh allocation.
 
     NOTE [Piece entry states]: a forward differentiated by a chain backward hands it the FP32
     state entering each backward piece, so the backward recomputes every piece from the
@@ -159,7 +159,7 @@ def kda_forward(
         if commit_boundary:
             raise ValueError("commit_boundary requires paged state_indices")
         initial_state = None if initial_state is None else align_tensor_base(untracked(initial_state))
-    tokens, heads_out, dim_k = q.shape
+    _, tokens, heads_out, dim_k = q.shape
     dim_v = v.shape[-1]
     num_seqs = cu_seqlens.shape[0] - 1
     device = q.device
@@ -171,8 +171,8 @@ def kda_forward(
         plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, decide)
     if split:
         plan = replace(plan, chain=None, tiles_per_head=1)
-    # A fresh output keeps v's layout, which the operator's fake implementation reports.
-    o = torch.empty_like(v) if out is None else out
+    # A fresh output keeps the layout of v's rows, which the operator's fake implementation reports.
+    o = torch.empty_like(v.select(0, 0)).unsqueeze(0) if out is None else out
     final_state = None
     if output_final_state:
         shape = (num_seqs, heads_out, dim_v, dim_k)
@@ -196,6 +196,7 @@ def kda_forward(
         saved = saved_state_views(entry_states, plan, backward, heads_out, dim_v, dim_k, device, entries=True)
     table = plan.chain or (plan.device_chain and plan.device_chain.table)
     if table:
+        q_rows, k_rows, v_rows, gate_rows, beta_rows, o_rows = (t.select(0, 0) for t in (q, k, v, gate, beta, o))
         seeds = {"seeds": ((num_seqs, heads_out, dim_v, dim_k), torch.float32)} if paged else {}
         chain = chain_buffers(
             num_seqs,
@@ -212,12 +213,12 @@ def kda_forward(
         seed = chain.pop("seeds") if paged else initial_state
         chain_final = seed if paged else final_state
         launch = build_chain_forward(
-            q=q,
-            k=k,
-            v=v,
-            gate=gate,
-            beta=beta,
-            o=o,
+            q=q_rows,
+            k=k_rows,
+            v=v_rows,
+            gate=gate_rows,
+            beta=beta_rows,
+            o=o_rows,
             cu_seqlens=cu_seqlens,
             **chain,
             seed=seed,
@@ -242,12 +243,12 @@ def kda_forward(
             table,
             chain,
             slots,
-            q,
-            k,
-            v,
-            gate,
-            beta,
-            o,
+            q_rows,
+            k_rows,
+            v_rows,
+            gate_rows,
+            beta_rows,
+            o_rows,
             cu_seqlens,
             seed,
             chain_final,
@@ -273,7 +274,7 @@ def kda_forward(
         a_words = a_record_words(operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes))
         prep_static = PrepStatic(q.dtype, dim_k, a_words)
     warmup = warmup_scratch(
-        scratch_specs, tokens, num_seqs, gate.shape[1], plan.tiles_per_head, plan.num_sm, B_T, split, prep_static
+        scratch_specs, tokens, num_seqs, heads_out, plan.tiles_per_head, plan.num_sm, B_T, split, prep_static
     )
     scratch = torch.empty(warmup.nbytes, dtype=torch.uint8, device=device)
     # Entry states of the backward's shared-wave pieces, num_seqs * pieces slots.
@@ -333,7 +334,7 @@ def kda_forward(
     else:
         capture_device_plan(
             plan,
-            gate,
+            gate_rows,
             cu_seqlens,
             scratch,
             warmup.specs,

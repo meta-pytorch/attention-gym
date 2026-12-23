@@ -66,9 +66,11 @@ from ..scratch import cute_views, warmup_specs
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
 from .tvm_ffi import (
     make_dynamic_signature_tensor,
+    make_packed_operand_signature,
     make_paged_route_signatures,
     paged_pool_signature,
     scratch_signature,
+    token_rows,
 )
 
 
@@ -146,6 +148,7 @@ def warmup_forward_host(
     ``prep_op`` (None without the shared prep) runs the prep ahead of the prep-fed prefill.
     With ``entry_states`` the prefill stores the state entering each piece of a
     ``pieces``-piece chain backward. ``scratch`` holds the ``scratch_specs`` buffers."""
+    q, k, v, gate, beta, o = (token_rows(operand) for operand in (q, k, v, gate, beta, o))
     specs = scratch_specs(
         cutlass.Int64(gate.shape[0]),
         cutlass.Int64(cu_seqlens.shape[0]) - 1,
@@ -352,6 +355,7 @@ def _compile_warmup_forward(
 
     extent = cute.sym_int64 if i64 else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=i64)
+    operand = partial(make_packed_operand_signature, use_int64_offsets=i64)
 
     def state_signature(dtype):
         if dtype is not None and paged_state:
@@ -390,10 +394,10 @@ def _compile_warmup_forward(
         cutlass.Float32(0),  # log2_thresh
         *(cutlass.Int32(0) for _ in range(3)),  # n_scan_ctas, n_scan_blocks, n_walk_ctas
         cutlass.Float32(0),  # scale
-        *(tensor(io_dtype, 3) for _ in range(3)),  # q, k, v
-        tensor(gate_dtype, 3),
-        tensor(beta_dtype, 2, assumed_align=4),
-        tensor(io_dtype, 3),  # o
+        *(operand(io_dtype, 4) for _ in range(3)),  # q, k, v
+        operand(gate_dtype, 4),
+        operand(beta_dtype, 3, assumed_align=4),
+        operand(io_dtype, 4),  # o
         tensor(cu_seqlens_dtype, 1, assumed_align=cu_seqlens_dtype.width // 8),
         state_signature(state_in_dtype),
         state_signature(state_out_dtype),
@@ -450,7 +454,7 @@ def build_warmup_forward(
     facts = None
     if split:
         facts = work_tables.split_table_facts(
-            gate, cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=b_t
+            gate.select(0, 0), cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=b_t
         )
     if state_indices is not None:
         if state_in is None or state_in is not state_out:
@@ -467,7 +471,7 @@ def build_warmup_forward(
     # Every tensor the launch addresses except the int32 offsets and routes: their fakes are compact
     # with a static unit stride, and they hold one entry per sequence.
     use_int64_offsets = int64_scratch or requires_int64_abi(
-        q, k, v, gate, beta, o, state_in, state_out, entry_states, pool
+        q, k, v, gate, beta, o, state_in, None if state_out is state_in else state_out, entry_states, pool
     )
     compiled = _compile_warmup_forward.by_args(
         None if facts is None else facts.static,
@@ -478,8 +482,8 @@ def build_warmup_forward(
         offsets_dtype(cu_seqlens),
         floating_tensor_dtype(state_in),
         floating_tensor_dtype(state_out),
-        int(q.shape[2]),
-        int(v.shape[2]),
+        int(q.shape[3]),
+        int(v.shape[3]),
         int(tiles_per_head),
         bool(prep),
         use_int64_offsets,

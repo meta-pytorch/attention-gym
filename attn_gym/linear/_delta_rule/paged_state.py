@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 
@@ -56,19 +56,20 @@ def validate_state_pool(
     :meth:`torch.Tensor.is_contiguous` does, for writers that address slots only through
     their slot stride.
     """
-    if cache.ndim != 4 or cache.shape[1:] != (heads, value_dim, key_dim):
+    slot = (heads, value_dim, key_dim)
+    if cache.ndim != 4 or cache.shape[1:] != slot:
         raise ValueError(f"{name} must have shape [slots, {heads}, {value_dim}, {key_dim}]")
     if cache.dtype not in (torch.float32, torch.bfloat16):
         raise TypeError(f"{name} must use float32 or bfloat16")
     if cache.device != device:
         raise ValueError(f"{name} must be on the inputs' device")
-    dense_strides = (value_dim * key_dim, key_dim, 1)
-    if any(
-        stride != expected and not (any_unit_dim_stride and size == 1)
-        for size, stride, expected in zip(cache.shape[1:], cache.stride()[1:], dense_strides)
+    slot_stride, *strides = cache.stride()
+    dense_strides = [value_dim * key_dim, key_dim, 1]
+    if strides != dense_strides and not (
+        any_unit_dim_stride and all(size == 1 or have == want for size, have, want in zip(slot, strides, dense_strides))
     ):
         raise TypeError(f"{name} must be contiguous within each [H, V, K] slot")
-    if cache.stride(0) < heads * value_dim * key_dim:
+    if slot_stride < heads * value_dim * key_dim:
         raise ValueError(f"{name} slots must not overlap")
 
 
@@ -125,11 +126,11 @@ def overlaps_any(tensor: torch.Tensor, others: Iterable[torch.Tensor | None]) ->
     ``tensor``'s allocation once and skips every operand in a disjoint allocation, the common case."""
     if not tensor.numel():
         return False
-    storage = tensor.untyped_storage()
+    device, storage = tensor.device, tensor.untyped_storage()
     start = storage.data_ptr()
     end = start + storage.nbytes()
     for other in others:
-        if other is None or other.device != tensor.device:
+        if other is None or other.device != device:
             continue
         other_storage = other.untyped_storage()
         other_start = other_storage.data_ptr()
@@ -138,15 +139,15 @@ def overlaps_any(tensor: torch.Tensor, others: Iterable[torch.Tensor | None]) ->
     return False
 
 
-def validate_paged_output_alignment(out: torch.Tensor) -> None:
-    """Check that paged output rows ``out`` (``[tokens, H, V]``) have the 16-byte aligned base and
+def validate_paged_output_alignment(out: torch.Tensor, *, token_dim: int = 1) -> None:
+    """Check that paged output rows ``out`` (``[1, tokens, H, V]``) have the 16-byte aligned base and
     token stride the kernels store through. Reads the data pointer: call it on a real tensor."""
-    if out.data_ptr() % 16 or (out.shape[0] > 1 and out.stride(0) * out.element_size() % 16):
+    if out.data_ptr() % 16 or (out.shape[token_dim] > 1 and out.stride(token_dim) * out.element_size() % 16):
         raise ValueError("out must have a 16-byte aligned base and token stride")
 
 
 def validate_paged_output_storage(out: torch.Tensor, operands: Iterable[torch.Tensor | None]) -> None:
-    """Check what the layout of caller-owned paged output rows ``out`` (``[tokens, H, V]``) does
+    """Check what the layout of caller-owned paged output rows ``out`` (``[1, tokens, H, V]``) does
     not show: writable in the current inference mode, aligned (``validate_paged_output_alignment``),
     and no byte shared with an operand the call reads or writes. Reads data pointers: call it on real
     tensors, eagerly or inside an operator."""
@@ -157,8 +158,7 @@ def validate_paged_output_storage(out: torch.Tensor, operands: Iterable[torch.Te
         raise ValueError("out must not alias the call's inputs, state pool, checkpoints or replay state")
 
 
-@dataclass(frozen=True, slots=True)
-class PagedState:
+class PagedState(NamedTuple):
     """A mutable state pool and its per-sequence device routing metadata.
 
     Attributes:

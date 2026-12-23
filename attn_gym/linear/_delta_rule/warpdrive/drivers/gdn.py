@@ -138,7 +138,7 @@ def gdn_forward(
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Packed ``[T, H, D]`` scalar-GDN forward. ``gate`` is the natural-log decay ``[T, HO]``.
+    """Packed ``[1, T, H, D]`` scalar-GDN forward. ``gate`` is the natural-log decay ``[1, T, HO]``.
     ``batch_invariant`` pins the plan (``ForwardPlan``) so a sequence's bits do not depend on
     the rest of the pack. ``device_plan`` under CUDA-graph capture lets each replay choose
     between the uncut plan and the length-aware chain from its ``cu_seqlens`` where the shape
@@ -158,7 +158,7 @@ def gdn_forward(
     Paged calls never run the approximate split. They run the uncut or d_v-split table, or the
     unpaged piece chain between a state gather and scatter (NOTE [Paged piece chain]).
 
-    ``out`` holds optional validated ``[T, HO, V]`` output rows in q's dtype (``paged_output_rows``),
+    ``out`` holds an optional validated ``[1, T, HO, V]`` output in q's dtype (``paged_output_rows``),
     written in place of a fresh allocation and returned.
     """
     # The kernels never differentiate.
@@ -174,9 +174,9 @@ def gdn_forward(
         raise ValueError("state_checkpoints requires paged state_indices")
     elif commit_boundary:
         raise ValueError("commit_boundary requires paged state_indices")
-    tokens, _, dim_k = q.shape
+    _, tokens, _, dim_k = q.shape
     dim_v = v.shape[-1]
-    heads_out = gate.shape[1]
+    heads_out = gate.shape[2]
     num_seqs = cu_seqlens.shape[0] - 1
     device = q.device
     if batch_invariant:
@@ -196,7 +196,7 @@ def gdn_forward(
         plan = replace(plan, chain=None, tiles_per_head=1)
     if entry_states is not None and (paged or split or batch_invariant):
         raise ValueError("only an unsplit, unpaged, unpinned forward saves its chain states")
-    o = torch.empty(tokens, heads_out, dim_v, dtype=q.dtype, device=device) if out is None else out
+    o = torch.empty(1, tokens, heads_out, dim_v, dtype=q.dtype, device=device) if out is None else out
     final_state = None
     if output_final_state:
         shape = (num_seqs, heads_out, dim_v, dim_k)
@@ -210,6 +210,7 @@ def gdn_forward(
             final_state = torch.zeros(shape, dtype=torch.float32, device=device)
     table = plan.chain or (plan.device_chain and plan.device_chain.table)
     if table:
+        q_rows, k_rows, v_rows, gate_rows, beta_rows, o_rows = (t.select(0, 0) for t in (q, k, v, gate, beta, o))
         saved = {}
         if plan.chain and entry_states is not None:
             # The guard above leaves ``plan`` this shape's built plan.
@@ -238,12 +239,12 @@ def gdn_forward(
         # The builders cache compiled launches by their static configuration; everything
         # shape-dependent is recomputed per call.
         launch = build_chain_forward(
-            q=q,
-            k=k,
-            v=v,
-            gate=gate,
-            beta=beta,
-            o=o,
+            q=q_rows,
+            k=k_rows,
+            v=v_rows,
+            gate=gate_rows,
+            beta=beta_rows,
+            o=o_rows,
             tinv=chain["tinv"],
             state_h=chain["state_h"],
             state_m=chain["state_m"],
@@ -262,12 +263,12 @@ def gdn_forward(
             table,
             chain,
             slots,
-            q,
-            k,
-            v,
-            gate,
-            beta,
-            o,
+            q_rows,
+            k_rows,
+            v_rows,
+            gate_rows,
+            beta_rows,
+            o_rows,
             cu_seqlens,
             seed,
             chain_final,
@@ -332,7 +333,7 @@ def gdn_forward(
     else:
         capture_device_plan(
             plan,
-            gate,
+            gate_rows,
             cu_seqlens,
             scratch,
             warmup.specs,

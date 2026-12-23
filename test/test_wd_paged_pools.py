@@ -121,14 +121,15 @@ def test_strided_pool_matches_contiguous_pool(variant: str, plan: str, pool_dtyp
 @pytest.mark.parametrize("value_dim", [64, 128], ids=["prefill", "prep-prefill"])
 def test_kda_d64_fp32_seed_matches_unaligned_pool(value_dim: int) -> None:
     """The internal driver supports 64-wide keys; the public paged KDA API requires 128."""
-    inputs = make_kda_prefill_inputs((17,), 1, 1, 64, torch.bfloat16, value_dim=value_dim)
+    *operands, cu_seqlens = make_kda_prefill_inputs((17,), 1, 1, 64, torch.bfloat16, value_dim=value_dim)
     routes = int32_tensor([1])
     _, unaligned = strided_state_pool(2, 1, 64, value_dim)
     aligned = unaligned.clone()
 
     def run(pool: torch.Tensor) -> torch.Tensor:
         output, _ = kda_forward(
-            *inputs,
+            *(operand.unsqueeze(0) for operand in operands),
+            cu_seqlens,
             scale=64**-0.5,
             initial_state=pool,
             state_indices=routes,

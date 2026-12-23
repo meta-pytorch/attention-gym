@@ -88,7 +88,7 @@ def _native_no_state_final(inputs: tuple[torch.Tensor, ...], cu_seqlens: torch.T
     sequences); the automatic plan may pick the d_v split, whose rounding differs.
     """
     _, final = kda_driver.kda_forward(
-        *(t[0] for t in inputs),
+        *inputs,
         cu_seqlens,
         scale=SCALE,
         output_final_state=True,

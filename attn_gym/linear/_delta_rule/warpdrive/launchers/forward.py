@@ -58,18 +58,18 @@ def run_forward(
     ``exact_recompute`` keeps the plan to the kernels the backward recomputes (``kda_forward``).
     ``device_plan`` lets a captured forward choose from replayed lengths unless recomputing exactly.
     ``entry_states`` receives the piece entry states a chain backward reads (NOTE [Piece entry
-    states] in ``drivers.kda``). ``out`` holds optional validated ``[T, H, V]`` output rows
-    (``paged_output_rows``), returned as given instead of the ``[1, T, H, V]`` output.
+    states] in ``drivers.kda``). ``out`` is an optional validated
+    ``[1, T, H, V]`` output (``paged_output_rows``), returned as given.
     """
     paged_state = state if isinstance(state, PagedState) else None
     initial_state = paged_state.cache if paged_state is not None else state
     with on_tensor_device(q):
-        output, final_state = kda_forward(
-            q.select(0, 0),
-            k.select(0, 0),
-            value.select(0, 0),
-            gate.select(0, 0),
-            beta.select(0, 0),
+        return kda_forward(
+            q,
+            k,
+            value,
+            gate,
+            beta,
             cu_seqlens,
             scale=scale,
             initial_state=initial_state,
@@ -88,7 +88,6 @@ def run_forward(
             entry_states=entry_states,
             out=out,
         )
-    return (output.unsqueeze(0) if out is None else out), final_state
 
 
 __all__ = ["run_forward", "validate_available"]

@@ -487,7 +487,7 @@ def unpack_paged_chunk_replay(
     check_replay_unpack(
         pack_output, pack_cu_seqlens, output_route, tail_route, packs, replay_caches, state_indices, out
     )
-    validate_paged_output_alignment(out)
+    validate_paged_output_alignment(out, token_dim=0)
     tokens, feature_size = out.shape
     num_sequences = pack_cu_seqlens.shape[0] - 1
     row_layouts = _row_layouts(replay_caches, packs)

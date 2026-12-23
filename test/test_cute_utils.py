@@ -136,6 +136,8 @@ def test_views_into_a_packed_map_do_not_overlap():
     ("shape", "strides", "wide"),
     [
         ((2, 2**30), (2**30, 1), False),  # cosize 2**31, the int32 ABI's last fit
+        ((2**31 - 1,), (1,), False),
+        ((2**31,), (1,), False),
         ((2**31 + 1,), (1,), True),
         ((3, 4), (2**30, 1), True),  # a reachable offset past it
         ((1, 4), (2**31, 1), True),  # an unreachable stride TVM-FFI still exposes
