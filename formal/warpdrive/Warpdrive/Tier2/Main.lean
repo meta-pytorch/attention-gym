@@ -1,6 +1,6 @@
 import Lean.Data.Json
 import Warpdrive.Cert.Explain
-import Warpdrive.Tier2.Ptx
+import Warpdrive.Tier2.Proof
 import Warpdrive.Tier2.Search
 
 /-! # `wdcheck kernel.ptx kernel.cert.json`
@@ -99,9 +99,9 @@ def attempt (bufs : List (Nat × Nat × Nat)) (k : Program) (c : Channel) : Exce
   let base := { c.plan with uniform }
   let (base, bufs) ← match c.tx with
     | none => pure (base, bufs)
-    | some tx => match Search.place k base tx with
-      | some C => pure ({ C with size := max C.size base.size }, C.bufs.map fun b => (b.1, b.2, C.depth))
-      | none => throw (0, 0, "no copy places this channel's stages")
+    | some tx =>
+      let C ← Search.place k base tx
+      pure ({ C with size := max C.size base.size }, C.bufs.map fun b => (b.1, b.2, C.depth))
   let tries := (if c.fresh then [false, true] else [false]).flatMap fun fresh => [false, true].map fun once => { base with fresh, once }
   let mut worst := (0, 0, "")
   for C in tries do
@@ -121,7 +121,7 @@ def judge (bufs : List (Nat × Nat × Nat)) (k : Program) (c : Channel) : Bool �
   match attempt bufs k c with
   | .error (pc, t, why) => (false, [s!"{c.name}: refused", s!"  {at_ k pc}", s!"  lane {t}: {why}"])
   | .ok f =>
-    if !(f.plan.check k f.keep f.table) then (false, [s!"{c.name}: refused", "  Plan.check rejects the plan"]) else
+    if !(f.plan.check k f.keep f.table) then (false, [s!"{c.name}: refused", s!"  Plan.check rejects {if f.plan.ok k then "the lane states" else "the layout"}"]) else
     (true, [s!"{c.name}: verified",
         s!"  assumes {if (assumptions f.plan).isEmpty then "nothing beyond the PTX fragment" else ", ".intercalate (assumptions f.plan)}"] ++
       (if f.plan.once then ["  one lap: the producer takes each stage at most once, so no return is awaited"] else []) ++
@@ -155,20 +155,24 @@ def main (args : List String) : IO UInt32 := do
       let [o, n, d] ← fromJson? (α := List Nat) b | .error "a buffer is [offset, stage bytes, stages]"
       return (o, n, d)
     return (← field j "size", bufs, ← field j "channels", uncovered)
-  match Ptx.decode text, read with
-  | .error e, _ => IO.eprintln s!"{ptx}: {e}"; return 2
-  | _, .error e => IO.eprintln s!"{cert}: {e}"; return 2
-  | .ok k, .ok (size, bufs, channels, uncovered) =>
+  let input := do
+    let k ← (Ptx.decode text).mapError (s!"{ptx}: " ++ ·)
+    let (size, bufs, channels, uncovered) ← read.mapError (s!"{cert}: " ++ ·)
+    return (k, bufs, ← (channels.mapM (channel size)).mapError (s!"{cert}: " ++ ·), uncovered)
+  match input with
+  | .error e => IO.eprintln e; return 2
+  | .ok (k, bufs, channels, uncovered) =>
     IO.println s!"{k.code.size} instructions, {k.threads} lanes: {", ".intercalate (inventory k)}"
-    let mut fine := true
-    for j in channels do
+    let tasks ← channels.mapM fun c => IO.asTask do
       let start ← IO.monoMsNow
-      match channel size j with
-      | .error e => IO.eprintln s!"{cert}: {e}"; return 2
-      | .ok c =>
-        let (good, out) := judge bufs k c
-        fine := fine && good
-        out.forM IO.println
-        IO.println s!"  {(← IO.monoMsNow) - start} ms"
+      let (good, out) := judge bufs k c
+      return (good, out ++ [s!"  {(← IO.monoMsNow) - start} ms"])
+    let mut verified := 0
+    for t in tasks do
+      let (good, out) ← IO.ofExcept t.get
+      if good then verified := verified + 1
+      out.forM IO.println
     for (name, why) in uncovered do IO.println s!"{name}: uncovered\n  {why}"
-    return if fine then 0 else 1
+    let refused := channels.length - verified
+    IO.println s!"{verified} verified, {refused} refused, {uncovered.length} uncovered"
+    return if refused == 0 then 0 else 1

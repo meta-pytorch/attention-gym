@@ -91,11 +91,11 @@ def registerOps : List String := ["abs", "add", "addc", "and", "bfe", "bfi", "bf
   "mul24", "neg", "not", "or", "popc", "prmt", "rcp", "rem", "rsqrt", "sad", "selp", "set", "setp", "shf", "shl", "shr",
   "shfl", "sin", "slct", "sqrt", "sub", "subc", "szext", "tanh", "testp", "vote", "xor"]
 
-/-- Prefixes of operations this semantics gives no effect: they only add order, end a resource's
-lifetime, change a register budget or touch global memory. -/
+/-- Prefixes of operations this semantics gives no effect: they only add order (so leaving them out adds
+races), end a resource's lifetime, change a register budget or touch global memory. -/
 def inert : List String := ["setmaxnreg.", "fence.mbarrier_init.", "fence.proxy.", "fence.acq_rel.", "fence.sc.",
   "membar.", "bar.warp.sync", "barrier.sync", "barrier.cta.sync", "bar.sync", "bar.cta.sync", "st.global.",
-  "tcgen05.fence::", "tcgen05.relinquish_alloc_permit.", "tcgen05.dealloc."]
+  "tcgen05.relinquish_alloc_permit.", "tcgen05.dealloc."]
 
 def bits (op : String) : Option Nat :=
   match op.splitOn "." |>.getLast? with
@@ -185,6 +185,8 @@ def effectful (n : Names) (op : String) (args : List String) : Option (List Inst
   | "mbarrier.arrive.shared.b64", [d, a, c] => return [.arrive (← n.dests d) (← n.addr a) (← n.src 32 c)]
   | "mbarrier.arrive.expect_tx.shared.b64", [d, a, c] => return [.expect (← n.dests d) (← n.addr a) (← n.src 32 c)]
   | "fence.proxy.async", [] | "fence.proxy.async.shared::cta", [] => return [.fence .smemAsync]
+  | "tcgen05.fence::after_thread_sync", [] => return [.tfence true]
+  | "tcgen05.fence::before_thread_sync", [] => return [.tfence false]
   | "tcgen05.wait::ld.sync.aligned", [] => return [.fence .tmemLoad]
   | "tcgen05.wait::st.sync.aligned", [] => return [.fence .tmemStore]
   | "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64", [a]
@@ -301,6 +303,7 @@ def threads (s : String) : Option Nat := do
   return x
 
 def decode (text : String) : Except String Program := do
+  if (text.splitOn "/*").length > 1 then .error "block comments are not modeled"
   let ls := lines text
   let head := ls.takeWhile (·.2 != "{")
   if (head.filter fun l => (l.2.splitOn ".entry").length > 1).length != 1 then .error "expected one .entry"

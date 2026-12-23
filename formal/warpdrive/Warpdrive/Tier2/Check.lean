@@ -145,6 +145,9 @@ structure Abs where
   inited : List Nat := []
   casts : Nat := 0
   synced : Bool := false
+  /-- A wait on the channel passed since the last `after_thread_sync`; a `tcgen05.ld` ran since the last `before_thread_sync`. -/
+  waited : Bool := false
+  loaded : Bool := false
   ghost : Ghost
   deriving DecidableEq
 
@@ -296,11 +299,12 @@ def act (t pc : Nat) (a : Abs) : Instr → Except String Act
     let some n := C.bytes.lookup pc | .error "no size for this copy"
     return .copy (← C.offset t a d) n (← C.offset t a w)
   | .mma x y => do
+    if a.waited then .error "no tcgen05.fence::after_thread_sync since the channel's wait"
     let some n := C.spans.lookup pc | .error "no operand extents for this MMA"
     return .mma (← C.operandAt t a x) n.1 (← C.operandAt t a y) n.2
   | .commit w => return .commit (← C.offset t a w)
   | .fence k => return .fence k
-  | .tmemLoad _ => return .tmemLoad
+  | .tmemLoad _ => if C.tmem && a.waited then .error "no tcgen05.fence::after_thread_sync since the channel's wait" else .ok .tmemLoad
   | .load _ x n => return .load (← C.offset t a x) n
   | .store x n => return .store (← C.offset t a x) n
   | _ => .error "not an access"
@@ -318,6 +322,8 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
     | .bad why => .error why
     | .ret => .ok []
     | .nop => .ok [(pc + 1, a)]
+    | .tfence true => .ok [(pc + 1, { a with waited := false })]
+    | .tfence false => .ok [(pc + 1, { a with loaded := false })]
     | .alu d op xs => .ok [(pc + 1, a.put d (op.abs C.size (xs.map (a.val t))))]
     | .havoc ds => .ok [(pc + 1, a.kill ds)]
     | .br none _ n => .ok [(n, a)]
@@ -353,7 +359,7 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
       let v ← a.number t y
       if v ≥ 2 then .error "parity is not 0 or 1"
       if v = 1 && !a.seen.contains w && !C.fresh then .error "waits with parity 1 on an mbarrier that has completed no phase"
-      let hit := { hit with seen := if v = 0 then C.words.filter fun u => u = w || a.seen.contains u else a.seen }
+      let hit := { hit with waited := true, seen := if v = 0 then C.words.filter fun u => u = w || a.seen.contains u else a.seen }
       match C.side t lead with
       | none => return [miss, (pc + 1, hit)]
       | some s =>
@@ -366,6 +372,7 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
       if C.free w then return [(pc + 1, q)]
       if !C.words.contains w then .error "signals a misaligned mbarrier"
       if !a.synced then .error "signals before bar.sync"
+      if C.tmem && a.loaded then .error "no tcgen05.fence::before_thread_sync since a tcgen05.ld"
       match C.side t lead with
       | none => .error "a lane of neither side signals the channel"
       | some s =>
@@ -392,7 +399,7 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
     | .copy .. | .mma .. | .commit _ | .fence _ | .tmemLoad _ | .load .. | .store .. => do
       let g ← C.perform (C.side t lead) a.ghost (← C.act t pc a i)
       if g ≠ a.ghost && !a.synced then .error "uses the channel before bar.sync"
-      return [(pc + 1, { a.kill i.defs with ghost := g })]
+      return [(pc + 1, { a.kill i.defs with ghost := g, loaded := a.loaded || i.loads })]
 
 /-! ## The whole check -/
 
@@ -429,9 +436,15 @@ def ok (k : Program) : Bool :=
   (C.producer.mech != .tma || C.bufs != []) && (!C.tmem || (C.bufs == [] && C.depth == 1)) &&
   C.words.all (fun w => (C.initBy.lookup w).any (· < k.threads)) && !C.policy.waitSt && V.check C.policy
 
+/-- No key has two values. -/
+def _root_.Warpdrive.Tier2.keyed {α} [BEq α] (xs : List (Nat × α)) : Bool := xs.all fun x => xs.lookup x.1 == some x.2
+
+/-- Some launch has these sizes. -/
+def sane : Bool := 0 < C.size && C.size ≤ 2 ^ 18 && keyed C.bytes && keyed C.spans
+
 /-- Accept one channel, given what the search found for each lane, elected or not. -/
 def check (k : Program) (keep : Array (List Nat)) (T : Nat → Bool → Array (List Abs)) : Bool :=
-  C.ok k && (List.range k.threads).all fun t => C.closed k t true keep (T t true) && C.closed k t false keep (T t false)
+  C.sane && C.ok k && (List.range k.threads).all fun t => C.closed k t true keep (T t true) && C.closed k t false keep (T t false)
 
 end Plan
 

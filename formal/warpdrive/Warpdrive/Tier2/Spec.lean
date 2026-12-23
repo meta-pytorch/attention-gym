@@ -67,6 +67,8 @@ inductive Instr where
   | mma (a b : Src)
   | commit (w : Addr)
   | fence (k : Kind)
+  /-- `tcgen05.fence::after_thread_sync`, or `::before_thread_sync`. -/
+  | tfence (after : Bool)
   | tmemLoad (ds : List Nat)
   | load (ds : List Nat) (a : Addr) (n : Nat)
   | store (a : Addr) (n : Nat)
@@ -100,6 +102,10 @@ structure Lane where
   syncs : Nat := 0
   /-- Broadcasts received. -/
   casts : Nat := 0
+  /-- Mbarriers whose wait passed since the last `tcgen05.fence::after_thread_sync`. -/
+  waited : List Nat := []
+  /-- A `tcgen05.ld` ran since the last `tcgen05.fence::before_thread_sync`. -/
+  loaded : Bool := false
 
 /-- An mbarrier: completed phases, arrivals to the current one, and bytes it still expects. A zero
 `count` means it was never initialized. -/
@@ -200,13 +206,16 @@ def Lane.put (q : Lane) (d v : Nat) : Lane := { q with pc := q.pc + 1, reg := fu
 
 /-- `q'` is `q` one instruction later with arbitrary values in `ds`. -/
 def Havoc (ds : List Nat) (q q' : Lane) : Prop :=
-  q'.pc = q.pc + 1 ∧ q'.syncs = q.syncs ∧ q'.casts = q.casts ∧ ∀ r, r ∉ ds → q'.reg r = q.reg r
+  q'.pc = q.pc + 1 ∧ q'.syncs = q.syncs ∧ q'.casts = q.casts ∧ (∀ r, r ∉ ds → q'.reg r = q.reg r) ∧
+    q'.waited = q.waited ∧ q'.loaded = q.loaded
 
 /-- Instructions that touch only their lane. A timed wait may always time out. -/
 inductive Local (l : Launch) (t : Nat) : Instr → Lane → Lane → Prop where
   | alu {d op xs q} : Local l t (.alu d op xs) q (q.put d (op.eval (xs.map (Src.eval l t q))))
   | havoc {ds q q'} : Havoc ds q q' → Local l t (.havoc ds) q q'
   | nop {q} : Local l t .nop q { q with pc := q.pc + 1 }
+  | after {q} : Local l t (.tfence true) q { q with pc := q.pc + 1, waited := [] }
+  | before {q} : Local l t (.tfence false) q { q with pc := q.pc + 1, loaded := false }
   | goto {u n q} : Local l t (.br none u n) q { q with pc := n }
   | jump {p b u n q} : decide (q.reg p ≠ 0) = b → Local l t (.br (some (p, b)) u n) q { q with pc := n }
   | fall {p b u n q} : decide (q.reg p ≠ 0) ≠ b → Local l t (.br (some (p, b)) u n) q { q with pc := q.pc + 1 }
@@ -233,6 +242,10 @@ def Instr.act (l : Launch) (t : Nat) (q : Lane) : Instr → Option Act
   | .load _ a n => some (.load (a.off l t q) n)
   | .store a n => some (.store (a.off l t q) n)
   | _ => none
+
+def Instr.loads : Instr → Bool
+  | .tmemLoad _ => true
+  | _ => false
 
 def Instr.defs : Instr → List Nat
   | .tmemLoad ds | .load ds _ _ | .arrive ds _ _ | .expect ds _ _ => ds
@@ -288,7 +301,7 @@ inductive Step (k : Program) : State → Event → State → Prop where
   | pass {s t p a x} : t < k.threads → k.code[(s.lane t).pc]? = some (.wait p a x) →
       (s.word (a.off s.launch t (s.lane t))).phase % 2 ≠ x.eval s.launch t (s.lane t) % 2 →
       Step k s (.step t (.pass (a.off s.launch t (s.lane t)) (s.word (a.off s.launch t (s.lane t))).phase))
-        (s.move t ((s.lane t).put p 1))
+        (s.move t { (s.lane t).put p 1 with waited := a.off s.launch t (s.lane t) :: (s.lane t).waited })
   | arrive {s t ds a n q} : t < k.threads → k.code[(s.lane t).pc]? = some (.arrive ds a n) → Havoc ds (s.lane t) q →
       Step k s (.step t (.arrive (a.off s.launch t (s.lane t)) (s.word (a.off s.launch t (s.lane t))).phase))
         ((s.move t q).set (a.off s.launch t (s.lane t))
@@ -300,7 +313,7 @@ inductive Step (k : Program) : State → Event → State → Prop where
   | act {s t i a q} : t < k.threads → k.code[(s.lane t).pc]? = some i → i.act s.launch t (s.lane t) = some a →
       Havoc i.defs (s.lane t) q →
       Step k s (.step t a)
-        { s.move t q with flight := if a.async then s.flight ++ [⟨s.now, t, a⟩] else s.flight }
+        { s.move t { q with loaded := q.loaded || i.loads } with flight := if a.async then s.flight ++ [⟨s.now, t, a⟩] else s.flight }
   | land {s f} : f ∈ s.flight → s.ready f →
       Step k s (.land f.pos f.tid f.act (f.act.word.elim 0 fun w => (s.word w).phase))
         { s with
@@ -419,6 +432,10 @@ def BadWord (F : Profile) (s : State) (t : Nat) (a : Addr) : Prop :=
 def BadSpan (F : Profile) (l : Launch) (v n : Nat) : Prop :=
   v < l.base ∨ l.base + F.size < v + n ∨ F.cover.touches (v - l.base) n
 
+/-- A covered mbarrier's wait passed, and no `tcgen05.fence::after_thread_sync` followed. PTX gives a tcgen05
+operation no order after that wait; here it is undefined. -/
+def Unfenced (F : Profile) (q : Lane) : Prop := ∃ w ∈ q.waited, w ∈ F.cover.words
+
 /-- Lane `t` is about to do something the semantics leaves undefined. -/
 def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
   let q := s.lane t
@@ -430,10 +447,13 @@ def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
       (a.off l t q ∉ F.cover.words ∨ (s.word (a.off l t q)).count ≠ 0))
   | some (.wait _ a x) => BadWord F s t a ∨ (a.off l t q ∈ F.cover.words ∧ F.fresh = false ∧
       x.eval l t q % 2 = 1 ∧ (s.word (a.off l t q)).phase = 0)
-  | some (.arrive _ a _) | some (.expect _ a _) | some (.commit a) => BadWord F s t a
+  -- A signal gives an earlier `tcgen05.ld` no order without `tcgen05.fence::before_thread_sync`; a commit fences itself.
+  | some (.arrive _ a _) => BadWord F s t a ∨ (F.cover.tmem = true ∧ q.loaded = true ∧ a.off l t q ∈ F.cover.words)
+  | some (.expect _ a _) | some (.commit a) => BadWord F s t a
+  | some (.tmemLoad _) => F.cover.tmem = true ∧ Unfenced F q
   | some (.copy d w) => BadWord F s t w ∨ BadSpan F l (d.eval l t q) (l.bytes q.pc)
   | some (.mma a b) => BadSpan F l (operand (a.eval l t q)) (l.span q.pc).1 ∨
-      BadSpan F l (operand (b.eval l t q)) (l.span q.pc).2
+      BadSpan F l (operand (b.eval l t q)) (l.span q.pc).2 ∨ Unfenced F q
   | some (.load _ a n) | some (.store a n) => BadSpan F l (a.eval l t q) n
   | _ => False
 
@@ -457,7 +477,7 @@ def semantics (decode : String → Option Program) (F : Profile) : Verified.Sema
   Cell := Cell
   Observation := Unit
   decode := decode
-  init k l s := ∃ q : Nat → Lane, (∀ t, (q t).pc = 0 ∧ (q t).syncs = 0 ∧ (q t).casts = 0) ∧ s = (k, { launch := l, lane := q })
+  init k l s := ∃ q : Nat → Lane, (∀ t, (q t).pc = 0 ∧ (q t).syncs = 0 ∧ (q t).casts = 0 ∧ (q t).waited = [] ∧ (q t).loaded = false) ∧ s = (k, { launch := l, lane := q })
   step s e s' := s'.1 = s.1 ∧ Step s.1 s.2 e s'.2
   reads e c := F.cover.has c ∧ e.reads c
   writes e c := F.cover.has c ∧ e.writes c

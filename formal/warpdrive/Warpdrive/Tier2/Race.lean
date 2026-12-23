@@ -252,7 +252,7 @@ def Cell.storage : Cell → FencePolicy.Storage
   | .tmem => .tmem
 
 /-- Which cell a use touches, whether it writes it, and in which stage. -/
-theorem does_cell (F : C.Fit l T) {s e i a c} (hi : i < C.depth) (dz : C.Does s e i a) (ha : a.accesses c) (cov : C.profile.cover.has c) :
+theorem does_cell (F : C.Fit l T) {s e i a c} (dz : C.Does s e i a) (ha : a.accesses c) (cov : C.profile.cover.has c) :
     e.storage = c.storage ∧ (e.access.write = true ↔ a.writes c) ∧
     ∀ y, c = .smem y → ∃ b ∈ C.bufs, b.1 + b.2 * i ≤ y ∧ y < b.1 + b.2 * i + b.2 := by
   have stage : ∀ {x n y}, C.inStage i x n = true → within x n y → ∃ b ∈ C.bufs, b.1 + b.2 * i ≤ y ∧ y < b.1 + b.2 * i + b.2 := by
@@ -442,8 +442,8 @@ theorem Core.raceFree (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V :
   rw [wi, wj] at w
   have d1 : x.epoch % C.depth < C.depth := Nat.mod_lt _ F.depth
   have d2 : y.epoch % C.depth < C.depth := Nat.mod_lt _ F.depth
-  obtain ⟨st, wr, ce⟩ := does_cell F d1 U.does U.hits cov
-  obtain ⟨st', wr', ce'⟩ := does_cell F d2 U'.does U'.hits cov
+  obtain ⟨st, wr, ce⟩ := does_cell F U.does U.hits cov
+  obtain ⟨st', wr', ce'⟩ := does_cell F U'.does U'.hits cov
   have cl : Cert.Clash e e' := ⟨by rw [st, st'], w.imp wr.mpr wr'.mpr⟩
   have cl' : Cert.Clash e' e := ⟨cl.1.symm, cl.2.symm⟩
   -- MMAs of one side are one lane's, and execute in order.
