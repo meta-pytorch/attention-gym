@@ -52,7 +52,6 @@ from ..contract import (
     STATE_DTYPES,
     dtype_name,
     floating_tensor_dtype,
-    memoize_launch_check,
     offsets_dtype,
     validate_cuda_tensors,
     validate_gdn_bwd_bundle,
@@ -215,7 +214,6 @@ def _compile_warmup_backward(
     )
 
 
-@memoize_launch_check
 def _validate_launch(
     *,
     q,
@@ -322,7 +320,7 @@ def _validate_launch(
         tokens,
         num_seqs,
         heads_out,
-        str(q.dtype).removeprefix("torch."),
+        dtype_name(q.dtype),
     )
 
 

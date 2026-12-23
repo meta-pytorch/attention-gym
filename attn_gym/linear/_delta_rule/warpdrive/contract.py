@@ -11,7 +11,7 @@ TMA descriptors cannot work. Nothing here traces or launches a kernel.
 """
 
 import functools
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 import cutlass
 import torch
@@ -30,11 +30,6 @@ from .common import CUTE_NAMES, GDN_B_T, WORK_ITEM_FIELDS, chunk_series_rows
 IO_DTYPES = ("bfloat16", "float16")
 SCALAR_DTYPES = ("float32", "bfloat16", "float16")
 STATE_DTYPES = ("float32", "bfloat16")
-
-# Base-pointer residue kept in a memoized check's key; every host-checked alignment divides it.
-# Larger would split keys on allocator placement (caching-allocator blocks are 512-byte rounded).
-_ALIGNMENT_RESIDUE = 128
-_MAX_MEMOIZED_CHECKS = 256
 
 
 # ---- dtypes ----------------------------------------------------------------------------------
@@ -59,6 +54,7 @@ def offsets_dtype(cu_seqlens: torch.Tensor) -> type:
     return cutlass.Int64 if cu_seqlens.dtype == torch.int64 else cutlass.Int32
 
 
+@functools.cache
 def dtype_name(dtype) -> str:
     """Bare dtype name (``"float32"``, ``"int64"``, ...) of a Torch dtype, CuTeDSL type or name."""
     if isinstance(dtype, type):
@@ -81,54 +77,16 @@ def tma_divisibility(dtype) -> int:
 # ---- generic checks --------------------------------------------------------------------------
 
 
-def _check_key_item(value):
-    if isinstance(value, torch.Tensor):
-        return (
-            value.shape,
-            value.stride(),
-            value.dtype,
-            value.device,
-            value.data_ptr() % _ALIGNMENT_RESIDUE,
-        )
-    return value
-
-
-def memoize_launch_check(check: Callable[..., None]) -> Callable[..., None]:
-    """Skip a keyword-only launch check whose inputs repeat a call that already passed.
-
-    The check may read only tensor metadata (shape, strides, dtype, device, base alignment up to
-    ``_ALIGNMENT_RESIDUE`` bytes), tensor presence and the other hashable arguments, plus the
-    active CUDA device; all of them form the key. Failing calls are never recorded, so an
-    invalid launch raises the same error every time.
-    """
-    passed: set = set()
-
-    @functools.wraps(check)
-    def memoized(**kwargs) -> None:
-        key = (
-            torch.cuda.current_device() if torch.cuda.is_initialized() else None,
-            tuple(kwargs),
-            *map(_check_key_item, kwargs.values()),
-        )
-        if key in passed:
-            return
-        check(**kwargs)
-        if len(passed) >= _MAX_MEMOIZED_CHECKS:
-            passed.clear()
-        passed.add(key)
-
-    memoized.cache_clear = passed.clear
-    return memoized
-
-
 def validate_cuda_tensors(reference: torch.Tensor, **tensors: torch.Tensor | None) -> None:
     """Reject cross-device or inactive-device launches before selecting a compiled ABI."""
     if not reference.is_cuda:
         raise ValueError("the warpdrive launch bundles require CUDA tensors")
-    if torch.cuda.current_device() != reference.get_device():
+    index = reference.get_device()
+    if torch.cuda.current_device() != index:
         raise ValueError("the active CUDA device must match the input device")
     for name, tensor in tensors.items():
-        if tensor is not None and tensor.device != reference.device:
+        # The index is -1 off CUDA, and cheaper to read than ``device``.
+        if tensor is not None and tensor.get_device() != index:
             raise ValueError(f"{name} must be on {reference.device}")
 
 
@@ -158,19 +116,25 @@ def validate_tensor(
     mode 0, base alignment, unit inner stride, and nonnegative (TMA: 16-byte) outer strides."""
     if tensor is None:
         raise ValueError(f"{name} is required")
-    if tensor.ndim != len(shape) or any(want is not None and want != got for want, got in zip(shape, tensor.shape)):
+    extents = tensor.shape
+    matches = len(extents) == len(shape)
+    for want, got in zip(shape, extents):
+        if want is not None and want != got:
+            matches = False
+    if not matches:
         want = tuple("*" if extent is None else extent for extent in shape)
-        raise ValueError(f"{name} must have shape {want}, got {tuple(tensor.shape)}")
-    if tensor.shape[0] < min_rows:
-        raise ValueError(f"{name} requires at least {min_rows} rows, got {tensor.shape[0]}")
-    if str(tensor.dtype).removeprefix("torch.") not in dtypes:
+        raise ValueError(f"{name} must have shape {want}, got {tuple(extents)}")
+    if extents[0] < min_rows:
+        raise ValueError(f"{name} requires at least {min_rows} rows, got {extents[0]}")
+    if dtype_name(tensor.dtype) not in dtypes:
         raise ValueError(f"{name} must have dtype in {tuple(dtypes)}, got {tensor.dtype}")
     if tma:
         validate_tma_tensor(name, tensor, alignment=align)
         return
     if tensor.data_ptr() % align:
         raise ValueError(f"{name} data pointer must be {align}-byte aligned")
-    if tensor.stride(-1) != 1 or any(stride < 0 for stride in tensor.stride()):
+    strides = tensor.stride()
+    if strides[-1] != 1 or min(strides) < 0:
         raise ValueError(f"{name} needs a unit inner stride and nonnegative outer strides")
     if compact and not tensor.is_contiguous():
         raise ValueError(f"{name} must be compact")
@@ -206,7 +170,7 @@ def validate_kda_forward_operands(q, k, v, gate, beta, o, cu_seqlens):
     if q.ndim != 3 or v.ndim != 3 or gate.ndim != 3:
         raise ValueError("q, k, v and o must be packed [T, H, D] and gate [T, HO, DK]")
     tokens, dim_k, dim_v, heads_out = q.shape[0], q.shape[2], v.shape[2], gate.shape[1]
-    io = (str(q.dtype).removeprefix("torch."),)
+    io = (dtype_name(q.dtype),)
     if io[0] not in IO_DTYPES:
         raise ValueError(f"q must have dtype in {IO_DTYPES}, got {q.dtype}")
     for name, tensor, shape in (
@@ -278,7 +242,7 @@ def validate_gdn_bwd_operands(
     if q.ndim != 3 or v.ndim != 3 or gate.ndim != 2:
         raise ValueError("q, k, v, do must be packed [T, H, D] and gate, beta [T, HO]")
     tokens, dim_k, dim_v, heads_out = q.shape[0], q.shape[2], v.shape[2], gate.shape[1]
-    io = (str(q.dtype).removeprefix("torch."),)
+    io = (dtype_name(q.dtype),)
     if io[0] not in IO_DTYPES:
         raise ValueError(f"q must have dtype in {IO_DTYPES}, got {q.dtype}")
     for name, tensor, shape in (
@@ -300,7 +264,7 @@ def validate_gdn_bwd_operands(
     if dgate is not None:
         validate_tensor("dgate", dgate, (tokens, heads_out), ("float32",))
     if dbeta is not None:
-        validate_tensor("dbeta", dbeta, (tokens, heads_out), (str(beta.dtype).removeprefix("torch."),))
+        validate_tensor("dbeta", dbeta, (tokens, heads_out), (dtype_name(beta.dtype),))
     return tokens, heads_out, num_seqs
 
 
@@ -344,7 +308,7 @@ def validate_gdn_bwd_bundle(
     )
     validate_cuda_tensors(q, checkpoints=checkpoints, tma_slots=tma_slots)
     validate_tensor("tma_slots", tma_slots, (None, DESCRIPTOR_WORDS), ("int64",), align=128, compact=True)
-    io = str(q.dtype).removeprefix("torch.")
+    io = dtype_name(q.dtype)
     validate_state_series(
         "checkpoints",
         checkpoints,

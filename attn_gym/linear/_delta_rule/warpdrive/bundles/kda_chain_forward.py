@@ -50,7 +50,6 @@ from ..common import TORCH_NAMES, WORK_ITEM_FIELDS
 from ..contract import (
     floating_tensor_dtype,
     get_dtype,
-    memoize_launch_check,
     offsets_dtype,
     op_dtype_name,
     validate_cuda_tensors,
@@ -295,7 +294,6 @@ def _compile_chain_forward(
     )
 
 
-@memoize_launch_check
 def _validate_launch(
     *,
     q,
