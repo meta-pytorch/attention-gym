@@ -1,6 +1,7 @@
 """Channels (rings and fixed slots), turnstiles, and their device-side ends and handles.
 
-A channel is a full/empty mbarrier pair per stage or slot. Each side names how it signals, which
+A channel is a full/empty mbarrier pair per stage or slot; a ``Ring`` with ``released_by`` has only
+the full one, and another channel orders its reuse. Each signalling side names how it signals, which
 fixes the arrivals its barrier expects:
 
 * ``Tma(tx_bytes, multicast=...)``: one elected ``arrive.expect_tx``; the TMA engine completes
@@ -315,6 +316,7 @@ class Channel:
     wait: str = "suspend"
     name: str = field(default="", init=False)
     fixed: bool = field(default=False, init=False)
+    released_by: str | None = field(default=None, init=False)
     producers: list = field(default_factory=list, init=False)  # (RoleInstance, slot | None)
     consumers: list = field(default_factory=list, init=False)
     owner: object = field(default=None, init=False, repr=False, compare=False)
@@ -524,6 +526,8 @@ class Channel:
     def mechanisms(self, side: str) -> tuple:
         """The distinct mechanisms declared on ``side``."""
         mech = self.producer if side == "producer" else self.consumer
+        if side == "consumer" and self.released_by is not None:
+            return ()
         return tuple(dict.fromkeys(mech.values())) if isinstance(mech, dict) else (mech,)
 
     def mechanism(self, side: str, role: str):
@@ -608,6 +612,8 @@ class Channel:
         return 0, 1
 
     def slot_counts(self, side: str) -> list[int]:
+        if side == "consumer" and self.released_by is not None:
+            return []
         bound = self.bound(side)
 
         def contribution(ri):
@@ -627,7 +633,37 @@ class Channel:
 
 @dataclass
 class Ring(Channel):
-    """Rotating stages: ``acquire()``/``wait()`` take the next stage in order."""
+    """Rotating stages: ``acquire()``/``wait()`` take the next stage in order.
+
+    ``released_by`` names the channel whose FULL handoff already orders reuse: every consumer
+    commits it after closing a stage, and every producer waits for it before retaking that
+    stage. The ring then allocates no EMPTY barriers; acquire and release only open and close
+    handles, and ``phase.py`` checks that order in the trace.
+    """
+
+    released_by: str | None = field(default=None, kw_only=True)
+
+    def __post_init__(self):
+        if self.released_by is not None:
+            if not isinstance(self.released_by, str) or not self.released_by.isidentifier():
+                raise ProtocolError(
+                    f"released_by={self.released_by!r}: name one channel, whose FULL handoff returns the stage; "
+                    "routes over several channels or through an EMPTY barrier are not supported. "
+                    "Declare a consumer signal instead"
+                )
+            if self.consumer is not Threads or self.release_fence is not None:
+                raise ProtocolError("released_by replaces the consumer signal; omit consumer and release_fence")
+            self.consumer = None
+            if (
+                self.buffer is not None
+                or self.named
+                or self.owned_epochs
+                or self.external
+                or self.override
+                or isinstance(self.producer, Tma)
+            ):
+                raise ProtocolError("released_by needs a managed JOIN mbarrier Ring without TMA, buffer or overrides")
+        super().__post_init__()
 
 
 @dataclass
@@ -932,6 +968,8 @@ class Handle(_Stage):
         for b in buffers.values():
             self._record_raw(b)
         views = {k: project(b.tensor, b.axis, self.index) for k, b in buffers.items()}
+        if self._end._trace.phase_channels and not self._is_producer:
+            self._end._trace.phase_views.extend((v.value, self.rec, key) for key, v in views.items())
         return next(iter(views.values())) if len(views) == 1 else views
 
     @property
@@ -967,6 +1005,8 @@ class Handle(_Stage):
             )
         if wait and not signal:
             raise ProtocolError("commit(wait=True) signals the full barrier; drop signal=False")
+        if not signal:
+            self._end._reject_released_by("commit(signal=False)")
         skip = self._close_skip(skip_fence, reason, "commit", FENCE_SKIPS if wait else ("before",))
         self._close(True, "commit" if signal else "commit(raw signal)")
         if wait:
@@ -984,6 +1024,7 @@ class Handle(_Stage):
     def retire(self):
         """Producer: close without publishing, for a final acquire whose stage is never filled
         (e.g. the MMA's last S/P/O acquire, which only waits for P and O)."""
+        self._end._reject_released_by("retire()")
         if self._end._chan.scope is not None and self._end._chan.scope.tail:
             raise ProtocolError(
                 f"{self._end._trace.role_name}: retire() on {self.describe()}: producers of this "
@@ -993,9 +1034,13 @@ class Handle(_Stage):
         self._close(True, "retire")
 
     def release(self, signal: bool = True, *, skip_fence=None, reason=None):
-        """Consumer: hand the stage back by signalling empty. ``signal=False``: the caller
-        signals the empty barrier itself, with the derived (or overridden) counts.
-        ``skip_fence="before"`` and ``reason`` as for ``commit``."""
+        """Consumer: hand the stage back by signalling empty; on a ``released_by`` ring, only
+        close the handle. ``signal=False``: the caller signals the empty barrier itself, with the
+        derived (or overridden) counts. ``skip_fence="before"`` and ``reason`` as for ``commit``."""
+        if not signal:
+            self._end._reject_released_by("release(signal=False)")
+        if skip_fence is not None:
+            self._end._reject_released_by("release(skip_fence=...)")
         skip = self._close_skip(skip_fence, reason, "release")
         self._close(False, "release" if signal else "release(raw signal)")
         if signal:
@@ -1021,7 +1066,7 @@ class Handle(_Stage):
         close = trace.event(
             "close",
             handle=self.rec,
-            signal=op in ("commit", "release"),
+            signal=op == "commit" or (op == "release" and self._end._chan.released_by is None),
             retire=op == "retire",
             once=once,
             fenced=True,  # consume_unread clears this if it elides the release fences
@@ -1425,7 +1470,18 @@ class _End:
                 )
         return self._rebuilt(self._state, {**self._views, **named})
 
+    def _reject_released_by(self, op: str):
+        """Raise if the ring has ``released_by``: it has no EMPTY barrier, and ``phase.check``
+        reads only ordinary handles."""
+        if self._chan.released_by is not None:
+            raise ProtocolError(
+                f"{self._trace.role_name}: {self._chan.name}.{op} at {user_site()} is not supported with "
+                f"released_by={self._chan.released_by!r}; use acquire()/commit() and wait()/release(), or "
+                "declare a consumer signal instead of released_by"
+            )
+
     def _mbarriers(self, what: str, handle=None):
+        self._reject_released_by(what)
         if self._chan.named:
             raise ProtocolError(
                 f"{self._trace.role_name}: {self._chan.name} is a named-barrier channel and has no "
@@ -1546,10 +1602,11 @@ class _End:
 
     @state.setter
     def state(self, value):
-        self._state = value
         self._raw_state_access()
+        self._state = value
 
     def _raw_state_access(self):
+        self._reject_released_by("state")
         self._rec.resets += 1  # outstanding tokens no longer name the end's epoch
         self._rec.lineage.advanced(self._copy)
         # Raw code may advance it: the end's epochs are unknown from here on.
@@ -1591,6 +1648,8 @@ class _End:
         chan = self._chan
         producer = isinstance(self, ProducerEnd)
         side = "producer" if producer else "consumer"
+        if not producer and chan.released_by is not None:
+            return
         mech = chan.mechanism(side, self._role)
         if isinstance(mech, Tma):
             return  # completed by the TMA transaction count
@@ -1791,6 +1850,7 @@ class _End:
         return self._rec.resets, self._rec.taken(key)
 
     def _probeable(self, op: str):
+        self._reject_released_by(f"{op}()")
         if self._chan.named:
             raise ProtocolError(
                 f"{self._trace.role_name}: {self._chan.name}.{op}() at {user_site()}: a "
@@ -1863,6 +1923,7 @@ class _End:
 
     def _span(self, slot, op: str, skip) -> Span:
         """Take the next stage for ``span``, without waiting for it."""
+        self._reject_released_by("span()")
         chan, producer = self._chan, isinstance(self, ProducerEnd)
         if chan.named or (producer and isinstance(chan.producer, Tma)):
             kind = "a named-barrier channel" if chan.named else "a Tma producer"
@@ -1888,7 +1949,20 @@ class _End:
         self._check_hold(slot, op)
         index, phase, label = self._next(slot)
         chan, producer = self._chan, isinstance(self, ProducerEnd)
+        if skip is not None and skip.covers("after" if producer else "before"):
+            # Without EMPTY, an acquire doesn't wait and a release doesn't signal.
+            self._reject_released_by(f"{op}(skip_fence=...)")
         self._trace.record(chan.name, op, label, order=self._rec.taken(slot) - 1)
+        if chan.name in self._trace.phase_channels:
+            self._trace.phase_steps.setdefault(chan.name, []).append(
+                (
+                    self._trace.where(),
+                    (index.ir_value(), self.index.ir_value()),
+                    (phase.ir_value(), self.phase().ir_value()),
+                )
+            )
+        if producer and chan.released_by is not None:
+            return index, phase, label
         if chan.named:
             self._check_turn("producer" if producer else "consumer", op)
             barriers = chan.empty_barriers if producer else chan.full_barriers
@@ -1909,8 +1983,8 @@ class ProducerEnd(_End):
         return self._probe(slot, "try_acquire", self._empty)
 
     def acquire(self, slot=None, *, token=None, skip_fence=None, reason=None) -> Handle:
-        """Wait until the stage is empty; returns a handle to commit or retire. ``token``: this
-        end's ``try_acquire()`` of the same stage; the wait runs only if that probe failed. A
+        """Take a stage and return its handle. Wait for EMPTY unless the ring has ``released_by``.
+        ``token``: this end's ``try_acquire()`` of the same stage; wait only if the probe failed. A
         ``Tma`` producer arms the stage's bytes here either way, once.
 
         ``skip_fence="after"`` drops the tcgen05 thread-sync fence after the wait,
@@ -1959,6 +2033,7 @@ class ProducerEnd(_End):
         ``skip_fence="after"`` and ``reason`` as for ``acquire``."""
         if self._chan.named:
             raise ProtocolError(f"{self._chan.name}.tail() needs empty mbarriers, not sync='named'")
+        self._reject_released_by("tail()")
         skip = fence_skip(skip_fence, reason, f"{self._chan.name}.tail", ("after",))
         self._check_current()
         self._trace.record(self._chan.name, "tail", None)
@@ -2005,6 +2080,9 @@ class ConsumerEnd(_End):
         can peek, every pass keeps them: a different trip or branch may have read this epoch.
         ``skip_fence`` as for ``wait``."""
         handle = self.wait(slot, skip_fence=skip_fence, reason=reason)
+        if self._chan.released_by is not None:
+            handle.release()
+            return
         close = handle._close(False, "release")
         # A peek traced *later* may reach this release across a loop backedge. Start fenced;
         # elide only once the entire role proves this end/slot preview-free. Keep the

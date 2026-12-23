@@ -95,7 +95,9 @@ Follow the guide's lifecycle, prologue and launch sections. In particular:
   commit and wait before it returns
   ([hand-written TMA stores](../../../docs/warpdrive/dropping-down.md#hand-written-tma-stores));
   run `ptx_check.check_bulk_copies` on the kernel's PTX to find a missing one. A TMEM ring
-  whose stage is reused declares `release_fence="tmem_load"` when its consumer loads from it.
+  whose stage is reused declares `release_fence="tmem_load"` when its consumer loads from it,
+  unless [another channel returns it](../../../docs/warpdrive/channels.md#reuse-through-another-channel):
+  then the carrier's commit must follow the load's completion.
 
 ## Validate and hand back
 

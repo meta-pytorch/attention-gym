@@ -45,6 +45,7 @@ class Channel:
     fixed: bool = False
     named: bool = False
     tma: bool = False
+    empty: bool = True
 
     def owners(self, producer: bool, slot: int | None, epoch: int) -> set[str]:
         return {
@@ -151,7 +152,10 @@ def _channels(kernel) -> dict[str, Channel]:
         report = kernel._ws_results.tma.get(name)
         if isinstance(ch.producer, Tma) and (report is None or report.verdict != "verified"):
             raise Unsupported(f"TMA copies of {name} are not verified")
-        if not modeled(ch.producer) or not all(modeled(ch.mechanism("consumer", ri.role)) for ri, _ in ch.consumers):
+        has_empty = ch.released_by is None
+        if not modeled(ch.producer) or (
+            has_empty and not all(modeled(ch.mechanism("consumer", ri.role)) for ri, _ in ch.consumers)
+        ):
             raise Unsupported(f"signal mechanism of {name} is not modeled")
         if ch.turnstile or any(ch.sharing(side) is Sharing.EXCLUSIVE and not ch.fixed for side, _ in sides):
             raise Unsupported(f"unknown epoch correspondence on {name}")
@@ -162,6 +166,7 @@ def _channels(kernel) -> dict[str, Channel]:
             ch.fixed,
             ch.named,
             isinstance(ch.producer, Tma),
+            empty=has_empty,
         )
     return channels
 
@@ -364,7 +369,8 @@ def _analyze(channels: dict[str, Channel], ops: list[Op], looped: frozenset) -> 
         else:
             join(fills, takes)
         reuse = groups.get((name, slot, epoch + lap), {}).get("acquire", [])
-        join(kinds["release"], reuse + kinds["tail"])
+        if ch.empty:
+            join(kinds["release"], reuse + kinds["tail"])
         if ch.named:
             acquires = kinds["acquire"]
             arrivals = [entries[i] for i in acquires if entries[i] is not None]

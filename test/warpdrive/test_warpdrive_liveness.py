@@ -41,9 +41,9 @@ def test_cross_role_wait_cycle():
     assert "p.py:10" in result.findings[0] and "q.py:10" in result.findings[0]
 
 
-@pytest.mark.parametrize("stages, verdict", [(1, "error"), (2, "verified")])
-def test_ring_reuse_needs_release_before_acquire(stages, verdict):
-    a = channel()
+@pytest.mark.parametrize("stages, empty, verdict", [(1, True, "error"), (2, True, "verified"), (1, False, "verified")])
+def test_only_real_empty_waits_block_reuse(stages, empty, verdict):
+    a = channel(empty=empty)
     a.stages = stages
     ops = publish() + publish(epoch=1) + publish("p", "b")
     ops += [op("q", "wait")] + consume("q", "b")
@@ -159,6 +159,7 @@ def fixture_trace(events=(), peer_events=None, tma_verdict="verified", **changes
     peer = SimpleNamespace(name="q", role=object())
     chan = SimpleNamespace(
         n=2,
+        released_by=None,
         external=None,
         override=None,
         producer=Threads,

@@ -350,7 +350,8 @@ def _chip_box(cid: str, names: list[str], lines, kernel) -> _Box:
     counts = dict(channel_barriers(ch, kernel.cluster))
     handshake = {"slots": ch.n, "kind": kind, "writers": [], "readers": []}  # ends: _handoffs
     for side, word in (("producer", "full"), ("consumer", "empty")):
-        handshake[word] = _side(ch, side, counts["named"] if ch.named else counts[word])
+        if ch.named or word in counts:
+            handshake[word] = _side(ch, side, counts["named"] if ch.named else counts[word])
     details = {
         "title": label,
         "lines": list(lines),
@@ -365,6 +366,9 @@ def _chip_guide(ch, grouped: bool, override_differs: bool | None) -> dict[str, s
     stage = f"{ch.n} independently addressed slots" if ch.fixed else f"{ch.n}-stage ring"
     guide = {"Channel": stage + " per channel" * grouped}
     for side, heading in (("producer", "FULL when"), ("consumer", "EMPTY when")):
+        if side == "consumer" and ch.released_by is not None:
+            guide["Released by"] = ch.released_by
+            continue
         if ch.external == side:
             guide[heading] = "raw code signals it."
             continue
@@ -502,15 +506,17 @@ def _handoffs(boxes: dict[str, _Box], links: list[_Wire]) -> None:
         bound = [(ri.role, slot) for ri, slot in ch.bound(side) if ri.name == end.details["title"]]
         row = {
             "chip": w.chip,
-            "verb": "fills" if fills else "frees",
+            "verb": "fills" if fills else "reads" if ch.released_by is not None else "frees",
             "slots": [slot for _, slot in bound if slot is not None],  # empty: every slot
-            "waits": {"word": theirs.upper(), **handshake[theirs]},
+            "waits": {"word": theirs.upper(), **handshake[theirs]} if theirs in handshake else None,
             "signals": {
                 "word": mine.upper(),
                 "by": _signal_name(ch, side, ch.mechanism(side, bound[0][0]), bound[0][0]),
                 "color": w.color,
                 "count": handshake[mine]["count"],
-            },
+            }
+            if mine in handshake
+            else None,
         }
         if row not in end.details["handoffs"]:
             end.details["handoffs"].append(row)
@@ -541,7 +547,7 @@ def _matrix(boxes: dict[str, _Box]) -> str:
         cells = "".join(
             "<td>"
             + "".join(
-                f'<button type="button" class="use {row["verb"]} {row["signals"]["color"]}" '
+                f'<button type="button" class="use {row["verb"]} {(row["signals"] or row["waits"])["color"]}" '
                 f'data-pick="{c.id}">{row["verb"]}</button>'
                 for row in d["handoffs"]
                 if row["chip"] == c.id

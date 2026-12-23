@@ -732,7 +732,9 @@ def _handoff_handles(acc: Access) -> list:
     # Round-robin epochs interleave roles, so this program-order handoff cannot match them.
     # _Graph._link uses guessed edges instead.
     return [
-        h for h in acc.owning_handles if not h.chan.internal and not h.chan.rotates and (h.chan.fixed or h.chan.n == 1)
+        h
+        for h in acc.owning_handles
+        if h.chan.released_by is None and not h.chan.internal and not h.chan.rotates and (h.chan.fixed or h.chan.n == 1)
     ]
 
 
@@ -1019,6 +1021,8 @@ class _Graph:
         for src in self.roles:
             for (name, slot, producer), by_item in closes[id(src)].items():
                 chan = chans[name]
+                if not producer and chan.released_by is not None:
+                    continue  # closing this lease is not an EMPTY arrival
                 for dst in self.roles:
                     if dst is src:
                         continue

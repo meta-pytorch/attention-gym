@@ -288,7 +288,9 @@ print(op.describe(format="mermaid"))
   counts, scope, sharing and storage. Colours identify signals: TMA green, UMMA blue,
   threads/warps purple, named barriers ochre. Thick edges cross CTAs; thin edges stay local.
   Multi-role or slot-bound channels use a junction, with outgoing edges in each consumer's
-  colour. Channels differing only in name/storage share an edge (`k, kt, v, do ... each`).
+  colour. A [`released_by` ring](channels.md#reuse-through-another-channel) has no consumer
+  signal, so its outgoing edges use the producer's colour. Channels differing only in
+  name/storage share an edge (`k, kt, v, do ... each`).
 - **Other synchronization** uses ochre hubs and dotted lines: named barriers (`sync`,
   `arrive`, `native id`), turnstiles (`turn i`) and `Barriers`. Before compilation, named
   barriers share one box because their users are unknown. `Barriers` edges track role
@@ -441,7 +443,8 @@ Select a card, chip or hub (click, or focus it and press Enter) to read it in th
 below the graph:
 
 - A channel shows what completes its FULL barrier and its EMPTY barrier, drawn as one wire
-  each way between its writers and readers with the declared counts, plus its fences.
+  each way between its writers and readers with the declared counts, plus its fences. A
+  `released_by` ring has no EMPTY wire: the page names its carrier, and its consumers "read" it.
 - A role shows its docstring, where its warps sit in each CTA of a cluster of up to four,
   and every channel it fills or frees as "waits for ... then signals ...".
 

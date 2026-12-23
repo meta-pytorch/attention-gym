@@ -457,7 +457,7 @@ def derive_scope(chan, cluster) -> Scope:
             full_mask=local_mask("producer", chan.producers),
             empty_mask=local_mask("consumer", chan.consumers),
             full_targets=self_targets,
-            empty_targets=dict(self_targets),
+            empty_targets={} if chan.released_by is not None else dict(self_targets),
         )
 
     if chan.per_role:

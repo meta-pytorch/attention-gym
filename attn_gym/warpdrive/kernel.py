@@ -20,7 +20,7 @@ import cutlass
 from cutlass import Int32, Uint32, cute, pipeline
 from cutlass._mlir.dialects import llvm, nvvm
 
-from attn_gym.warpdrive import alias, fences, liveness, named, ownership, tracing
+from attn_gym.warpdrive import alias, fences, liveness, named, ownership, phase, tracing
 from attn_gym.warpdrive.alias import AliasReport, RoleEvents
 from attn_gym.warpdrive.bounds import indexing, set_checking
 from attn_gym.warpdrive.cache._key import canonical_key, module_source_digest
@@ -484,6 +484,7 @@ class TraceResults:
     named_users: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     ownership: dict[str, ownership.OwnershipReport] = field(default_factory=dict)
     liveness: Liveness | None = None
+    released_by: dict[str, tuple[str, ...]] = field(default_factory=dict)  # ring -> TMEM regions checked
     trace_tags: list[str] = field(default_factory=list)  # globaltimer range names
 
 
@@ -816,6 +817,7 @@ class WarpSpecialized(metaclass=_KernelType):
         roles.sort(key=lambda r: r.first_warp)
         self._validate(chans, turns, roles)
         self._plan_registers(roles)
+        self._ws_carriers = phase.carriers(chans, self.cluster)
         self._validate_placement(chans, turns, roles)
         self._ws_named = _allocate_named(chans, named_bars)
         for name, nb in named_bars.items():
@@ -838,6 +840,7 @@ class WarpSpecialized(metaclass=_KernelType):
         self._ws_log = ProtocolLog() if self.trace_protocol else None
         # What a trace records for _finish_trace's checks.
         self._ws_role_events = []  # RoleEvents of every dispatched role
+        self._ws_phase = {}  # role -> phase.Body, when a ring has released_by
         self._ws_epoch_seqs = {}  # (owned-epoch channel, role) -> RoleTrace.epoch_sequence
         self._ws_raw_barrier_access = ""
 
@@ -1061,6 +1064,10 @@ class WarpSpecialized(metaclass=_KernelType):
                             f"channel {name}: its {side} side is external (driven by raw code), "
                             f"but roles {[r.name for r, _ in bound]} take a {side.title()} end"
                         )
+                    continue
+                if side == "consumer" and chan.released_by is not None:
+                    if not bound:
+                        raise ProtocolError(f"channel {name}: released_by requires a consumer role")
                     continue
                 sharing = chan.sharing(side)
                 if isinstance(sharing, RoundRobin):
@@ -1391,7 +1398,7 @@ class WarpSpecialized(metaclass=_KernelType):
                 continue  # hardware named barriers: no SMEM, no initialization
             sc = ch.scope
             plan.append((name, off, {c: sc.full_counts[c] + sc.empty_counts[c] for c in ranks}))
-            off += 2 * ch.n
+            off += len(sc.full_counts[0]) + len(sc.empty_counts[0])
         for name, ts in self._ws_turns.items():
             if ts.enabled:
                 n = len(ts.parties)
@@ -1411,6 +1418,8 @@ class WarpSpecialized(metaclass=_KernelType):
             raise ValueError(f"expected 'full' or 'empty', got {side!r}")
         if name not in self._ws_chans or self._ws_chans[name].named:
             raise ValueError(f"no mbarrier channel named {name!r}")
+        if side == "empty" and self._ws_chans[name].released_by is not None:
+            raise ValueError(f"channel {name}: released_by has no EMPTY barrier")
         plan, _ = self._barrier_plan()
         start = next(off for owner, off, _ in plan if owner == name)
         return 8 * (start if side == "full" else start + self._ws_chans[name].n)
@@ -1431,9 +1440,17 @@ class WarpSpecialized(metaclass=_KernelType):
     def barrier_ptr(self, name: str):
         """Pointer to the first mbarrier of a channel (full barriers at ``[0, n)``, empty at
         ``[n, 2n)``), an enabled turnstile, or a ``Barriers`` declaration. Valid after
-        ``begin_roles()``; every CTA of a cluster has them at the same offsets."""
+        ``begin_roles()``; every CTA of a cluster has them at the same offsets. Rejects a
+        ``released_by`` ring and its carrier, whose check reads only managed handles."""
         if name not in self._ws_bars:
             raise ProtocolError(f"no barriers named {name!r} (have {sorted(self._ws_bars)})")
+        # Raise here: after run_roles() no later check would see the pointer.
+        if rings := [ring for ring, carrier in self._ws_carriers.items() if name in (ring, carrier)]:
+            raise ProtocolError(
+                f"channel {name}: barrier_ptr() at {user_site()} can signal outside the handles read by the "
+                f"released_by check of {', '.join(rings)}; use managed handles, or replace released_by with a "
+                "consumer signal or raw Barriers"
+            )
         self._ws_raw_barrier_access = f"{name} at {user_site()}"
         return self._ws_bars[name]
 
@@ -1769,6 +1786,8 @@ class WarpSpecialized(metaclass=_KernelType):
             set_checking(self._ws_checking_outside)
         results = self._ws_results
         results.opt_outs = take_opt_outs()
+        if self._ws_carriers:
+            results.released_by = phase.check(self, self._ws_role_events)
         results.named_users = named.check(self, self._ws_role_events)
         results.ownership = ownership.check(self, self._ws_epoch_seqs)
         if self.liveness_check not in liveness.MODES:
@@ -1839,6 +1858,7 @@ class WarpSpecialized(metaclass=_KernelType):
                 ranges.share(instance, {name: [ri.name for ri in unit]})
         log = None if r.raw else self._ws_log
         trace = RoleTrace(name, log, ranges, self.trace_waits, instance=instance, instances=len(unit))
+        trace.phase_channels = self._ws_carriers.keys() | self._ws_carriers.values()
         trace.tcgen05 = self._issues_tcgen05(r)
         trace.raw = r.raw
         trace.channels = frozenset(
@@ -1911,6 +1931,8 @@ class WarpSpecialized(metaclass=_KernelType):
                     )
             # The role's regions are live now; the diagnostic keeps plain data only.
             events = RoleEvents.from_trace(trace, ri)
+            if self._ws_carriers:
+                self._ws_phase[ri.name] = phase.record(trace)
             if instance is not None:
                 events.events = [_for_instance(ev, j) for ev in events.events]
             self._ws_role_events.append(events)
