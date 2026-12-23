@@ -1,0 +1,181 @@
+"""Certificates for ``wdcheck``, the compiled PTX translation validator (``formal/warpdrive/Tier2.md``).
+
+``export(kernel)`` joins the channel views of ``certify`` with where the kernel put each channel in SMEM.
+Nothing here is trusted: ``wdcheck`` re-checks the views and proves the layout against the PTX, so a
+mistake can only make it refuse a kernel::
+
+    with capture_ptx(tmp) as out:
+        compile_gemm.__wrapped__(op)
+    print(tier2_export.run(next(out.glob("*.ptx")), op).stdout)
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+from attn_gym.warpdrive import certify, tracing
+from attn_gym.warpdrive.certify import Certificate, CertificateError, Op, View
+from attn_gym.warpdrive.channels import SIDES, Tma
+
+WDCHECK = certify.PACKAGE / ".lake" / "build" / "bin" / "wdcheck"
+_FENCE_KIND = {text: kind for kind, text in certify.FENCES.items()}
+
+
+def export(kernel) -> dict:
+    """``kernel``'s certificate as JSON data. Raises ``CertificateError`` without a trace."""
+    cert: Certificate = certify.certify(kernel)
+    uncovered = dict(cert.uncovered)
+    offsets, size = _smem_layout(kernel)
+    channels = []
+    for view in cert.views:
+        # An access or completion this adds is checked against the PTX like any other.
+        view = certify.assume_hand_fences(view)
+        if why := _unsupported(kernel, view):
+            uncovered[view.channel] = why
+        else:
+            channels.append(_channel(kernel, view, offsets))
+    return {
+        "kernel": cert.kernel,
+        "size": size,
+        "buffers": [
+            [offsets[name], buf.stage_bytes, buf.stages]
+            for name, buf in kernel._ws_results.smem.items()
+            if _contiguous(buf)
+        ],
+        "channels": channels,
+        "uncovered": [{"name": name, "why": why} for name, why in uncovered.items()],
+    }
+
+
+def _unsupported(kernel, view: View) -> str | None:
+    """Why ``wdcheck`` has no model for the channel, or None."""
+    chan = kernel._ws_chans[view.channel]
+    ops = [op for role in view.roles for op in role.ops]
+    if kernel.cluster.size > 1:
+        return "clusters are outside the single-CTA PTX semantics"
+    if chan.fixed:
+        return "wdcheck follows rings, not fixed slots"
+    for side, allowed in zip(SIDES, (("Tma", "Umma"), ("Umma", "Threads")), strict=True):
+        bound = chan.bound(side)
+        if len(bound) != 1 or chan.epoch_walk(side, bound[0][0]) != (0, 1):
+            return f"its {side} side is not one role that joins every epoch"
+        ((ri, _),) = bound
+        mech = certify.alias.mech_name(chan.mechanism(side, ri.role))
+        if mech not in allowed:
+            return f"its {side} side signals through {mech}, which wdcheck does not follow"
+        if mech != "Threads" and ri.num_warps != 1:
+            return f"{ri.name} elects one lane in each of {ri.num_warps} warps"
+    if any(op.kind == "retire" or op.lease for op in ops):
+        return "a lane holds two stages or drops one without a signal"
+    if any(op.kind == "fence" and op.fence not in _FENCE_KIND for op in ops):
+        return "bulk-store groups are not in the PTX semantics"
+    if chan.buffers and any(op.kind == "use" and op.effect.storage == "tmem" for op in ops):
+        return "it hands over both SMEM and TMEM"
+    for buf in chan.buffers.values():
+        if not _contiguous(kernel._ws_results.smem[buf.name]):
+            return f"the stages of {buf.name} are not contiguous static byte ranges"
+    return None
+
+
+def _contiguous(buf) -> bool:
+    return buf.stage_bytes is not None and (buf.stages == 1 or buf.stage_stride == buf.stage_bytes)
+
+
+def _smem_layout(kernel) -> tuple[dict[str, int], int]:
+    """Each buffer's offset and the bytes in use, replaying ``begin_roles``' allocations in order. The
+    compiler places them; ``wdcheck`` sees the real addresses and refuses a layout that is not this one."""
+    _, barriers = kernel._barrier_plan()
+    end = 8 * max(barriers, 1)
+    if kernel.trace_backend == "globaltimer":
+        end += 8 * len(kernel._ws_roles) * tracing.MAX_DEPTH
+    if any(ri.uses_tmem for ri in kernel._ws_roles):
+        end += 4
+    offsets = {}
+    for name, buf in kernel._ws_smem_buffers.items():
+        if buf.overlaps is not None:
+            offsets[name] = offsets[buf.root.name]
+            continue
+        nbytes = kernel._ws_results.smem[name].nbytes
+        if nbytes is None:
+            raise CertificateError(f"SMEM buffer {name} has no static size")
+        offsets[name] = -(-end // buf.align) * buf.align
+        end = offsets[name] + nbytes
+    return offsets, end
+
+
+def _channel(kernel, view: View, offsets: dict[str, int]) -> dict:
+    chan = kernel._ws_chans[view.channel]
+    index = {role.name: i for i, role in enumerate(view.roles)}
+    crews = {}
+    for side in SIDES:
+        ((ri, _),) = chan.bound(side)
+        mech = certify.alias.mech_name(chan.mechanism(side, ri.role)).lower()
+        crews[side] = {"role": index[ri.name], "first": 32 * ri.first_warp, "lanes": ri.num_threads, "mech": mech}
+    tables = {name: json.loads(view.chan[name]) for name in ("depth", "fullTo", "emptyTo", "fill", "word", "pair")}
+    return {
+        "name": view.channel,
+        "fresh": chan.wait != "reuse",
+        "tx": chan.producer.tx_bytes if isinstance(chan.producer, Tma) and not chan.buffers else None,
+        "full": kernel.barrier_offset(view.channel, "full"),
+        "empty": kernel.barrier_offset(view.channel, "empty"),
+        "bufs": [[offsets[buf.name], kernel._ws_results.smem[buf.name].stage_bytes] for buf in chan.buffers.values()],
+        "tmem": any(op.kind == "use" and op.effect.storage == "tmem" for role in view.roles for op in role.ops),
+        **crews,
+        "view": {
+            "chan": {
+                **tables,
+                "scope": chan.remote_scope,
+                **{f"{side}s": [{"role": c["role"], "first": 0, "stride": 1, "mech": c["mech"]}] for side, c in crews.items()},
+                "writes": [_effect(e) for e in view.effects("producer")],
+                "reads": [_effect(e) for e in view.effects("consumer")],
+            },
+            "roles": [
+                {"ranks": list(role.ranks), "lanes": role.lanes, "body": {"kind": "block", "body": _block(role.ops, 0)}}
+                for role in view.roles
+            ],
+        },
+    }
+
+
+def _effect(effect) -> dict:
+    return {"storage": effect.storage, "agent": effect.agent, "write": effect.write}
+
+
+def _block(ops: list[Op], depth: int) -> list[dict]:
+    """``certify._block`` as data."""
+    out, k = [], 0
+    while k < len(ops):
+        if len(ops[k].where) == depth:
+            out.append(_op(ops[k]))
+            k += 1
+            continue
+        end = certify._region_end(ops, k, depth)
+        kind = "maybe" if ops[k].where[depth][1] == "if" else "loop"
+        out.append({"kind": kind, "body": _block(ops[k:end], depth + 1)})
+        k = end
+    return out
+
+
+def _op(op: Op) -> dict:
+    if op.kind == "fence":
+        out = {"kind": "fence", "fence": _FENCE_KIND[op.fence]}
+    else:
+        out = {"kind": op.kind, "side": op.side}
+        if op.kind != "take":
+            out["lease"] = op.lease
+        if op.kind == "use":
+            out["effect"] = _effect(op.effect)
+    return {"kind": "maybe", "body": [out]} if op.optional else out
+
+
+def run(ptx: Path | str, kernel) -> subprocess.CompletedProcess:
+    """``wdcheck`` on ``ptx`` with ``kernel``'s certificate. Exit status 0: no channel is refused."""
+    if not WDCHECK.is_file():
+        raise CertificateError("wdcheck is not built: run `lake build wdcheck` in formal/warpdrive")
+    with tempfile.NamedTemporaryFile("w", suffix=".cert.json") as f:
+        json.dump(export(kernel), f)
+        f.flush()
+        return subprocess.run([WDCHECK, ptx, f.name], text=True, capture_output=True, check=False)

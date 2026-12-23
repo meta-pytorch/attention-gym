@@ -1,0 +1,250 @@
+import Warpdrive.Tier2.Signals
+
+/-! # What `Plan.perform` accepts keeps `Core`, and every covered access has its Tier 1 use -/
+namespace Warpdrive.Tier2
+open FencePolicy (Mech Side Kind)
+open Cert (Stmt Op View Effect upd)
+
+def Act.accesses : Act → Cell → Prop
+  | .load a n, .smem x | .store a n, .smem x | .copy a n _, .smem x => within a n x
+  | .mma a na b nb, .smem x => within a na x ∨ within b nb x
+  | .mma .., .tmem | .tmemLoad, .tmem => True
+  | _, _ => False
+
+def Plan.Touches (C : Plan) (a : Act) : Prop := ∃ c, C.profile.cover.has c ∧ a.accesses c
+
+/-- Every covered access is a use in the Tier 1 trace. -/
+def Covers (C : Plan) (tr : List Event) (cs : Cert.State) (pos : Nat → Nat) : Prop :=
+  ∀ {i t : Nat} {a : Act}, tr[i]? = some (.step t a) → C.Touches a → ∃ x ∈ cs.tr, pos x.time = i ∧ ∃ s e, x.act = .use s e
+
+variable {C : Plan} {l : Launch} {T : Nat} {tr : List Event} {word word' : Nat → Word} {fl : List Flight} {gh gh' : Nat → Ghost}
+  {cs cs' : Cert.State} {pos pos' : Nat → Nat} {R : Ring}
+
+theorem Covers.step (V : Covers C tr cs pos) (ex : Ext cs pos cs' pos') {t a}
+    (h : C.Touches a → ∃ x ∈ cs'.tr, pos' x.time = tr.length ∧ ∃ s e, x.act = .use s e) : Covers C (tr ++ [.step t a]) cs' pos' := by
+  intro i t' a' g tc
+  rcases at_snoc.mp g with g | ⟨rfl, q⟩
+  · obtain ⟨x, xm, xp, u⟩ := V g tc
+    exact ⟨x, ex.1 xm, (ex.2 x xm).trans xp, u⟩
+  · cases q; exact h tc
+
+theorem Covers.land (V : Covers C tr cs pos) {i t a g} : Covers C (tr ++ [.land i t a g]) cs pos := by
+  intro i' t' a' g' tc
+  rcases at_snoc.mp g' with g' | ⟨-, g'⟩
+  · exact V g' tc
+  · cases g'
+
+theorem apart_misses {a n x : Nat} (h : C.apart a n = true) (w : within a n x) : ¬ C.profile.cover.has (.smem x) := by
+  rintro ⟨r, m, h1, h2⟩
+  obtain ⟨b, bm, rfl⟩ := List.mem_map.mp m
+  unfold Plan.apart at h; rw [List.all_eq_true] at h
+  have := h b bm
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at this
+  unfold within at w
+  dsimp only at h1 h2
+  omega
+
+/-! ## The cases of `perform` -/
+
+/-- A crew lane's act on the channel. -/
+inductive Plan.Acts (C : Plan) (s : Side) (g : Ghost) : Act → Ghost → Prop where
+  | fence {k c} : seek (.fence (.run k)) fuel g.cont = some c → C.Acts s g (.fence k) { g with cont := c }
+  | use {a e g1 g'} : a.word = none → e ≠ fill → C.lease s g = .ok g1 → g1.use s e = .ok g' → C.Does s e (C.slot g1) a → C.Acts s g a g'
+  | copy {bs b g1 g'} : (C.crew s).mech = .tma → g.held = true → g.todo = some bs → b ∈ bs → g.use s fill = .ok g1 →
+      (if bs.erase b = [] then C.close s g1 else .ok { g1 with todo := some (bs.erase b) }) = .ok g' →
+      C.Acts s g (.copy (b.1 + b.2 * C.slot g) b.2 (C.word s (C.slot g))) g'
+  | commit {g'} : (C.crew s).mech = .umma → g.held = true → C.close s g = .ok g' → C.Acts s g (.commit (C.word s (C.slot g))) g'
+
+theorem free_ne {w : Nat} (h : C.free w = true) (s : Side) (i : Nat) (hi : i < C.depth) : w ≠ C.word s i := by
+  rintro rfl; rw [not_free hi] at h; cases h
+
+theorem perform_cases {sd g g' a} (h : C.perform sd g a = .ok g') :
+    (g' = g ∧ ¬ C.Touches a ∧ (∀ w c, a ≠ .pass w c) ∧ ∀ s, ∀ i < C.depth, a.word ≠ some (C.word s i)) ∨ ∃ s, sd = some s ∧ C.Acts s g a g' := by
+  have no_tmem : C.tmem = false → ¬ C.profile.cover.has .tmem := fun h => by simp [Cover.has, Plan.profile, h]
+  cases a with
+  | quiet | pass | arrive | expect => cases h
+  | fence k =>
+    simp only [Plan.perform] at h
+    have q : ¬ C.Touches (.fence k) := by rintro ⟨c, -, h⟩; cases c <;> exact h
+    split at h
+    · cases h; exact .inl ⟨rfl, q, by simp, by simp [Act.word]⟩
+    · split at h <;> cases h
+      · exact .inr ⟨_, rfl, .fence ‹_›⟩
+      · exact .inl ⟨rfl, q, by simp, by simp [Act.word]⟩
+  | store x n =>
+    simp only [Plan.perform] at h
+    split at h; · cases h
+    split at h <;> cases h
+    refine .inl ⟨rfl, ?_, by simp, by simp [Act.word]⟩
+    rintro ⟨c, hc, h⟩; cases c
+    · exact apart_misses ‹_› h hc
+    · exact h
+  | load x n =>
+    simp only [Plan.perform] at h
+    split at h; · cases h
+    split at h
+    · cases h
+      refine .inl ⟨rfl, ?_, by simp, by simp [Act.word]⟩
+      rintro ⟨c, hc, h⟩; cases c
+      · exact apart_misses ‹_› h hc
+      · exact h
+    split at h; · cases h
+    split at h; · cases h
+    rename_i m
+    split at h; · cases h
+    rename_i hd
+    split at h; · cases h
+    rename_i i
+    simp only [bne_iff_ne, ne_eq, Decidable.not_not, Bool.not_eq_true', Bool.not_eq_false] at m hd i
+    exact .inr ⟨_, rfl, .use rfl (by simp [fill]) (by simp [Plan.lease, hd]) h ⟨rfl, m, i⟩⟩
+  | tmemLoad =>
+    simp only [Plan.perform] at h
+    split at h
+    · rename_i t; cases h
+      refine .inl ⟨rfl, ?_, by simp, by simp [Act.word]⟩
+      rintro ⟨c, hc, h⟩; cases c
+      · exact h
+      · exact no_tmem (by simpa using t) hc
+    rename_i t
+    split at h; · cases h
+    split at h; · cases h
+    rename_i m
+    split at h; · cases h
+    rename_i hd
+    simp only [bne_iff_ne, ne_eq, Decidable.not_not, Bool.not_eq_true', Bool.not_eq_false] at m hd t
+    exact .inr ⟨_, rfl, .use rfl (by simp [fill]) (by simp [Plan.lease, hd]) h ⟨rfl, m, t⟩⟩
+  | mma x nx y ny =>
+    simp only [Plan.perform] at h
+    split at h; · cases h
+    split at h
+    · rename_i q; cases h
+      simp only [Bool.and_eq_true, Bool.not_eq_true'] at q
+      refine .inl ⟨rfl, ?_, by simp, by simp [Act.word]⟩
+      rintro ⟨c, hc, h⟩; cases c
+      · rcases h with h | h
+        · exact apart_misses q.1.2 h hc
+        · exact apart_misses q.2 h hc
+      · exact no_tmem q.1.1 hc
+    split at h; · cases h
+    rename_i s
+    split at h; · cases h
+    rename_i m
+    simp only [bne_iff_ne, ne_eq, Decidable.not_not] at m
+    cases e : C.lease s g with
+    | error => rw [e] at h; cases h
+    | ok g1 =>
+    rw [e] at h
+    dsimp only [bind, Except.bind] at h
+    split at h
+    · exact .inr ⟨_, rfl, .use rfl (by simp [fill]) e h ⟨m, .inl ⟨‹_›, rfl⟩⟩⟩
+    · rename_i t
+      split at h; · cases h
+      rename_i q
+      simp only [Bool.not_eq_true', Bool.not_eq_false, Bool.and_eq_true, Bool.or_eq_true] at q
+      exact .inr ⟨_, rfl, .use rfl (by simp [fill]) e h ⟨m, .inr ⟨eq_false_of_ne_true t, rfl, q.1, q.2⟩⟩⟩
+  | copy x n w =>
+    simp only [Plan.perform] at h
+    split at h; · cases h
+    split at h
+    · rename_i f
+      split at h <;> cases h
+      refine .inl ⟨rfl, ?_, by simp, fun s i hi e => free_ne f s i hi (Option.some.inj e)⟩
+      rintro ⟨c, hc, h⟩; cases c
+      · exact apart_misses ‹_› h hc
+      · exact h
+    split at h; · cases h
+    rename_i s
+    split at h; · cases h
+    rename_i bs td
+    split at h; · cases h
+    rename_i m
+    split at h; · cases h
+    rename_i hd
+    split at h; · cases h
+    rename_i hw
+    split at h; · cases h
+    rename_i b fb
+    simp only [bne_iff_ne, ne_eq, Decidable.not_not, Bool.not_eq_true', Bool.not_eq_false] at m hd hw
+    have fs := List.find?_some fb
+    simp only [Bool.and_eq_true, beq_iff_eq] at fs
+    obtain ⟨rfl, rfl⟩ := fs
+    subst hw
+    cases e : g.use s fill with
+    | error => rw [e] at h; cases h
+    | ok g1 =>
+    rw [e] at h
+    exact .inr ⟨_, rfl, .copy m hd td (List.mem_of_find?_eq_some fb) e h⟩
+  | commit w =>
+    simp only [Plan.perform] at h
+    split at h
+    · rename_i f; cases h
+      refine .inl ⟨rfl, ?_, by simp, fun s i hi e => free_ne f s i hi (Option.some.inj e)⟩
+      rintro ⟨c, -, h⟩; cases c <;> exact h
+    split at h; · cases h
+    split at h; · cases h
+    rename_i m
+    split at h; · cases h
+    rename_i hd
+    split at h; · cases h
+    rename_i hw
+    simp only [bne_iff_ne, ne_eq, Decidable.not_not, Bool.not_eq_true', Bool.not_eq_false] at m hd hw
+    subst hw
+    exact .inr ⟨_, rfl, .commit m hd h⟩
+
+/-! ## Preservation -/
+
+theorem setg_id {t : Nat} : setg gh t (gh t) = gh := by funext u; unfold setg; split <;> simp [*]
+theorem setg_setg {t : Nat} {g g' : Ghost} : setg (setg gh t g) t g' = setg gh t g' := by funext u; unfold setg; split <;> rfl
+
+/-- The held stage, or a first-lap one. -/
+theorem Core.lease (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p a g} (m : t ∈ C.lanes l s) (len : tr.length = p + 1)
+    (last : tr[p]? = some (.step t a)) (h : C.lease s (gh t) = .ok g) :
+    g.held = true ∧ ∃ cs' pos' R', Core C l tr word fl (setg gh t g) cs' pos' R' ∧ Ext cs pos cs' pos' := by
+  unfold Plan.lease at h
+  split at h
+  · rename_i hd; cases h
+    exact ⟨hd, cs, pos, R, by rw [setg_id]; exact B, .refl⟩
+  split at h
+  · rename_i q
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at q
+    obtain ⟨rfl, lt⟩ := q
+    have tk : R.taken .producer t < C.depth := by
+      rcases (B.ties _ t m).near with ⟨e, -⟩ | ⟨h, -⟩ <;> omega
+    have z : R.taken .producer t / C.depth = 0 := Nat.div_eq_of_lt tk
+    obtain ⟨hd, -, cs', pos', R', B', ex, -⟩ := B.take F m len last h (fun b _ => by simp only [z, ahead]; omega)
+      (fun h => by simp only [z, ahead] at h; omega)
+    exact ⟨hd, cs', pos', R', B', ex⟩
+  · cases h
+
+/-- What a lane does by an accepted act. -/
+theorem Core.perform (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V : Covers C tr cs pos) {t a g}
+    (h : C.perform (C.side t (l.lead t)) (gh t) a = .ok g) :
+    ∃ cs' pos' R', Core C l (tr ++ [.step t a]) word (if a.async then fl ++ [⟨tr.length, t, a⟩] else fl) (setg gh t g) cs' pos' R' ∧
+      Covers C (tr ++ [.step t a]) cs' pos' := by
+  have len : (tr ++ [Event.step t a]).length = tr.length + 1 := by simp
+  have last : (tr ++ [Event.step t a])[tr.length]? = some (.step t a) := by simp
+  rcases perform_cases h with ⟨rfl, nt, np, nw⟩ | ⟨s, sd, h⟩
+  · obtain ⟨R', B'⟩ := B.event F t a nw (fun w c e => absurd e (np w c)) (fun _ _ _ => ⟨rfl, rfl, rfl⟩) (fun _ _ _ => rfl)
+    exact ⟨cs, pos, R', by rw [setg_id]; exact B', V.step .refl fun h => absurd h nt⟩
+  have m := F.side.mpr sd
+  cases h with
+  | @fence k c sk =>
+    obtain ⟨R', B'⟩ := B.event F t (.fence k) (by simp [Act.word]) (by simp) (fun _ _ _ => ⟨rfl, rfl, rfl⟩) (fun _ _ _ => rfl)
+    obtain ⟨cs', pos', B'', ex⟩ := B'.fence F m len last sk
+    refine ⟨cs', pos', R', B'', V.step ex ?_⟩
+    rintro ⟨c, -, h⟩; cases c <;> exact h.elim
+  | @use _ e g1 _ nw nf ls us dz =>
+    obtain ⟨R', B'⟩ := B.event F t a (by simp [nw]) (by rintro w c rfl; exact dz.elim) (fun _ _ _ => ⟨rfl, rfl, rfl⟩) (fun _ _ _ => rfl)
+    obtain ⟨hd, c1, p1, R1, B1, ex1⟩ := B'.lease F m len last ls
+    obtain ⟨-, c2, p2, B2, ex2, u⟩ := B1.use F m len last (g := g) (e := e) (by rw [setg_self]; exact hd) (by rw [setg_self]; exact us) nf (by rw [setg_self]; exact dz)
+    rw [setg_setg] at B2
+    exact ⟨c2, p2, R1, B2, V.step (ex1.trans ex2) fun _ => u⟩
+  | copy mech hd td bm us fin =>
+    obtain ⟨c1, p1, R1, B1, ex, u⟩ := B.copy F m mech hd td bm us fin
+    exact ⟨c1, p1, R1, B1, V.step ex fun _ => u⟩
+  | commit mech hd cl =>
+    obtain ⟨c1, p1, R1, B1, ex⟩ := B.commit F m mech hd cl
+    refine ⟨c1, p1, R1, B1, V.step ex ?_⟩
+    rintro ⟨c, -, h⟩; cases c <;> exact h.elim
+
+end Warpdrive.Tier2
