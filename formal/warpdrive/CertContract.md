@@ -175,10 +175,11 @@ These hold behind `proved` too, and no verdict repeats them.
 ### Grant
 
 `Step.take` assumes `Grant`. [Compose.lean](Warpdrive/Cert/Compose.lean) proves it for the same roles run against
-explicit barrier words. In that machine a wait polls one word with its lane's own stage and parity
-(`RingFifo.advance`) and passes as `RingFifo.Barrier` says. A close sends an arrival, which lands at any later time, in any
-order. A word counts anonymous arrivals, and its phase completes at the programmed count. No step mentions an epoch or
-another lane's progress.
+explicit barrier words (and [Tier 2](Tier2.md) derives it directly from emitted PTX for channels `wdcheck` verifies).
+In that machine a wait polls one word with its lane's own stage and parity (`RingFifo.advance`) and passes as
+`RingFifo.Barrier` says. A close sends an arrival, which lands at any later time, in any order. A word counts
+anonymous arrivals, and its phase completes at the programmed count. No step mentions an epoch or another lane's
+progress.
 
 ```lean
 theorem reach_cert (W : Wired V) (C : Counted V size) (r : Reach V B size st) : Cert.Reach V st.run
@@ -218,7 +219,8 @@ the byte-count premise.
 - Order between accesses of **one side in one epoch**: joined roles, the lanes of a role, or one lane that stores a
   stage and then bulk-stores from it. A fence missing there is not refused.
 - Loads and stores by a role that signals with `tcgen05.commit`. One elected lane commits, so they are `uncovered`.
-- `tcgen05` `before`/`after_thread_sync` fences, which `ptx_check.check_tcgen05_sync` checks on the PTX.
+- `tcgen05` `before`/`after_thread_sync` fences, which `ptx_check.check_tcgen05_sync` and
+  [`wdcheck`](Tier2.md) check on the PTX.
 - TMEM regions with fewer slots than their ring has stages, buffers of one channel whose stages overlap crosswise,
   and spans whose loop goes on after the last signal.
 - Named barriers, exclusive consumers, `external=` sides, overridden counts, and channels whose barrier
