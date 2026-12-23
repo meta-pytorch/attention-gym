@@ -35,8 +35,9 @@ from attn_gym.linear.short_conv.validation import (
     validate_inputs,
     validate_paged_inputs,
     validate_schedules,
+    validate_spec_decode_inputs,
 )
-from attn_gym.linear.types import Impl, resolve_impl
+from attn_gym.linear.types import Impl, SpecDecodeCheckpoints, resolve_impl
 
 
 def _validate_invariant_activation(batch_invariant: bool, activation: str | None) -> None:
@@ -294,6 +295,7 @@ def causal_conv1d_decode(
     activation: str | None = None,
     state_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
+    spec_decode: SpecDecodeCheckpoints | None = None,
     impl: Impl | str = Impl.FUSED,
     kernel_options: ShortConvDecodeKernelOptions | None = None,
 ) -> torch.Tensor:
@@ -327,16 +329,36 @@ def causal_conv1d_decode(
             reading that slot, even if it contains NaNs. ``None`` resumes every live
             slot. Non-positive explicit indices remain inactive regardless of this mask;
             without ``state_indices``, slot zero is a valid sequence slot.
+        spec_decode: Optional :class:`SpecDecodeCheckpoints` selecting speculative decode, as
+            for :func:`~attn_gym.linear.gdn.recurrent_gdn_decode`: ``x`` is ``[T, C]`` holding
+            ``N`` ragged rows (a token and its drafts) packed by ``cu_seqlens``. Row ``i``
+            starts from the history in slot ``state_indices[i]`` (required, ``[N]``, may be
+            strided) and writes the history after its token ``t`` to slot
+            ``checkpoint_slots[i, t]`` (``[N, K]``, may be strided). The read slot may also
+            appear in the table: every history is loaded before the row writes anything.
+            Non-positive checkpoint slots, and tokens past column ``K - 1``, save nothing. A
+            non-positive read slot produces zero output and saves nothing; empty rows are
+            untouched. Output rows outside ``[cu_seqlens[0], cu_seqlens[-1])``, such as CUDA
+            Graph padding, are zero. ``state`` may also be a sliding view with overlapping
+            slots, such as vLLM's ``[num_blocks, W - 1 + k, C]`` buffer;
+            :class:`SpecDecodeCheckpoints` gives its strides and which slots a sequence may use
+            together. A checkpoint one row after the previous token's writes only its newest
+            row. The caller guarantees ``0 <= cu_seqlens[0] <= ... <= cu_seqlens[N] <= T`` and
+            that no pool row one row writes is read or written by another; these device values
+            are not checked. ``has_initial_state`` is not supported. Runs on CuTeDSL and
+            ``impl="reference"``; the Triton backend raises ``ValueError``.
         impl: ``"fused"`` (default) runs the backend ``kernel_options["backend"]`` selects, as for
             :func:`causal_conv1d`. ``"reference"`` runs the PyTorch implementation on any device.
         kernel_options: Optional :class:`ShortConvDecodeKernelOptions` selecting the backend and,
             with ``backend="warpdrive"``, the CuTeDSL schedule; the step updates ``state`` in place,
             so nothing is tuned. ``{"batch_invariant": True}`` gives the CuTeDSL output and updated
-            slots the same guarantee as :func:`paged_causal_conv1d`; the Triton backend rejects it.
+            slots (each row's checkpoints in speculative decode) the same guarantee as
+            :func:`paged_causal_conv1d`; the Triton backend rejects it.
             The PyTorch implementation validates and ignores these options.
 
     Returns:
-        The activated contiguous output ``[num_sequences, C]``, same dtype as ``x``.
+        The activated contiguous output ``[num_sequences, C]`` (``[T, C]`` in speculative
+        decode), same dtype as ``x``.
 
     Inference-only: the single-token step has no backward, so gradient-tracking inputs
     are rejected when autograd is enabled.
@@ -352,6 +374,10 @@ def causal_conv1d_decode(
     selected_impl = resolve_impl(impl)
     options = resolve_kernel_options(kernel_options, DECODE_KERNEL_OPTION_SPEC, op_name="causal_conv1d_decode")
     require_inference_only((x, weight, state), _inference_only_message("causal_conv1d_decode"))
+    if spec_decode is not None:
+        return _causal_conv1d_spec_decode(
+            x, weight, state, state_indices, has_initial_state, spec_decode, activation, selected_impl, options
+        )
     # The registered operators check the tensor contract and the schedule.
     match _select_backend(
         selected_impl, options["backend"], x, "causal_conv1d_decode", batch_invariant=options["batch_invariant"]
@@ -386,6 +412,50 @@ def causal_conv1d_decode(
         state_indices=state_indices,
         has_initial_state=has_initial_state,
     )
+
+
+def _causal_conv1d_spec_decode(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    state_indices: torch.Tensor | None,
+    has_initial_state: torch.Tensor | None,
+    spec_decode: SpecDecodeCheckpoints,
+    activation: str | None,
+    selected_impl: Impl,
+    options: dict,
+) -> torch.Tensor:
+    """Run the speculative verify rows of :func:`causal_conv1d_decode` on CuTeDSL or the reference."""
+    if has_initial_state is not None:
+        raise ValueError("speculative decode does not support has_initial_state")
+    if state_indices is None:
+        raise ValueError("speculative decode needs int32 state_indices, one slot per row")
+    # No Triton kernel exists with or without batch_invariant, so the error below covers both.
+    backend = _select_backend(selected_impl, options["backend"], x, "causal_conv1d_decode", batch_invariant=False)
+    if backend == "triton":
+        raise ValueError(
+            "causal_conv1d_decode(spec_decode=...) has no Triton kernel; use backend='warpdrive' on NVIDIA "
+            "or impl='reference'"
+        )
+    if backend == "cutedsl":
+        _import_cutedsl("causal_conv1d_decode")
+        _validate_invariant_activation(options["batch_invariant"], activation)
+        config = options["forward_config"]
+        if config is not None:
+            # Checked before the operator schema converts its fields to ints.
+            validate_config(config, x.shape[-1], "forward_config")
+        return short_conv_ops.short_conv_spec_decode_op(
+            x,
+            weight,
+            state,
+            state_indices,
+            *spec_decode,
+            None if config is None else config.as_tuple(),
+            activation=activation,
+        )
+    validate_spec_decode_inputs(x, weight, state, state_indices, *spec_decode)
+    validate_schedules(options, x.shape[1])
+    return reference.causal_conv1d_spec_decode(x, weight, state, state_indices, *spec_decode, activation=activation)
 
 
 __all__ = ["causal_conv1d", "causal_conv1d_decode", "paged_causal_conv1d"]

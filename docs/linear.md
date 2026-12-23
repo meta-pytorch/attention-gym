@@ -539,6 +539,29 @@ It does not support `persistent_tma_input_gradient=True`. Registered activations
 backend (`backend="fused"`, or `"auto"` on ROCm) reject invariant mode; `impl="reference"`
 validates and ignores it.
 
+For speculative decoding, `causal_conv1d_decode(..., spec_decode=SpecDecodeCheckpoints(cu_seqlens,
+checkpoint_slots))` verifies ragged rows of a token and its `k` drafts with the same arguments as
+GDN's `recurrent_gdn_decode`: row `i` reads the `[W - 1, C]` slot `state_indices[i]` of the
+ordinary pool and writes the history after its token `t` to `checkpoint_slots[i, t]`, so a
+rejected draft needs no rollback. Output rows outside `cu_seqlens` (CUDA Graph padding) are
+zero, as in GDN. Speculative decode runs on CuTeDSL (`backend="auto"` on NVIDIA, or
+`"warpdrive"`) and `impl="reference"`; the Triton backend raises `ValueError`.
+`batch_invariant=True` covers each row's output and checkpoints, as in ordinary decode.
+
+The pool may also be a sliding view with overlapping slots, which keeps vLLM's
+`[num_blocks, L, C]` conv buffer (`L = W - 1 + k`) in place, also when vLLM pads its blocks to a
+page. A checkpoint one row after the previous token's writes only its newest row, so a row stores
+`W - 1 + k` rows. Build both index tensors once per step, before the layer loop.
+`SpecDecodeCheckpoints` shows the code and which slots a sequence may use together. With blocks
+packed end to end, slot `b * L + t` is the history after token `t` of the row that owns block `b`:
+
+```
+block b (W = 4, k = 3)   [h1 h2 x0 x1 x2 x3]   last step verified x0..x3 and accepted 2
+state_indices            b * L + 1             slot [h2 x0 x1]
+checkpoint_slots         b * L + 0 .. 3        slots after y0, y1, y2, y3
+block b after y0..y3     [x0 x1 y0 y1 y2 y3]
+```
+
 ::: attn_gym.linear.causal_conv1d
 
 ::: attn_gym.linear.paged_causal_conv1d

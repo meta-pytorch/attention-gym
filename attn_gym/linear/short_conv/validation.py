@@ -66,13 +66,19 @@ def validate_initial_state(
         raise ValueError("initial_state must match x dtype and be on x.device")
 
 
-def _validate_state_pool(x: torch.Tensor, state: torch.Tensor) -> None:
+def _validate_state_pool(x: torch.Tensor, state: torch.Tensor, *, sliding: bool = False) -> None:
     """Validate a mutable history pool whose elements occupy distinct memory, in any layout.
 
-    The CuTeDSL kernels also need compact slots (``validate_compact_slots``).
+    ``sliding`` also accepts slots a divisor of a row apart (strides ``(S, C, 1)`` with ``S``
+    dividing ``C``), whose overlapping rows speculative decode writes consistently. The CuTeDSL
+    kernels also need compact slots (``validate_compact_slots``).
     """
     if state.dtype != x.dtype or state.device != x.device:
         raise ValueError("state must match x dtype and be on x.device")
+    channels = state.shape[2]
+    slot_stride = state.stride(0)
+    if sliding and state.stride()[1:] == (channels, 1) and 0 < slot_stride <= channels and channels % slot_stride == 0:
+        return
     # A contiguous pool, the common case, cannot overlap; skip the stride walk.
     if not state.is_contiguous() and layout_overlaps(state.shape, state.stride()):
         raise ValueError("state slots must not overlap")
@@ -84,13 +90,16 @@ def validate_compact_slots(state: torch.Tensor) -> None:
         raise ValueError("state must be contiguous within each [W - 1, C] slot")
 
 
-def validate_contiguous(**tensors: torch.Tensor | None) -> None:
-    """Require the operands the CuTeDSL kernels address as compact arrays to be contiguous."""
+def validate_contiguous(*, has_triton_kernel: bool = True, **tensors: torch.Tensor | None) -> None:
+    """Require the operands the CuTeDSL kernels address as compact arrays to be contiguous.
+
+    The error suggests the Triton backend, which takes any layout, unless the operation has no
+    Triton kernel.
+    """
     for name, tensor in tensors.items():
         if tensor is not None and not tensor.is_contiguous():
-            raise ValueError(
-                f"the CuTeDSL backend requires a contiguous {name}; kernel_options={{'backend': 'fused'}} takes any layout"
-            )
+            alternative = "; kernel_options={'backend': 'fused'} takes any layout" if has_triton_kernel else ""
+            raise ValueError(f"the CuTeDSL backend requires a contiguous {name}{alternative}")
 
 
 def _reject_aliasing(state: torch.Tensor, read_only: tuple[torch.Tensor | None, ...]) -> None:
@@ -98,6 +107,19 @@ def _reject_aliasing(state: torch.Tensor, read_only: tuple[torch.Tensor | None, 
     # it; public graph-visible validation stays structural.
     if any(tensor is not None and torch._C._overlaps(state, tensor) for tensor in read_only):
         raise ValueError("the state pool must not alias read-only inputs")
+
+
+def _validate_decode_operands(x: torch.Tensor, weight: torch.Tensor, rows: str) -> None:
+    """Validate the ``[rows, C]`` input and ``[C, W]`` weights of a decode step."""
+    if x.ndim != 2:
+        raise ValueError(f"x must have shape [{rows}, C], got {tuple(x.shape)}")
+    if x.shape[0] < 1 or x.shape[1] < 1:
+        raise ValueError(f"x must have positive row and channel dimensions, got {tuple(x.shape)}")
+    validate_channel_contiguous_input(x)
+    if weight.ndim != 2 or weight.shape[0] != x.shape[1] or weight.shape[1] < 2:
+        raise ValueError(f"weight must have shape [{x.shape[1]}, W] with W >= 2, got {tuple(weight.shape)}")
+    if weight.dtype != x.dtype or weight.device != x.device:
+        raise ValueError("weight must match x dtype and be on x.device")
 
 
 def validate_decode_inputs(
@@ -113,16 +135,7 @@ def validate_decode_inputs(
 
     Backend implementations pass ``reject_aliasing=True`` to reject a pool overlapping a read-only input.
     """
-    if x.ndim != 2:
-        raise ValueError(f"x must have shape [num_sequences, C], got {tuple(x.shape)}")
-    if x.shape[0] < 1 or x.shape[1] < 1:
-        raise ValueError(f"x must have positive sequence and channel dimensions, got {tuple(x.shape)}")
-    validate_channel_contiguous_input(x)
-    if weight.ndim != 2 or weight.shape[0] != x.shape[1] or weight.shape[1] < 2:
-        raise ValueError(f"weight must have shape [{x.shape[1]}, W] with W >= 2, got {tuple(weight.shape)}")
-    if weight.dtype != x.dtype or weight.device != x.device:
-        raise ValueError("weight must match x dtype and be on x.device")
-
+    _validate_decode_operands(x, weight, "num_sequences")
     sequences, channels = x.shape
     slots = sequences if state_indices is None else (state.shape[0] if state.ndim == 3 else -1)
     expected_state = (slots, weight.shape[1] - 1, channels)
@@ -134,6 +147,51 @@ def validate_decode_inputs(
     validate_has_initial_state(has_initial_state, sequences, x.device)
     if reject_aliasing:
         _reject_aliasing(state, (x, weight, state_indices, has_initial_state))
+
+
+def validate_spec_decode_inputs(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    checkpoint_slots: torch.Tensor,
+    *,
+    reject_aliasing: bool = False,
+) -> None:
+    """Validate the speculative verify-row decode tensor contract.
+
+    ``state_indices`` and ``checkpoint_slots`` may be strided. ``state`` may be a sliding view
+    whose slots are a divisor of a row apart. Backend implementations pass
+    ``reject_aliasing=True`` to reject a pool overlapping a read-only input.
+    """
+    _validate_decode_operands(x, weight, "tokens")
+    if x.shape[0] > 2**31 - 1:
+        raise ValueError(f"x has {x.shape[0]} tokens; int32 cu_seqlens address at most {2**31 - 1}")
+    validate_packed_offsets(cu_seqlens, x.device)
+    sequences = cu_seqlens.shape[0] - 1
+    if state_indices.shape != (sequences,) or state_indices.dtype != torch.int32 or state_indices.device != x.device:
+        raise ValueError(f"state_indices must be int32 with shape ({sequences},) on x.device")
+    if (
+        checkpoint_slots.ndim != 2
+        or checkpoint_slots.shape[0] != sequences
+        or checkpoint_slots.shape[1] < 1
+        or checkpoint_slots.dtype != torch.int32
+        or checkpoint_slots.device != x.device
+    ):
+        raise ValueError(
+            f"checkpoint_slots must be int32 with shape ({sequences}, num_speculative_tokens + 1) on x.device"
+        )
+    expected_state = (weight.shape[1] - 1, x.shape[1])
+    if state.ndim != 3 or state.shape[0] < 1 or state.shape[1:] != expected_state:
+        raise ValueError(
+            f"state must have shape [num_slots, {expected_state[0]}, {expected_state[1]}], got {tuple(state.shape)}"
+        )
+    if state.shape[0] > 2**31 - 1:
+        raise ValueError(f"state has {state.shape[0]} slots; int32 slot ids address at most {2**31 - 1}")
+    _validate_state_pool(x, state, sliding=True)
+    if reject_aliasing:
+        _reject_aliasing(state, (x, weight, state_indices, cu_seqlens, checkpoint_slots))
 
 
 def validate_paged_inputs(
@@ -253,5 +311,6 @@ __all__ = [
     "validate_inputs",
     "validate_paged_inputs",
     "validate_schedules",
+    "validate_spec_decode_inputs",
     "validate_triton_activation",
 ]

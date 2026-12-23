@@ -4,7 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Short-convolution forward, paged history updates and single-token decode kernels."""
+"""Short-convolution forward, paged history updates, and single-token and speculative decode
+kernels."""
 
 from __future__ import annotations
 
@@ -734,4 +735,207 @@ def _compile_decode(op: CausalConv1dSiluDecode):
         _fake_decode_state(op.dtype, op.width, op.channels, op.state_alignment),
         _fake_indices(op.paged),
         _fake_has_initial_state(op.use_has_initial_state),
+    )
+
+
+@dataclass(frozen=True)
+class SpecDecodeParams:
+    """The tensors one launch reads and writes."""
+
+    x: cute.Tensor
+    weight: cute.Tensor
+    output: cute.Tensor
+    state: cute.Tensor
+    state_indices: cute.Tensor
+    cu_seqlens: cute.Tensor
+    checkpoint_slots: cute.Tensor
+
+
+class CausalConv1dSpecDecode(ShortConvKernel):
+    """Convolve speculative verify rows and save each token's history to its checkpoint slot.
+
+    CTA ``(channel_block, sequence)`` owns ``threads * channels_per_thread`` channels of row
+    ``sequence``: tokens ``cu_seqlens[sequence] .. cu_seqlens[sequence + 1]`` of ``x``, whose
+    history is the ``[W - 1, C]`` slot ``state_indices[sequence]``. Each thread loads its
+    channels' ``W - 1`` history rows into a register window before any store, then walks the
+    row's tokens in chunks of ``tokens_per_chunk``: it loads the chunk's inputs and checkpoint
+    slots, then for each token writes the output and the history after it to slot
+    ``checkpoint_slots[sequence, t]``.
+    Non-positive checkpoint slots and tokens past the table's last column save nothing. A
+    non-positive read slot produces zero output and saves nothing; empty rows are untouched.
+    Each CTA also zeroes every ``N``-th output row outside ``[cu_seqlens[0], cu_seqlens[-1])``
+    for its channels.
+
+    In a sliding pool (slot stride ``S`` dividing ``C``) slot ``s + C / S`` shares ``W - 2`` rows
+    with slot ``s``. When a token's checkpoint slot is one row after the previous token's, the
+    thread just wrote those rows with the same values, so it writes only the new last row: a row
+    of ``k + 1`` tokens over consecutive rows stores ``W - 1 + k`` rows.
+
+    The caller owns ``0 <= cu_seqlens[0] <= ... <= cu_seqlens[N] <= T``; the kernel only clamps
+    the row ends and the leading padding to ``T``. Token, row, slot and table counts and the
+    slot stride are runtime values; only the bucketed chunk size depends on the table width. There is no shared memory and no cross-thread
+    communication: each thread reads and writes only its own channel group, and the slot's reads
+    all precede its writes in that thread's program order.
+    """
+
+    kernel_kind = "spec_decode"
+    time_tiled = False
+
+    def __init__(
+        self,
+        channels: int,
+        width: int,
+        config: ShortConvConfig,
+        dtype: CuteDType,
+        input_alignment: int,
+        state_alignment: int,
+        activation: Activation,
+        grid: str,
+        tokens_per_chunk: int,
+        use_int64_offsets: bool = False,
+    ):
+        """``state_alignment`` bytes bound the pool's slot stride, as ``input_alignment`` bounds
+        the input's row stride. ``tokens_per_chunk`` tokens load their inputs and checkpoint
+        slots before any of their stores, so a row of at most that many tokens waits for memory
+        once; the launcher buckets it from the checkpoint table's width."""
+        assert channels % config.channels_per_thread == 0, (
+            f"spec decode channels ({channels}) must be divisible by channels_per_thread ({config.channels_per_thread})"
+        )
+        super().__init__(channels, width, config, dtype, input_alignment, use_int64_offsets, grid)
+        self.state_alignment = state_alignment
+        self.activation = activation
+        self.tokens_per_chunk = tokens_per_chunk
+
+    def get_name(self) -> str:
+        """Name the artifact without the runtime-bound token, row, slot and table counts."""
+        return (
+            f"{super().get_name()}_a{self.input_alignment}_sa{self.state_alignment}"
+            f"_p{self.tokens_per_chunk}_{self.work.schedule.grid}"
+        )
+
+    @cute.jit
+    def run_item(self, params: SpecDecodeParams, thread_idx: Int32, item):
+        """Verify one channel group of one row (see the class docstring)."""
+        W, cpt = self.width, self.channels_per_thread
+        channel_block, _, sequence = item
+        group = channel_block * self.threads + thread_idx
+        if group * cpt < self.channels:
+            x = cute.zipped_divide(params.x, (1, cpt))
+            output = cute.zipped_divide(params.output, (1, cpt))
+            state = cute.zipped_divide(params.state, (1, 1, cpt))
+            tokens = Int32(cute.size(params.x, mode=[0]))
+            sequences = cute.size(params.cu_seqlens) - 1
+            row = self.upcast_offset(sequence)
+            bos = Int32(params.cu_seqlens[sequence])
+            eos = cutlass.min(Int32(params.cu_seqlens[sequence + 1]), tokens)
+            read_slot = Int32(params.state_indices[row])
+
+            if read_slot <= 0:
+                for token in cutlass.range(bos, eos, unroll=1):
+                    output[((0, None), (self.upcast_offset(token), group))].store(self.zero_group())
+            elif eos > bos:
+                weights = self.load_weights(params.weight, group * cpt)
+                chunk_tokens = self.tokens_per_chunk
+                # Columns 0 .. W - 2 hold the history before the chunk, then the chunk's inputs.
+                window = cute.make_rmem_tensor((cpt, W - 1 + chunk_tokens), self.dtype.cute_type)
+                for column in cutlass.range_constexpr(W - 1):
+                    window[(None, column)].store(state[((0, 0, None), (read_slot, column, group))].load())
+                slot_stride = params.state.layout.stride[0]
+                length = eos - bos
+                table = params.checkpoint_slots[row, None]
+                table_width = Int32(cute.size(table))
+                slots = cute.make_rmem_tensor((chunk_tokens,), Int32)
+                previous_slot = Int32(0)
+                for chunk in cutlass.range(0, length, chunk_tokens, unroll=1):
+                    # Issue the chunk's input and slot loads before its stores; indices past the
+                    # row or the table repeat the last one and save nothing.
+                    for index in cutlass.range_constexpr(chunk_tokens):
+                        step = chunk + index
+                        token = self.upcast_offset(bos + cutlass.min(step, length - 1))
+                        window[(None, W - 1 + index)].store(x[((0, None), (token, group))].load())
+                        slots[index] = Int32(table[cutlass.min(step, table_width - 1)])
+                        if step >= table_width:
+                            slots[index] = Int32(0)
+                    for index in cutlass.range_constexpr(chunk_tokens):
+                        step = chunk + index
+                        if step < length:
+                            value = unrolled_dot(window, weights, index, W)
+                            output[((0, None), (self.upcast_offset(bos + step), group))].store(
+                                self.activation.forward(value).to(self.dtype.cute_type)
+                            )
+                            slot = slots[index]
+                            if slot > 0:
+                                # One row apart in memory. Multiplying avoids C / S, whose division
+                                # slowed B200 calls by up to 27% (BF16, W = 4, C = 6144, k = 7).
+                                if (previous_slot > 0) & ((slot - previous_slot) * slot_stride == self.channels):
+                                    state[((0, 0, None), (slot, W - 2, group))].store(
+                                        window[(None, W - 1 + index)].load()
+                                    )
+                                else:
+                                    for column in cutlass.range_constexpr(W - 1):
+                                        state[((0, 0, None), (slot, column, group))].store(
+                                            window[(None, index + 1 + column)].load()
+                                        )
+                            previous_slot = slot
+                    for column in cutlass.range_constexpr(W - 1):
+                        window[(None, column)].store(window[(None, chunk_tokens + column)].load())
+
+            # Padding rows before the first and after the last packed token.
+            first = cutlass.min(Int32(params.cu_seqlens[0]), tokens)
+            last = Int32(params.cu_seqlens[sequences])
+            self.zero_padding(output, group, Int32(0), first, sequence, sequences)
+            self.zero_padding(output, group, last, tokens, sequence, sequences)
+
+    @cute.jit
+    def zero_padding(self, output: cute.Tensor, group, begin, end, sequence, sequences):
+        """Zero this CTA's share of padding rows ``[begin, end)``: every ``sequences``-th row from
+        ``begin + sequence``.
+
+        The loop counts rows because a token index stepped past ``end`` can exceed int32.
+        """
+        padding = end - begin
+        if sequence < padding:
+            for index in cutlass.range((padding - sequence - 1) // sequences + 1, unroll=1):
+                token = begin + sequence + index * sequences
+                output[((0, None), (self.upcast_offset(token), group))].store(self.zero_group())
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        output: cute.Tensor,
+        state: cute.Tensor,
+        state_indices: cute.Tensor,
+        cu_seqlens: cute.Tensor,
+        checkpoint_slots: cute.Tensor,
+        stream,
+    ):
+        """Launch one CTA per (channel block, row)."""
+        params = SpecDecodeParams(x, weight, output, state, state_indices, cu_seqlens, checkpoint_slots)
+        self.launch(params, (self.channel_blocks, 1, cute.size(cu_seqlens) - 1), stream)
+
+
+@jit_cache
+def _compile_spec_decode(op: CausalConv1dSpecDecode):
+    """Compile one specialization, shared across token, row, slot and table counts and slot
+    strides."""
+    sym_int = cute.sym_int64 if op.use_int64_offsets else cute.sym_int32
+    return compile_tvm_ffi(
+        op,
+        _fake_input(op.dtype, op.channels, op.input_alignment, op.use_int64_offsets, outer_modes=1),
+        _fake_matrix(op.dtype, op.channels, op.width),
+        _fake_dynamic_rows(op.dtype, op.channels, op.use_int64_offsets),
+        # Slot offsets stay 32-bit unless the pool needs 64-bit ones.
+        cute.runtime.make_fake_tensor(
+            op.dtype.cute_type,
+            (cute.sym_int32(), op.width - 1, op.channels),
+            stride=(sym_int(divisibility=op.state_alignment * 8 // op.dtype.cute_type.width), op.channels, 1),
+            assumed_align=16,
+        ),
+        cute.runtime.make_fake_tensor(Int32, (sym_int(),), stride=(sym_int(),), assumed_align=4),
+        _fake_indices(True),
+        cute.runtime.make_fake_tensor(
+            Int32, (sym_int(), cute.sym_int32()), stride=(sym_int(), sym_int()), assumed_align=4
+        ),
     )

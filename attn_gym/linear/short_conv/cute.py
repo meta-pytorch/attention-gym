@@ -56,9 +56,11 @@ from attn_gym.linear.short_conv.forward import (
     CausalConv1dPagedForward,
     CausalConv1dSiluDecode,
     CausalConv1dSiluForward,
+    CausalConv1dSpecDecode,
     _compile_decode,
     _compile_forward,
     _compile_paged_forward,
+    _compile_spec_decode,
 )
 from attn_gym.linear.short_conv.types import (
     ShortConvConfig,
@@ -73,6 +75,7 @@ from attn_gym.linear.short_conv.validation import (
     validate_decode_inputs,
     validate_inputs,
     validate_paged_inputs,
+    validate_spec_decode_inputs,
 )
 from attn_gym.utils import cdiv
 from attn_gym.warpdrive.scheduling import INT32_MAX, OneShot
@@ -836,6 +839,65 @@ def _cute_short_conv_decode_cuda(
 torch.library.impl("attn_gym::_cute_short_conv_decode", "CUDA", _cute_short_conv_decode_cuda)
 
 
+def _spec_decode_config(channels: int, sequences: int, element_size: int) -> ShortConvConfig:
+    """Select 256 threads with one channel each for small grids, then 128 threads with 4-byte and,
+    above ``sequences * channels = 262144``, 16-byte channel groups.
+
+    Measured on GB300 (BF16, W = 4, C = 4096/8192, k = 1/3/7, N = 1-256, L2-cold state): within
+    2.5% of the best configuration on average (worst 9%).
+    """
+    work = sequences * channels
+    if work <= 65536:
+        return _compatible_config(ShortConvConfig(256, 1, 1), channels)
+    group_bytes = 4 if work <= 262144 else 16
+    return _compatible_config(ShortConvConfig(128, max(1, group_bytes // element_size), 1), channels)
+
+
+def _cute_short_conv_spec_decode_cuda(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    checkpoint_slots: torch.Tensor,
+    schedule: list[int] | None = None,
+    *,
+    activation: str | None = None,
+) -> torch.Tensor:
+    """Allocate a contiguous output and launch the compiled speculative decode."""
+    validate_spec_decode_inputs(x, weight, state, state_indices, cu_seqlens, checkpoint_slots, reject_aliasing=True)
+    validate_compact_slots(state)
+    validate_contiguous(weight=weight, has_triton_kernel=False)
+    channels, width = weight.shape
+    sequences = cu_seqlens.shape[0] - 1
+    if schedule is None:
+        config = _spec_decode_config(channels, sequences, x.element_size())
+    else:
+        config = ShortConvConfig(*schedule)
+        validate_config(config, channels, "forward_config")
+    if state.data_ptr() % 16:
+        raise ValueError("state storage must be 16-byte aligned for the in-place advance")
+    output = x.new_empty(x.shape)
+    op = CausalConv1dSpecDecode.get_or_build(
+        channels,
+        width,
+        ShortConvConfig(config.threads, config.channels_per_thread, 1),
+        SHORT_CONV_DTYPES[x.dtype],
+        _input_alignment(x, config),
+        _state_alignment(state, config),
+        resolve_activation(activation),
+        _sequence_grid(sequences),
+        # Powers of two up to 8 tokens bound the variants; longer rows take several chunks.
+        min(8, 1 << (checkpoint_slots.shape[1] - 1).bit_length()),
+        requires_int64_abi(x, output, state, state_indices, checkpoint_slots),
+    )
+    _compile_spec_decode(op)(x, align_tensor_base(weight), output, state, state_indices, cu_seqlens, checkpoint_slots)
+    return output
+
+
+torch.library.impl("attn_gym::_cute_short_conv_spec_decode", "CUDA", _cute_short_conv_spec_decode_cuda)
+
+
 def _cute_short_conv_bwd_cuda(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -913,6 +975,18 @@ def _decode_fake(x, weight, state, state_indices, schedule=None, *, activation=N
     validate_decode_inputs(x, weight, state, state_indices, has_initial_state)
     validate_compact_slots(state)
     validate_contiguous(weight=weight)
+    _validate_cuda_input(x, allow_meta=True)
+    resolve_activation(activation)
+    if schedule is not None:
+        validate_config(ShortConvConfig(*schedule), x.shape[1], "forward_config")
+    return x.new_empty(x.shape)
+
+
+@torch.library.register_fake("attn_gym::_cute_short_conv_spec_decode")
+def _spec_decode_fake(x, weight, state, state_indices, cu_seqlens, checkpoint_slots, schedule=None, *, activation=None):
+    validate_spec_decode_inputs(x, weight, state, state_indices, cu_seqlens, checkpoint_slots)
+    validate_compact_slots(state)
+    validate_contiguous(weight=weight, has_triton_kernel=False)
     _validate_cuda_input(x, allow_meta=True)
     resolve_activation(activation)
     if schedule is not None:
