@@ -53,6 +53,18 @@ def test_gdn_recompute(recompute, tmp_path):
     assert "4 verified, 0 refused, 2 uncovered" in result.stdout
 
 
+def test_verdict_must_cover_storage(recompute, tmp_path):
+    """Without its buffer the channel would verify, and the verdict would be about its mbarriers only."""
+    ptx, cert = recompute
+    data = json.loads(cert("gate").read_text())
+    data["channels"][0]["bufs"] = []
+    path = tmp_path / "cert.json"
+    path.write_text(json.dumps(data))
+    result = wdcheck(tmp_path, ptx, path)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "gate: refused\n  the certificate names no storage for this channel" in result.stdout
+
+
 def test_steady_loads_are_asked_for(recompute, tmp_path):
     """A guard on a value from global memory keeps the warp together only if every lane reads the same one."""
     ptx, cert = recompute

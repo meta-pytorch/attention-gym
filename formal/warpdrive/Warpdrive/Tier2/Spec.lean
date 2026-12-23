@@ -80,9 +80,9 @@ inductive Instr where
   | copy (dst w : Addr)
   /-- A bulk copy out of SMEM. -/
   | bulkStore (src : Addr)
-  /-- `a`, `b`: the SMEM operand descriptors, twice the same if the other operand is in TMEM. `mn`: the
-  instruction descriptor makes an operand MN-major. -/
-  | mma (a b : Src) (mn : Bool)
+  /-- `a`, `b`: the SMEM operand descriptors, twice the same if the other operand is in TMEM. `desc`: the instruction
+  descriptor. -/
+  | mma (a b desc : Src)
   | commit (w : Addr)
   | fence (k : Kind)
   /-- `tcgen05.fence::after_thread_sync`, or `::before_thread_sync`. -/
@@ -297,6 +297,9 @@ swizzle atoms from there on, `Launch.span` bytes in all. -/
 def operand (v : Nat) : Nat := 16 * (v % 2 ^ 14) / 1024 * 1024
 def operandOff (l : Launch) (v : Nat) : Nat := operand v - l.base
 
+/-- Bit 15 or 16 of an instruction descriptor makes A or B MN-major. -/
+def mnMajor (desc : Nat) : Bool := desc / 2 ^ 15 % 4 ≠ 0
+
 /-- Where in its first atom the operand starts. -/
 def inAtom (v : Nat) : Nat := 16 * (v % 2 ^ 14) % 1024
 /-- One MMA reads 32 bytes along K of each 128-byte row (`GemmOperand.md`). If the first slice, at byte `x` of its
@@ -364,10 +367,11 @@ def State.ready (s : State) (f : Flight) : Prop :=
 inductive Step (k : Program) : State → Event → State → Prop where
   | loc {s t i q} : t < k.threads → k.code[(s.lane t).pc]? = some i → Local s.launch t i (s.lane t) q →
       Step k s (.step t .quiet) (s.move t q)
-  /-- `bar.sync 0`: every lane of the CTA has reached this one or a later one. -/
+  /-- `bar.sync 0`: every lane of the CTA has reached this one or a later one, or has returned. "Barriers exclusively
+  waiting on arrivals from exited threads are always released" (PTX ISA 9.5 §9.7.14.7). -/
   | sync {s t} : t < k.threads → k.code[(s.lane t).pc]? = some .sync →
       (∀ u < k.threads, (s.lane t).syncs < (s.lane u).syncs ∨
-        ((s.lane u).syncs = (s.lane t).syncs ∧ k.code[(s.lane u).pc]? = some .sync)) →
+        ((s.lane u).syncs = (s.lane t).syncs ∧ k.code[(s.lane u).pc]? = some .sync) ∨ k.code[(s.lane u).pc]? = some .ret) →
       Step k s (.step t .quiet)
         (s.move t { s.lane t with pc := (s.lane t).pc + 1, syncs := (s.lane t).syncs + 1 })
   /-- Lane 0 of a warp broadcasts; the others receive after it did. -/
@@ -480,6 +484,8 @@ structure Profile where
   uniform : Bool
   /-- `Launch.steady` holds. -/
   steady : Bool
+  /-- The MMAs, by program counter, whose instruction descriptor is taken to make no operand MN-major. -/
+  kMajor : List Nat
 
 inductive Cell where
   | smem (x : Nat)
@@ -556,7 +562,9 @@ def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
   | some (.tmemLoad _) | some .tmemStore => F.cover.tmem = true ∧ Unfenced F q
   | some (.bulkStore a) => BadSpan F l (a.eval l t q) (l.bytes q.pc)
   | some (.copy d w) => BadWord F s t w ∨ BadSpan F l (d.eval l t q) (l.bytes q.pc)
-  | some (.mma a b mn) => BadSpan F l (operand (a.eval l t q)) (l.span q.pc).1 ∨
+  | some (.mma a b desc) =>
+    let mn := mnMajor (desc.eval l t q) && !F.kMajor.contains q.pc
+    BadSpan F l (operand (a.eval l t q)) (l.span q.pc).1 ∨
       BadSpan F l (operand (b.eval l t q)) (l.span q.pc).2 ∨ Unfenced F q ∨
       OffRow mn (inAtom (a.eval l t q)) ∨ OffRow mn (inAtom (b.eval l t q))
   -- PTX requires natural alignment.

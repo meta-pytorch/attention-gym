@@ -108,7 +108,7 @@ theorem step_loc {t i q} (H : Closed C k T) (ht : t < k.threads) (hi : k.code[(s
 omit D sz in
 theorem step_sync {t} (H : Closed C k T) (ht : t < k.threads) (hi : k.code[(s.lane t).pc]? = some .sync)
     (all : ∀ u < k.threads, (s.lane t).syncs < (s.lane u).syncs ∨
-      ((s.lane u).syncs = (s.lane t).syncs ∧ k.code[(s.lane u).pc]? = some .sync)) :
+      ((s.lane u).syncs = (s.lane t).syncs ∧ k.code[(s.lane u).pc]? = some .sync) ∨ k.code[(s.lane u).pc]? = some .ret) :
     Holds C k l T (s.move t { s.lane t with pc := (s.lane t).pc + 1, syncs := (s.lane t).syncs + 1 })
       (tr ++ [.step t .quiet]) := by
   have made : 0 < (s.lane t).syncs ∨ ∀ w ∈ C.words, (s.word w).count ≠ 0 := by
@@ -116,15 +116,15 @@ theorem step_sync {t} (H : Closed C k T) (ht : t < k.threads) (hi : k.code[(s.la
     obtain ⟨u, hu, ib⟩ := F.inits w m
     by_cases p : 0 < (s.lane u).syncs
     · exact I.ready u hu p w m
-    · have pc := ((all u hu).resolve_left (by omega)).2
-      obtain ⟨a, next, fit, e, -⟩ := I.lane H hu
-      unfold Plan.step at e; rw [pc] at e; dsimp only at e
-      split at e
-      · rename_i c
-        have ns : a.synced = false := eq_false_of_ne_true fun h => p (fit.synced.mp h)
-        simp only [ns, Bool.false_or, List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq, List.contains_iff_mem] at c
+    · obtain ⟨a, next, fit, e, -⟩ := I.lane H hu
+      -- At `bar.sync` and at `ret` alike, the check asks what the lane owes.
+      have c : C.paid u a = true := by
+        unfold Plan.step at e
+        rcases (all u hu).resolve_left (by omega) with ⟨-, pc⟩ | pc <;> rw [pc] at e <;> dsimp only at e <;> split at e <;>
+          first | assumption | cases e
+      · have ns : a.synced = false := eq_false_of_ne_true fun h => p (fit.synced.mp h)
+        simp only [Plan.paid, ns, Bool.false_or, List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq, List.contains_iff_mem] at c
         exact (fit.inited w m ib).mp ((c w m).resolve_left fun h => h ib)
-      · cases e
   obtain ⟨a, next, fit, e, mem⟩ := I.lane H ht
   obtain ⟨R', B, V⟩ := quiet_core I F t (a := .quiet) (word := s.word)
     (untouched fun c => by cases c <;> exact id) rfl rfl (by simp) (fun _ _ => ⟨rfl, rfl, rfl⟩)

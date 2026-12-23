@@ -136,6 +136,8 @@ structure Plan where
   owners : List (Nat × Nat) := []
   /-- Assume `Launch.steady`. -/
   steady : Bool := false
+  /-- MMAs, by program counter, assumed to have no MN-major operand where their instruction descriptor is unknown. -/
+  kMajor : List Nat := []
   deriving DecidableEq
 
 def Crew.elected (c : Crew) : Bool := c.mech != .threads
@@ -169,6 +171,7 @@ def profile (C : Plan) : Profile where
   fresh := C.fresh
   uniform := C.uniform
   steady := C.steady
+  kMajor := C.kMajor
 
 /-! ## Ghost steps -/
 
@@ -389,11 +392,25 @@ def operandAt (t : Nat) (a : Abs) (mn : Bool) (x : Src) : Except String Nat :=
     if C.size ≤ 16 * c then .error "operand leaves the SMEM window" else
     if OffRow mn (16 * c % 1024) then
       if mn then
-        .error s!"the MN-major MMA operand at offset {16 * c} starts at byte {16 * c % 1024} of its 1 KiB swizzle atom" else
+        .error <| s!"the MMA operand at offset {16 * c} starts at byte {16 * c % 1024} of its 1 KiB swizzle atom, " ++
+          "and the instruction descriptor may make it MN-major" else
       .error <| s!"the MMA operand at offset {16 * c} starts at byte {16 * c % 1024} of its 1 KiB swizzle atom, " ++
         "so its 32-byte K slice is not in row 0"
     else .ok (16 * c / 1024 * 1024)
   | _ => .error "cannot derive the SMEM address in this operand descriptor"
+
+def _root_.Warpdrive.Tier2.Abs.number (a : Abs) (t : Nat) (x : Src) : Except String Nat :=
+  match a.val t x with
+  | some (.const n) => .ok n
+  | _ => .error "cannot derive this operand"
+
+/-- Where both operands of an MMA start. One may be MN-major if the descriptor `desc` says so, or if it is unknown and the
+plan assumes nothing about it. -/
+def operands (t pc : Nat) (a : Abs) (x y desc : Src) : Except String (Nat × Nat) := do
+  let mn := match a.number t desc with
+    | .ok v => mnMajor v
+    | .error _ => !C.kMajor.contains pc
+  return (← C.operandAt t a mn x, ← C.operandAt t a mn y)
 
 /-- `Instr.act` on known values. -/
 def act (t pc : Nat) (a : Abs) : Instr → Except String Act
@@ -403,10 +420,9 @@ def act (t pc : Nat) (a : Abs) : Instr → Except String Act
   | .bulkStore x => do
     let some n := C.bytes.lookup pc | .error "no size for this copy"
     return .bulkStore (← C.offset t a x) n
-  | .mma x y mn => do
+  | .mma x y desc => do
     if a.waited then .error "no tcgen05.fence::after_thread_sync since the channel's wait"
-    let u ← C.operandAt t a mn x
-    let v ← C.operandAt t a mn y
+    let (u, v) ← C.operands t pc a x y desc
     let some n := C.spans.lookup pc | .error "no operand extents for this MMA"
     return .mma u n.1 v n.2
   | .commit w => return .commit (← C.barrier t a w)
@@ -419,10 +435,9 @@ def act (t pc : Nat) (a : Abs) : Instr → Except String Act
   | .store x n => return .store (← C.datum t a x n) n
   | _ => .error "not an access"
 
-def _root_.Warpdrive.Tier2.Abs.number (a : Abs) (t : Nat) (x : Src) : Except String Nat :=
-  match a.val t x with
-  | some (.const n) => .ok n
-  | _ => .error "cannot derive this operand"
+/-- Lane `t` has initialized every mbarrier that is its to initialize. -/
+def paid (t : Nat) (a : Abs) : Bool :=
+  a.synced || C.words.all fun w => C.initBy.lookup w ≠ some t || a.inited.contains w
 
 /-- The states lane `t` can be in after the instruction at `pc`, or why it is refused. -/
 def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except String (List (Nat × Abs)) :=
@@ -430,7 +445,8 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
   | none => .error "control leaves the program"
   | some i => match i with
     | .bad why => .error why
-    | .ret => .ok []
+    -- `bar.sync` does not wait for a lane that returned, so the others would use what this one owes.
+    | .ret => if C.paid t a then .ok [] else .error "returns before bar.sync without initializing its mbarriers"
     | .nop | .meet => .ok [(pc + 1, a)]
     | .tfence true => .ok [(pc + 1, { a with waited := false })]
     | .tfence false => .ok [(pc + 1, { a with loaded := false })]
@@ -453,8 +469,8 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
         if t % 32 = 0 && a.env.lookup r ≠ some v then .error "broadcasts another value than planned"
         else .ok [(pc + 1, { a.put d (some v) with casts := a.casts + 1 })]
     | .sync =>
-      if a.synced || C.words.all fun w => C.initBy.lookup w ≠ some t || a.inited.contains w
-      then .ok [(pc + 1, { a with synced := true })] else .error "reaches bar.sync before initializing its mbarriers"
+      if C.paid t a then .ok [(pc + 1, { a with synced := true })]
+      else .error "reaches bar.sync before initializing its mbarriers"
     | .init x n => do
       let w ← C.barrier t a x
       if C.free w then return [(pc + 1, a)]
@@ -540,7 +556,7 @@ def separate : List Fill → Bool
 
 /-- The layout and the view, on their own. The channel stays in one CTA, each side is one role that joins
 every epoch, producers signal by bytes, commits or arrivals and consumers by commits or arrivals.
-TMEM is one cell, so a channel over it has one stage. -/
+TMEM is one cell, so a channel over it has one stage. A channel without storage would make the claim empty. -/
 def ok (k : Program) : Bool :=
   let V := C.view
   let seat (c : Crew) (l : List Cert.Seat) := match l with
@@ -557,7 +573,7 @@ def ok (k : Program) : Bool :=
   (C.full + 8 * C.depth ≤ C.empty || C.empty + 8 * C.depth ≤ C.full) &&
   C.bufs.all (fun b => 0 < b.2) && disjoint (C.bufs.map fun b => (b.1, b.2 * C.depth)) &&
   C.fills.all (fun f => C.bufs.contains f.buf && 0 < f.bytes && f.start + f.bytes ≤ f.buf.2) && separate C.fills &&
-  (C.producer.mech != .tma || C.fills != []) && (!C.tmem || (C.bufs == [] && C.depth == 1)) &&
+  (C.producer.mech != .tma || C.fills != []) && (!C.tmem || (C.bufs == [] && C.depth == 1)) && (C.tmem || C.bufs != []) &&
   C.words.all (fun w => (C.initBy.lookup w).any (· < k.threads)) && !C.policy.waitSt && V.check C.policy
 
 /-- No key has two values. -/

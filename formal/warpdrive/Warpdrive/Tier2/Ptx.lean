@@ -9,7 +9,8 @@ text:
 * It is closed under refusal. Text outside the grammar fails the whole module; an instruction it does not model becomes
   `Instr.bad`, which is undefined to reach.
 * The tree must print as the very tokens it was read from (`Module.check`), so no rule of the grammar can drop or
-  misread one. What the lexer itself leaves out is blanks and `//` comments.
+  misread one. What the lexer itself leaves out is blanks and `//` comments. Which register or parameter a name stands for
+  is not part of that comparison.
 
 An operation that only writes registers may be left inexact: the table `registerOps` names those. It is some function of
 its operands (`app`) if the decoder can read them all, and arbitrary (`havoc`) otherwise.
@@ -452,10 +453,21 @@ def parse (text : String) : Except Fault Module := do
 
 /-! ## Registers
 
-Every register of the module, of any type, gets its own number. -/
+Every register of the module, of any type, gets its own number. `Module.check` compares spellings and says nothing about
+what a name stands for. That is decided here, by the rules `ptxas` was seen to follow: the innermost block that declares
+a name has it, and a name that ends in digits may be a register of a range `a<4>`, in which `ptxas` reads the digits as a
+number. -/
 
 structure Names where
   locals : List (String × Nat) := []
+  /-- The parameters of the entry. -/
+  params : List String := []
+
+/-- The digits a name ends in. -/
+def digits (s : String) : String := s.takeRightWhile Char.isDigit
+
+/-- To `ptxas`, `a02` and `a4294967298` are register `a2` of a range `a<4>`. -/
+def twisted (s : String) : Bool := let ds := digits s; (ds.length > 1 && ds.startsWith "0") || ds.length > 9
 
 def files : List (String × Nat) :=
   [("%rd", 0), ("%rs", 1), ("%rq", 2), ("%fd", 3), ("%r", 4), ("%p", 5), ("%f", 6), ("%h", 7), ("%b", 8)]
@@ -465,9 +477,14 @@ def Names.find (n : Names) (s : String) : Option Nat :=
   files.findSome? fun (pre, i) => do
     guard (s.startsWith pre)
     let ds := s.drop pre.length
-    -- `%r07` is another name than `%r7` and may not share its number.
-    guard (!ds.isEmpty && ds.all Char.isDigit && (ds == "0" || !ds.startsWith "0"))
+    guard (!ds.isEmpty && ds.all Char.isDigit && !twisted s)
     return 16 * (← ds.toNat?) + i
+
+/-- Whether `s` is some `a` with digits behind it, and a register `a0` is in scope. Then a range `a<4>` may be, and `s` one
+of its registers. -/
+def Names.ranged (n : Names) (s : String) : Bool :=
+  let ds := digits s
+  !ds.isEmpty && (n.locals.lookup (s.dropRight ds.length ++ "0")).isSome
 
 def Names.reg (n : Names) : Operand → Option Nat
   | .atom s => n.find s
@@ -593,13 +610,15 @@ def exact (n : Names) (op : String) (args : List Operand) : Option (List Instr) 
   | ["shfl", "sync", "idx", "b32"], [d, a, .atom "0", .atom "31", .atom "-1"] => return [.cast (← n.reg d) (← n.reg a)]
   | _, _ => none
 
-/-- `ld.param` from a constant address: each register gets a value of the launch. The address must be a
-name. It is not enough that it is no register, or a name that the decoder cannot read would pass for a parameter. -/
+/-- `ld.param` from a constant address: each register gets a value of the launch. The address must be a parameter that no
+register in scope can hide from `ptxas`. It is not enough that the decoder knows no such register. A signed type
+narrower than the register extends the sign, which `mov` does not. -/
 def parameter (n : Names) (op : String) (args : List Operand) : Option (List Instr) := do
   guard (op.startsWith "ld.param.")
   let [d, .address x disp] := args | none
   let w ← bits op
-  guard (identifier x && !x.startsWith "%" && (n.find x).isNone)
+  guard (n.params.contains x && (n.find x).isNone && !n.ranged x)
+  guard (!["s8", "s16", "s32"].contains ((op.splitOn ".").getLast?.getD ""))
   let ds := match d with | .vector rs => rs.map Operand.atom | d => [d]
   let a := disp.elim x (s!"{x}+{·}")
   (ds.mapIdx fun i r => (i, r)).filter (·.2 != .atom "_") |>.mapM fun (i, r) =>
@@ -619,14 +638,6 @@ def shuffles (n : Names) : List String → List Operand → Bool
   | ["shfl", "sync", "down", "b32"], [_, _, _, .atom "31", .atom "-1"]
   | ["shfl", "sync", "bfly", "b32"], [_, _, _, .atom "31", .atom "-1"] => true
   | _, _ => false
-
-/-- Bit 15 or 16 of an instruction descriptor makes A or B MN-major. Of a register that is unknown, and taken for false. A
-literal must be read: `ptxas` knows forms that `literal` does not, such as `0X8000`. -/
-def mnMajor (n : Names) (desc : Operand) : Option Bool :=
-  match n.src 32 desc with
-  | some (.imm n) => some (n / 2 ^ 15 % 4 ≠ 0)
-  | some (.reg _) => some false
-  | _ => none
 
 /-- Memory and synchronization. -/
 def effectful (n : Names) (op : String) (args : List Operand) : Option (List Instr) := do
@@ -660,7 +671,8 @@ def effectful (n : Names) (op : String) (args : List Operand) : Option (List Ins
       let b := Src.reg (← n.reg b)
       -- `[a]` is an operand in TMEM.
       let a ← match a with | .address .. => (n.addr a).map fun _ => b | _ => (n.reg a).map .reg
-      return [.mma a b (← mnMajor n desc)]
+      -- A literal must be read: `ptxas` knows forms that `literal` does not, such as `0X8000`.
+      return [.mma a b (← n.src 32 desc)]
     if op.startsWith "tcgen05.ld.sync.aligned." then return [.tmemLoad (← dests)]
     if op.startsWith "tcgen05.st.sync.aligned." then return [.tmemStore]
     if op.startsWith "tcgen05.alloc.cta_group::1." then return [.store (← args.head?.bind n.addr) 4]
@@ -726,8 +738,9 @@ structure Body where
   /-- Enclosing `{ }` blocks, innermost first. -/
   blocks : List (Nat × List (String × Nat)) := []
   opened : Nat := 0
+  params : List String
 
-def Body.names (b : Body) : Names := ⟨b.blocks.flatMap (·.2)⟩
+def Body.names (b : Body) : Names := ⟨b.blocks.flatMap (·.2), b.params⟩
 
 def Body.label (b : Body) (l : String) : String :=
   if l.startsWith "$" then l else s!"{(b.blocks.head?.map (·.1)).getD 0}/{l}"
@@ -751,17 +764,19 @@ def Body.instruction (b : Body) (guard : Option (Nat × Bool)) (op : String) (ar
 
 /-- Whether a nested block may declare the register `s`. The decoder reads the SMEM window and the special registers by
 name in every scope, so no declaration may take such a name. Of the names with a `%`, only those in `files` are known
-to be no special register. -/
+to be no special register. Next to a range `a<4>` in a block, `ptxas` takes `a02` for `a2`, though `a02` is declared
+around it. -/
 def declarable (s : String) : Bool :=
-  identifier s && s != shmem && (!s.startsWith "%" || (({} : Names).find s).isSome)
+  identifier s && s != shmem && !twisted s && (!s.startsWith "%" || (({} : Names).find s).isSome)
 
-/-- The names a nested block declares by `a`, or by `a<4>`: `a0` to `a3`. -/
+/-- The names a nested block declares by `a`, or by `a<4>`: `a0` to `a3`. Of a range `a1<2>`, `ptxas` never finds `a10`: it
+looks for a range `a` with a register 10, also in the blocks around. -/
 def Declared.spread (d : Declared) : Option (List String) :=
   match d.count with
   | none => some [d.name]
   | some n => do
     let n ← literal 32 n
-    guard (n ≤ 64 && !d.name.startsWith "%")
+    guard (0 < n && n ≤ 64 && !d.name.startsWith "%" && !d.name.back.isDigit)
     return (List.range n).map fun i => s!"{d.name}{i}"
 
 /-- The entry may declare ranges only, such as `%r<8>`: `Names.reg` numbers their registers by name. A nested
@@ -885,7 +900,7 @@ def decode (text : String) : Except String Program := do
     if k == 0 then why else s!"line {k}: {why} {((text.splitOn "\n").getD (k - 1) "").trim}"
   let some n := m.after.findSome? threads | .error "no one-dimensional .reqntid"
   if !m.before.any (· matches .shared "1024" ".b8" "__dynamic_shmem__0") then .error "no 1 KiB-aligned dynamic SMEM window"
-  let b ← m.body.foldlM Body.step {}
+  let b ← m.body.foldlM Body.step { params := m.params.map (·.name) }
   let source := b.items.map (·.2)
   let code ← (steer (← b.link)).mapError fun i => s!"line {(source.getD i (0, "")).1}: no path from here returns"
   return { threads := n, code, source }

@@ -29,6 +29,11 @@ the tree, it prints it and compares the result with the tokens of the text, one 
 rule of the grammar can drop or misread a token. Only the lexer can lose text, and it leaves out blanks and `//` comments.
 An operand with a form feed in it is kept as raw tokens, which no instruction can match.
 
+The comparison covers spelling only. It does not cover name resolution: which register or parameter a name stands for is a
+separate, trusted step. It follows what `ptxas` 13.3 does. A register belongs to the innermost block that declares it. A name
+that ends in digits may be a register of a range: `ptxas` splits off all the digits and reads them as a number that wraps, so
+`a02` and `a4294967298` are register `a2` of `a<4>`, and `a10` is never a register of `a1<2>`.
+
 What the grammar does not know is exit 2. That covers block comments, `,,`, a missing comma, sums, a blank inside an
 opcode such as `bar.sync .aligned`, no blank behind one such as `add.s32%r1, ...`, and any character outside ASCII that is not
 in a comment or a string. A statement must end its line, except in a block that opens on the same line, such as
@@ -39,13 +44,16 @@ such a name another meaning:
 
 - In the entry it accepts only ranges such as `.reg .b32 %r<41>;`, with a prefix that NVVM uses.
 - In a nested block it accepts single registers and short ranges such as `a<4>` with a plain name, or single ones with such
-  a prefix and a number without leading zeros. An inner `%r7` is a register of its own. The window's name is refused, and
-  so is every other `%` name.
+  a prefix and a number. An inner `%r7` is a register of its own. The window's name is refused, and so is every other `%`
+  name. So are a range whose prefix ends in a digit, such as `a1<2>`, and a name whose last digits have a leading zero
+  or are more than nine.
 - Any other declaration in the body, such as `.shared` or `.param`, is unreadable. So is a parameter that takes one
   of these names.
 
-An `ld.param` reads a value that every lane shares only if its address is a plain name that is no register, with or
-without an offset. From any other address it reads an unknown value.
+An `ld.param` reads a value that every lane shares only if its address is the name of a declared parameter of the entry, with
+or without an offset, and no register in scope can take that name. A register can if it has the same name, or if the
+name is the prefix of a range in scope with digits behind it, such as `a02` or `a7` next to `a<4>`. From any other
+address the load reads an unknown value. So does a load of type `.s8`, `.s16` or `.s32`, which may extend the sign.
 
 The module may hold one entry and nothing else that matters to it:
 
@@ -99,12 +107,17 @@ Beside barrier misuse and accesses outside the window:
   decides when one side can return without the instruction and the other cannot (control dependence, closed
   under itself; `steer` in the decoder). So does a branch that picks which instruction computes a value that such a guard
   is made of. A guard `@p` on an aligned instruction is refused outright.
+- **Mbarriers that nobody initialized.** A wait, arrival or commit on such an mbarrier is undefined. `bar.sync` alone does
+  not rule it out: "Barriers exclusively waiting on arrivals from exited threads are always released" (PTX ISA 9.5
+  §9.7.14.7, `exit`), and `ret` in an entry ends the thread too. So `bar.sync` passes when every lane of the CTA has reached
+  it or has returned, and a lane that still owes an `mbarrier.init` may neither pass it nor return ahead of it.
 - **Natural alignment.** An `ld.shared` or `st.shared` of `n` bytes needs an address that `n` divides, and an
   mbarrier one that 8 divides.
 - **MMA operands in row 0.** One MMA reads 32 bytes along K of each 128-byte row, from 1 KiB swizzle atoms
   ([GemmOperand.md](GemmOperand.md)). Its operand must start at most 96 bytes into an atom. From any later start its
   rows would spill into the atom after the extent, which the check counts from the atom's first byte. If the
-  instruction descriptor makes an operand MN-major, both must start with their atom. This takes 128-byte swizzle.
+  instruction descriptor makes an operand MN-major, both must start with their atom. The descriptor may be a literal or a
+  register whose value the check derives, such as one set by `mov.b32`. This takes 128-byte swizzle.
 - **Barrier words in a stage.** `mbarrier.init` writes the 8 bytes at its address. Those bytes, and the operand of
   every other barrier instruction, must miss each stage the channel covers.
 
@@ -130,8 +143,10 @@ A loop of unknown length may hold aligned instructions if its guard is such a fo
    starts, or to the end of the stage, and an operand's extent to reach the end of its stage. The buffers and the window size
    come from the certificate; for a ring that names no buffer, that is its declared bytes per stage, placed by its first copy.
    Nothing compares the bytes with the copy's tensor map, or an extent with the M, N and K of the MMA's instruction
-   descriptor. The major-ness is read from an instruction descriptor that is a literal. If it is a register, both operands are taken
-   to be K-major. Nothing reads the swizzle mode from the operand descriptors; it is taken to be 128 bytes.
+   descriptor. The major-ness comes from the instruction descriptor if the check can derive its value. If it cannot and an
+   operand starts inside an atom, the MMA is taken to have no MN-major operand, and the verdict prints that as a premise
+   of its own (`Profile.kMajor`). `Gemm()` needs this: it picks the descriptor by two flags among its parameters. Nothing
+   reads the swizzle mode from the operand descriptors; it is taken to be 128 bytes.
 6. **The launch domain:** a 1 KiB-aligned SMEM window in the first 256 KiB; lanes numbered so that a lane's warp is
    `%tid.x / 32` and its `%laneid` is `%tid.x % 32`, which PTX does not promise; an `elect.sync` that always picks
    the same lane of a warp; and parameters and `%ctaid` that read the same in every lane.
@@ -152,7 +167,9 @@ Some instructions have no effect in the semantics:
 Those that are `.aligned` must still be run by a whole warp together.
 
 The certificate, the exporter and the search are not trusted. An error there can cause a refusal, or a
-verdict about different storage than intended: `Profile` takes the channel's offsets from the certificate.
+verdict about different storage than intended: `Profile` takes the channel's offsets from the certificate. Each verdict
+therefore prints what it covers: the offsets of the mbarriers, and the byte ranges of the stages or the TMEM allocation. A
+channel for which the certificate names no storage is refused.
 
 ### Assumptions
 
@@ -211,6 +228,7 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | `ld.shared.b16` at an odd offset (`second` only) | the `ld.shared` | not aligned to 2 bytes |
 | One more `shfl.sync` that is guarded, from lane 1 or in `.up` mode (`second` only) | that `shfl.sync` | guarded, or unmodeled instruction |
 | A guarded `vote.sync`, or `setmaxnreg.try_inc` (`second` only) | that instruction | guarded, or unmodeled instruction |
+| Warp 0 returns before its `mbarrier.init` if a parameter is 7 (`second` only) | the `ret` | returns before `bar.sync` without initializing its mbarriers |
 
 | Change to `Gemm()` | Channel | Reason |
 | --- | --- | --- |
@@ -233,6 +251,11 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | `ld.shared.b32` at offset 66, `st.shared.b32` at 74, `mbarrier.init` at 76 | both | not aligned |
 | `mbarrier.init` at offset 1024, in the first A stage | `ab` | overlaps the channel's stages |
 | Third MMA's A at +36, +56 or +7 descriptor units instead of +4, or its B at +32 (one unit is 16 bytes) | both | its 32-byte K slice is not in row 0 |
+| Warp 0 returns before its `mbarrier.init` if a parameter is 7 | both | returns before `bar.sync` without initializing its mbarriers |
+| The instruction descriptor is 136381584, from a `mov.b32` or from `mov.b32` and `or.b32` | both | an operand starts inside its atom, and may be MN-major |
+| Lane 0 branches around the first `tcgen05.ld.sync.aligned`, by an `ld.param` from `[a02]` or `[a2]` next to `a<4>`, where `a2` holds `%laneid`, also if a parameter has that name | both | cannot show that the lanes agree |
+| That branch depends on an `ld.param` from a name that is no parameter, or of type `.s8`, `.s16` or `.s32` | both | cannot show that the lanes agree |
+| A write to `%r4294967455`, which is `%r159` to `ptxas` | both | unreadable operands |
 | Commit to the next stage's EMPTY word, "repaired" in a nested block that declares its own `%r159` | `ab` | signals another mbarrier than its stage's |
 | The same with `.reg .b32 %r<2000>` in the nested block | module | parameterized declaration in a nested block |
 | The wrong word computed by a statement behind `.reg` or `.pragma`, or before a label, on one line | module | cannot read the line |
@@ -249,6 +272,7 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | No FULL wait before the V reads | `v` | the first `ldmatrix` | loads the stage without holding it |
 | No EMPTY arrive for V | `v` | the next wait | waits again while it holds a stage |
 | No phase flip in V's consumer | `v` | its second-lap wait | its next stage needs another parity |
+| No buffer for the gate in the certificate | `gate` | | the certificate names no storage |
 | `@p` on a V read | `v` | the `ldmatrix` | guarded aligned instruction |
 | Lane 0 branches around a V read | `v` | that branch | the warp's lanes part |
 | A V read 8 bytes further | `v` | the `ldmatrix` | not aligned to 16 bytes |
@@ -273,6 +297,8 @@ operands and guards from a tree and check that the comparison with the text noti
 | Declaration added to `reuse-second` (exit 2) | Reason |
 | --- | --- |
 | `__dynamic_shmem__0` or `%laneid` as a register of a nested block | a nested block may not declare it |
+| The wrong stage address in `a10`, in a block with `a1<2>` inside one with `a<14>`, where it is `a10` of `a<14>` | parameterized declaration in a nested block |
+| The wrong stage address in `a02` or `a4294967298`, "repaired" in a block with `a<4>`, where it is `a2` | a nested block may not declare it |
 | `__dynamic_shmem__0` as a register of the entry | the entry may declare only ranges |
 | `__dynamic_shmem__0` as a `.shared` variable of the entry, or `%laneid` behind a label, where no lane passes | cannot read the line |
 | `__dynamic_shmem__0` as a parameter | takes the name of the SMEM window |
@@ -312,9 +338,9 @@ no kernel takes longer than 13 s.
 | `gdn_recompute` | 4: `k`, `tinv`, `v`, `gate` | 0 | 2 | One signal per warp. |
 | `gdn_summary` | 3: `k`, `tinv`, `v` | 2 | 1 | `trip_m`, `trip_h`: the MMAs of its loop do not follow the certified role on some abstract path. |
 | `gdn_bprop_summary` | 2: `tinv`, `a_tile` | 6 | 3 | Phases that depend on how two loop counts relate; threads that write the TMEM they hand over. |
-| `gdn_bprop` | 0 | 5 | 11 | SMEM addresses the value domain cannot derive; three unmodeled instructions (`cp.async.ca`, `cp.async.mbarrier.arrive.noinc`, an `shfl.sync.idx` form). |
+| `gdn_bprop` | 0 | 5 | 11 | Three channels without named storage; SMEM addresses the value domain cannot derive; three unmodeled instructions (`cp.async.ca`, `cp.async.mbarrier.arrive.noinc`, an `shfl.sync.idx` form). |
 | `gdn_prefill` | 0 | 2 | 14 | Raw code that drives an end of eight rings; barrier addresses from a loaded count. |
-| `kda_bprop` | 0 | 6 | 13 | Ring cursors computed as a loaded count mod the depth; too many states. |
+| `kda_bprop` | 0 | 6 | 13 | Four channels without named storage; ring cursors computed as a loaded count mod the depth; too many states. |
 | `kda_bprop_summary` | 0 | 2 | 7 | One signal per warp; an MN-major operand that starts in the middle of a 1 KiB atom. |
 | `kda_prep_prefill` | 0 | 1 | 4 | Too many states. |
 | `kda_recompute`, `kda_prefill`, `kda_summary` | 0 | 0 | 25 | One signal per warp, sides of more than one role, barrier pointers handed out. |

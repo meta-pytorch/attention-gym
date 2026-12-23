@@ -202,6 +202,34 @@ theorem operand_sound (W : Window l C.size) (sz : 0 < C.size) (H : Env.sound l C
     rw [p]; exact ⟨by unfold operand; rw [v]; omega, nr⟩
   · cases h
 
+theorem operands_sound (W : Window l C.size) (sz : 0 < C.size) (H : Env.sound l C.size a.env (s.lane t)) {x y desc : Src}
+    {pc : Nat} {w : Nat × Nat} (h : C.operands t pc a x y desc = .ok w) :
+    let mn := mnMajor (desc.eval l t (s.lane t)) && !C.kMajor.contains pc
+    (operand (x.eval l t (s.lane t)) = l.base + w.1 ∧ operandOff l (x.eval l t (s.lane t)) = w.1 ∧
+      ¬ OffRow mn (inAtom (x.eval l t (s.lane t)))) ∧
+    (operand (y.eval l t (s.lane t)) = l.base + w.2 ∧ operandOff l (y.eval l t (s.lane t)) = w.2 ∧
+      ¬ OffRow mn (inAtom (y.eval l t (s.lane t)))) := by
+  unfold Plan.operands at h
+  simp only [bind, Except.bind, pure, Except.pure] at h
+  split at h; · cases h
+  rename_i u hu
+  split at h <;> cases h
+  rename_i v hv
+  obtain ⟨x1, x2, x3⟩ := operand_sound W sz H hu
+  obtain ⟨y1, y2, y3⟩ := operand_sound W sz H hv
+  -- What the check took for MN-major covers what is.
+  have weaken : ∀ {mn mn' : Bool} {p : Nat}, (mn' = true → mn = true) → ¬ OffRow mn p → ¬ OffRow mn' p := by
+    intro mn mn' p imp h
+    cases mn <;> cases mn' <;> simp_all [OffRow]
+  have may : (mnMajor (desc.eval l t (s.lane t)) && !C.kMajor.contains pc) = true →
+      (match a.number t desc with | .ok v => mnMajor v | .error _ => !C.kMajor.contains pc) = true := by
+    intro h
+    rw [Bool.and_eq_true] at h
+    split
+    · rename_i e; rw [← number_sound sz H e]; exact h.1
+    · exact h.2
+  exact ⟨⟨x1, x2, weaken may x3⟩, ⟨y1, y2, weaken may y3⟩⟩
+
 theorem put_sound {q : Lane} {d x : Nat} {v : Option AVal} (H : Env.sound l C.size a.env q) (k : Knows l C.size v x) :
     Env.sound l C.size (a.put d v).env (q.put d x) := by
   intro r u h
@@ -422,15 +450,14 @@ theorem act_sound {s : State} {t : Nat} {a : Abs} {i : Instr} {b : Act} (D : Dom
     split at h <;> cases h
     rename_i y hy
     simp only [Instr.act, (offset_sound W sz H hy).2.1, D.copies _ (lookup_mem hn)]
-  case mma x y mn =>
+  case mma x y desc =>
     split at h; · cases h
     split at h <;> try cases h
-    rename_i u hu
-    split at h <;> try cases h
-    rename_i v hv
+    rename_i w hw
     split at h <;> cases h
     rename_i n hn
-    simp only [Instr.act, (operand_sound W sz H hu).2.1, (operand_sound W sz H hv).2.1, D.operands _ (lookup_mem hn)]
+    obtain ⟨hx, hy⟩ := operands_sound W sz H hw
+    simp only [Instr.act, hx.2.1, hy.2.1, D.operands _ (lookup_mem hn)]
   case commit w =>
     split at h <;> cases h
     rename_i x hx; simp only [Instr.act, (offset_sound W sz H (barrier_sound W sz H hx).1).2.1]
@@ -621,25 +648,24 @@ theorem step_safe {s : State} {g : Ghost} {t : Nat} {a : Abs} {lead next} (D : D
     · exact good hw ((perform_word dp hg rfl).imp id fun c => ⟨c.1, sy c.2⟩) h
     · rw [sl, D.copies _ (lookup_mem hn)] at h
       exact clear_span (offset_sound W sz H.env hy).1 (perform_clear hg) h
-  · rename_i x y mn hi
+  · rename_i x y desc hi
     obtain ⟨b, g', hb, hg, -, -⟩ := step_act hi rfl h
     simp only [Plan.act, bind, Except.bind, pure, Except.pure] at hb
     split at hb; · cases hb
     rename_i nw
     split at hb <;> try cases hb
-    rename_i u hu
-    split at hb <;> try cases hb
-    rename_i v hv
+    rename_i w hw
     split at hb <;> cases hb
     rename_i n hn
     have c := perform_clear hg
+    obtain ⟨hx, hy⟩ := operands_sound W sz H.env hw
     rw [sl, D.operands _ (lookup_mem hn)]
     rintro (h | h | ⟨w, h, m⟩ | h | h)
-    · exact clear_span (operand_sound W sz H.env hu).1 c.1 h
-    · exact clear_span (operand_sound W sz H.env hv).1 c.2 h
+    · exact clear_span hx.1 c.1 h
+    · exact clear_span hy.1 c.2 h
     · exact H.fenced.waited (eq_false_of_ne_true nw) w h m
-    · exact (operand_sound W sz H.env hu).2.2 h
-    · exact (operand_sound W sz H.env hv).2.2 h
+    · exact hx.2.2 h
+    · exact hy.2.2 h
   · rename_i ds x n hi
     obtain ⟨b, g', hb, hg, -, -⟩ := step_act hi rfl h
     simp only [Plan.act, bind, Except.bind, pure, Except.pure] at hb

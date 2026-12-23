@@ -308,13 +308,13 @@ registers that took too many values. -/
             pc := min pc pc'
   return .ok (s, { states := T, size := T.foldl (fun n xs => n + xs.length) 0 }, lost)
 
-/-- Registers a lane walk must know at an instruction: SMEM addresses, branches, broadcasts, and the parity and the count
-at a barrier that `ours` names. -/
+/-- Registers a lane walk must know at an instruction: SMEM addresses, instruction descriptors, branches, broadcasts, and
+the parity and the count at a barrier that `ours` names. -/
 def needs (ours : Nat → Bool) (pc : Nat) : Instr → List Nat
   | .init a x => srcs [a.reg, x]
   | .wait _ a x | .arrive _ a x | .expect _ a x => srcs (if ours pc then [a.reg, x] else [a.reg])
   | .copy a w => srcs [a.reg, w.reg]
-  | .mma a b _ => srcs [a, b]
+  | .mma a b desc => srcs [a, b, desc]
   | .commit a | .bulkStore a | .load _ a _ | .store a _ => srcs [a.reg]
   | .br (some (p, _)) .. | .steer p .. => [p]
   | .cast _ a => [a]
@@ -342,6 +342,10 @@ def learn (k : Program) (C : Plan) (t pc : Nat) (a : Abs) : Plan :=
       { C with owners := (List.range ((n + 3) / 4)).foldl (fun os i =>
         if (os.lookup (x / 4 + i)).isSome then os else (x / 4 + i, t) :: os) C.owners }
     | _ => C
+  -- Assume what an unknown descriptor makes of the operands only where it matters.
+  | some (.mma x y desc) =>
+    if C.kMajor.contains pc || (a.number t desc).isOk || (C.operands t pc a x y desc).isOk then C
+    else { C with kMajor := pc :: C.kMajor }
   | _ => C
 
 /-! ## What the elected lanes do, whatever the channel -/
@@ -387,9 +391,9 @@ def Sites.see (S : Sites) (C : Plan) (t pc : Nat) (a : Abs) (i : Option Instr) :
   | some (.wait _ x _) | some (.arrive _ x _) | some (.expect _ x _) | some (.init x _) | some (.commit x) =>
       seen x fun x => { S with words := S.words.insert (pc, x) }
   | some (.load _ x _) | some (.store x _) => seen x fun x => { S with data := S.data.insert (pc, x) }
-  | some (.mma x y mn) => match C.operandAt t a mn x, C.operandAt t a mn y with
-    | .ok x, .ok y => { S with mmas := S.mmas.insert (pc, x, y) }
-    | _, _ => S
+  | some (.mma x y desc) => match C.operands t pc a x y desc with
+    | .ok (x, y) => { S with mmas := S.mmas.insert (pc, x, y) }
+    | .error _ => S
   | _ => S
 
 /-- Walk the first lane of each warp, elected, past whatever stops it. -/
@@ -513,7 +517,8 @@ def _root_.Warpdrive.Tier2.Plan.copy (C fresh : Plan) : Plan := { C with
   spans := C.spans.map fun x => pair x.1 (pair x.2.1 x.2.2)
   casts := C.casts.map (·.map value)
   fills := C.fills.map fun f => fill (pair f.buf.1 f.buf.2) f.start f.bytes
-  owners := pairs C.owners }
+  owners := pairs C.owners
+  kMajor := C.kMajor.map (·) }
 
 def Guide.copy (G : Guide) : Guide where
   keep := G.keep.map (·.map (·))

@@ -151,6 +151,8 @@ def test_reuse_kernels(kernel, tmp_path):
         assert result.returncode == 0, result.stdout + result.stderr
         assert f"{channel}: verified\n  assumes nothing beyond the PTX fragment\n" in result.stdout
         assert "1 verified, 0 refused, 0 uncovered" in result.stdout
+        assert "covers the FULL mbarriers at SMEM offsets 0, 8 and the EMPTY ones at 16, 24\n" in result.stdout
+        assert "covers SMEM bytes [128, 16512), in 2 stages\n" in result.stdout
 
 
 def test_read_after_release(kernel, tmp_path):
@@ -181,6 +183,42 @@ def test_broken_reuse_kernels(kernel, tmp_path, name, channel, mutant):
     ptx, cert = kernel(name)
     ptx = edit(ptx)
     refuses(wdcheck(tmp_path, ptx, cert), ptx, channel, site, why)
+
+
+def early_exit(warp: str, parameter: str, end: str) -> str:
+    """Warp 0, which initializes the mbarriers, returns ahead of that if a parameter is 7."""
+    return f"""{{
+.reg .pred first, seven;
+setp.eq.b32 first, {warp}, 0;
+setp.eq.b32 seven, {parameter}, 7;
+and.pred first, first, seven;
+@first bra {end};
+}}
+"""
+
+
+EXIT = {
+    "second": ("tiles", early_exit("%r2", "%r9", "$L__BB0_19"), "\tsetp.ne.b32 \t%p1, %r2, 0;\n"),
+    "gemm": ("ab", early_exit("%r6", "%r160", "$L__BB0_571"), "\tsetp.ne.b32 \t%p13, %r6, 0;\n"),
+}
+
+
+@pytest.mark.parametrize("name", EXIT)
+def test_exit_releases_bar_sync(kernel, tmp_path, name):
+    """``bar.sync`` waits for no lane that returned, so the other warps would use mbarriers that nobody initialized."""
+    channel, block, site = EXIT[name]
+    ptx, cert = kernel(name)
+    ptx = swap(site, block + site)(ptx)
+    why = "returns before bar.sync without initializing its mbarriers"
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, channel, "ret;", why)
+
+
+def test_exit_after_bar_sync(kernel, tmp_path):
+    """The same block behind ``bar.sync`` breaks nothing."""
+    ptx, cert = kernel("second")
+    site = "\tbar.sync \t0;\n"
+    result = wdcheck(tmp_path, swap(site, site + EXIT["second"][1])(ptx), cert)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 UNMODELED = {
@@ -214,6 +252,11 @@ def test_gemm(kernel, tmp_path):
     assert "ab: verified\n  assumes asyncRelay, mmaReuse, freshParity, uniformWait\n" in result.stdout
     assert "acc: verified\n  assumes freshParity, uniformWait\n  one lap: " in result.stdout
     assert "2 verified, 0 refused, 0 uncovered" in result.stdout
+    assert "covers SMEM bytes [1024, 50176), [50176, 148480), in 3 stages\n" in result.stdout
+    assert "covers the TMEM allocation\n" in result.stdout
+    assert re.search(
+        r"premise: the MMA at line \d+ has no MN-major operand; its instruction descriptor is", result.stdout
+    )
 
 
 def third_mma(start: str, units: int) -> tuple[str, str]:
@@ -221,6 +264,7 @@ def third_mma(start: str, units: int) -> tuple[str, str]:
 
 
 EMPTY_WORD = "\tadd.s32 \t%r159, %r999, 24;\n"
+DESCRIPTOR = "\tor.b32 \t%r156, %r1004, %r1003;\n"
 
 
 def wrong_word(repair: str) -> str:
@@ -311,6 +355,15 @@ GEMM = {
     "a_in_row_7": (swap(*third_mma("%r1024, %r154", 56)), "ab", "tcgen05.mma", "starts at byte 896 of its 1 KiB"),
     "b_in_row_4": (swap(*third_mma("%r1022, %r155", 32)), "ab", "tcgen05.mma", "starts at byte 512 of its 1 KiB"),
     "a_crosses_row_0": (swap(*third_mma("%r1024, %r154", 7)), "ab", "tcgen05.mma", "starts at byte 112 of its 1 KiB"),
+    # The operands of the second MMA start inside an atom, and these descriptors make one of them MN-major.
+    "mn_major_register": (
+        *(swap(DESCRIPTOR, "\tmov.b32 %r156, 136381584;\n"), "ab", "tcgen05.mma"),
+        "the instruction descriptor may make it MN-major",
+    ),
+    "mn_major_computed": (
+        *(swap(DESCRIPTOR, "\tmov.b32 %r156, 136316048;\n\tor.b32 %r156, %r156, 65536;\n"), "ab", "tcgen05.mma"),
+        "the instruction descriptor may make it MN-major",
+    ),
     # The commit signals stage i + 1. A repair in a nested block writes another register of the same name.
     "shadowed_repair": (
         swap(EMPTY_WORD, wrong_word(".reg .b32 %r159;\nadd.s32 %r159, %r1, 24;")),
@@ -361,6 +414,20 @@ add.s32 %r29, __dynamic_shmem__0, %r28;
 WINDOW = "\tmov.b32 \t%r10, __dynamic_shmem__0;\n"
 
 
+def nested_write(outer: str, inner: str, name: str, *offsets: str) -> str:
+    """Take the stage's address from ``name`` of the outer block, after a block that writes to the same name."""
+    return f"""{{
+.reg .b32 {outer};
+add.s32 {name}, %r1, {offsets[0]};
+{{
+.reg .b32 {inner};
+add.s32 {name}, %r1, {offsets[1]};
+}}
+mov.b32 %r29, {name};
+}}
+"""
+
+
 def commit_through(name: str, *declarations: str) -> str:
     """Compute the wrong EMPTY word in %r2000 and the right one in %r02000, then commit through name."""
     lines = *declarations, "add.s32 %r2000, %r999, 32;", "add.s32 %r02000, %r999, 24;"
@@ -396,6 +463,20 @@ HIDDEN = {
         *("second", STAGE),
         OTHER_WINDOW,
         "a nested block may not declare __dynamic_shmem__0",
+    ),
+    # To ptxas the inner a10 is register 10 of a<14>, so the wrong address lands in the outer block.
+    "range_ends_in_digit": (
+        *("second", STAGE, nested_write("a<14>", "a1<2>", "a10", "%r28", "8192")),
+        "a parameterized register declaration in a nested block is not modeled",
+    ),
+    # The inner a02 and a4294967298 are register 2 of a<4>, so the right address never leaves the inner block.
+    "padded_around_range": (
+        *("second", STAGE, nested_write("a02", "a<4>", "a02", "8192", "%r28")),
+        "a nested block may not declare a02",
+    ),
+    "wrapped_around_range": (
+        *("second", STAGE, nested_write("a4294967298", "a<4>", "a4294967298", "8192", "%r28")),
+        "a nested block may not declare a4294967298",
     ),
     # No lane initializes the barriers.
     "nested_laneid": (
@@ -555,6 +636,53 @@ setp.eq.b32 p, value, 0;
     ptx = around_load(head, "SKIP:\n")(ptx)
     why = "cannot show that the warp's lanes go the same way here"
     refuses(wdcheck(tmp_path, ptx, cert), ptx, "acc", "@p bra SKIP", why)
+
+
+def guard_from(load: str, *declarations: str) -> Callable[[str], str]:
+    """Skip the first ``tcgen05.ld`` by a value that ``load`` puts into a register."""
+    head = "\n".join((".reg .b32 value;", ".reg .pred p;", *declarations, load, "setp.eq.b32 p, value, 0;"))
+    return around_load(f"{head}\n@p bra SKIP;\n", "SKIP:\n")
+
+
+LANE_IN_RANGE = ".reg .b32 a<4>;", "mov.u32 a2, %laneid;"
+
+
+@pytest.mark.parametrize("parameter", [False, True])
+@pytest.mark.parametrize("name", ["a02", "a2"])
+def test_register_passes_for_no_parameter(kernel, tmp_path, name, parameter):
+    """ptxas takes a02 for register a2 of a<4>, whether or not a parameter has that name. Here it holds the lane."""
+    ptx, cert = kernel("gemm")
+    if parameter:
+        ptx = swap("\n)\n.reqntid", f",\n\t.param .b32 {name}\n)\n.reqntid")(ptx)
+    ptx = guard_from(f"ld.param.b32 value, [{name}];", *LANE_IN_RANGE)(ptx)
+    why = "cannot show that the warp's lanes go the same way here"
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "acc", "@p bra SKIP", why)
+
+
+@pytest.mark.parametrize("kind,known", [("b8", True), ("u16", True), ("s8", False), ("s16", False), ("s32", False)])
+def test_parameter_types(kernel, tmp_path, kind, known):
+    """A parameter keeps the warp together. A signed one may extend its sign, which is not modeled."""
+    ptx, cert = kernel("gemm")
+    ptx = swap("\n)\n.reqntid", ",\n\t.param .b32 flag\n)\n.reqntid")(ptx)
+    result = wdcheck(tmp_path, ptx := guard_from(f"ld.param.{kind} value, [flag];")(ptx), cert)
+    if known:
+        assert result.returncode == 0, result.stdout + result.stderr
+    else:
+        refuses(result, ptx, "acc", "@p bra SKIP", "cannot show that the warp's lanes go the same way here")
+
+
+def test_unknown_name_is_no_parameter(kernel, tmp_path):
+    ptx, cert = kernel("gemm")
+    ptx = guard_from("ld.param.b32 value, [flag];")(ptx)
+    why = "cannot show that the warp's lanes go the same way here"
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "acc", "@p bra SKIP", why)
+
+
+def test_wrapped_register(kernel, tmp_path):
+    """The first group signals the wrong EMPTY word: 4294967455 is 2**32 + 159."""
+    ptx, cert = kernel("gemm")
+    ptx = swap(EMPTY_WORD, EMPTY_WORD + "\tadd.s32 %r4294967455, %r999, 32;\n")(ptx)
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "ab", "add.s32", "unreadable operands of add.s32")
 
 
 DEALLOC = "\ttcgen05.dealloc.cta_group::1.sync.aligned.b32"

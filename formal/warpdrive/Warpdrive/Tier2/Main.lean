@@ -126,11 +126,6 @@ def at_ (k : Program) (pc : Nat) : String :=
   | some (line, text) => s!"line {line}: {text.map fun c => if c.isWhitespace then ' ' else c}"
   | none => "end of program"
 
-def major (k : Program) (pc : Nat) : String :=
-  match k.code[pc]? with
-  | some (.mma a b mn) => if mn then "one of them MN-major," else if a == b then "K-major" else "both K-major"
-  | _ => ""
-
 /-- A channel of the program in `text` with a proof of what its verdict claims. -/
 structure Accepted (text : String) (k : Program) where
   plan : Plan
@@ -145,6 +140,8 @@ def judge {text : String} {k : Program} (read : Ptx.decode text = .ok k) (bufs :
     Except (List String) (Accepted text k) :=
   if !(c.plan.view.check c.plan.policy) then
     .error ((c.plan.view.explain c.plan.policy).map ("the certificate itself fails: " ++ ·)) else
+  if !c.plan.tmem && c.plan.bufs.isEmpty && c.tx.isNone then
+    .error ["the certificate names no storage for this channel, so a verdict would cover none"] else
   match script with
   | .error (pc, why) => .error [at_ k pc, s!"lane 0: {why}"]
   | .ok (script, steady) =>
@@ -157,15 +154,27 @@ def judge {text : String} {k : Program} (read : Ptx.decode text = .ok k) (bufs :
       else .error ["Plan.ok rejects the layout"]
     else .error ["Script.ok rejects the script"]
 
+/-- The storage a claim is about. -/
+def coverage (C : Plan) : List String :=
+  let list (xs : List String) := ", ".intercalate xs
+  let words (s : Side) := list ((List.range C.depth).map fun i => toString (C.word s i))
+  [s!"covers the FULL mbarriers at SMEM offsets {words .producer} and the EMPTY ones at {words .consumer}",
+    "covers " ++ if C.tmem then "the TMEM allocation" else
+      s!"SMEM bytes {list (C.profile.cover.smem.map fun (a, n) => s!"[{a}, {a + n})")}, in {C.depth} stages"]
+
 def Accepted.report {text k} (A : Accepted text k) : List String :=
   let C := A.plan
   let line pc := (k.source[pc]?.getD (0, "")).1
   s!"assumes {if (assumptions C).isEmpty then "nothing beyond the PTX fragment" else ", ".intercalate (assumptions C)}" ::
     (if C.once then ["one lap: the producer takes each stage at most once, so no return is awaited"] else []) ++
+    coverage C ++
     C.bytes.map (fun (pc, n) => s!"premise: the copy at line {line pc} moves {n} bytes") ++
     C.spans.map (fun (pc, m, n) =>
       s!"premise: the MMA at line {line pc} reads at most {m} and {n} bytes of its operands, " ++
-        s!"{major k pc} with 128-byte swizzle") ++
+        "with 128-byte swizzle") ++
+    C.kMajor.map (fun pc =>
+      s!"premise: the MMA at line {line pc} has no MN-major operand; " ++
+        "its instruction descriptor is computed, and not known here") ++
     [s!"premise: the SMEM window has {C.size} bytes", s!"{A.states} lane states"]
 
 /-- What each instruction is to the semantics. -/
