@@ -398,9 +398,26 @@ def steer (code : Array Instr) : Except Nat (Array Instr) := do
           work := work.push i
   return code
 
+/-- A line, split at its quotes, without its comment. Every other part is the inside of a string: there `//` starts no
+comment, and a backslash escapes no quote. A string that holds `//` or a line break is not modeled. -/
+def uncomment : List String → Option String
+  | [] => some ""
+  | code :: strings =>
+    match code.splitOn "//", strings with
+    | [_], [] => some code
+    | [_], [_] => none
+    | [_], s :: rest => do
+      guard ((s.splitOn "//").length == 1)
+      return code ++ "\"" ++ s ++ "\"" ++ (← uncomment rest)
+    | parts, _ => parts.head?
+
 /-- Numbered lines without comments. -/
-def lines (text : String) : List (Nat × String) :=
-  ((text.splitOn "\n").mapIdx fun i s => (i + 1, (s.splitOn "//").head!.trim)).filter (!·.2.isEmpty)
+def lines (text : String) : Except String (List (Nat × String)) := do
+  let ls ← ((text.splitOn "\n").mapIdx fun i s => (i + 1, s)).mapM fun (k, s) =>
+    match uncomment (s.splitOn "\"") with
+    | some code => .ok (k, code.trim)
+    | none => .error s!"line {k}: cannot read {s.trim}"
+  return ls.filter (!·.2.isEmpty)
 
 def threads (s : String) : Option Nat := do
   let [x, y, z] ← (operands (s.drop ".reqntid ".length)).mapM (literal 32) | none
@@ -409,9 +426,14 @@ def threads (s : String) : Option Nat := do
 
 def decode (text : String) : Except String Program := do
   if (text.splitOn "/*").length > 1 then .error "block comments are not modeled"
-  let ls := lines text
+  let ls ← lines text
   let head := ls.takeWhile (·.2 != "{")
-  if (head.filter fun l => (l.2.splitOn ".entry").length > 1).length != 1 then .error "expected one .entry"
+  -- `ptxas` takes a second `.reqntid` or window. Count without blanks, so that no layout hides one.
+  let flat := "".intercalate (head.flatMap fun l => l.2.split blank)
+  let count (directive : String) := (flat.splitOn directive).length - 1
+  for directive in [".entry", ".reqntid", ".extern.shared"] do
+    if count directive != 1 then .error s!"expected one {directive}, not {count directive}"
+  if count ".maxntid" > 1 then .error "expected at most one .maxntid"
   if ls.any fun l => l.2.startsWith ".func" then .error "functions are not modeled"
   let some n := head.findSome? fun l => if l.2.startsWith ".reqntid " then threads l.2 else none
     | .error "no one-dimensional .reqntid"

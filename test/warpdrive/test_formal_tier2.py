@@ -441,6 +441,47 @@ def test_declarations_hide_nothing(kernel, tmp_path, mutant):
     )
 
 
+REQNTID = ".reqntid 64, 1, 1\n"
+SHMEM = ".extern .shared .align 1024 .b8 __dynamic_shmem__0[];\n"
+HEADER = {
+    # wdcheck read the first directive only, so it took the 96-lane kernel for one of 64 lanes.
+    "second_reqntid": (REQNTID, REQNTID + ".reqntid 96, 1, 1\n", "expected one .reqntid, not 2"),
+    "reqntid_on_two_lines": (REQNTID, REQNTID + ".reqntid\n96, 1, 1\n", "expected one .reqntid, not 2"),
+    "reqntid_after_entry": (")\n" + REQNTID, ") .reqntid 96, 1, 1\n" + REQNTID, "expected one .reqntid, not 2"),
+    "second_maxntid": (REQNTID, REQNTID + ".maxntid 64, 1, 1\n.maxntid 96, 1, 1\n", "expected at most one .maxntid"),
+    "second_window": (SHMEM, SHMEM + SHMEM, "expected one .extern.shared, not 2"),
+    "other_window": (SHMEM, SHMEM + ".extern\n.shared .align 4 .b8 other[];\n", "expected one .extern.shared, not 2"),
+    "second_entry": (SHMEM, SHMEM + ".entry a() { ret; } ", "expected one .entry, not 2"),
+    # In a string, // starts no comment: the rest of the line counts.
+    "reqntid_behind_string": (REQNTID, REQNTID + '.pragma "//"; .reqntid 96, 1, 1\n', 'cannot read .pragma "//"'),
+    "window_behind_string": (
+        *(SHMEM, SHMEM + '.file 1 "//" .shared .align 1024 .b8 __dynamic_shmem__0[16];\n'),
+        'cannot read .file 1 "//"',
+    ),
+    "behind_second_string": (REQNTID, REQNTID + '.pragma "a", "//"; .reqntid 96, 1, 1\n', 'cannot read .pragma "a"'),
+    "block_comment_in_string": (REQNTID, REQNTID + '.pragma "/*"; .reqntid 96, 1, 1\n', "block comments"),
+    # The only .reqntid is text of a string.
+    "reqntid_in_string": (REQNTID, '.pragma "\n' + REQNTID + '";\n', 'cannot read .pragma "'),
+}
+
+
+@pytest.mark.parametrize("mutant", HEADER)
+def test_header_hides_nothing(kernel, tmp_path, mutant):
+    old, new, why = HEADER[mutant]
+    ptx, cert = kernel("second")
+    result = wdcheck(tmp_path, swap(old, new)(ptx), cert)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert why in result.stderr
+
+
+def test_quotes_and_comments(kernel, tmp_path):
+    """A comment may hold quotes, a string may stand before a comment, and a backslash escapes no quote."""
+    ptx, cert = kernel("second")
+    ptx = swap(SHMEM, SHMEM + '// a "b\n.file 1 "a.py" // c "//" d\n.file 2 "\\" // e " f\n')(ptx)
+    result = wdcheck(tmp_path, ptx, cert)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.skipif(not shutil.which("lake"), reason="requires Lake on PATH")
 def test_soundness_axioms():
     source = "import Warpdrive.Tier2.Proof\n#print axioms Warpdrive.Tier2.wdcheck_sound\n"
