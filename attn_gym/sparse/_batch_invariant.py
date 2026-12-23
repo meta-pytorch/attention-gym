@@ -293,6 +293,8 @@ def _attention(
         key_scale = tl.exp(maximum - safe_max)
         sink_weight = tl.where(sink == float("inf"), 1.0, tl.exp(sink - safe_max))
         denominator = denominator * key_scale + sink_weight
+        # The unnormalized value sum can overflow even for finite BF16 inputs.
+        accumulator = tl.where((sink == float("inf"))[:, None], 0.0, accumulator)
         maximum = merged_max
     output = accumulator * tl.where(denominator > 0, key_scale / denominator, 0.0)[:, None]
     strides_o = offset_strides((o_batch, o_head, o_token, o_dim), USE_INT64_OFFSETS)

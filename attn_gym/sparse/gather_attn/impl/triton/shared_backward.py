@@ -16,6 +16,7 @@ from .primitives import (
     in_dense_tile,
     load_document_bounds,
     prune_wide_backward_configs,
+    score_gradient,
     sink_probability,
 )
 
@@ -69,7 +70,7 @@ def _resolved_dq_tile(
     scores = tl.dot(query, tl.trans(sparse_values), input_precision="tf32x3") * SCALE
     probabilities = tl.where(probability_mask, tl.exp(scores - lse[:, None]), 0.0)
     grad_probabilities = tl.dot(grad_output, tl.trans(sparse_v), input_precision="tf32x3")
-    grad_scores = probabilities * (grad_probabilities - delta[:, None])
+    grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
     return grad_query + tl.dot(grad_scores.to(sparse_values.dtype), sparse_values, input_precision="tf32x3") * SCALE
 
 
@@ -298,7 +299,7 @@ def _gather_attn_bwd_dq_shared(
                 0.0,
             )
             grad_probabilities = tl.dot(grad_output, tl.trans(sparse_values), input_precision="tf32x3")
-            grad_scores = probabilities * (grad_probabilities - delta[:, None])
+            grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
             grad_query += (
                 tl.dot(
                     grad_scores.to(sparse_values.dtype),
@@ -366,7 +367,7 @@ def _gather_attn_bwd_dq_shared(
                 0.0,
             )
             grad_probabilities = tl.dot(grad_output, tl.trans(local_v), input_precision="tf32x3")
-            grad_scores = probabilities * (grad_probabilities - delta[:, None])
+            grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
             grad_query += (
                 tl.dot(
                     grad_scores.to(local_values.dtype),
@@ -392,8 +393,6 @@ def _gather_attn_bwd_dq_shared(
     if attention_sink_ptr is not None:
         sink = tl.load(attention_sink_ptr + offsets_h, mask=head_mask, other=0.0)
         sink_gradient = -sink_probability(sink, lse) * delta
-        if HAS_CU_SEQLENS:
-            sink_gradient = tl.where(query_start < S, sink_gradient, 0.0)
         tl.store(
             grad_sink_partials_ptr + ptr_offset((batch, offsets_h, sequence), GRAD_SINK_PARTIALS_STRIDES),
             sink_gradient,
@@ -591,7 +590,7 @@ def _gather_attn_bwd_dsparse_kv_shared_atomic(
         input_precision="tf32x3",
     )
     delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
-    grad_scores = probabilities * (grad_probabilities - delta[:, None])
+    grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
     if V_IS_K:
         grad_values = tl.dot(
             tl.trans(probabilities.to(grad_output.dtype)),
@@ -765,7 +764,7 @@ def _gather_attn_bwd_dsparse_kv_shared(
         grad_probabilities = tl.sum(grad_probability_tile * (dot_rows[None, :] == 0), axis=1)
         delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
         probabilities = tl.where(flat_row_mask, tl.exp(scores - lse), 0.0)
-        grad_scores = probabilities * (grad_probabilities - delta)
+        grad_scores = score_gradient(probabilities, grad_probabilities, delta)
         combined_weights = tl.cat(probabilities, grad_scores * SCALE, dim=0)
         combined_values = tl.cat(grad_output, query, dim=0)
         combined_weight_tile = tl.where(

@@ -260,10 +260,13 @@ def gather_attn(
             component; the local window never crosses a document boundary. Offsets
             start at zero, never decrease, may repeat for empty sequences, and may
             end before sequence_length. Output values and token-input gradients
-            beyond that endpoint are undefined; fixed-capacity callers must mask
-            them. Triton and the reference exclude inactive rows from the sink
-            gradient. Offset values are a caller contract and are not inspected on the
-            host. Supply both offset tensors or neither.
+            beyond that endpoint are undefined. Keep packed Q/K/V and output
+            gradients finite, including padding: zero attention weights do not
+            prevent NaNs from spreading across documents in a tiled dot product.
+            Zero-fill unused input rows and mask inactive outputs before computing
+            a loss so their gradients do not contribute to the shared sink.
+            Offset values are a caller contract and are not inspected on the host.
+            Supply both offset tensors or neither.
 
         cu_seqlens_k: Packed offsets shaped [N + 1] for every sparse_kv component, as
             contiguous int32 on query.device. They describe the same documents as

@@ -448,6 +448,9 @@ def _merge_splits_kernel(
     )
     out = tl.sum(partial * weights[:, None], axis=0)
     out = tl.where(denominator > 0, out / denominator, 0.0)
+    if HAS_SINK:
+        # A partial value sum may have overflowed before the merge.
+        out = tl.where(sink == float("inf"), 0.0, out)
     tl.store(
         Out + row.to(tl.int64) * stride_out_row + head * stride_out_head + dims,
         out.to(Out.dtype.element_ty),
@@ -580,7 +583,8 @@ def paged_sparse_decode(
         # one window tile. Capping at 128 splits gave one CTA two tiles and delayed the merge.
         num_splits = num_tiles if single_tile else min(num_tiles, 128)
     elif num_heads > 65535:
-        # The merge kernel launches one program per query head on CUDA grid Y.
+        # The merge uses one program per query head on Y. The k_rows path above
+        # has at most three KV heads, so the register tile limit already keeps it below 65536.
         num_splits = 1
     else:
         num_splits = _choose_splits(num_programs, num_tiles, _cta_slots(query.device.index, smem_per_cta))

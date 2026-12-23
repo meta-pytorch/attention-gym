@@ -189,15 +189,15 @@ def load_document_bounds(
     sequence_length,
     USE_INT64_OFFSETS: tl.constexpr,
 ):
-    """Find query and candidate bounds; inactive positions have neither local nor sparse candidates."""
+    """Find query and candidate bounds; inactive queries have no sparse candidates."""
     document = _document_ids(cu_seqlens_ptr, positions, num_documents, USE_INT64_OFFSETS)
     offset = document.to(tl.int64) if USE_INT64_OFFSETS else document
     # The right-sided search skips empty documents and returns N for tail/padded positions.
-    start = tl.where(document < num_documents, tl.load(cu_seqlens_ptr + offset), sequence_length)
+    start = tl.load(cu_seqlens_ptr + offset)
     end = tl.load(
         cu_seqlens_ptr + offset + 1,
         mask=document < num_documents,
-        other=0,
+        other=sequence_length,
     )
     candidate_start = tl.load(cu_seqlens_k_ptr + offset)
     candidate_end = tl.load(cu_seqlens_k_ptr + tl.minimum(offset + 1, num_documents))
@@ -245,13 +245,10 @@ def causal_window_mask(
 
 
 @triton.jit
-def finite_operand(x):
-    """Keep zero weights from spreading NaN or Inf across documents in a local dot.
-
-    Use the original operands for scores and their derivatives: a NaN on a valid pair
-    still propagates through its weight. Only clean the final weighted sum's RHS.
-    """
-    return tl.where(tl.abs(x) < float("inf"), x, tl.full((), 0, x.dtype))
+def score_gradient(probabilities, grad_probabilities, delta):
+    # A +inf sink or a masked key gives zero probability. Even finite BF16 operands
+    # can overflow dO @ V.T, so a multiply by zero alone would not give zero dS.
+    return tl.where(probabilities == 0, 0.0, probabilities * (grad_probabilities - delta))
 
 
 @triton.jit
@@ -261,7 +258,15 @@ def sink_probability(sink, lse):
 
 
 @triton.jit
-def online_softmax_update(accumulator, running_max, running_sum, logits, values, WIDE_FP16_PV: tl.constexpr = False):
+def online_softmax_update(
+    accumulator,
+    running_max,
+    running_sum,
+    logits,
+    values,
+    WIDE_FP16_PV: tl.constexpr = False,
+    SINGLE_HEAD: tl.constexpr = False,
+):
     """Merge one gather-attention tile into FP32 online-softmax state."""
     tile_max = tl.max(logits, axis=1)
     new_max = tl.maximum(running_max, tile_max)
@@ -269,7 +274,12 @@ def online_softmax_update(accumulator, running_max, running_sum, logits, values,
     # but avoid -inf - -inf while computing this tile's zero contribution.
     safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
     # Once the sink is +inf its weight stays one, not exp(inf - inf).
-    alpha = tl.exp(tl.where(running_max == float("inf"), 0.0, running_max - safe_max))
+    # Both forms give exp(0). Selecting after exp is faster on single-head windows,
+    # before exp on grouped tiles (about 4% each at W512 and W128 respectively on GB300).
+    if SINGLE_HEAD:
+        alpha = tl.where(running_max == float("inf"), 1.0, tl.exp(running_max - safe_max))
+    else:
+        alpha = tl.exp(tl.where(running_max == float("inf"), 0.0, running_max - safe_max))
     probabilities = tl.exp(logits - safe_max[:, None])
     accumulator *= alpha[:, None]
     if WIDE_FP16_PV and values.dtype == tl.float16:

@@ -996,20 +996,37 @@ def test_posinf_sink_takes_all_the_weight(seqlens, kv_heads):
     inputs["attention_sink"] = torch.tensor([0.5, torch.inf, -torch.inf, torch.inf], device="cuda")
     request = AuxRequest(lse=True)
     out, aux = paged_sparse_decode(**inputs, return_aux=request)
-    ref, ref_aux = paged_sparse_decode(**inputs, impl="reference", return_aux=request)
-    for output, lse in ((out, aux.lse), (ref, ref_aux.lse)):
-        assert (output[:, 1::2] == 0).all()
-        assert torch.isposinf(lse[:, 1::2]).all()
-    assert_relative_rms_within(out[:, ::2], ref[:, ::2], "finite heads", max_eps=2)
-    torch.testing.assert_close(out[:, ::2], ref[:, ::2], atol=1e-2, rtol=1e-2)
-    torch.testing.assert_close(aux.lse[:, ::2], ref_aux.lse[:, ::2], atol=1e-3, rtol=1e-3)
+    assert (out[:, 1::2] == 0).all()
+    assert torch.isposinf(aux.lse[:, 1::2]).all()
+    _assert_reference_result(inputs, out, aux.lse)
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "kv_heads,batch_invariant", [(1, False), (4, False), (4, True)], ids=["merge", "single", "invariant"]
+)
+def test_posinf_sink_dominates_overflowing_value_sum(kv_heads, batch_invariant):
+    inputs = make_paged_sparse_decode_inputs(
+        [64], [1], heads=4, kv_heads=kv_heads, topk=32, head_dim=64, index_block_size=1, attention_sink=True
+    )
+    # Two equal-weight finite values overflow the FP32 numerator before the sink is merged.
+    inputs["query"].zero_()
+    inputs["topk_length"].fill_(2)
+    inputs["indices"][0, :2] = 0
+    inputs["kv"].value_cache.fill_(torch.finfo(torch.bfloat16).max)
+    inputs["attention_sink"].fill_(torch.inf)
+    out, aux = paged_sparse_decode(
+        **inputs, kernel_options={"batch_invariant": batch_invariant}, return_aux=AuxRequest(lse=True)
+    )
+    assert (out == 0).all()
+    assert torch.isposinf(aux.lse).all()
 
 
 @requires_cuda
 @pytest.mark.parametrize("batch_invariant,heads,kv_heads", [(False, 65536, 65536), (True, 65536 * 16, 32768)])
 @pytest.mark.parametrize("op", [decode_op, decode_with_lse_op], ids=["output", "lse"])
 def test_rejects_head_counts_past_the_cuda_grid(batch_invariant, heads, kv_heads, op):
-    """The operator and its fake reject what would exceed CUDA grid Y or Z."""
+    """The public and raw operators reject an oversized grid Y or Z during fake tracing."""
     with FakeTensorMode():
         query = torch.empty(1, heads, 16, device="cuda", dtype=torch.bfloat16)
         cache = torch.empty(1, 16, kv_heads, 16, device="cuda", dtype=torch.bfloat16)

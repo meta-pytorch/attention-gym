@@ -32,7 +32,8 @@ def finish_attention(acc, m_i, l_i, sink_ptr, valid, HAS_SINK: tl.constexpr):
         m_new = tl.maximum(m_i, sink)
         alpha = tl.math.exp2(m_i - m_new)
         l_i = l_i * alpha + sink_weight(sink, m_new)
-        acc = acc * alpha[:, None]
+        # The unnormalized value sum can overflow even for finite BF16 inputs.
+        acc = tl.where((sink == float("inf"))[:, None], 0.0, acc * alpha[:, None])
         m_i = m_new
     return tl.where(l_i[:, None] > 0, acc / l_i[:, None], 0.0), m_i, l_i
 
