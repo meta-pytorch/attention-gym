@@ -7,6 +7,7 @@ from functools import partial
 import torch
 
 from attn_gym._backends.arch import get_device_properties
+from attn_gym._backends.autograd import apply_function
 from attn_gym._backends.autotune import should_autotune
 from attn_gym.linear._delta_rule.chunk_ops import _plain_gate_scan_op
 from attn_gym.linear._delta_rule.chunk_schedule import (
@@ -229,7 +230,8 @@ def chunk_forward(
     cu_seqlens = None if metadata is None else metadata.cu_seqlens
     chunk_offsets = None if metadata is None else metadata.chunk_offsets
     if output_final_state:
-        output, state = _ChunkKDA.apply(
+        output, state = apply_function(
+            _ChunkKDA,
             q,
             k,
             v,
@@ -245,7 +247,8 @@ def chunk_forward(
             schedule.value,
         )
     else:
-        output = _ChunkKDA.apply(
+        output = apply_function(
+            _ChunkKDA,
             q,
             k,
             v,

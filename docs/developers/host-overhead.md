@@ -20,8 +20,9 @@ For a new operation, or a change to a public function, operator, launcher, tuner
   others and the device already determine.
 - **Lookups:** compile CuTeDSL kernels through a module-level `@jit_cache` function, whose warm lookup
   is a few us. Do not repeat environment, device or filesystem queries on a warm call.
-- **Autograd:** register operators with `define`/`impl` (the `validating-pytorch-custom-ops` skill has
-  the cost of each form).
+- **Autograd:** call an `autograd.Function` through `apply_function` (`attn_gym/_backends/autograd.py`),
+  which skips the 5-25 us of `apply` when nothing is recorded. Register operators with
+  `define`/`impl` (the `validating-pytorch-custom-ops` skill has the cost of each form).
 
 ## Measure
 
