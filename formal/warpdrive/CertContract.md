@@ -122,6 +122,9 @@ or two small terms that add up past the stage are not shown. Three cases need mo
     `(4, 2)`, thread 3 and value 1 of `(4, 2):(1, 2)` are at coordinate `3 + 2` of the first mode, though `5 < 8`. So the
     scan splits them as CuTe does and requires the last coordinates in every mode to add up to less than its size. A split
     that is not exact has no bound.
+  - *No strided mode of size 1.* Threads that go on past the end of the tile into a last mode of size 1 move by its stride,
+    but the tiled layout gives them stride 0. So a tile that has a mode of size 1 with a nonzero stride, in any position,
+    has no bound. CuTe gives stride 0 to a mode of size 1 in a tile written as a shape.
   - *Whole tiles.* CuTe rounds their number up: 24 threads over 32 elements get two tiles, 48 elements. This is also
     checked for each mode inside a mode of the tensor.
 - **A loop index** is below the loop's end only if one more step does not wrap. With a step above 1, an end near
@@ -383,9 +386,9 @@ stage and are `proved` in both. No shipped kernel's verdict changed, and `raw_bu
 
 ### Parts that leave their tile
 
-A review of `a817b00e` found two more ways to a false `proved`, and a review of their fix, `0dd32572`, a third. In all
-three, the scan [took a part to be inside its tile](#whole-buffer-tensors) when it was not. All are now `conditional` on
-`raw_buffer`.
+A review of `a817b00e` found two more ways to a false `proved`, a review of their fix, `0dd32572`, a third, and a review of
+that fix, `90a53b32`, a fourth. In all four, the scan [took a part to be inside its tile](#whole-buffer-tensors) when it was
+not. All are now `conditional` on `raw_buffer`.
 
 1. **A permuted MMA.** A permutation can put an atom's values anywhere, e.g. `(128, 2):(1, 256)` or `256:2` on M of a
    256x128x16 MMA on two CTAs, whose last value of A is then past the `(256, 16)` tensor.
@@ -398,9 +401,14 @@ three, the scan [took a part to be inside its tile](#whole-buffer-tensors) when 
    `(8, 2):(2, 1)` with `[8:1;2:1]`, `((2, 2), 2):((6, 2), 1)` reaches element 18 of 16. The same happens in the modes inside
    a mode of the tensor: `(2, 2):(3, 1)` with the tile `[8:1;1:0]` over `((4, 2), 1):((2, 1), 1)` reaches element 8 of 8. There
    the number of tiles was also rounded up unseen: tiles of 4 over `((6, 4), 1):((4, 1), 1)` reach element 31 of 24.
+4. **A tile with a strided mode of size 1.** Threads that go on past the tile move by that mode's stride, but the tiled layout
+   that the scan reads gives them stride 0. Over an `(8, 1):(1, 8)` tensor of 8 elements with the tile `[8:1;1:1]`, thread 1 of
+   `(2, 1):(8, 0)` is at element 8. Over `8:1` with `[(2,1):(4,8)]`, thread 1 of `(2, 1):(2, 0)` has elements 8 to 11. With the
+   tile `[8:1;1:0]` both threads of the first layout are at element 0, which stays `proved`.
 
-`PARTS` in the tests has 7 parts of the first two kinds, which were `proved` at `a817b00e`, and 5 of the third, which were
-`proved` at `0dd32572`. It has 7 like them that stay inside and are `proved` before and after. No shipped kernel's verdict changed, and `raw_buffer` is still named by 10 channels.
+`PARTS` in the tests has 7 parts of the first two kinds, which were `proved` at `a817b00e`, 5 of the third, which were
+`proved` at `0dd32572`, and 2 of the fourth, which were `proved` at `90a53b32`. It has 8 like them that stay inside and are
+`proved` before and after. No shipped kernel's verdict changed, and `raw_buffer` is still named by 10 channels.
 
 ## Changes since the review
 
