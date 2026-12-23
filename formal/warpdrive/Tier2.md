@@ -143,13 +143,13 @@ Beside barrier misuse and accesses outside the window:
   instructions in the same order, and go the same way at each branch that decides whether one runs. A branch
   decides when one side can return without the instruction and the other cannot (control dependence, closed
   under itself; `steer` in the decoder). So does a branch that picks which instruction computes a value that such a guard
-  is made of. A guard `@p` on an aligned instruction is refused outright.
+  is made of. A guard `@p` on an aligned instruction is refused outright. On CTA barriers (`bar.sync` / `barrier.sync.aligned`), §9.7.15.1 states CTA-wide agreement on the condition while allowing different warps to use distinct barrier ids with thread counts (as `fa4_bwd` does with `bar.sync 4, 128`), so `Astray` enforces the per-warp reading here.
 - **Mbarriers that nobody initialized.** A wait, arrival or commit on such an mbarrier is undefined. `bar.sync` alone does
   not rule it out: "Barriers exclusively waiting on arrivals from exited threads are always released" (PTX ISA 9.5
   §9.7.14.7, `exit`), and `ret` in an entry ends the thread too. So `bar.sync` passes when every lane of the CTA has reached
   it or has returned, and a lane that still owes an `mbarrier.init` may neither pass it nor return ahead of it.
 - **Part of a warp at `bar.warp.sync`.** It "is undefined if the executing thread is not in the membermask" (§9.7.15.2). The
-  check knows the lanes of a whole warp only, so any mask but the literal -1 is undefined to reach.
+  check knows the lanes of a whole warp only, so any mask but a literal whose value is -1 is undefined to reach.
 - **Barriers of the CTA.** They are `bar.sync` and `barrier.sync`, with or without `.cta` and, for `barrier`, `.aligned`. The
   barrier counts by its value: `0x0` is barrier 0, where all lanes of the CTA wait. A register, a number above 15, barrier 0 with
   a thread count, and a thread count that is no literal multiple of 32 are undefined to reach.
