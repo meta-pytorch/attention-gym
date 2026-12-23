@@ -4,6 +4,7 @@ CPU only. Each kernel is traced as it compiles; the emitter and Lean then run as
 """
 
 import importlib
+import itertools
 import json
 import re
 import shutil
@@ -21,6 +22,8 @@ pytest.importorskip("cutlass.cute")
 import cutlass
 import test_wd_sync as delta_rule
 from cutlass import cute
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import arith
 from cutlass.cute.arch import inline_ptx
 from test_warpdrive_fences import Model, OtherChannelFence, RefilledRing, StoresForAsyncReader, StoresOverAccumulator
 from test_warpdrive_fences import trace as trace_model
@@ -42,6 +45,7 @@ from attn_gym.warpdrive import (
     certify,
     fence_async_shared,
     fences,
+    int_range,
     kernel_ir,
     role,
 )
@@ -537,8 +541,18 @@ def tid():
     return cute.arch.thread_idx()[0]
 
 
+def cast(name, x, target=cutlass.Int64):
+    """``arith.name`` as written: CuTeDSL's own conversions pick the extension by signedness."""
+    return target(getattr(arith, name)(ir.IntegerType.get_signless(target.width), x.ir_value()))
+
+
+def wrapped(n):
+    """``n``, as the i32 sum ``2**32 + n`` that only the scan folds."""
+    return cute.arch.block_dim()[1] * (1 << 30) * 4 + n
+
+
 # Uses of the tensors x and z over both 128-byte stages of X and Z, while a reader holds stage h.index of X or after
-# it returned it. Warp 1 runs them, so tid() is in [32, 64).
+# it returned it. Warp 1 of 3 runs them, so tid() is in [32, 64) and, to the scan, in [0, 96).
 
 
 @cute.jit
@@ -643,6 +657,82 @@ def vector_across_stages(n, x, z, h):
 
 
 @cute.jit
+def zero_extended_shift(n, x, z, h):
+    q = cast("extui", tid() - 96) >> 31  # 1; the i32 shifts to -1
+    raw_store(x.iterator.toint() + h.index * 128 + 64 + 64 * cast("trunci", q, cutlass.Int32))
+
+
+@cute.jit
+def zero_extended_quotient(n, x, z, h):
+    q = cast("extui", tid() - 96) // (1 << 31)
+    raw_store(x.iterator.toint() + h.index * 128 + 64 + 64 * cast("trunci", q, cutlass.Int32))
+
+
+@cute.jit
+def truncated_numerator(n, x, z, h):
+    t = cast("trunci", cast("extsi", tid()) + (1 << 32) + 32, cutlass.Int32)
+    raw_store(x.iterator.toint() + h.index * 128 + t // 64 * 128)
+
+
+@cute.jit
+def sign_extended_shift(n, x, z, h):
+    q = cast("extsi", tid() - 96) >> 31  # -1
+    raw_store(x.iterator.toint() + h.index * 128 + 64 + 64 * cast("trunci", q, cutlass.Int32))
+
+
+@cute.jit
+def zero_extended_remainder(n, x, z, h):
+    t = cast("extui", tid() % 32) // 4
+    raw_store(x.iterator.toint() + h.index * 128 + cast("trunci", t, cutlass.Int32) * 4)
+
+
+@cute.jit
+def wrapped_divisor(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 + tid() // wrapped(32) * 128)
+
+
+@cute.jit
+def wrapped_wide_divisor(n, x, z, h):
+    q = cast("extsi", tid()) // cast("extui", wrapped(32))
+    raw_store(x.iterator.toint() + h.index * 128 + cast("trunci", q, cutlass.Int32) * 128)
+
+
+@cute.jit
+def wrapped_shift(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 + (tid() >> wrapped(5)) * 128)
+
+
+@cute.jit
+def wrapped_divisor_in_stage(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 + tid() // wrapped(32) * 32)
+
+
+@cute.jit
+def byte_60(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 + 60)
+
+
+@cute.jit
+def byte_64(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 + 64)
+
+
+@cute.jit
+def byte_124(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 + 124)
+
+
+@cute.jit
+def byte_128(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 + 128)
+
+
+@cute.jit
+def byte_before(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 - 4)
+
+
+@cute.jit
 def assigned_in_a_loop(n, x, z, h):
     p = z.iterator.toint()
     for _ in cutlass.range(n, unroll=1):
@@ -719,11 +809,16 @@ def unpacked(n, x, z, h):
     raw_store(cutlass.Int64(x.iterator.toint()), code)
 
 
-STAYS_IN_STAGE = (remainder, tab, branch_bounds, seven_steps)
+STAYS_IN_STAGE = (
+    *(remainder, tab, branch_bounds, seven_steps, byte_124),
+    *(sign_extended_shift, zero_extended_remainder, wrapped_divisor_in_stage),
+)
 MAY_LEAVE_STAGE = (
     *(eight_steps, n_steps, stage_plus_quotient, address_plus_quotient, quotient_of_another_role, unbounded),
     *(sum_past_the_stage, negative_remainder, branch_left, truncated, swizzled_then_moved, swizzled_off_its_block),
-    *(vector_across_stages,),
+    *(vector_across_stages, byte_128, byte_before),
+    *(zero_extended_shift, zero_extended_quotient, truncated_numerator),
+    *(wrapped_divisor, wrapped_wide_divisor, wrapped_shift),
 )
 AFTER_RELEASE = (
     *(assigned_in_a_loop, assigned_for_the_next_trip, assigned_in_a_while, assigned_in_a_nest, rotated),
@@ -731,12 +826,48 @@ AFTER_RELEASE = (
 )
 
 
-class RawAddress(RawBuffer):
-    """The reader also runs ``held`` before it returns its stage and ``late`` after."""
+def padded():
+    """Two 64-byte stages, 128 bytes apart. The bytes after each one may be another buffer's."""
+    return cute.make_layout((16, 2), stride=(1, 32))
 
-    def __init__(self, held=None, late=None):
+
+def shifted():
+    """One 128-byte stage, 64 bytes into its 192."""
+    return cute.make_composed_layout(cute.make_swizzle(0, 0, 0), 16, cute.make_layout((32, 1)))
+
+
+def backward():
+    """One 128-byte stage that ends with the element its pointer is at."""
+    return cute.make_composed_layout(cute.make_swizzle(0, 0, 0), 31, cute.make_layout((32, 1), stride=(-1, 32)))
+
+
+def single():
+    return cute.make_layout((32, 1))
+
+
+# Uses at the edges of X's stage: ``(layout, depth, use, whether it is inside)``. A stage may be shorter than its stride
+# or start past the buffer's first byte.
+STAGE_EDGES = (
+    *((padded, 2, byte_60, True), (padded, 2, byte_64, False)),
+    *((single, 1, byte_124, True), (single, 1, byte_128, False)),
+    *((shifted, 1, byte_124, True), (shifted, 1, byte_128, False), (shifted, 1, byte_before, False)),
+    *((backward, 1, byte_60, False),),
+)
+
+
+class RawAddress(RawBuffer):
+    """The reader also runs ``held`` before it returns its stage and ``late`` after. ``layout`` is X's, of ``depth``
+    stages."""
+
+    def __init__(self, held=None, late=None, layout=None, depth=2):
         super().__init__("")
-        self.held, self.late = held, late
+        self.held, self.late, self.layout = held, late, layout
+        self.ring = Ring(depth, Threads, Threads, buffer=self.smem_plan["X"])
+
+    def layouts(self):
+        if self.layout is None:
+            return super().layouts()
+        return {"X": self.layout(), "Y": cute.make_layout((1, 1)), "Z": cute.make_layout((32, 2))}
 
     @role(warps=0)
     @cute.jit
@@ -837,6 +968,11 @@ OPERAND = "async_relay mma_reuse"
         *((partial(RawAddress, held=use), "proved", "", "") for use in STAYS_IN_STAGE),
         *((partial(RawAddress, held=use), "conditional", "raw_buffer", "") for use in MAY_LEAVE_STAGE),
         *((partial(RawAddress, late=use), "conditional", "raw_buffer", "") for use in AFTER_RELEASE),
+        *(
+            (partial(RawAddress, held=use, layout=layout, depth=depth), *expected, "")
+            for layout, depth, use, inside in STAGE_EDGES
+            for expected in [("proved", "") if inside else ("conditional", "raw_buffer")]
+        ),
         (lambda: StoresForAsyncReader(Umma, None), "conditional", OPERAND, ""),
         (lambda: StoresForAsyncReader(Umma, ()), "refused", "", "write: producer signal at .*still owing smem_async"),
         (
@@ -915,6 +1051,68 @@ def test_models(model, status, keys, detail):
     named, rest = premises(verdict)
     assert named == set(keys.split()), verdict.describe()
     assert bool(detail) == bool(rest) and re.search(detail, "\n".join(rest)), verdict.describe()
+
+
+def signed(x: int, bits: int) -> int:
+    return (x + (1 << bits - 1)) % (1 << bits) - (1 << bits - 1)
+
+
+def quotient(x: int, y: int) -> int:
+    return abs(x) // abs(y) * (1 if (x < 0) == (y < 0) else -1)
+
+
+COMPUTED = {
+    "addi": int.__add__,
+    "subi": int.__sub__,
+    "muli": int.__mul__,
+    "andi": int.__and__,
+    "ori": int.__or__,
+    "xori": int.__xor__,
+    "shli": int.__lshift__,
+    "shrsi": int.__rshift__,
+    "shrui": int.__rshift__,
+    "floordivsi": int.__floordiv__,
+    "divsi": quotient,
+    "divui": int.__floordiv__,
+    "remsi": lambda x, y: x - quotient(x, y) * y,
+    "remui": int.__mod__,
+    "minsi": min,
+    "maxsi": max,
+    "minui": min,
+    "maxui": max,
+}
+
+
+@pytest.mark.parametrize("name", COMPUTED)
+def test_ranges_hold_every_result(name):
+    """Every pair of ranges of 3-bit integers, against each result that the hardware may compute from them."""
+    bits, numbers = 3, range(-4, 4)
+    results = {}
+    for x, y in itertools.product(numbers, numbers):
+        if "shr" in name or name == "shli":
+            defined = 0 <= y < bits
+        else:
+            defined = not ("div" in name or "rem" in name) or y != 0
+        if defined:
+            a, b = (x % 8, y % 8) if name in ("divui", "remui", "minui", "maxui") else (x, y)
+            results[x, y] = signed(COMPUTED[name](x % 8 if name == "shrui" else a, b), bits)
+    ranges = list(itertools.combinations_with_replacement(numbers, 2))
+    for x, y in itertools.product(ranges, ranges):
+        lo, hi = int_range.compute(name, bits, x, y)
+        assert -4 <= lo and hi <= 3
+        inside = (results.get(xy, lo) for xy in itertools.product(range(x[0], x[1] + 1), range(y[0], y[1] + 1)))
+        assert all(lo <= r <= hi for r in inside), (x, y, lo, hi)
+
+
+@pytest.mark.parametrize("name, source, target", [("extui", 3, 5), ("extsi", 3, 5), ("trunci", 5, 3)])
+def test_ranges_follow_a_change_of_width(name, source, target):
+    lowest, highest = int_range.full(source)
+    for lo, hi in itertools.combinations_with_replacement(range(lowest, highest + 1), 2):
+        read = [x % (1 << source) if name == "extui" else x for x in range(lo, hi + 1)]
+        out = int_range.cast(f"arith.{name}", source, target, (lo, hi))
+        assert int_range.within(out, int_range.full(target))
+        assert all(out[0] <= signed(x, target) <= out[1] for x in read), (lo, hi, out)
+        assert hi > lo or out[0] == out[1]
 
 
 def test_a_theorem_states_its_assumptions():

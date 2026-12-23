@@ -465,8 +465,11 @@ class _Translator:
         # An overlapping buffer has to be split into stages as the channel's own is.
         names = {buffer, *(b.name for b in chan.buffers.values() if alias.smem_overlap(self.kernel, b.name, buffer))}
         strides = {smem[name].stage_stride for name in names}
-        stride = smem[buffer].nbytes if chan.n == 1 else strides.pop() if len(strides) == 1 else None
-        holders = uses.holders(site, held, stride)
+        if chan.n == 1:  # its stage is the whole buffer
+            stride, size = 0, smem[buffer].tensor_bytes
+        else:  # the bytes between one stage's end and the next one's start may be another buffer's
+            stride, size = strides.pop() if len(strides) == 1 else None, smem[buffer].stage_bytes
+        holders = uses.holders(site, held, stride, size)
         if site.access == ("tma", True) and not all(uses.completes(site, h, chan.name) for h in holders):
             return []
         return holders
