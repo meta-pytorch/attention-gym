@@ -104,6 +104,7 @@ nav:
       - Tuned Kernels: developers/tuned-kernels.md
       - Kernel Specialization: developers/kernel-specialization.md
       - Host Overhead: developers/host-overhead.md
+      - Mamba2 Backward: developers/mamba2-backward.md
       - External Backends: developers/external-backends.md
 
 markdown_extensions:
