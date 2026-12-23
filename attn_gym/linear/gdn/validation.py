@@ -2,9 +2,27 @@
 
 from __future__ import annotations
 
+from typing import get_args
+
 import torch
 
 from attn_gym.linear._delta_rule.validation import validate_delta_rule_inputs
+from attn_gym.linear.types import Backend
+
+
+def validate_decode_options(
+    backend: str,
+    has_initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    checkpoint_slots: torch.Tensor | None,
+) -> None:
+    """Reject option conflicts of ``gdn_recurrent_decode``, in its CUDA implementation and its fake."""
+    if backend not in get_args(Backend):
+        raise ValueError(f"backend must be one of {get_args(Backend)}, got {backend!r}")
+    if (cu_seqlens is None) != (checkpoint_slots is None):
+        raise ValueError("cu_seqlens and checkpoint_slots must be supplied together")
+    if cu_seqlens is not None and has_initial_state is not None:
+        raise ValueError("recurrent_gdn_decode does not support has_initial_state in speculative decode")
 
 
 def cast_to_kernel_dtypes(

@@ -481,9 +481,10 @@ Selection is deterministic and explicit. An unsupported implementation fails cle
 falling back or changing execution form. The initial implementation should use straightforward
 local dispatch rather than a general capability solver.
 
-Chunk operations with multiple optimized backends expose `kernel_options["backend"]`
-(`"auto"`, `"fused"` or `"warpdrive"`). The GDN and KDA chunk paths prefer warpdrive on supported
-SM100-family GPUs under `"auto"`. Triton-only recurrent operations do not expose a backend choice.
+Operations with multiple optimized backends expose `kernel_options["backend"]`
+(`"auto"`, `"fused"` or `"warpdrive"`). The GDN and KDA chunk paths and 128-wide GDN decode
+prefer warpdrive on supported SM100-family GPUs under `"auto"`. Triton-only recurrent operations
+do not expose a backend choice.
 Callers have three levels of control through the same dict: nothing, literals such as
 `{"backend": "warpdrive"}`, and, where an operation supports it, the kernel's own typed config such as
 `ShortConvConfig`. Anything not named is still selected.

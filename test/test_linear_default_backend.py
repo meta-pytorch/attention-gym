@@ -18,7 +18,7 @@ import torch
 
 from attn_gym._backends import arch
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
-from attn_gym.linear import chunk_gdn, chunk_kda, paged_chunk_gdn, paged_chunk_kda
+from attn_gym.linear import chunk_gdn, chunk_kda, paged_chunk_gdn, paged_chunk_kda, recurrent_gdn_decode
 from attn_gym.linear._delta_rule import validation
 from attn_gym.linear.gdn import api as gdn_api
 from attn_gym.linear.kda import api as kda_api
@@ -75,6 +75,76 @@ def _simulate_capability(monkeypatch, capability: tuple[int, int], *, cutedsl_ta
     monkeypatch.setattr(arch, "cutedsl_targets_rubin", lambda: cutedsl_targets_rubin)
     selected = arch.runs_sm100_kernels(capability)
     monkeypatch.setattr(validation, "cuda_runs_sm100_kernels", lambda _device: selected)
+    monkeypatch.setattr(validation, "_TVM_FFI_INSTALLED", True)
+
+
+@pytest.mark.parametrize(
+    ("capability", "expected"),
+    [(capability, "warpdrive") for capability in BLACKWELL] + [(capability, "fused") for capability in OTHER_GPUS],
+)
+def test_gdn_decode_arch(monkeypatch, capability, expected):
+    from attn_gym.linear.gdn.impl import decode
+    from attn_gym.testing.triton_budget import emulate_device_dispatch
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(arch, "cutedsl_targets_rubin", lambda: True)
+    monkeypatch.setattr(validation, "_CUTEDSL_INSTALLED", True)
+    monkeypatch.setattr(validation, "_TVM_FFI_INSTALLED", True)
+    cache = torch.empty(2, 1, 128, 128, device="cuda")
+    with emulate_device_dispatch(capability, torch.cuda.get_device_properties(0).shared_memory_per_block_optin):
+        assert decode._select_backend("auto", cache) == expected
+        if capability == (10, 7):
+            monkeypatch.setattr(arch, "cutedsl_targets_rubin", lambda: False)
+            arch.device_runs_sm100_kernels.cache_clear()
+            assert decode._select_backend("auto", cache) == "fused"
+
+
+@pytest.mark.parametrize(
+    ("cutedsl", "tvm_ffi", "dims", "expected"),
+    [
+        (True, True, (128, 128), "warpdrive"),
+        (True, True, (64, 64), "fused"),
+        (True, True, (192, 96), "fused"),
+        (True, True, (256, 256), "fused"),
+        (False, True, (128, 128), "fused"),
+        (True, False, (128, 128), "fused"),
+    ],
+)
+def test_gdn_decode_backend(monkeypatch, cutedsl, tvm_ffi, dims, expected):
+    from attn_gym.linear.gdn.impl import decode
+
+    monkeypatch.setattr(decode, "device_runs_sm100_kernels", lambda device: True)
+    monkeypatch.setattr(validation, "_CUTEDSL_INSTALLED", cutedsl)
+    monkeypatch.setattr(validation, "_TVM_FFI_INSTALLED", tvm_ffi)
+    cache = torch.empty(2, 1, *dims, device="cuda")
+    assert decode._select_backend("auto", cache) == expected
+    assert decode._select_backend("fused", cache) == "fused"
+    if not cutedsl or not tvm_ffi:
+        with pytest.raises(ImportError, match="attn-gym"):
+            decode._select_backend("warpdrive", cache)
+    elif expected == "warpdrive":
+        assert decode._select_backend("warpdrive", cache) == "warpdrive"
+    else:
+        with pytest.raises(ValueError, match="warpdrive"):
+            decode._select_backend("warpdrive", cache)
+
+
+def test_gdn_decode_rejects_unsupported_backend():
+    gate = torch.zeros(1, 1, 1, device="cuda")
+    bias = torch.zeros(1, device="cuda")
+    slots = torch.ones(1, device="cuda", dtype=torch.int32)
+    for backend in ("triton", "warpdrive"):
+        with pytest.raises(ValueError, match="backend"):
+            recurrent_gdn_decode(
+                torch.empty(1, 96, device="cuda"),
+                gate,
+                gate,
+                bias,
+                bias,
+                torch.empty(2, 1, 32, 32, device="cuda"),
+                slots,
+                kernel_options={"backend": backend},
+            )
 
 
 def _kda_inputs(dtype=torch.bfloat16, *, tokens=32, heads=2):
@@ -218,9 +288,11 @@ def test_default_runs_fused_off_sm100_family(monkeypatch, dispatched, capability
 
 
 @pytest.mark.parametrize("case", SERVED)
-def test_default_runs_fused_without_cutedsl(monkeypatch, dispatched, case):
+@pytest.mark.parametrize("cutedsl, tvm_ffi", [(False, True), (True, False)])
+def test_default_runs_fused_without_warpdrive_runtime(monkeypatch, dispatched, case, cutedsl, tvm_ffi):
     _simulate_capability(monkeypatch, (10, 0))
-    monkeypatch.setattr(validation, "_CUTEDSL_INSTALLED", False)
+    monkeypatch.setattr(validation, "_CUTEDSL_INSTALLED", cutedsl)
+    monkeypatch.setattr(validation, "_TVM_FFI_INSTALLED", tvm_ffi)
     SERVED[case]()
     assert dispatched == ["fused"]
 
@@ -260,7 +332,7 @@ def test_explicit_backends_are_never_rerouted(monkeypatch, dispatched, capabilit
 
 
 needs_warpdrive = pytest.mark.skipif(
-    not ON_SM100 or not validation._CUTEDSL_INSTALLED,
+    not ON_SM100 or not validation.warpdrive_installed(),
     reason="the warpdrive backend requires an SM100-family GPU and CuTeDSL",
 )
 

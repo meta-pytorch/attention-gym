@@ -145,7 +145,7 @@ def chunk_kda(
             Registered device handlers receive these options unchanged. For the built-in CUDA
             options, see :class:`attn_gym.linear.types.KernelOptions`. The default backend,
             ``"auto"``, uses warpdrive for FP16 and BF16 on supported SM100-family GPUs with
-            CuTeDSL installed; other CUDA devices use Triton (see "Chunk backend selection" in
+            CuTeDSL and TVM-FFI installed; other CUDA devices use Triton (see "Chunk backend selection" in
             ``docs/linear.md``). ``"autotune"`` (default ``True``) tunes Triton
             configurations. Warpdrive chooses a plan without benchmarking.
             ``"intra_chunk_dtypes"`` sets warpdrive operand precision in forward and backward.

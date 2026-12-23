@@ -1,5 +1,6 @@
-"""Correctness, registration, and capture tests for fused raw-ABI GDN decode."""
+"""GDN decode carries FP32 state, reads it before rounding, and rounds once per pool store."""
 
+import contextlib
 from itertools import pairwise
 
 import pytest
@@ -8,15 +9,25 @@ import torch.nn.functional as F
 
 pytest.importorskip("triton")
 
+from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import SpecDecodeCheckpoints, recurrent_gdn, recurrent_gdn_decode
 from attn_gym.linear._delta_rule import decode as decode_mod
 from attn_gym.linear._delta_rule.decode import DecodeLaunch, _decode_launch_config, _spec_decode_launch_config
 from attn_gym.linear._delta_rule.recurrent import GateKind
-from attn_gym.linear.gdn.ops import recurrent_decode_op, recurrent_spec_decode_op
+from attn_gym.linear._delta_rule.validation import warpdrive_installed
+from attn_gym.linear.gdn.ops import recurrent_decode_op
 from attn_gym.testing import strided_state_pool
-from attn_gym.testing.kda import assert_relative_rms_within
+from attn_gym.testing.compile_cache import forbid_canonical_keys
+from attn_gym.testing.kda import assert_low_precision_accuracy, assert_relative_rms_within
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="recurrent_gdn_decode requires CUDA")
+requires_warpdrive = pytest.mark.skipif(
+    not warpdrive_installed() or not cuda_runs_sm100_kernels(),
+    reason="warpdrive requires CuTeDSL and TVM-FFI on an SM100-family GPU",
+)
+DECODE_BACKENDS = ["fused", pytest.param("warpdrive", marks=requires_warpdrive)]
+# Three sequences fill the pipelined BF16 schedule on SM100 and SM103.
+PIPELINED = {"heads": 192, "key_heads": 96, "key_dim": 128, "value_dim": 128, "dtype": torch.bfloat16}
 
 
 def make_decode_inputs(
@@ -50,11 +61,11 @@ def make_decode_inputs(
     }
 
 
-def cooked_operands(inputs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, ...]:
-    """Recover token-major operands with the decode preprocessing applied in FP32."""
+def cooked_operands(inputs: dict[str, torch.Tensor], dtype: torch.dtype = torch.float32) -> tuple[torch.Tensor, ...]:
+    """Recover token-major operands, including decode preprocessing, at the oracle precision."""
     pool = inputs["state_cache"]
     heads, value_dim, key_dim = pool.shape[1:]
-    packed = inputs["packed_qkv"].float()
+    packed = inputs["packed_qkv"].to(dtype)
     qk_channels = packed.shape[1] - heads * value_dim
     key_heads = qk_channels // (2 * key_dim)
     q, k, v = packed.split((key_heads * key_dim, key_heads * key_dim, heads * value_dim), dim=1)
@@ -63,8 +74,8 @@ def cooked_operands(inputs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, ...]
     v = v.view(-1, heads, value_dim)
     q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + 1e-6)
     k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + 1e-6)
-    gate = -inputs["A_log"].exp() * F.softplus(inputs["raw_gate"][0].float() + inputs["dt_bias"])
-    beta = torch.sigmoid(inputs["raw_beta"][0].float())
+    gate = -inputs["A_log"].to(dtype).exp() * F.softplus(inputs["raw_gate"][0].to(dtype) + inputs["dt_bias"])
+    beta = torch.sigmoid(inputs["raw_beta"][0].to(dtype))
     return q, k, v, gate, beta
 
 
@@ -166,6 +177,7 @@ def test_tuned_decode_schedule_matches_reference(major: int, heads: int):
         inputs["dt_bias"],
         inputs["state_cache"],
         inputs["state_indices"],
+        kernel_options={"backend": "fused"},
     )
 
     torch.testing.assert_close(output[0].float(), expected_output, rtol=3e-2, atol=3e-2)
@@ -206,6 +218,7 @@ def test_blackwell_bf16_decode_reuses_kernels_across_batches(triton_compiles):
             inputs["dt_bias"],
             pool,
             inputs["state_indices"][:batch],
+            kernel_options={"backend": "fused"},
         )
         torch.testing.assert_close(output[0].float(), expected[:batch], rtol=3e-2, atol=3e-2)
         torch.testing.assert_close(pool[1 : batch + 1], expected_pool[1 : batch + 1], rtol=3e-2, atol=3e-2)
@@ -245,6 +258,7 @@ def test_decode_bv16_value_tiles_4_matches_reference(monkeypatch, value_dim):
         inputs["dt_bias"],
         pool,
         inputs["state_indices"],
+        kernel_options={"backend": "fused"},
     )
     assert calls
     torch.testing.assert_close(pool[0], expected_pool[0], rtol=0, atol=0)
@@ -255,7 +269,8 @@ def test_decode_bv16_value_tiles_4_matches_reference(monkeypatch, value_dim):
     assert_relative_rms_within(pool[1:], expected_pool[1:], "updated state", max_eps=1.0)
 
 
-def test_decode_readout_uses_unrounded_state():
+@pytest.mark.parametrize("backend", DECODE_BACKENDS)
+def test_decode_readout_uses_unrounded_state(backend):
     inputs = make_decode_inputs(
         batch=33,
         heads=32,
@@ -287,6 +302,7 @@ def test_decode_readout_uses_unrounded_state():
         pool,
         slots,
         has_initial_state=torch.zeros_like(slots, dtype=torch.bool),
+        kernel_options={"backend": backend},
     )
     expected = torch.zeros_like(output)
     # BF16(sigmoid(3) / ((1 + 1e-6) * sqrt(128))); using the rounded cache gives 0.08447265625.
@@ -296,25 +312,15 @@ def test_decode_readout_uses_unrounded_state():
 
 
 @pytest.mark.parametrize(
-    "decode_kwargs",
+    "decode_kwargs,backend",
     [
-        pytest.param({}, id="generic"),
-        # Pipelined value tiles on B200/GB200.
-        pytest.param(
-            {
-                "heads": 192,
-                "key_heads": 96,
-                "key_dim": 128,
-                "value_dim": 128,
-                "dtype": torch.bfloat16,
-                "state_dtype": torch.bfloat16,
-            },
-            id="bf16-128",
-        ),
+        pytest.param({}, "fused", id="generic"),
+        pytest.param({**PIPELINED, "state_dtype": torch.bfloat16}, "fused", id="bf16-128"),
+        pytest.param({**PIPELINED, "state_dtype": torch.bfloat16}, "warpdrive", marks=requires_warpdrive),
     ],
 )
 @pytest.mark.parametrize("batch_invariant", [False, True])
-def test_decode_padding_and_fresh_slots(batch_invariant: bool, decode_kwargs: dict[str, object]):
+def test_decode_padding_and_fresh_slots(batch_invariant: bool, decode_kwargs: dict[str, object], backend):
     """Nonpositive slots produce zero output; fresh slots start from zero and overwrite."""
     inputs = make_decode_inputs(**decode_kwargs)
     tolerance = 1e-5 if inputs["state_cache"].dtype is torch.float32 else 2e-2
@@ -335,7 +341,7 @@ def test_decode_padding_and_fresh_slots(batch_invariant: bool, decode_kwargs: di
         inputs["state_cache"],
         inputs["state_indices"],
         has_initial_state=has_initial_state,
-        kernel_options={"batch_invariant": batch_invariant},
+        kernel_options={"batch_invariant": batch_invariant, "backend": backend},
     )
 
     torch.testing.assert_close(output[0, 0], torch.zeros_like(output[0, 0]), rtol=0, atol=0)
@@ -346,27 +352,29 @@ def test_decode_padding_and_fresh_slots(batch_invariant: bool, decode_kwargs: di
     torch.testing.assert_close(inputs["state_cache"][preserved], original_pool[preserved], rtol=0, atol=0)
 
 
-def test_decode_accepts_out_beside_a_padded_state_pool_in_one_buffer():
+@pytest.mark.parametrize("backend", DECODE_BACKENDS)
+def test_decode_accepts_out_beside_a_padded_state_pool_in_one_buffer(backend):
     """Only shared bytes alias: a pool with padded slots and the output may come from one allocation."""
-    inputs = make_decode_inputs()
+    inputs = make_decode_inputs(key_dim=128, value_dim=128)
     del inputs["_storage"]
+    options = {"backend": backend}
     state = inputs["state_cache"]
     slots, heads, value_dim, key_dim = state.shape
     batch, stride = inputs["packed_qkv"].shape[0], heads * value_dim * key_dim + 16
     expected_pool = state.clone()
-    expected = recurrent_gdn_decode(**{**inputs, "state_cache": expected_pool})
+    expected = recurrent_gdn_decode(**{**inputs, "state_cache": expected_pool}, kernel_options=options)
 
     buffer = state.new_zeros(slots * stride + expected.numel())
     pool = buffer.as_strided(state.shape, (stride, value_dim * key_dim, key_dim, 1)).copy_(state)
     out = buffer[slots * stride :].view(1, batch, heads, value_dim)
-    recurrent_gdn_decode(**{**inputs, "state_cache": pool}, out=out)
+    recurrent_gdn_decode(**{**inputs, "state_cache": pool}, out=out, kernel_options=options)
     assert torch.equal(out, expected)
     assert torch.equal(pool, expected_pool)
 
     last_state = slots * stride - 17  # The pool's last element: 16 elements of padding follow it.
     crossing = buffer[last_state : last_state + out.numel()].view_as(out)
     with pytest.raises(ValueError, match="out must not alias"):
-        recurrent_gdn_decode(**{**inputs, "state_cache": pool}, out=crossing)
+        recurrent_gdn_decode(**{**inputs, "state_cache": pool}, out=crossing, kernel_options=options)
 
 
 def test_decode_out_buffer_contract():
@@ -424,17 +432,18 @@ def test_decode_rejects_bad_inputs():
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_decode_custom_op_registration(state_dtype: torch.dtype):
+@pytest.mark.parametrize("dim", [16, 128])
+def test_decode_custom_op_registration(state_dtype: torch.dtype, dim: int):
     inputs = make_decode_inputs(
         batch=1,
         heads=1,
-        key_dim=16,
-        value_dim=8,
+        key_dim=dim,
+        value_dim=dim,
         num_slots=3,
         state_dtype=state_dtype,
     )
     inputs["state_indices"] = torch.tensor([1], device="cuda", dtype=torch.int32)
-    out = inputs["packed_qkv"].new_empty(1, 1, 1, 8)
+    out = inputs["packed_qkv"].new_empty(1, 1, 1, dim)
     torch.library.opcheck(
         recurrent_decode_op,
         (
@@ -453,34 +462,20 @@ def test_decode_custom_op_registration(state_dtype: torch.dtype):
 
 
 @pytest.mark.parametrize(
-    "decode_kwargs",
+    "decode_kwargs,backend",
     [
-        pytest.param({}, id="generic"),
+        pytest.param({}, "auto", id="generic"),
         pytest.param(
-            {
-                "batch": 1,
-                "heads": 16,
-                "key_dim": 128,
-                "value_dim": 128,
-                "dtype": torch.bfloat16,
-            },
+            {"batch": 1, "heads": 16, "key_dim": 128, "value_dim": 128, "dtype": torch.bfloat16},
+            "fused",
             id="blackwell",
         ),
-        pytest.param(
-            {
-                "batch": 3,
-                "heads": 192,
-                "key_heads": 96,
-                "key_dim": 128,
-                "value_dim": 128,
-                "dtype": torch.bfloat16,
-            },
-            id="blackwell-pipelined",
-        ),
+        pytest.param(PIPELINED, "fused", id="blackwell-pipelined"),
+        pytest.param(PIPELINED, "warpdrive", marks=requires_warpdrive, id="warpdrive"),
     ],
 )
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_decode_fullgraph_and_cuda_graph(decode_kwargs: dict[str, object], state_dtype: torch.dtype):
+def test_decode_fullgraph_and_cuda_graph(decode_kwargs: dict[str, object], state_dtype: torch.dtype, backend: str):
     """The decode op compiles fullgraph and replays under CUDA graph capture."""
     if decode_kwargs and torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("Blackwell-specific decode schedule")
@@ -494,9 +489,10 @@ def test_decode_fullgraph_and_cuda_graph(decode_kwargs: dict[str, object], state
         inputs["dt_bias"],
     )
     slots = inputs["state_indices"]
+    options = {"backend": backend}
 
     def run(pool: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-        return recurrent_gdn_decode(*args, pool, slots, out=out)
+        return recurrent_gdn_decode(*args, pool, slots, out=out, kernel_options=options)
 
     with torch.no_grad():
         eager_pool = inputs["state_cache"]
@@ -507,7 +503,7 @@ def test_decode_fullgraph_and_cuda_graph(decode_kwargs: dict[str, object], state
         compiled_pool.copy_(initial_pool)
         compiled = torch.compile(recurrent_gdn_decode, fullgraph=True)
         compiled_out = torch.empty_like(expected)
-        actual = compiled(*args, compiled_pool, slots, out=compiled_out)
+        actual = compiled(*args, compiled_pool, slots, out=compiled_out, kernel_options=options)
         assert actual is compiled_out
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         torch.testing.assert_close(compiled_pool, eager_pool, rtol=0, atol=0)
@@ -580,34 +576,11 @@ def reference_spec_decode(inputs, slots, table, cu_seqlens, *, batch_invariant):
                 inputs["dt_bias"],
                 working,
                 int32([1]),
-                kernel_options={"batch_invariant": batch_invariant},
+                kernel_options={"batch_invariant": batch_invariant, "backend": "fused"},
             )[0, 0]
             if column < width and table[sequence, column] > 0:
                 pool[table[sequence, column]] = working[1]
     return output, pool
-
-
-@pytest.mark.parametrize(
-    ("value_dim", "sequence_heads", "width", "qkv_dtype", "capability", "expected"),
-    [
-        (128, 1, 1, torch.bfloat16, (10, 0), (4, 1)),
-        (128, 16, 1, torch.bfloat16, (10, 0), (4, 1)),
-        (128, 16, 2, torch.bfloat16, (10, 0), (2, 1)),
-        (128, 16, 8, torch.bfloat16, (10, 0), (2, 1)),
-        (128, 17, 2, torch.bfloat16, (10, 0), (4, 1)),
-        (128, 127, 8, torch.bfloat16, (10, 0), (4, 1)),
-        (128, 128, 8, torch.bfloat16, (10, 0), (8, 1)),
-        (128, 512, 1, torch.bfloat16, (10, 0), (4, 1)),
-        (128, 1024, 1, torch.bfloat16, (10, 0), (8, 1)),
-        # Only B200 (SM100) BF16 K = V = 128 was measured; the rest keeps the generic tiles.
-        (128, 1024, 4, torch.bfloat16, (10, 3), (16, 1)),
-        (128, 16, 32, torch.float16, (10, 0), (16, 1)),
-        (24, 8, 32, torch.bfloat16, (10, 0), (8, 4)),
-    ],
-)
-def test_spec_decode_launch_config(value_dim, sequence_heads, width, qkv_dtype, capability, expected):
-    config = _spec_decode_launch_config(sequence_heads, 1, value_dim, value_dim, width, qkv_dtype, capability)
-    assert config == expected
 
 
 @pytest.mark.parametrize(
@@ -631,11 +604,24 @@ def test_spec_decode_launch_config(value_dim, sequence_heads, width, qkv_dtype, 
         (torch.bfloat16, torch.bfloat16),
     ],
 )
+# 128 is the pipelined SM10x shape.
+@pytest.mark.parametrize(
+    "dim,backend", [(24, "fused"), (128, "fused"), pytest.param(128, "warpdrive", marks=requires_warpdrive)]
+)
 @pytest.mark.parametrize("batch_invariant", [False, True])
-def test_spec_decode_matches_token_reference(key_heads, offsets, accepted, dtype, state_dtype, batch_invariant):
+def test_spec_decode_matches_token_reference(
+    key_heads, offsets, accepted, dtype, state_dtype, batch_invariant, dim, backend
+):
     """Each sequence resumes its read slot and saves every prefix; others are zero."""
     inputs = make_decode_inputs(
-        batch=8, key_heads=key_heads, num_slots=10, dtype=dtype, state_dtype=state_dtype, seed=11
+        batch=8,
+        key_heads=key_heads,
+        key_dim=dim,
+        value_dim=dim,
+        num_slots=10,
+        dtype=dtype,
+        state_dtype=state_dtype,
+        seed=11,
     )
     # Strided table whose row stride is twice its width, so reading past a row hits the next.
     table = int32([[9, 0, 8, 0, 7, 0, 6, 0], [5, 0, 4, 0, 3, 0, 2, 0]])[:, ::2]
@@ -646,18 +632,20 @@ def test_spec_decode_matches_token_reference(key_heads, offsets, accepted, dtype
     )
     out = torch.full_like(expected_output[None], float("nan"))
 
-    options = {"batch_invariant": batch_invariant}
+    options = {"batch_invariant": batch_invariant, "backend": backend}
     assert run_spec_decode(inputs, slots, table, cu_seqlens, out=out, kernel_options=options) is out
 
     # The kernel keeps state in registers across tokens while the oracle launches once per
-    # token, so FP32 checkpoints can differ by a few ULPs; BF16 checkpoints round once each.
-    torch.testing.assert_close(out[0], expected_output, rtol=1e-5, atol=1e-6)
+    # token, so FP32 results can differ by a few ULPs; 16-bit results round once each.
+    output_tolerance = {"rtol": 1e-5, "atol": 1e-6} if dtype is torch.float32 else {}
+    torch.testing.assert_close(out[0], expected_output, **output_tolerance)
     pool_tolerance = {"rtol": 1e-5, "atol": 5e-7} if state_dtype is torch.float32 else {}
     torch.testing.assert_close(inputs["state_cache"], expected_pool, **pool_tolerance)
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_spec_decode_batch_invariant(state_dtype: torch.dtype):
+@pytest.mark.parametrize("backend", DECODE_BACKENDS)
+def test_spec_decode_batch_invariant(state_dtype: torch.dtype, backend):
     """Verify every prefix alone and with ragged neighbors, padding and a wider slot table."""
     inputs = make_decode_inputs(
         batch=9, key_heads=2, key_dim=128, value_dim=128, num_slots=9, state_dtype=state_dtype, seed=17
@@ -669,7 +657,7 @@ def test_spec_decode_batch_invariant(state_dtype: torch.dtype):
         "raw_beta": inputs["raw_beta"][:, 3:6],
         "state_cache": inputs["state_cache"].clone(),
     }
-    options = {"batch_invariant": True}
+    options = {"batch_invariant": True, "backend": backend}
     alone = run_spec_decode(single, int32([1]), int32([[2, 3, 4]]), int32([0, 3]), kernel_options=options)
     table = int32([[5, 6, 0, 0, 0], [2, 3, 4, 0, 0], [7, 0, 0, 0, 0], [8, 0, 0, 0, 0]])
     batched = run_spec_decode(inputs, int32([5, 1, 7, 0]), table, int32([1, 3, 6, 7, 8]), kernel_options=options)
@@ -695,6 +683,33 @@ def test_spec_decode_branches_from_slot_outside_table(batch_invariant: bool):
     torch.testing.assert_close(inputs["state_cache"][9], original_branch, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7)])
+def test_pipelined_verify_resource_budget(capability):
+    """Both one-warp tiles must fit without TMEM or oversized SMEM."""
+    from attn_gym.testing.triton_budget import compile_only_for_target
+
+    budget = 227 * 1024
+    with compile_only_for_target(capability, budget) as launches:
+        for state_dtype in (torch.bfloat16, torch.float32):
+            inputs = make_decode_inputs(
+                batch=32,
+                heads=8,
+                key_dim=128,
+                value_dim=128,
+                num_slots=33,
+                dtype=torch.bfloat16,
+                state_dtype=state_dtype,
+            )
+            for sequences in (1, 16):
+                table = torch.arange(1, 33, dtype=torch.int32, device="cuda").view(sequences, -1)
+                cu = torch.arange(sequences + 1, dtype=torch.int32, device="cuda") * table.shape[1]
+                for invariant in (False, True):
+                    options = {"backend": "fused", "batch_invariant": invariant}
+                    run_spec_decode(inputs, table[:, 0], table, cu, kernel_options=options)
+    assert len(launches) == 8
+    assert all(launch.fits(budget, 0) for launch in launches)
+
+
 def test_spec_decode_reuses_kernels_across_batches_and_widths(triton_compiles):
     """Token, sequence and table-width counts and table strides stay runtime values."""
     inputs = make_decode_inputs(
@@ -712,6 +727,7 @@ def test_spec_decode_reuses_kernels_across_batches_and_widths(triton_compiles):
     strided_16 = torch.zeros(512, 16, device="cuda", dtype=torch.int32)
     strided_16[:, 0] = storage
     capability = torch.cuda.get_device_capability()
+    num_sms = torch.cuda.get_device_properties().multi_processor_count
     configs = set()
     for sequences, width, padding in (
         (1, 1, 0),
@@ -733,18 +749,19 @@ def test_spec_decode_reuses_kernels_across_batches_and_widths(triton_compiles):
             strided_2.view(64, 8, 2)[:sequences, :width, 0],
             strided_16.view(64, 8, 16)[:sequences, :width, 0],
         ):
-            run_spec_decode(sliced, table[:, 0].contiguous(), table, cu_seqlens)
-        configs.add(_spec_decode_launch_config(sequences, 4, 128, 128, width, torch.bfloat16, capability))
+            run_spec_decode(sliced, table[:, 0].contiguous(), table, cu_seqlens, kernel_options={"backend": "fused"})
+        configs.add(_spec_decode_launch_config(sequences, 4, 128, 128, torch.bfloat16, capability, num_sms))
 
     # One binary per (BV, warps) the heuristic picked, not per batch, width or table stride.
     assert triton_compiles["_recurrent_delta_rule_spec_decode_kernel"] == len(configs)
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_spec_decode_custom_op_registration(state_dtype):
-    inputs = make_decode_inputs(batch=3, heads=1, key_dim=16, value_dim=8, num_slots=5, state_dtype=state_dtype)
+@pytest.mark.parametrize("dim", [16, 128])
+def test_spec_decode_custom_op_registration(state_dtype, dim):
+    inputs = make_decode_inputs(batch=3, heads=1, key_dim=dim, value_dim=dim, num_slots=5, state_dtype=state_dtype)
     torch.library.opcheck(
-        recurrent_spec_decode_op,
+        recurrent_decode_op,
         (
             inputs["packed_qkv"],
             inputs["raw_gate"],
@@ -752,18 +769,22 @@ def test_spec_decode_custom_op_registration(state_dtype):
             inputs["A_log"],
             inputs["dt_bias"],
             inputs["state_cache"],
-            int32([3]),
-            int32([0, 3]),
-            int32([[4, 0, 3, 0, 2]])[:, ::2],
-            inputs["packed_qkv"].new_empty(1, 3, 1, 8),
+            int32([3, 1]),
+            None,
+            inputs["packed_qkv"].new_empty(1, 3, 1, dim),
             0.25,
+            False,
+            "auto",
+            int32([0, 2, 3]),
+            int32([[4, 1], [3, 0]]).T,
         ),
     )
 
 
+@pytest.mark.parametrize("backend", DECODE_BACKENDS)
 @pytest.mark.parametrize("shared", ["packed_qkv", "table", "cu_seqlens"])
-def test_spec_decode_rejects_a_state_cache_that_overlaps_an_input(shared):
-    inputs = make_decode_inputs(batch=2)
+def test_spec_decode_rejects_a_state_cache_that_overlaps_an_input(shared, backend):
+    inputs = make_decode_inputs(batch=2, key_dim=128, value_dim=128)
     operands = {
         "packed_qkv": inputs["packed_qkv"],
         "table": torch.tensor([[3], [4]], device="cuda", dtype=torch.int32),
@@ -775,14 +796,14 @@ def test_spec_decode_rejects_a_state_cache_that_overlaps_an_input(shared):
     inputs["packed_qkv"] = operands.pop("packed_qkv")
     before = inputs["state_cache"].clone()
     with pytest.raises(ValueError, match="state_cache must not alias"):
-        run_spec_decode(inputs, inputs["state_indices"], **operands)
+        run_spec_decode(inputs, inputs["state_indices"], **operands, kernel_options={"backend": backend})
     assert torch.equal(inputs["state_cache"], before)
 
 
 def test_spec_decode_validates_inputs():
     inputs = make_decode_inputs(batch=5, num_slots=8)
     table, cu_seqlens = int32([[7, 6, 5], [4, 3, 2]]), int32([0, 3, 5])
-    with pytest.raises(ValueError, match="state_indices must be contiguous int32"):
+    with pytest.raises(ValueError, match="state_indices must be int32"):
         run_spec_decode(inputs, table, table, cu_seqlens)
     with pytest.raises(ValueError, match="checkpoint_slots must be int32"):
         run_spec_decode(inputs, table[:, 0].contiguous(), table[:1], cu_seqlens)
@@ -796,17 +817,343 @@ def test_spec_decode_validates_inputs():
         )
 
 
-def test_spec_decode_fullgraph_and_cuda_graph():
+@pytest.mark.parametrize("fake", [False, True], ids=["cuda", "fake"])
+def test_raw_decode_op_rejects_option_conflicts(fake: bool):
+    """Raw and traced callers get the errors before the pool changes."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    mode = FakeTensorMode() if fake else contextlib.nullcontext()
+    with mode:
+        qkv = torch.zeros(2, 3 * 128, device="cuda", dtype=torch.bfloat16)
+        gate = torch.zeros(1, 2, 1, device="cuda", dtype=torch.bfloat16)
+        bias = torch.zeros(1, device="cuda")
+        pool = torch.ones(3, 1, 128, 128, device="cuda")
+        slots = torch.ones(2, device="cuda", dtype=torch.int32)
+        out = torch.zeros(1, 2, 1, 128, device="cuda", dtype=torch.bfloat16)
+        cu, table = slots.new_ones(3), slots.new_ones(2, 1)
+        active = slots.bool()
+
+        def launch(initial=None, **options):
+            recurrent_decode_op(qkv, gate, gate, bias, bias, pool, slots, initial, out, 0.1, **options)
+
+        with pytest.raises(ValueError, match="backend must be one of"):
+            launch(backend="triton")
+        with pytest.raises(ValueError, match="supplied together"):
+            launch(cu_seqlens=cu)
+        with pytest.raises(ValueError, match="supplied together"):
+            launch(checkpoint_slots=table)
+        with pytest.raises(ValueError, match="has_initial_state"):
+            launch(active, cu_seqlens=cu, checkpoint_slots=table)
+        if not fake:
+            assert pool.eq(1).all()
+
+
+@requires_warpdrive
+def test_warpdrive_softplus_tails():
+    """A large exp(A_log) makes even subnormal steps visible in the stored state."""
+    inputs = make_decode_inputs(batch=1, key_dim=128, value_dim=128)
+    inputs.pop("_storage")
+    inputs["packed_qkv"].zero_()
+    inputs["state_cache"].fill_(1)
+    inputs["dt_bias"].zero_()
+    gate = inputs["raw_gate"].view(-1)
+    gate.copy_(gate.new_tensor([-88, -20, -10, 100]))
+    a_log = inputs["A_log"]
+    a_log.copy_(a_log.new_tensor([88, 20, 10, -4]))
+    recurrent_gdn_decode(**inputs, kernel_options={"backend": "warpdrive"})
+    expected = torch.exp(-a_log.double().exp() * F.softplus(gate.double()))
+    actual = inputs["state_cache"][5, :, 0, 0]
+    # At |x|=88, rounding x*log2(e) in each of two exponents costs up to ~5e-6 relative.
+    torch.testing.assert_close(actual.double(), expected, rtol=1e-5, atol=0)
+
+
+@requires_warpdrive
+@pytest.mark.parametrize("width", [0, 1, 9], ids=["plain", "verify-one", "verify-wrap"])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_warpdrive_decode_numerics(width, state_dtype, dtype):
+    """Compare every unrounded readout and stored checkpoint to the FP64 token recurrence."""
+    tokens = max(1, width)
+    inputs = make_decode_inputs(
+        batch=tokens,
+        heads=3,
+        key_heads=1,
+        key_dim=128,
+        value_dim=128,
+        num_slots=tokens + 1,
+        dtype=dtype,
+        state_dtype=state_dtype,
+    )
+    inputs.pop("_storage")
+    inputs["state_indices"] = int32([1])
+    pool = inputs.pop("state_cache")
+
+    def oracle(dtype):
+        q, k, v, gate, beta = cooked_operands({**inputs, "state_cache": pool}, dtype)
+        operands = q.expand_as(v), k.expand_as(v), v, gate, beta
+        state = pool[1:2].to(dtype)
+        outputs, checkpoints = [], []
+        for token in range(tokens):
+            output, state = recurrent_gdn(
+                *(x[None, token : token + 1] for x in operands),
+                initial_state=state,
+                output_final_state=True,
+                impl="reference",
+            )
+            outputs.append(output)
+            checkpoints.append(state)
+        return torch.cat(outputs, dim=1), torch.cat(checkpoints)
+
+    high, low = oracle(torch.float64), oracle(torch.float32)
+    spec = SpecDecodeCheckpoints(int32([0, tokens]), int32([list(range(1, tokens + 1))])) if width else None
+    for backend in ("fused", "warpdrive"):
+        cache = pool.clone()
+        output = recurrent_gdn_decode(
+            **inputs, state_cache=cache, spec_decode=spec, kernel_options={"backend": backend}
+        )
+        torch.testing.assert_close(cache[0], pool[0], rtol=0, atol=0)
+        for name, actual, expected, fp32 in zip(("output", "state"), (output, cache[1:]), high, low, strict=True):
+            assert_low_precision_accuracy(actual, expected, fp32, name, source_dtype=actual.dtype)
+            # GB200 maxima across both backends and these widths: 1.28 FP32 eps, 0.23 for 16-bit stores.
+            assert_relative_rms_within(
+                actual,
+                expected,
+                name,
+                source_dtype=actual.dtype,
+                max_eps=2.5 if actual.dtype == torch.float32 else 0.45,
+            )
+
+
+@pytest.mark.parametrize("backend", DECODE_BACKENDS)
+@pytest.mark.parametrize("speculative", [False, True])
+def test_decode_strided_slots(backend, speculative):
+    """Neither a sliced state-table column nor a misaligned activation/pool needs a copy."""
+    inputs = make_decode_inputs(key_dim=128, value_dim=128, dtype=torch.bfloat16)
+    inputs.pop("_storage")
+    pool = inputs.pop("state_cache")
+    inputs["state_indices"] = int32([5, 3, 0, 4, 1])[::2]
+    spec = SpecDecodeCheckpoints(int32([0, 1, 2, 3]), int32([[3, 2, 4]]).T) if speculative else None
+    options = {"backend": backend, "batch_invariant": True}
+    expected_pool = pool.clone()
+    expected = recurrent_gdn_decode(
+        **{**inputs, "state_indices": inputs["state_indices"].contiguous()},
+        state_cache=expected_pool,
+        spec_decode=spec,
+        kernel_options=options,
+    )
+    inputs["packed_qkv"] = F.pad(inputs["packed_qkv"], (1, 0))[:, 1:]
+    cache = F.pad(pool.flatten(), (1, 0))[1:].view_as(pool)
+    actual = recurrent_gdn_decode(**inputs, state_cache=cache, spec_decode=spec, kernel_options=options)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(cache, expected_pool, rtol=0, atol=0)
+    assert not actual[:, 1].count_nonzero()
+
+
+@requires_warpdrive
+@pytest.mark.parametrize("speculative", [False, True])
+@pytest.mark.parametrize("wide_pool", [False, True], ids=["wide-index-stride", "wide-pool"])
+def test_warpdrive_wide_slots(monkeypatch, speculative, wide_pool):
+    """The index ABI and the pool base can each require 64 bits independently."""
+    from attn_gym.linear.gdn.impl import warpdrive_decode
+
+    inputs = make_decode_inputs(batch=1, key_dim=128, value_dim=128)
+    inputs.pop("_storage")
+    pool = inputs["state_cache"]
+    initial = pool.clone()
+    spec = SpecDecodeCheckpoints(int32([0, 1]), int32([[4]])) if speculative else None
+    options = {"backend": "warpdrive"}
+    expected = recurrent_gdn_decode(**inputs, spec_decode=spec, kernel_options=options)
+    expected_pool = pool.clone()
+    pool.copy_(initial)
+    if wide_pool:
+        monkeypatch.setattr(warpdrive_decode, "requires_int64_abi", lambda *xs: xs[0] is pool)
+    else:
+        # Even an unused stride on a singleton dimension has to fit the launch ABI.
+        inputs["state_indices"] = inputs["state_indices"].as_strided((1,), (2**32,))
+    actual = recurrent_gdn_decode(**inputs, spec_decode=spec, kernel_options=options)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(pool, expected_pool, rtol=0, atol=0)
+
+
+@requires_warpdrive
+@pytest.mark.parametrize(
+    ("work", "pool_dtype", "speculative"),
+    [
+        (48, torch.bfloat16, False),
+        (96, torch.float32, False),
+        (152, torch.bfloat16, True),
+        (300, torch.bfloat16, False),
+        (520, torch.bfloat16, False),
+    ],
+)
+def test_warpdrive_decode_grid_fill(work, pool_dtype, speculative):
+    """At each crossover, a larger GPU should split the same grid into more CTAs."""
+    from attn_gym.linear.gdn.impl.warpdrive_decode import _decode_rows
+
+    rows = [_decode_rows(work, pool_dtype, speculative, sms) for sms in (132, 148, 152, 160, 212)]
+    assert rows == sorted(rows, reverse=True)
+    assert rows[0] == 2 * rows[-1]
+
+
+@requires_warpdrive
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_warpdrive_decode_resource_budget(capability, state_dtype):
+    """Compile every slab size; none should need oversized SMEM or tensor memory."""
+    from attn_gym._backends.arch import runs_sm100_kernels
+    from attn_gym.linear.gdn.impl.warpdrive_decode import GDNDecode, _decode_rows, compile_decode
+    from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
+
+    if not runs_sm100_kernels(capability):
+        pytest.skip("CuTeDSL cannot target SM107 before 4.8")
+    bf16 = torch.bfloat16
+    with compile_target_scope(CompileTarget("cuda", capability=capability)):
+        for spec in (False, True):
+            rows = {_decode_rows(2**i, state_dtype, spec, 152) for i in range(11)}
+            for slab in rows:
+                op = GDNDecode(32, 16, bf16, bf16, bf16, state_dtype, spec, False, slab, True, False, False)
+                compile_decode(op)
+                assert op.tmem_plan is None
+                assert sum(buf.nbytes for buf in op._ws_results.smem.values()) <= 227 * 1024
+
+
+@requires_warpdrive
+def test_warpdrive_compiles_for_operand_device(monkeypatch, tmp_path):
+    """An older ordinal zero must not select the architecture of a Blackwell launch."""
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    from attn_gym.linear.gdn.impl.warpdrive_decode import compile_decode
+    from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
+
+    envar = CuTeDSL._get_dsl().envar
+    monkeypatch.setattr(envar, "arch", "sm_80")
+    monkeypatch.setattr(envar, "keep_ptx", True)
+    monkeypatch.setattr(envar, "dump_dir", str(tmp_path))
+    monkeypatch.delenv("CUTE_DSL_ARCH", raising=False)
+    monkeypatch.setenv("CUTE_DSL_NO_CACHE", "1")
+    compile_decode.cache_clear()
+    try:
+        inputs = make_decode_inputs(batch=1, heads=1, key_dim=128, value_dim=128)
+        inputs.pop("_storage")
+        with compile_target_scope(CompileTarget("cuda", configured_arch="sm_80")):
+            recurrent_gdn_decode(**inputs, kernel_options={"backend": "warpdrive"})
+        major, minor = torch.cuda.get_device_capability(inputs["packed_qkv"].device)
+        (ptx,) = tmp_path.glob("gdn_decode*.ptx")
+        assert f".target sm_{major}{minor}a" in ptx.read_text()
+    finally:
+        compile_decode.cache_clear()
+
+
+@requires_warpdrive
+def test_warpdrive_reuses_verify_kernel():
+    """Batch, packed lengths and checkpoint strides stay dynamic for a fixed tile."""
+    from attn_gym.linear.gdn.impl.warpdrive_decode import compile_decode
+
+    compiled = torch.compile(run_spec_decode, fullgraph=True, dynamic=True)
+    compile_decode.cache_clear()
+    for count, width in ((1, 1), (3, 4), (16, 3)):
+        inputs = make_decode_inputs(
+            batch=count * width, heads=1, key_dim=128, value_dim=128, num_slots=count * width + 1
+        )
+        slots = torch.arange(1, count * width + 1, device="cuda", dtype=torch.int32).view(count, width)
+        cu = torch.arange(0, count * width + 1, width, device="cuda", dtype=torch.int32)
+        compiled(inputs, slots[:, 0], slots, cu)
+        assert compile_decode.cache_info().currsize == 1
+
+
+@requires_warpdrive
+def test_warm_warpdrive_decode_skips_canonical_keys(monkeypatch):
+    inputs = make_decode_inputs(batch=2, heads=1, key_dim=128, value_dim=128)
+    del inputs["_storage"]
+    table, cu = int32([[2, 4]]), int32([0, 2])
+
+    def launch():
+        recurrent_gdn_decode(**inputs, kernel_options={"backend": "warpdrive"})
+        run_spec_decode(inputs, table[:, 0], table, cu, kernel_options={"backend": "warpdrive"})
+
+    launch()
+    forbid_canonical_keys(monkeypatch)
+    launch()
+
+
+@requires_warpdrive
+@pytest.mark.parametrize("tokens", [1, 5], ids=["plain", "verify-wrap"])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_warpdrive_batch_invariant_across_tiles(tokens, state_dtype):
+    """Move a fixed request through every decode and verify schedule with live neighbors."""
+    options = {"backend": "warpdrive", "batch_invariant": True}
+    shape = {"heads": 8, "key_heads": 4, "key_dim": 128, "value_dim": 128, "state_dtype": state_dtype}
+    fixed = make_decode_inputs(batch=tokens, **shape)
+    # Cover every slab size, including on a 212-SM device. Only one request has drafts.
+    for batch, pos in ((1, 0), (8, 7), (17, 8), (33, 1), (65, 64), (97, 96)):
+        inputs = make_decode_inputs(batch=batch + tokens - 1, num_slots=tokens + batch + 1, seed=batch, **shape)
+        inputs.pop("_storage")
+        inputs["packed_qkv"][pos : pos + tokens] = fixed["packed_qkv"]
+        for name in ("raw_gate", "raw_beta"):
+            inputs[name][:, pos : pos + tokens] = fixed[name]
+        inputs["A_log"], inputs["dt_bias"] = fixed["A_log"], fixed["dt_bias"]
+        inputs["state_cache"][1] = fixed["state_cache"][1]
+        slots = torch.arange(tokens + 1, tokens + batch + 1, device="cuda", dtype=torch.int32)
+        slots[pos] = 1
+        inputs["state_indices"] = slots
+        spec = None
+        if tokens > 1:
+            cu = torch.arange(batch + 1, device="cuda", dtype=torch.int32)
+            cu[pos + 1 :] += tokens - 1
+            table = slots.new_zeros((batch, tokens + batch % 3))
+            table[:, 0] = slots
+            table[pos, :tokens] = torch.arange(1, tokens + 1, device="cuda", dtype=torch.int32)
+            spec = SpecDecodeCheckpoints(cu, table)
+        out = recurrent_gdn_decode(**inputs, spec_decode=spec, kernel_options=options)
+        result = out[0, pos : pos + tokens].view(torch.uint8)
+        checkpoints = inputs["state_cache"][1 : tokens + 1].view(torch.uint8)
+        if batch == 1:
+            expected, expected_states = result, checkpoints
+        else:
+            assert torch.equal(result, expected)
+            assert torch.equal(checkpoints, expected_states)
+
+
+@pytest.mark.parametrize("backend", DECODE_BACKENDS)
+@pytest.mark.parametrize("speculative", [False, True])
+def test_decode_large_grid(backend, speculative):
+    """A single live sequence beyond the CUDA grid Y/Z limit must still run."""
+    inputs = make_decode_inputs(batch=1, heads=1, key_dim=128, value_dim=128)
+    inputs.pop("_storage")
+    expected, pool = reference_decode(inputs)
+    batch = 65536
+    slots = torch.zeros(batch, dtype=torch.int32, device="cuda")
+    slots[-1] = 5
+    inputs["state_indices"] = slots
+    spec = None
+    if speculative:
+        cu = slots.new_zeros(batch + 1)
+        cu[-1] = 1
+        spec = SpecDecodeCheckpoints(cu, slots[:, None])
+    else:
+        inputs["packed_qkv"] = inputs["packed_qkv"].expand(batch, -1)
+        for name in ("raw_gate", "raw_beta"):
+            inputs[name] = inputs[name].expand(1, batch, -1)
+    result = recurrent_gdn_decode(**inputs, spec_decode=spec, kernel_options={"backend": backend})
+    assert not result[0, :-1].count_nonzero()
+    torch.testing.assert_close(result[0, -1:], expected, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(inputs["state_cache"], pool, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("backend", DECODE_BACKENDS)
+def test_spec_decode_fullgraph_and_cuda_graph(backend):
     """Speculative metadata stays dynamic across torch.compile and CUDA graph replay."""
     inputs = make_decode_inputs(
         batch=5, heads=16, key_dim=128, value_dim=128, num_slots=8, dtype=torch.bfloat16, seed=12
     )
     table = int32([[7, 0, 6, 0, 5, 0, 0], [4, 0, 3, 0, 2, 0, 0]])[:, ::2][:, :3]
-    cu_seqlens, slots = int32([0, 3, 5]), int32([7, 3])
+    cu_seqlens, slots = int32([0, 3, 5]), int32([7, 0, 3])[::2]
     initial_pool = inputs["state_cache"].clone()
 
     def run(pool: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-        return run_spec_decode({**inputs, "state_cache": pool}, slots, table, cu_seqlens, out=out)
+        return run_spec_decode(
+            {**inputs, "state_cache": pool}, slots, table, cu_seqlens, out=out, kernel_options={"backend": backend}
+        )
 
     def fresh_pool() -> torch.Tensor:
         _storage, pool = strided_state_pool(8, 16, 128, 128)

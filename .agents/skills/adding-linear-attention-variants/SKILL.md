@@ -101,7 +101,7 @@ with this skill.
   tune state-mutating recurrences: pin them regardless of `autotune`, as the paged launches in
   `_delta_rule/recurrent.py` do, and say so in their docstrings.
 - Ops that write `out` or a state cache must reject aliasing with `overlaps_any`
-  (`_delta_rule/paged_state.py`), as `_delta_rule/decode.py` does.
+  (`_delta_rule/paged_state.py`), as `validate_decode_aliases` does.
 - Triton elementwise epilogues on `tl.dot` accumulators (an output gate, a skip term) can cost
   more than a separate elementwise kernel; reload a tensor for its accumulator-layout use rather
   than reusing the MMA operand copy. Keep `numel` specialized in vectorized elementwise kernels,
