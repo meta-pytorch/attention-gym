@@ -169,7 +169,8 @@ def paged_sparse_decode(
             and head dims as ``kv``.
         attention_sink: Optional per-head logit ``[heads]`` (query dtype or float32) that adds
             ``exp(sink)`` to the softmax denominator and contributes no value. It is not
-            scaled. With finite scores and values, a +inf sink gives zero output and +inf LSE.
+            scaled. A +inf sink gives zero output and +inf LSE when values and computed
+            scores (including any base-2 scaling) are finite.
         scale: Positive logit multiplier. Defaults to ``1 / sqrt(head_dim)``.
         impl: ``Impl.FUSED`` (default) runs the Triton kernel on CUDA. ``Impl.REFERENCE`` runs
             eager PyTorch on CPU or CUDA.

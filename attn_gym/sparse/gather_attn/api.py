@@ -205,8 +205,8 @@ def gather_attn(
     denominator and LSE, not the numerator.
     Without a sink, s_h = -inf. When Z = 0, output is defined as zero and LSE as
     -inf. A row with no real keys returns zero even when a sink is present.
-    With finite scores and values, a +inf sink takes all the weight in the Triton
-    and reference implementations: output is zero and LSE is +inf.
+    In Triton and the reference, a +inf sink gives zero output and +inf LSE
+    when values and computed scores (including any base-2 scaling) are finite.
 
     Args:
         query: A floating-point tensor shaped (batch_size, num_heads, sequence_length,

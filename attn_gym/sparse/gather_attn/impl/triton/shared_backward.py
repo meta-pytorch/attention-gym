@@ -70,7 +70,7 @@ def _resolved_dq_tile(
     scores = tl.dot(query, tl.trans(sparse_values), input_precision="tf32x3") * SCALE
     probabilities = tl.where(probability_mask, tl.exp(scores - lse[:, None]), 0.0)
     grad_probabilities = tl.dot(grad_output, tl.trans(sparse_v), input_precision="tf32x3")
-    grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
+    grad_scores = probabilities * (grad_probabilities - delta[:, None])
     return grad_query + tl.dot(grad_scores.to(sparse_values.dtype), sparse_values, input_precision="tf32x3") * SCALE
 
 
@@ -179,7 +179,6 @@ def _gather_attn_bwd_dq_shared(
     tensor_offsets = ptr_offset((batch, offsets_h[:, None], sequence, offsets_d[None, :]), QUERY_STRIDES)
     query = tl.load(query_ptr + tensor_offsets, mask=matrix_mask, other=0.0)
     output = tl.load(output_ptr + tensor_offsets, mask=matrix_mask, other=0.0)
-    grad_output = tl.load(grad_output_ptr + tensor_offsets, mask=matrix_mask, other=0.0)
     if ROPE_DIM:
         offsets_rope = tl.arange(0, ROPE_DIM)
         rope_offsets = ptr_offset((batch, offsets_h[:, None], sequence, offsets_rope[None, :]), QUERY_ROPE_STRIDES)
@@ -190,6 +189,12 @@ def _gather_attn_bwd_dq_shared(
         mask=head_mask,
         other=0.0,
     )
+    # Mask once per query, before dO @ V.T can overflow, rather than in every key tile.
+    if attention_sink_ptr is not None:
+        grad_mask = matrix_mask & (lse[:, None] != float("inf"))
+    else:
+        grad_mask = matrix_mask
+    grad_output = tl.load(grad_output_ptr + tensor_offsets, mask=grad_mask, other=0.0)
     delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
     if STORE_DELTA:
         tl.store(
@@ -299,7 +304,7 @@ def _gather_attn_bwd_dq_shared(
                 0.0,
             )
             grad_probabilities = tl.dot(grad_output, tl.trans(sparse_values), input_precision="tf32x3")
-            grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
+            grad_scores = probabilities * (grad_probabilities - delta[:, None])
             grad_query += (
                 tl.dot(
                     grad_scores.to(sparse_values.dtype),
@@ -367,7 +372,7 @@ def _gather_attn_bwd_dq_shared(
                 0.0,
             )
             grad_probabilities = tl.dot(grad_output, tl.trans(local_v), input_precision="tf32x3")
-            grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
+            grad_scores = probabilities * (grad_probabilities - delta[:, None])
             grad_query += (
                 tl.dot(
                     grad_scores.to(local_values.dtype),
