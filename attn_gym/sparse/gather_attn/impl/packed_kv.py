@@ -12,6 +12,7 @@ from torch import Tensor
 
 from attn_gym._backends.device import on_tensor_device
 from attn_gym._backends.triton.utils import _document_ids, launch_addressed, ptr_offset
+from attn_gym.utils import next_power_of_2
 
 
 # num_documents keeps its == 1 specialization, which folds the document search away.
@@ -113,7 +114,7 @@ def _launch_pack_kv(
             packed.stride(2),
             head_dim,
             pack,
-            BLOCK_D=triton.next_power_of_2(head_dim),
+            BLOCK_D=next_power_of_2(head_dim),
             num_warps=4,
         )
 

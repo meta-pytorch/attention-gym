@@ -12,6 +12,7 @@ from attn_gym._backends.triton.utils import (
     offset_strides,
     ptr_offset,
 )
+from attn_gym.utils import cdiv, next_power_of_2
 
 from ..routing import uses_grouped_schedule
 from .primitives import (
@@ -849,7 +850,7 @@ GENERIC_FORWARD_TILES = (
 
 def prune_grouped_forward_configs(configs, args):
     """Bound the selection tile by the top-k and the local tile by the head dimension."""
-    max_block_k = max(32, triton.next_power_of_2(args["TOPK"]))
+    max_block_k = max(32, next_power_of_2(args["TOPK"]))
     max_block_n = 64 if args["D"] > 128 or args["WINDOW"] == 0 else 256
     return [
         config
@@ -940,7 +941,7 @@ def _launch_grouped_forward(
     batch, heads, seq_len, head_dim = query.shape
     topk = kv_indices.shape[-1]
     sparse_seq_len = sparse_kv.shape[2]
-    block_d = max(16, triton.next_power_of_2(head_dim))
+    block_d = max(16, next_power_of_2(head_dim))
     output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     lse = torch.empty((batch, heads, seq_len), dtype=torch.float32, device=query.device)
     has_cu_seqlens = cu_seqlens is not None
@@ -948,7 +949,7 @@ def _launch_grouped_forward(
     group = heads // kv_heads
     # tl.dot needs at least 16 rows; partial head tiles are masked. The D cap matches the
     # shared schedule's head tile for wide heads.
-    block_h = max(16, min(32 if head_dim > 128 else 128, triton.next_power_of_2(group)))
+    block_h = max(16, min(32 if head_dim > 128 else 128, next_power_of_2(group)))
     v_is_k = sparse_v is None
     sparse_v = sparse_kv if v_is_k else sparse_v
     local_v = local_kv if v_is_k or not sliding_window_size else local_v
@@ -997,7 +998,7 @@ def _launch_grouped_forward(
             autotune=autotune,
         )
     launch_addressed(
-        _FWD_GROUPED[(seq_len, batch, kv_heads * triton.cdiv(group, block_h))],
+        _FWD_GROUPED[(seq_len, batch, kv_heads * cdiv(group, block_h))],
         query,
         sparse_kv,
         local_kv,
@@ -1104,7 +1105,7 @@ def _launch_forward(
     batch, heads, seq_len, head_dim = query.shape
     topk = kv_indices.shape[-1]
     sparse_seq_len = sparse_kv.shape[2]
-    block_d = max(16, triton.next_power_of_2(head_dim))
+    block_d = max(16, next_power_of_2(head_dim))
     output = torch.empty_like(query)
     lse = torch.empty(batch, heads, seq_len, device=query.device, dtype=torch.float32)
     has_cu_seqlens = cu_seqlens is not None
@@ -1116,9 +1117,9 @@ def _launch_forward(
     if schedule == "shared":
         rope_dim = 0 if query_rope is None else query_rope.shape[-1]
         block_h, key_rows = shared_forward_tiles(query, rope_dim)
-        block_k = max(16, min(key_rows, triton.next_power_of_2(topk)))
+        block_k = max(16, min(key_rows, next_power_of_2(topk)))
         launch_addressed(
-            _FWD_SHARED[(seq_len, batch, triton.cdiv(heads, block_h))],
+            _FWD_SHARED[(seq_len, batch, cdiv(heads, block_h))],
             query,
             sparse_kv,
             local_kv,
@@ -1174,10 +1175,10 @@ def _launch_forward(
         if head_dim == 512
         else select_tiles(GENERIC_FORWARD_TILES, block_d, query.element_size(), query.device)
     )
-    num_local_tiles = triton.cdiv(sliding_window_size + block_m - 1, block_n) if sliding_window_size else 0
+    num_local_tiles = cdiv(sliding_window_size + block_m - 1, block_n) if sliding_window_size else 0
     # The final local tile includes masked lanes past the final query.
     wide_counts = max(seq_len + block_m + block_n, sliding_window_size + block_m) >= 2**31
-    grid = (triton.cdiv(seq_len, block_m), batch * heads)
+    grid = (cdiv(seq_len, block_m), batch * heads)
     if schedule == "tma":
         query_desc = TensorDescriptor.from_tensor(query, [1, 1, block_m, block_d])
         local_desc = None if local_kv is None else TensorDescriptor.from_tensor(local_kv, [1, 1, block_n, block_d])

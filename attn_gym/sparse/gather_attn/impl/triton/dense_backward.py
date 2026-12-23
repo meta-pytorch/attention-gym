@@ -12,6 +12,7 @@ import triton.language as tl
 
 from attn_gym._backends.triton.tune import TritonTuner, tuning_key
 from attn_gym._backends.triton.utils import _document_ids, offset_strides, ptr_offset
+from attn_gym.utils import cdiv, next_power_of_2
 
 from .key_major_backward import _flat_cumsum
 from .primitives import (
@@ -366,8 +367,8 @@ def _dense_kv_tuning_key(args):
     # while one 8K document favors 32. Bucket average document length, keeping small
     # shapes together and avoiding a tuning sweep at each new token/document count.
     documents = max(1, args["num_documents"]) if args["HAS_CU_SEQLENS"] else 1
-    queries = triton.cdiv(args["S"], documents)
-    return (*_dense_kv_static_key(args), triton.next_power_of_2(max(128, queries)))
+    queries = cdiv(args["S"], documents)
+    return (*_dense_kv_static_key(args), next_power_of_2(max(128, queries)))
 
 
 BWD_DSPARSE_KV_DENSE = TritonTuner(
@@ -390,9 +391,9 @@ def document_key_tiles(
     bounds their total without reading the offsets back to the host.
     """
     if cu_seqlens_k is None:
-        return None, triton.cdiv(sparse_seq_len, block_n)
+        return None, cdiv(sparse_seq_len, block_n)
     # Subtract before dividing: a document can end at INT32_MAX. The tile total cannot
     # exceed the final key offset, including when empty documents repeat that offset.
     tiles = (cu_seqlens_k.diff() - 1) // block_n + 1
     cu_key_tiles = torch.cat([tiles.new_zeros(1), _flat_cumsum(tiles, cu_seqlens_k.dtype)])
-    return cu_key_tiles, triton.cdiv(sparse_seq_len, block_n) + cu_seqlens_k.numel() - 1
+    return cu_key_tiles, cdiv(sparse_seq_len, block_n) + cu_seqlens_k.numel() - 1

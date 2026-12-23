@@ -12,6 +12,7 @@ from attn_gym._backends.triton.utils import (
     offset_strides,
     ptr_offset,
 )
+from attn_gym.utils import cdiv, next_power_of_2
 
 from ..routing import query_map_offset_dtype, uses_grouped_schedule
 from .dense_backward import BWD_DQ_DENSE, BWD_DSPARSE_KV_DENSE, document_key_tiles
@@ -760,7 +761,7 @@ def _build_index_query_map(
 
     if cu_seqlens is not None:
         block_k = 256
-        tiles = triton.cdiv(topk, block_k)
+        tiles = cdiv(topk, block_k)
         if tiles > 65535:
             raise ValueError(
                 f"Packed gather reverse map supports topk <= {65535 * block_k} (CUDA grid Y limit), got {topk}."
@@ -885,7 +886,7 @@ def _launch_backward(
     window = sliding_window_size
     kv_heads = 1 if share_kv else heads
     rope_dim = 0 if query_rope is None else query_rope.shape[-1]
-    block_d = max(16, triton.next_power_of_2(head_dim))
+    block_d = max(16, next_power_of_2(head_dim))
     # Output and grad_output reuse the contiguous query strides.
     output = output.contiguous()
     grad_output = grad_output.contiguous()
@@ -919,11 +920,11 @@ def _launch_backward(
     if rope_dim and not use_shared_schedule:
         raise ValueError(ROPE_REQUIREMENTS)
     if use_shared_schedule:
-        block_h = 16 if head_dim == 512 else max(16, min(32, triton.next_power_of_2(heads)))
-        block_k = 16 if head_dim == 512 else max(16, min(64, triton.next_power_of_2(topk)))
+        block_h = 16 if head_dim == 512 else max(16, min(32, next_power_of_2(heads)))
+        block_k = 16 if head_dim == 512 else max(16, min(64, next_power_of_2(topk)))
         grad_sink_partials = _sink_partials(attention_sink, query, batch, heads, seq_len)
         launch_addressed(
-            BWD_DQ_SHARED[(seq_len, batch, triton.cdiv(heads, block_h))],
+            BWD_DQ_SHARED[(seq_len, batch, cdiv(heads, block_h))],
             query,
             sparse_kv,
             kernel_local_kv,
@@ -983,10 +984,10 @@ def _launch_backward(
             if head_dim == 512 or (window and query.dtype in (torch.float16, torch.float32))
             else select_tiles(GENERIC_DQ_TILES, block_d, query.element_size(), query.device)
         )
-        num_local_key_tiles = triton.cdiv(window + block_m - 1, block_n) if window else 0
-        grad_sink_partials = _sink_partials(attention_sink, query, batch, heads, triton.cdiv(seq_len, block_m))
+        num_local_key_tiles = cdiv(window + block_m - 1, block_n) if window else 0
+        grad_sink_partials = _sink_partials(attention_sink, query, batch, heads, cdiv(seq_len, block_m))
         launch_addressed(
-            _gather_attn_bwd_dq[(triton.cdiv(seq_len, block_m), batch * heads)],
+            _gather_attn_bwd_dq[(cdiv(seq_len, block_m), batch * heads)],
             query,
             sparse_kv,
             kernel_local_kv,
@@ -1031,10 +1032,10 @@ def _launch_backward(
             else select_tiles(GENERIC_DLOCAL_KV_TILES, block_d + rope_dim, query.element_size(), query.device)
         )
         block_m, block_n, num_warps, num_stages, *_ = local_tile
-        num_local_query_tiles = triton.cdiv(window + block_n - 1, block_m)
+        num_local_query_tiles = cdiv(window + block_n - 1, block_m)
         # A final key block can inspect query positions beyond the end of the sequence.
         wide_local_positions = seq_len + num_local_query_tiles * block_m >= 2**31
-        local_grid = (triton.cdiv(seq_len, block_n), batch * heads)
+        local_grid = (cdiv(seq_len, block_n), batch * heads)
         if not rope_dim and all(map(can_use_tma, (query, local_kv, grad_output))):
             query_desc = TensorDescriptor.from_tensor(query, [1, 1, block_m, block_d])
             local_desc = TensorDescriptor.from_tensor(local_kv, [1, 1, block_n, block_d])
@@ -1197,7 +1198,7 @@ def _launch_backward(
             sparse_grid = lambda meta: (
                 sparse_seq_len,
                 batch,
-                triton.cdiv(heads, meta["BLOCK_H"]),
+                cdiv(heads, meta["BLOCK_H"]),
             )
         else:
             grad_sparse_kv_partials = sparse_kv.new_empty(
@@ -1343,7 +1344,7 @@ def _launch_grouped_backward(
     group = heads // kv_heads
     sparse_seq_len = sparse_kv.shape[2]
     topk = kv_indices.shape[-1]
-    block_d = max(16, triton.next_power_of_2(head_dim))
+    block_d = max(16, next_power_of_2(head_dim))
     v_is_k = sparse_v is None
     window = sliding_window_size
     # Kernels never read local tensors without a window.
@@ -1373,7 +1374,7 @@ def _launch_grouped_backward(
         return per_head.view(batch, kv_heads, group, *per_head.shape[2:]).sum(dim=2)
 
     # tl.dot needs at least 16 rows; partial head tiles are masked.
-    block_h = 16 if head_dim > 128 else max(16, min(32, triton.next_power_of_2(group)))
+    block_h = 16 if head_dim > 128 else max(16, min(32, next_power_of_2(group)))
     grad_query = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     grad_sink_partials = _sink_partials(attention_sink, query, batch, heads, seq_len)
     dense_shape = dense_tile_shape(heads, kv_heads, topk, sliding_window_size)
@@ -1399,7 +1400,7 @@ def _launch_grouped_backward(
         launch_addressed(
             BWD_DQ_DENSE[
                 lambda meta: (
-                    num_dense_tiles * triton.cdiv(dense_rows, meta["BLOCK_M"]),
+                    num_dense_tiles * cdiv(dense_rows, meta["BLOCK_M"]),
                     batch,
                     kv_heads,
                 )
@@ -1443,7 +1444,7 @@ def _launch_grouped_backward(
             autotune=autotune,
         )
     launch_addressed(
-        BWD_DQ_GROUPED[(seq_len, batch, kv_heads * triton.cdiv(group, block_h))],
+        BWD_DQ_GROUPED[(seq_len, batch, kv_heads * cdiv(group, block_h))],
         query,
         sparse_kv,
         kernel_local_kv,
@@ -1513,7 +1514,7 @@ def _launch_grouped_backward(
             partial_local_kv if v_is_k else torch.empty(query.shape, dtype=local_kv.dtype, device=local_kv.device)
         )
         launch_addressed(
-            _gather_attn_bwd_dlocal_kv[(triton.cdiv(seq_len, block_n), batch * heads)],
+            _gather_attn_bwd_dlocal_kv[(cdiv(seq_len, block_n), batch * heads)],
             query,
             local_kv,
             local_values,
@@ -1546,7 +1547,7 @@ def _launch_grouped_backward(
             WINDOW=sliding_window_size,
             SCALE=scale,
             HAS_CU_SEQLENS=has_cu_seqlens,
-            NUM_QUERY_TILES=triton.cdiv(window + block_n - 1, block_m),
+            NUM_QUERY_TILES=cdiv(window + block_n - 1, block_m),
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_D=block_d,
@@ -1693,7 +1694,7 @@ def _launch_grouped_backward(
         # documents, so this one fixed config launches without tuning.
         block_m = 64
         launch_addressed(
-            _gather_attn_bwd_dsparse_kv_grouped[(triton.cdiv(sparse_seq_len, tile), kv_heads, batch)],
+            _gather_attn_bwd_dsparse_kv_grouped[(cdiv(sparse_seq_len, tile), kv_heads, batch)],
             query_desc,
             sparse_kv,
             sparse_values,

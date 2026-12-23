@@ -10,6 +10,7 @@ import triton.language as tl
 
 from attn_gym._backends.triton.tune import TritonTuner, tuning_key
 from attn_gym._backends.triton.utils import offset_strides, ptr_offset
+from attn_gym.utils import cdiv, next_power_of_2
 
 from .primitives import (
     head_block_heads,
@@ -854,7 +855,7 @@ BWD_DQ_SHARED = TritonTuner(
 
 def prune_grouped_dq_configs(configs, args):
     """Bound the selection tile by the top-k and the local tile by the head dimension."""
-    max_block_k = max(32, triton.next_power_of_2(args["TOPK"]))
+    max_block_k = max(32, next_power_of_2(args["TOPK"]))
     block_ns = (64,) if args["D"] > 128 or args["WINDOW"] == 0 else (64, 128)
     return [
         config for config in configs if config.kwargs["BLOCK_K"] <= max_block_k and config.kwargs["BLOCK_N"] in block_ns
@@ -895,13 +896,13 @@ BWD_DQ_GROUPED = TritonTuner(
 def sparse_atomic_grid(args: dict) -> tuple[int, int, int]:
     """Keep selection tiles on X; fold long query sequences onto X in slabs of grid Y."""
     queries = args["S"]
-    query_slabs = triton.cdiv(queries, 65535)
-    selected_tiles = triton.cdiv(args["TOPK"], args["BLOCK_K"])
-    head_blocks = args["KV_HEADS"] * triton.cdiv(args["H"] // args["KV_HEADS"], args["BLOCK_H"])
+    query_slabs = cdiv(queries, 65535)
+    selected_tiles = cdiv(args["TOPK"], args["BLOCK_K"])
+    head_blocks = args["KV_HEADS"] * cdiv(args["H"] // args["KV_HEADS"], args["BLOCK_H"])
     # Batch slabbing already bounds batch * heads, hence batch * head_blocks as well.
     return (
         query_slabs * selected_tiles,
-        triton.cdiv(queries, query_slabs),
+        cdiv(queries, query_slabs),
         args["query_ptr"].shape[0] * head_blocks,
     )
 
