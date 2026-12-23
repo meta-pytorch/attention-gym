@@ -116,7 +116,6 @@ def test_gdn_wd_outer_strides_match_compact_forward_and_backward(pad_state) -> N
 
 def test_gdn_wd_forced_int64_forward_backward_matches_int32(monkeypatch) -> None:
     """Public forward and backward must actually exercise their forced-wide launch ABIs."""
-    # The bprop runs as gdn_bprop, which has no int64 launch variant to force.
     from attn_gym.linear._delta_rule.warpdrive.bundles import (
         gdn_chain_backward,
         gdn_chain_forward,

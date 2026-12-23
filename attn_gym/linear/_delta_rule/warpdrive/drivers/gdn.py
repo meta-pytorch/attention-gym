@@ -21,13 +21,11 @@ from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.linear.types import StateCheckpoints
 from attn_gym.utils import cdiv
 
-from .. import gdn_bprop
 from ..bundles.gdn_chain_backward import build_chain_backward, run_chain_backward
 from ..bundles.gdn_chain_forward import build_chain_forward, run_chain_forward
 from ..bundles.gdn_warmup_backward import build_warmup_backward, run_warmup_backward
 from ..bundles.gdn_warmup_forward import build_warmup_forward, scratch_specs
 from ..common import GDN_B_T, chunk_series_rows
-from ..contract import STATE_DTYPES, validate_state_series
 from ..piece_chain import chain_rows_per_cta
 from ..scratch import Spec, carve
 from .forward import capture_device_plan, chain_launch, run_warmup_forward, warmup_scratch
@@ -544,7 +542,7 @@ def gdn_backward(
             device, *specs, *tinv.values()
         )
         tinv = dict(zip(tinv, tinv_views, strict=True))
-        scheduler_recompute = schedulers[:2]
+        scheduler_recompute, scheduler_bwd = schedulers[:2], schedulers[2:4]
         compiled, facts = build_warmup_backward(
             **tinv,
             k=k,
@@ -556,12 +554,16 @@ def gdn_backward(
             tma_slots=slots,
             state_in=initial_state,
             dgate=dgate,
+            dbeta=dbeta,
+            dstate_in=d_final_state,
+            dstate0=d_initial_state,
             work_items=work_items,
             work_count=work_count,
             item_scratch=item_scratch,
             chunk_scratch=chunk_scratch,
             scheduler_all=schedulers,
             scheduler_recompute=scheduler_recompute,
+            scheduler_bwd=scheduler_bwd,
             q=q,
             do=d_output,
             dq=dq_ho,
@@ -576,8 +578,13 @@ def gdn_backward(
         run_warmup_backward(
             compiled,
             facts,
+            q,
             k,
             v,
+            d_output,
+            dq_ho,
+            dk_ho,
+            dv,
             gate,
             beta,
             cu_seqlens,
@@ -592,38 +599,13 @@ def gdn_backward(
             chunk_scratch,
             schedulers,
             scheduler_recompute,
+            scheduler_bwd,
             slots,
             dgate,
-        )
-        # build_warmup_backward checked the shared operands, checkpoints and work table.
-        for name, state in (
-            ("d_initial_state", d_initial_state),
-            ("d_final_state", d_final_state),
-        ):
-            if state is not None:
-                validate_state_series(name, state, num_seqs, heads_out, dim_v, dim_k, STATE_DTYPES)
-        gdn_bprop.gdn_bprop(
-            q,
-            k,
-            v,
-            gate,
-            beta,
-            d_output,
-            checkpoints,
-            work_items,
-            work_count,
-            dq_ho,
-            dk_ho,
-            dv,
-            dgate,
             dbeta,
-            scale=scale,
-            use_initial_state=initial_state is not None,
-            dstate_in=d_final_state,
-            dstate0=d_initial_state,
-            scheduler=schedulers[2:4],
-            num_sm=plan.num_sm,
-            tma_slots=slots,
+            d_final_state,
+            d_initial_state,
+            scale,
         )
 
     groups = heads_out // key_heads
