@@ -61,6 +61,12 @@ def hull(x: Range, y: Range) -> Range:
     return min(x[0], y[0]), max(x[1], y[1])
 
 
+def blocks(x: Range, block: int) -> Range:
+    """Range of the aligned blocks of ``block`` numbers that ``x`` reaches into."""
+    lo, hi = x
+    return lo if lo == -math.inf else lo // block * block, hi if hi == math.inf else (hi // block + 1) * block - 1
+
+
 def narrower(x: Range, y: Range) -> Range:
     return y if y[1] - y[0] < x[1] - x[0] else x
 

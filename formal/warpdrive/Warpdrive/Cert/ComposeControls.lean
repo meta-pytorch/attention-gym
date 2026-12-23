@@ -3,9 +3,9 @@ import Warpdrive.Cert.Controls
 
 /-! # Controls for the coupled machine
 
-`play` executes a schedule of lanes and deliveries, and `play_reach` maps it to `Compose.Reach`. The witness wraps
-its ring twice with two leases in flight, and its arrivals land out of order. Each mutant drops one hypothesis of
-`every_take_granted` and reaches a wait that passes without its grant. -/
+`play` executes a schedule of lanes and deliveries, and `play_reach` maps it to `Compose.Reach`. `wraps` wraps its ring
+twice with two leases in flight, and its arrivals land out of order. `laps_with_accesses` also uses the stages. Each mutant
+drops one hypothesis of `every_take_granted` and reaches a wait that passes without its grant. -/
 namespace Warpdrive.Cert.Compose.Controls
 open FencePolicy (Side Mech)
 open RingFifo (Barrier)
@@ -239,6 +239,52 @@ theorem wraps : ∃ st, Reach pair words (right pair) st ∧ st.done .producer 1
       = true := by decide +kernel
   obtain ⟨st, e, h⟩ := of_any h
   exact ⟨st, play_reach e, of_decide_eq_true h⟩
+
+/-! ## A run with accesses -/
+
+/-- `Cert.Controls.detours` with two lanes per role: a producer that may give up its stage, and a consumer that
+bulk-stores from it on one path. -/
+def busy : View := { Cert.Controls.detours with roles := Cert.Controls.detours.roles.map ({ · with lanes := 2 }) }
+
+/-- Both lanes of each role run one lap: every stage is filled, and only the first is bulk-stored from. -/
+def busyLap : List Move :=
+  [0, 1].map (fun l => Move.lane ⟨0, 0, l⟩ 8 [true, true, true, true]) ++ List.replicate 4 (.land 0) ++
+  [0, 1].map (fun l => Move.lane ⟨1, 0, l⟩ 7 [true, true, true, false]) ++ List.replicate 4 (.land 0)
+
+/-- **`coupled_race_free` speaks of runs with accesses**, under `{}`. Two laps of a certified, wired view complete, and
+a producer lane then retires its fifth stage. The trace has a proxy fence, a bulk wait and both arms of each branch, and
+a bulk store of lap 0 conflicts with the other role's store to that stage in lap 1. -/
+theorem laps_with_accesses : busy.check {} = true ∧ Wired busy ∧ ∃ st, Reach busy words (right busy) st ∧
+    st.done .producer 0 0 = 2 ∧ st.done .consumer 0 0 = 2 ∧
+    st.run.taken .producer ⟨0, 0, 0⟩ = 5 ∧ st.run.held .producer ⟨0, 0, 0⟩ = [] ∧
+    (st.run.tr.map (·.act)).count (.close .producer) = 8 ∧
+    (st.run.tr.map (·.act)).count (.use .consumer Cert.Controls.bulk) = 4 ∧
+    (st.run.tr.map (·.act)).count (.close .consumer) = 8 ∧
+    .fence (.run .smemAsync) ∈ st.run.tr.map (·.act) ∧ .fence (.bulkWait 0) ∈ st.run.tr.map (·.act) ∧
+    ∃ u ∈ st.run.tr, ∃ v ∈ st.run.tr, u.epoch = 0 ∧ v.epoch = 2 ∧
+      Conflict busy 0 .consumer .producer Cert.Controls.bulk Cert.Controls.store u v ∧
+      (Protects {} busy st.run.tr 0 .consumer Cert.Controls.bulk Cert.Controls.store u v ∨
+        Protects {} busy st.run.tr 0 .producer Cert.Controls.store Cert.Controls.bulk v u) := by
+  have ok : busy.check {} = true := by decide +kernel
+  have wired : Wired busy := by decide
+  refine ⟨ok, wired, ?_⟩
+  have h : (play busy (right busy) (busyLap ++ busyLap ++ [.lane ⟨0, 0, 0⟩ 2 [true, false]])).any (fun st =>
+      decide (st.done .producer 0 0 = 2 ∧ st.done .consumer 0 0 = 2 ∧
+        st.run.taken .producer ⟨0, 0, 0⟩ = 5 ∧ st.run.held .producer ⟨0, 0, 0⟩ = [] ∧
+        (st.run.tr.map (·.act)).count (.close .producer) = 8 ∧
+        (st.run.tr.map (·.act)).count (.use .consumer Cert.Controls.bulk) = 4 ∧
+        (st.run.tr.map (·.act)).count (.close .consumer) = 8 ∧
+        .fence (.run .smemAsync) ∈ st.run.tr.map (·.act) ∧ .fence (.bulkWait 0) ∈ st.run.tr.map (·.act) ∧
+        ∃ u ∈ st.run.tr, ∃ v ∈ st.run.tr, u.epoch = 0 ∧ v.epoch = 2 ∧ u.act = .use .consumer Cert.Controls.bulk ∧
+          v.act = .use .producer Cert.Controls.store ∧ u.who.cta = 0 ∧ v.who.cta = 0)) = true := by decide +kernel
+  obtain ⟨st, e, h⟩ := of_any h
+  obtain ⟨a, b, c, d, f, g, i, j, k, u, um, v, vm, ue, ve, ua, va, uc, vc⟩ := of_decide_eq_true h
+  have r := play_reach e
+  have x : Conflict busy 0 .consumer .producer Cert.Controls.bulk Cert.Controls.store u v :=
+    ⟨ua, va, clash_iff.mp (by decide), by rw [ue, ve]; decide, (nomatch ·.1), by rw [uc]; decide,
+      by rw [vc]; decide⟩
+  exact ⟨st, r, a, b, c, d, f, g, i, j, k, u, um, v, vm, ue, ve, x,
+    coupled_race_free wired (right_counted busy) ok r u um v vm _ _ _ _ _ x⟩
 
 /-! ## Mutants -/
 
