@@ -2,6 +2,7 @@
 
 import ast
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from attn_gym._backends.triton import utils
 from attn_gym._backends.triton.utils import (
+    bounded_launches,
     launch_addressed,
     offset_strides,
     ptr_offset,
@@ -406,3 +408,102 @@ def test_launch_sites_leave_the_width_to_launch_addressed():
         f"{where} launches {name} without launch_addressed" for where, name in direct_launches if name in kernel_names
     )
     assert not offenders, "\n".join(offenders)
+
+
+def _launched_width(*args, **kwargs) -> bool:
+    chosen = []
+    launch_addressed(lambda *_args, USE_INT64_OFFSETS: chosen.append(USE_INT64_OFFSETS), *args, **kwargs)
+    return chosen[0]
+
+
+SMALL = torch.empty(4, device="meta")
+LARGE = torch.empty(2**31, dtype=torch.int8, device="meta")
+
+
+@pytest.mark.parametrize("elements, operands", [(2**31, (SMALL, None)), (4, (SMALL, LARGE))])
+def test_a_block_past_int32_leaves_the_width_to_each_launch(elements, operands):
+    with bounded_launches(elements, *operands):
+        assert not _launched_width(SMALL)
+        assert _launched_width(LARGE)
+
+
+def test_a_fitting_block_skips_the_launch_check(monkeypatch):
+    with bounded_launches(2**31 - 1, SMALL):
+        monkeypatch.setattr(utils, "requires_int64_offsets", lambda *_args: pytest.fail("read the launch's tensors"))
+        assert not _launched_width(SMALL)
+        assert _launched_width(SMALL, int64_offsets=True)
+        monkeypatch.setattr(utils, "force_int64_offsets", True)
+        assert _launched_width(SMALL)
+
+
+def test_a_nested_block_restores_the_outer_one_after_an_error():
+    with bounded_launches(4):
+        with pytest.raises(RuntimeError), bounded_launches(2**31):
+            assert _launched_width(LARGE)
+            raise RuntimeError
+        # The outer bound is active again, so the check that covers every test rejects the launch.
+        with pytest.raises(AssertionError, match="more than the 4 its"):
+            _launched_width(LARGE)
+    assert _launched_width(LARGE)
+
+
+def test_a_block_covers_only_its_thread():
+    with bounded_launches(4), ThreadPoolExecutor(1) as pool:
+        assert pool.submit(_launched_width, LARGE).result()
+
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_bound_check_reports_a_workspace_larger_than_the_bound(forced, monkeypatch):
+    monkeypatch.setattr(utils, "force_int64_offsets", forced)
+    operand, workspace = torch.empty(64, device="meta"), torch.empty(4, 4, device="meta")
+    with bounded_launches(16, operand):
+        assert _launched_width(operand.view(8, 8), workspace) is forced
+    # A larger operand does not hide the workspace.
+    with bounded_launches(8, operand), pytest.raises(AssertionError, match="addresses 16 elements"):
+        _launched_width(operand, (workspace,))
+
+
+@requires_cuda
+@pytest.mark.parametrize("family", ["gdn", "kda"])
+@pytest.mark.parametrize(
+    "offsets, omitted",
+    [
+        pytest.param([0, 65], "chunks", id="more-chunks-than-sequences"),
+        pytest.param([0] * 8 + [4], "sequences", id="more-sequences-than-tokens"),
+    ],
+)
+def test_fused_bound_covers_the_states_of_both_passes(family, offsets, omitted, monkeypatch):
+    """Leaving either kind of state out of the bound must fail here, forward and backward."""
+    from attn_gym import linear
+    from attn_gym.linear.gdn.impl import chunk as gdn_chunk
+    from attn_gym.linear.kda.impl import chunk as kda_chunk
+
+    tokens, sequences, heads = offsets[-1], len(offsets) - 1, 2
+    q, k, v = torch.randn(3, 1, tokens, heads, 128, device="cuda", dtype=torch.bfloat16)
+    gate = torch.full((1, tokens, heads, 128) if family == "kda" else (1, tokens, heads), -0.01, device="cuda")
+    beta = torch.full((1, tokens, heads), 0.5, device="cuda")
+    state = torch.zeros(sequences, heads, 128, 128, device="cuda")
+    inputs = [tensor.requires_grad_() for tensor in (q, k, v, gate, beta, state)]
+
+    def forward():
+        return getattr(linear, f"chunk_{family}")(
+            *inputs[:5],
+            cu_seqlens=torch.tensor(offsets, device="cuda", dtype=torch.int32),
+            initial_state=state,
+            output_final_state=True,
+            kernel_options={"backend": "fused", "autotune": False},
+        )[0].sum()
+
+    torch.autograd.grad(forward(), inputs)
+    loss = forward()
+
+    def without_a_term(q, v, metadata):
+        states = metadata.cu_seqlens.shape[0] - 1 if omitted == "chunks" else metadata.capacity
+        return states * v.shape[2] * q.shape[3] * v.shape[3]
+
+    module = gdn_chunk if family == "gdn" else kda_chunk
+    monkeypatch.setattr(module, "chunk_workspace_elements", without_a_term)
+    with pytest.raises(AssertionError, match="bounded_launches block declares"):
+        forward()
+    with pytest.raises(AssertionError, match="bounded_launches block declares"):
+        torch.autograd.grad(loss, inputs)

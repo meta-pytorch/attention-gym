@@ -17,7 +17,8 @@ faults. Two mistakes cause this, and each has passed review and tests:
 
 Executing an overflow requires a large allocation: the padded KDA regression in
 `test/test_kda_int64_offsets.py` peaks near 5.5 GiB. The rules below choose the width from the
-launch's actual tensors and check address products in the compiled IR on small inputs.
+launch's actual tensors, or from one tested bound for an operation of many launches, and check
+address products in the compiled IR on small inputs.
 
 Use this skill for Triton kernels. CuTeDSL kernels follow `requires_int64_abi` in
 `cutedsl-tunable-kernel-template`; a kernel that only loads through TMA descriptors has no
@@ -37,6 +38,12 @@ element offsets to widen.
    hand-picked tensor list.** If the kernel forms an offset from counts that no tensor's extent
    shows (rows times slots, pairs times heads), pass that condition as
    `launch_addressed(..., int64_offsets=<condition>)`.
+   An operation of many launches may settle the width once with `bounded_launches(elements,
+   *operands)`. `elements` bounds every tensor its launches receive besides the operands, so
+   size it from the largest workspace (`chunk_workspace_elements` for fused GDN and KDA), and
+   update it when a launcher gains a larger one. The tests compare every launch with the bound
+   on small inputs too, but see an omission only where the workspace exceeds the bound: test a
+   shape where the new workspace is the largest one.
 3. **Type the strides once, at the top of the kernel.**
    `strides = offset_strides((H * K * V, K * V), USE_INT64_OFFSETS)`, then
    `ptr_offset((chunk, head), strides)`. A product with a typed stride has the address width
