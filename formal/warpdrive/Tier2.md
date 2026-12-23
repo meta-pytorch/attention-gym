@@ -5,10 +5,18 @@
 undefined step (V1) and no unordered conflict on its storage (V2), for every launch in the domain below,
 every interleaving and every trip count. No kernel has Lean of its own.
 
-**Verdict: it carries over from `Gemm()` to a GDN kernel.** Four of the six channels of `gdn_recompute` (`k`, `tinv`, `v`
-and `gate`) pass in 12.5 s with zero lines of kernel-specific Lean. The other two, `sched` and `ckpt`, stay uncovered. Both
-channels of the shipped GEMM pass in 0.4 s. Of the 19 kernels in the survey [below](#beyond-the-three-kernels), four
-have verified channels, 11 in all. Every result is conditional on the named assumptions it prints.
+**Verdict: it carries over from `Gemm()` to a GDN kernel and to both FA4 kernels, but no FA4 kernel is covered in full.**
+With zero lines of kernel-specific Lean and no refusal:
+
+| Kernel | Verified | Uncovered | Wall |
+| --- | --- | --- | --- |
+| `fa4_bwd` | 5 of 13: `k`, `v`, `lse`, `dpsum`, and the SMEM that `ds` hands over | `q`, `do`, `s`, `dp`, `dq`, `dkv[0]`, `dkv[1]`, and the TMEM of `ds` | 3.3 s |
+| `fa4_fwd` | 6 of 11: `q`, `stats` and `epi`, two slots each | `kv`, and both slots of `s` and `p_last` | 2.1 s |
+| `gdn_recompute` | 4 of 6: `k`, `tinv`, `v`, `gate` | `sched`, `ckpt` | 12.8 s |
+| `Gemm()` | 2 of 2 | | 0.5 s |
+
+Of the 19 kernels in the survey [below](#beyond-the-kernels-above), six have verified channels, 22 in all. Every result is
+conditional on the named assumptions it prints.
 
 ```sh
 cd formal/warpdrive && lake build wdcheck   # the default `lake build` does not include it
@@ -88,11 +96,38 @@ conclusion of this theorem for the text it read.
 | Every reachable machine state has each lane in its table and a Tier 1 execution behind the whole CTA. | [Core](Warpdrive/Tier2/Core.lean), [Inv](Warpdrive/Tier2/Inv.lean), [Proof](Warpdrive/Tier2/Proof.lean) |
 | No accepted step is a fault (V1). | `step_safe` in [Lane](Warpdrive/Tier2/Lane.lean), `Script.sound` in [Warp](Warpdrive/Tier2/Warp.lean) |
 | Tier 1 order becomes PTX order; `certContract` orders the conflicts. Two producer lanes never store the same bytes, and one lane's stores are in program order. A one-lap channel may skip the completion before its return, so its case shows that only accesses of one epoch conflict and orders them by the lemmas behind that theorem (`Cert.inv`, `Cert.linked`, `Cert.opposite`) directly. | [Race](Warpdrive/Tier2/Race.lean) |
+| Tier 1's waits for bulk-store groups are waits in the PTX run that cover the same stores. | `Grouped.next` in [Groups](Warpdrive/Tier2/Groups.lean) |
 | Cell-level conflicts give `Verified.RaceFree`. | `raceFree_of_cells` in [Bridge](Warpdrive/Tier2/Bridge.lean) |
 
 **Channels it can check.** A ring in one CTA, each side one role that joins every epoch. The producer is a TMA warp, a
 tcgen05 warp, or a crew of threads that store into the stage they hold. The consumer is a tcgen05 warp or a crew of threads.
-Several copies may fill one stage, each with its own part.
+Several copies may fill one stage, each with its own part. The lanes of a crew signal each for itself, or one
+[elected lane](#one-signal-per-warp) signals for its warp. The consumer may copy its stage out to global memory by
+[bulk stores](#bulk-store-groups).
+
+A channel that hands over SMEM and TMEM at once is judged in two parts. `ds.smem` is its rendezvous with the SMEM alone, and
+a verdict on it says nothing about `ds.tmem`, which stays uncovered.
+
+### One signal per warp
+
+FA4 gives a stage back with `bar.warp.sync -1`, an `elect.sync` and one arrival by the elected lane. The semantics splits the
+`bar.warp.sync` of a warp into two events per lane: it comes (`rally`) and it goes on (`disperse`), which it may only when
+every lane of the warp has come. What each lane did before the first is ordered ahead of what any of them does
+behind the second. PTX gives the instruction this order; a verdict that uses it names `electedLane`.
+
+To Tier 1 every lane gives its stage back at that `bar.warp.sync`. So each lane, not only the elected one, must have made its
+last access and its completions by then, and the elected lane then owes exactly one arrival before it waits again. A
+`bar.warp.sync` with another mask has no effect here. Which `bar.warp.sync` belongs to an arrival is found by the search and
+checked, for each lane.
+
+### Bulk-store groups
+
+A bulk store out of SMEM reads its source at some later time. `cp.async.bulk.commit_group` closes the group of those that
+the lane issued since the last one, and `cp.async.bulk.wait_group[.read] n` returns once all but the lane's `n` newest
+groups are done. The semantics counts the groups in the lane's own history: the wait is ordered behind each store
+with more than `n` groups closed since it. The lane must have reached the wait that covers its stores before it gives the stage
+back. A wait whose `n` is not the certificate's covers nothing, even if it is smaller. Copies into global memory have no
+effect there.
 
 For a verified channel this also discharges the [grant premise](CertContract.md#grant) that Tier 1 leaves
 open: `Core.grant` derives it from the barrier words of the run.
@@ -157,12 +192,11 @@ Some instructions have no effect in the semantics:
 | Instructions | Why they may be ignored |
 | --- | --- |
 | `membar`, `fence.acq_rel`, `fence.sc`, `fence.mbarrier_init`, other `fence.proxy` forms | They only add order. Without them the check sees more races, never fewer. |
-| `bar.warp.sync`, `barrier.sync` on a barrier other than 0 | The same, and nobody waits there: lanes interleave more freely than on the GPU. A rendezvous that hangs is a liveness failure, which is [not claimed](#not-claimed). |
+| `bar.warp.sync` with a mask other than -1, `barrier.sync` on a barrier other than 0 | The same, and nobody waits there: lanes interleave more freely than on the GPU. A rendezvous that hangs is a liveness failure, which is [not claimed](#not-claimed). |
 | `setmaxnreg.dec`, `setmaxnreg.inc` | They move registers between warps. That no live register is given up is up to the compiler; `wdcheck` does not check it. `setmaxnreg.try_inc` writes a predicate and is refused. |
 | `tcgen05.relinquish_alloc_permit`, `tcgen05.dealloc` | They concern the TMEM allocation's lifetime, which is [not claimed](#not-claimed). |
 | `st.global`, `tensormap.replace` on a descriptor in global memory | Global memory is not claimed. |
 | `griddepcontrol` | It orders grids, and one launch is claimed. |
-| `cp.async.bulk.commit_group`, `cp.async.bulk.wait_group` | They only order bulk copies out of SMEM. Such a copy from a covered stage is refused. |
 
 Those that are `.aligned` must still be run by a whole warp together.
 
@@ -178,6 +212,7 @@ Verdicts name these when they use them:
 | Name | Meaning |
 | --- | --- |
 | `asyncRelay` | An engine's barrier signal carries what its issuer did before. PTX §8.9.1.1 does not give this for a transaction count. |
+| `electedLane` | `bar.warp.sync -1` orders what the lanes of the warp did before it ahead of what any of them does after it, so one lane may signal for all. |
 | `mmaReuse` | An MMA's SMEM operand reads are done when its commit signals. |
 | `freshParity` | A parity-1 wait on a barrier with no completed phase is defined and passes. |
 | `uniformWait` | The guard of a `bra.uni` is uniform. |
@@ -185,26 +220,45 @@ Verdicts name these when they use them:
 
 ## Results
 
-PTX from CuTeDSL 4.8.1 for `sm_100a`, compiled offline. Median of five runs on a 144-core Neoverse-V2 host, with
+PTX from CuTeDSL 4.8.1 for `sm_100a`, compiled offline. The kernels are the examples of `attn_gym.warpdrive`. Median of five runs on a 144-core Neoverse-V2 host, with
 process start and decoding. The channels run in parallel, and so do each channel's lanes, in 32 tasks.
 
 | Module | Verdict | Assumes | Wall | CPU |
 | --- | --- | --- | --- | --- |
 | `reuse-second.ptx`, 97 instructions, 64 lanes | `tiles` verified | nothing beyond the fragment | 0.05 s | 0.1 s |
 | `reuse-first.ptx`, 111 instructions, 64 lanes | `ld` verified | nothing beyond the fragment | 0.05 s | 0.1 s |
-| `Gemm()`, 2,687 instructions, 256 lanes | `ab` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait` | 0.4 s for both | 4.8 s for both |
+| `Gemm()`, 2,687 instructions, 256 lanes | `ab` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait` | 0.5 s for both | 5.7 s for both |
 | | `acc` verified, one lap | `freshParity`, `uniformWait` | | |
-| `gdn_recompute`, 2,975 instructions, 256 lanes | `k`, `tinv` verified | all five | 1.5 s each | 366 s for all |
+| `fa4_bwd`, 2,797 instructions, 512 lanes | `k`, `v` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait` | 0.7 s each | 54 s for all |
+| | `lse`, `dpsum` verified | `electedLane`, `freshParity`, `uniformWait` | 1.1 s, 0.8 s | |
+| | `ds.smem` verified | `asyncRelay`, `electedLane`, `mmaReuse`, `freshParity`, `uniformWait` | 3.1 s | |
+| | 8 others uncovered | | | |
+| `fa4_fwd`, 6,335 instructions, 512 lanes | `q[0]`, `q[1]` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait` | 0.8 s, 1.0 s | 62 s for all |
+| | `stats[0]`, `stats[1]`, `epi[0]`, `epi[1]` verified | `freshParity`, `uniformWait` | 1.4 to 1.7 s each | |
+| | 5 others uncovered | | | |
+| `gdn_recompute`, 2,975 instructions, 256 lanes | `k`, `tinv` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait`, `steadyLoads` | 1.5 s each | 353 s for all |
 | | `v` verified | `freshParity`, `uniformWait`, `steadyLoads` | 8.6 s | |
 | | `gate` verified | `freshParity`, `uniformWait`, `steadyLoads` | 9.9 s | |
 | | `sched`, `ckpt` uncovered | | | |
 
-All of `gdn_recompute` takes 12.5 s and 4 GB. On 8 cores it takes 46 s.
+The whole run takes 3.3 s for `fa4_bwd`, 2.1 s and up to 2.2 GB for `fa4_fwd`, and 12.8 s and up to 4.5 GB for
+`gdn_recompute`.
 
 `v` goes from the TMA to 128 compute lanes, and `gate` from 32 lanes that store it to the same 128. Why the last two
-stay uncovered: both signal once per warp, after a `bar.warp.sync`, which has no effect in this semantics. `sched` is also
-written by all 32 lanes of the load warp, each the same word, which V2 counts as a race. `ckpt` is read by bulk-store
-groups, which would need an order of their own.
+stay uncovered: `sched` has two compute roles on its consumer side, and all 32 lanes of the load warp write it, each the same
+word, which V2 counts as a race. The compute lanes write `ckpt` in two layouts, zeros at L293 and the state at L1032, in
+different epochs. The check gives each byte one lane for all epochs, so it cannot say that the two never meet. Its signals and its
+bulk-store group are of the kinds that pass elsewhere.
+
+**What stays uncovered in FA4**, each for a reason that `wdcheck` prints:
+
+| Channels | Reason |
+| --- | --- |
+| `q`, `s` (bwd), `kv` (fwd) | A lane holds two stages, or drops one without a signal. The lane state has one held stage. |
+| `dp`, `dq`, `dkv[0]`, `dkv[1]`, `ds.tmem` (bwd) | They hand over TMEM. It is one cell here, and lanes that are not elected read it. |
+| `do` (bwd) | Its stages share bytes with `dVepi`, which the channel does not hand over. |
+| `s[0]`, `s[1]` (fwd) | The consumer is not one role that joins every epoch. |
+| `p_last[0]`, `p_last[1]` (fwd) | The certificate names no storage. |
 
 **One lap.** GEMM's epilogue releases `acc` before its `tcgen05.wait::ld` (L2684 and L2687 of
 [the fixture](fixtures/gemm-default.ptx), which a fresh compile still matches byte for byte). That would race
@@ -287,6 +341,37 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | `{ .reg .b32 x; mov.b32 x, 0; st.shared.b32 [%r1+2048], x; }` on one line in a compute lane | `k` | that line | generic store into the channel's stages |
 | No `steady_loads=True` | all | the first branch on a loaded value | cannot show that the lanes agree |
 
+The lines are those of the compiled `fa4_bwd` and `fa4_fwd`.
+
+| Change to `fa4_bwd` | Channel | Refused at | Reason |
+| --- | --- | --- | --- |
+| No `bar.warp.sync` before the release | `lse`, `ds.smem` | the next `bar.warp.sync`, L993, L1403 | an access or a completion it owes is missing |
+| That `bar.warp.sync` has mask 65535 | `dpsum` | the next one, L1394 | the same |
+| Lane 0 branches around it | `dpsum` | that branch, L1408 | the warp's lanes part |
+| Every lane signals, not the elected one | `dpsum` | the arrive, L1407 | signals without being elected |
+| No signal | `dpsum` | the next wait, L1067 | waits again while it holds a stage |
+| The `ld.param` of a loop bound reads `[param+%r388]` | `dpsum` | the first branch on it, L520 | cannot show that the lanes agree |
+| No `fence.proxy.async` before the release | `lse`, `ds.smem` | its `bar.warp.sync`, L1002, L1412 | a completion it owes is missing |
+| Last read moved past the release | `dpsum` | the `ld.shared`, L1408 | loads the stage without holding it |
+| No FULL wait | `dpsum` | the first `ld.shared`, L1087 | loads the stage without holding it |
+| A read 8 bytes further | `dpsum` | the `ld.shared`, L1095 | not aligned to 16 bytes |
+| A read one stage further | `lse` | the `ld.shared`, L649 | outside the held stage |
+| All lanes store to one address | `ds.smem` | the `st.shared`, L1391 | another lane also stores these bytes |
+| `expect_tx` of half a fill | `k` | the `expect_tx`, L2929 | its copies bring 32768 |
+| A K copy lands one stage further | `k` | the copy, L2945 | copy before its `expect_tx` |
+| No `after_thread_sync` ahead of the first MMA | `k` | the MMA, L1972 | none since the channel's wait |
+
+| Change to `fa4_fwd` | Channel | Refused at | Reason |
+| --- | --- | --- | --- |
+| `expect_tx` of half a fill | `q[0]` | the `expect_tx`, L5703 | its copies bring 32768 |
+| A read moved past the release | `stats[0]` | the `ld.shared`, L3399 | loads the stage without holding it |
+| A read 2 bytes further | `stats[0]` | the `ld.shared`, L3396 | not aligned to 4 bytes |
+| All lanes store to one address | `stats[1]` | the `st.shared`, L3301 | another lane also stores these bytes |
+| No `wait_group.read 1` before the release | `epi[0]` | the arrive, L5640 | a completion it owes is missing |
+| `wait_group.read 1` instead of 0, which leaves its group open | `epi[1]` | the arrive, L5643 | the same |
+| No `commit_group` behind its stores | `epi[1]` | the arrive, L5642 | the same |
+| Its last store moved past the release | `epi[1]` | the store, L5643 | copies the stage out without holding it |
+
 K's wait has two `after_thread_sync` behind it, its own and that of the wait after it. Dropping one alone is accepted, and
 rightly so.
 
@@ -313,7 +398,10 @@ operands and guards from a tree and check that the comparison with the text noti
 
 - **Barrier publication.** `fence.mbarrier_init` has no effect here, and dropping it is accepted.
 - **Liveness.** Dropping the last signal of a channel hangs the kernel and is accepted.
-- **The order of a warp's lanes.** `bar.warp.sync` gives none here, so a channel that relies on it is not verified.
+- **The uncovered channels.** No claim about `fa4_bwd` or `fa4_fwd` as a whole follows from the verdicts on their parts.
+- **The order that other `bar.warp.sync` masks give.** They have no effect here.
+- **Bytes whose lane changes between epochs.** The check gives each byte of a stage that threads fill one lane for all
+  epochs. Two lanes that store it at one instruction are refused. If they store it at different ones, the channel is uncovered.
 - **TMEM lifetime.** `tcgen05.alloc` and `dealloc` have no TMEM effect, so dropping the teardown `wait::ld` or
   rendezvous is accepted. [TmemRetire.md](TmemRetire.md) covers it.
 - **Global memory, output values, tile coordinates** and the rest of V3–V5. A copy of the wrong source tile passes.
@@ -324,32 +412,37 @@ operands and guards from a tree and check that the comparison with the text noti
 
 A missing `tcgen05` thread-sync fence is a fault here (V1), where PTX only leaves the pair unordered.
 
-## Beyond the three kernels
+## Beyond the kernels above
 
 Other GEMM configurations, with no change to Lean: `ab_stages=2` and `ab_stages=4, tile_n=64` verify in full.
 With `acc_stages=2`, `ab` verifies and `acc` is uncovered, because TMEM is one cell.
 
-The 19 kernels in `test_formal_cert.py`, with `steady_loads=True`. All but `gdn_tinv` and the four that did not run decode, and
-no kernel takes longer than 13 s.
+The 19 kernels in `test_formal_cert.py`, with `steady_loads=True`. All but `gdn_tinv` decode. Totals: 22 channels verified, 29
+refused and 135 uncovered. The FA4 and MLA kernels need `flash_attn` to build.
 
-| Kernel | Verified | Refused | Uncovered | What stops the rest |
-| --- | --- | --- | --- | --- |
-| `gemm` | 2: `ab`, `acc` | 0 | 0 | |
-| `gdn_recompute` | 4: `k`, `tinv`, `v`, `gate` | 0 | 2 | One signal per warp. |
-| `gdn_summary` | 3: `k`, `tinv`, `v` | 2 | 1 | `trip_m`, `trip_h`: the MMAs of its loop do not follow the certified role on some abstract path. |
-| `gdn_bprop_summary` | 2: `tinv`, `a_tile` | 6 | 3 | Phases that depend on how two loop counts relate; threads that write the TMEM they hand over. |
-| `gdn_bprop` | 0 | 5 | 11 | Three channels without named storage; SMEM addresses the value domain cannot derive; three unmodeled instructions (`cp.async.ca`, `cp.async.mbarrier.arrive.noinc`, an `shfl.sync.idx` form). |
-| `gdn_prefill` | 0 | 2 | 14 | Raw code that drives an end of eight rings; barrier addresses from a loaded count. |
-| `kda_bprop` | 0 | 6 | 13 | Four channels without named storage; ring cursors computed as a loaded count mod the depth; too many states. |
-| `kda_bprop_summary` | 0 | 2 | 7 | One signal per warp; an MN-major operand that starts in the middle of a 1 KiB atom. |
-| `kda_prep_prefill` | 0 | 1 | 4 | Too many states. |
-| `kda_recompute`, `kda_prefill`, `kda_summary` | 0 | 0 | 25 | One signal per warp, sides of more than one role, barrier pointers handed out. |
-| `gdn_tinv` | | | | Unreadable: a `.func` prototype. |
-| `pgemm_clc_pair`, `sparse_mla` | 0 | 0 | 18 | Clusters. The semantics has one CTA. |
-| 4 FA4 kernels | | | | Not run: `flash_attn` is not installed in this environment. |
+| Kernel | Verified | Refused | Uncovered | Wall | What stops the rest |
+| --- | --- | --- | --- | --- | --- |
+| `gemm` | 2: `ab`, `acc` | 0 | 0 | 0.5 s | |
+| `fa4_fwd` | 6: `q`, `stats`, `epi`, two slots each | 0 | 5 | 2.0 s | [Above](#results). |
+| `fa4_bwd` | 5: `k`, `v`, `lse`, `dpsum`, `ds.smem` | 0 | 8 | 3.3 s | [Above](#results). |
+| `gdn_recompute` | 4: `k`, `tinv`, `v`, `gate` | 0 | 2 | 12.6 s | [Above](#results). |
+| `gdn_summary` | 3: `k`, `tinv`, `v` | 2 | 1 | 3.5 s | The MMAs of its loop do not follow the certified role on some abstract path. |
+| `gdn_bprop_summary` | 2: `tinv`, `a_tile` | 6 | 3 | 3.5 s | Phases that depend on how two loop counts relate; threads that write the TMEM they hand over. |
+| `gdn_bprop` | 0 | 3 | 13 | 4.6 s | Sides of more than one role; no named storage; operands that start inside a swizzle atom under a computed descriptor. |
+| `gdn_prefill` | 0 | 2 | 14 | 6.6 s | Raw code drives an end of eight rings; SMEM addresses the value domain cannot derive. |
+| `kda_bprop` | 0 | 5 | 14 | 4.7 s | Sides of more than one role; no named storage; ring cursors computed as a loaded count mod the depth. |
+| `kda_bprop_summary` | 0 | 6 | 3 | 1.8 s | Operands that start inside a swizzle atom, and may be MN-major. |
+| `kda_prefill` | 0 | 2 | 8 | 0.8 s | Sides of more than one role; a branch on which the lanes of a warp are not shown to agree. |
+| `kda_prep_prefill` | 0 | 2 | 3 | 0.7 s | Too many states. |
+| `kda_recompute` | 0 | 1 | 7 | 2.9 s | Sides of more than one role; barrier pointers handed out; too many states. |
+| `kda_summary` | 0 | 0 | 7 | 4.0 s | Sides of more than one role; barrier pointers handed out. |
+| `fa4_fwd_clc_pair`, `fa4_bwd_2cta`, `sparse_mla` | 0 | 0 | 42 | 0.6 s or less | Clusters. The semantics has one CTA. |
+| `pgemm_clc_pair` | 0 | 0 | 5 | 0.1 s | Clusters. |
+| `gdn_tinv` | | | | | Unreadable: a `.func` prototype, `__assertfail`. |
 
-A refusal here says that the checker found no proof, not that the kernel is wrong. The largest next steps are an order
-for `bar.warp.sync`, so that one lane may signal for its warp, and rings with several roles on a side.
+A refusal here says that the checker found no proof, not that the kernel is wrong. Channels that signal once per warp are judged
+now, so some that were uncovered before count as refused. The largest next steps are rings with several roles on a side, a lane
+that holds two stages, and TMEM as more than one cell.
 
 The value domain knows the arithmetic that CuTe uses for tcgen05 SMEM descriptors (`>> 4`, `& 0x3fc0` or a wider mask,
 `| c·2^14` and the 32-bit halves), so another encoding is refused. The one-lap rule exists because GEMM's `acc` is used once
