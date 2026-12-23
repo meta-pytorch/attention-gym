@@ -25,13 +25,14 @@ replays the same transfers with the current K/V values.
 # R: received tokens
 
 from collections.abc import Iterable, Sequence
+from itertools import groupby
 
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
 from ..copy_engine import DEFAULT_TIMEOUT_MS, _check_timeout
-from .plan import BlockExchangePlan
+from .plan import BlockExchangePlan, _Push
 
 _CopyRuns = list[tuple[int, int, int]]
 
@@ -50,19 +51,11 @@ def _build_copy_runs(pairs: Iterable[tuple[int, int]]) -> _CopyRuns:
     return runs
 
 
-def _peer_runs(
-    sources: Sequence[int],
-    offsets: Sequence[int],
-    counts: Sequence[int],
-    peer_offsets: Sequence[int],
-) -> dict[int, _CopyRuns]:
-    """Map this rank's slots for each peer to consecutive slots on that peer."""
+def _peer_runs(pushes: Sequence[_Push]) -> dict[int, _CopyRuns]:
+    # Both directions are in peer order, then block order.
     return {
-        peer: _build_copy_runs(
-            (sources[offsets[peer] + i], peer_offsets[peer] + i) for i in range(count)
-        )
-        for peer, count in enumerate(counts)
-        if count
+        peer: _build_copy_runs((push.source, push.slot) for push in group)
+        for peer, group in groupby(pushes, key=lambda push: push.peer)
     }
 
 
@@ -132,7 +125,8 @@ class CopyEngineBlockExchange:
     are left uninitialized; the attention mask must not read them. Backward sends each received
     block's gradient to its owner, which adds the contributions to its own gradient in
     send-slot order. When any block has more than one remote contributor, the sums accumulate
-    in float32.
+    in float32. Only first-order gradients are supported: peer writes do not carry
+    autograd history across processes.
 
     Landing zones hold the largest per-rank receive and send counts, because symmetric memory
     needs the same size on every rank. One instance can serve every layer with the same plan
@@ -206,23 +200,20 @@ class CopyEngineBlockExchange:
         self.num_recv = len(remote)
         self.local_copy_runs = _build_copy_runs(enumerate(local))
         self.recv_copy_runs = _build_copy_runs(enumerate(remote))
-        self.push_copy_runs = _peer_runs(
-            plan.send_source_blocks, plan.send_offsets, plan.send_counts, plan.peer_recv_offsets
-        )
-        # Backward reverses the routes. Add contributions in send-slot order.
-        self.grad_push_copy_runs = _peer_runs(
-            remote, plan.recv_offsets, plan.recv_counts, plan.peer_send_offsets
-        )
+        self.push_copy_runs = _peer_runs(plan._forward)
+        self.grad_push_copy_runs = _peer_runs(plan._backward)
         self.owned_grad_copy_runs = _build_copy_runs((d, b) for b, d in enumerate(local))
-        self.grad_accumulation_runs = _build_copy_runs(enumerate(plan.send_source_blocks))
-        self.accumulate_float32 = len(set(plan.send_source_blocks)) < len(plan.send_source_blocks)
+        # Each send slot receives one gradient for its source block.
+        sources = [push.source for push in plan._forward]
+        self.grad_accumulation_runs = _build_copy_runs(enumerate(sources))
+        self.accumulate_float32 = len(set(sources)) < len(sources)
 
         with torch.cuda.device(device):
             self.stream = torch.cuda.Stream(device)
             self.device = self.stream.device  # Resolve an unindexed "cuda" once.
             self.forward_zone = _LandingZone(
                 group,
-                plan.max_recv_blocks,
+                plan._max_recv_blocks,
                 k_block_numel,
                 v_block_numel,
                 dtype,
@@ -231,7 +222,7 @@ class CopyEngineBlockExchange:
             )
             self.backward_zone = _LandingZone(
                 group,
-                plan.max_send_blocks,
+                plan._max_send_blocks,
                 k_block_numel,
                 v_block_numel,
                 dtype,
@@ -274,7 +265,7 @@ class CopyEngineBlockExchange:
 
         Returns:
             tuple[torch.Tensor, torch.Tensor]: Received K and V in receive-slot order,
-            ``[sum(recv_counts) * block_tokens, ...]``.
+            ``[len(plan.remote_destination_blocks) * block_tokens, ...]``.
         """
         self._check(k_THK, v_THV, self.plan.blocks_per_rank)
         recv_tokens = self.num_recv * self.block_tokens
@@ -422,6 +413,7 @@ class _Assemble(torch.autograd.Function):
             return exchange._assemble_fwd(k_THK, v_THV, remote_k_RHK, remote_v_RHV)
 
     @staticmethod
+    @torch.autograd.function.once_differentiable
     def backward(ctx, grad_k_AHK, grad_v_AHV):
         with torch.cuda.device(ctx.exchange.device):
             dk, dv = ctx.exchange._exchange_and_assemble_bwd(grad_k_AHK, grad_v_AHV)

@@ -15,8 +15,6 @@ from attn_gym.distributed.selective_gather.copy_engine import CopyEngineBlockExc
 from attn_gym.distributed.selective_gather.plan import (
     BlockExchangePlan,
     BlockLocation,
-    GlobalBlocks,
-    TokenRanges,
     build_sliding_window_plan,
 )
 
@@ -24,7 +22,5 @@ __all__ = [
     "BlockExchangePlan",
     "BlockLocation",
     "CopyEngineBlockExchange",
-    "GlobalBlocks",
-    "TokenRanges",
     "build_sliding_window_plan",
 ]

@@ -57,7 +57,7 @@ def _init(rank: int, store_path: str, symm_mem_backend: str | None = None) -> to
     return device
 
 
-def _plan(name: str, rank: int) -> tuple[BlockExchangePlan, list[list[BlockLocation]]]:
+def _plan(name: str, rank: int, world: int) -> tuple[BlockExchangePlan, list[list[BlockLocation]]]:
     """This rank's plan and all ranks' layouts, independent of the plan's routing slots."""
     if name == "random":
         # Dense random reads: blocks reach several consumers, so the owner adds several
@@ -66,11 +66,11 @@ def _plan(name: str, rank: int) -> tuple[BlockExchangePlan, list[list[BlockLocat
         assembled_blocks = [
             [
                 BlockLocation(owner, block)
-                for owner in range(WORLD)
+                for owner in range(world)
                 for block in range(BLOCKS_PER_RANK)
                 if owner == consumer or rng.random() < 0.6
             ]
-            for consumer in range(WORLD)
+            for consumer in range(world)
         ]
         plan = BlockExchangePlan.from_assembled_blocks(
             assembled_blocks, rank=rank, blocks_per_rank=BLOCKS_PER_RANK, block_tokens=BLOCK_TOKENS
@@ -80,7 +80,7 @@ def _plan(name: str, rank: int) -> tuple[BlockExchangePlan, list[list[BlockLocat
     # A window of n * BLOCK_TOKENS + 1 tokens reaches n blocks before each fragment.
     window_blocks = {"local": 0, "sliding": 2, "zigzag": 1, "zigzag-full-fragment": 2}[name]
     fragments = local_ranges(
-        WORLD * BLOCKS_PER_RANK * BLOCK_TOKENS, WORLD, head_tail=name != "sliding"
+        world * BLOCKS_PER_RANK * BLOCK_TOKENS, world, head_tail=name != "sliding"
     )
     plan, layouts = build_sliding_window_plan(
         fragments,
@@ -98,7 +98,7 @@ def _plan(name: str, rank: int) -> tuple[BlockExchangePlan, list[list[BlockLocat
 
 def _gather(tensor: torch.Tensor) -> list[torch.Tensor]:
     out = tensor.new_empty((WORLD, *tensor.shape))
-    dist.all_gather_into_tensor(out, tensor.contiguous())
+    dist.all_gather_into_tensor(out, tensor.detach().contiguous())
     return list(out)
 
 
@@ -118,24 +118,17 @@ def _reference_forward(parts, assembled_blocks, rank):
 
 def _reference_backward(grads, assembled_blocks, rank):
     """Owned gradient, then each consumer's gradient in send-slot (consumer) order."""
-    positions = [{x: i for i, x in enumerate(blocks)} for blocks in assembled_blocks]
-    consumers = [
-        [c for c in range(WORLD) if c != rank and BlockLocation(rank, block) in positions[c]]
-        for block in range(BLOCKS_PER_RANK)
-    ]
-    many = any(len(c) > 1 for c in consumers)
+    # Sum in float32 in consumer order, starting with the owner's contribution.
+    readers = [rank] + [r for r in range(WORLD) if r != rank]
     result = []
     for grad in grads:
         gathered = [_blocks(t) for t in _gather(grad)]
-        blocks = []
-        for block in range(BLOCKS_PER_RANK):
-            location = BlockLocation(rank, block)
-            total = gathered[rank][positions[rank][location]]
-            total = total.float() if many else total
-            for consumer in consumers[block]:
-                total = total + gathered[consumer][positions[consumer][location]]
-            blocks.append(total.to(DTYPE))
-        result.append(torch.stack(blocks).flatten(0, 1))
+        local = torch.zeros_like(gathered[rank][:BLOCKS_PER_RANK], dtype=torch.float32)
+        for reader in readers:
+            for i, (owner, block) in enumerate(assembled_blocks[reader]):
+                if owner == rank:
+                    local[block] += gathered[reader][i]
+        result.append(local.to(DTYPE).flatten(0, 1))
     return result
 
 
@@ -148,7 +141,7 @@ def _inputs(seed: int, device: torch.device):
 
 
 def _exchange(name: str, rank: int, device: torch.device, **kwargs):
-    plan, layouts = _plan(name, rank)
+    plan, layouts = _plan(name, rank, dist.get_world_size())
     exchange = CopyEngineBlockExchange(
         dist.group.WORLD,
         plan,
@@ -214,31 +207,25 @@ def _training_order_worker(
             # References first: no collective may resynchronize the ranks between calls.
             layers = [_inputs(seed, device) for seed in range(LAYERS)]
             gen = torch.Generator(device=device).manual_seed(rank)
-            refs, grads = [], []
-            for k, v in layers:
-                refs.append(_reference_forward((k.detach(), v.detach()), assembled_blocks, rank))
+            refs = [_reference_forward(pair, assembled_blocks, rank) for pair in layers]
             outs = []
             for k, v in layers:
                 outs.append(_apply(exchange, k, v, mode))
                 if rank == 1:
                     torch.cuda._sleep(20_000_000)
-            for out_k, out_v in outs:
-                grads.append(
-                    (
-                        torch.randn(out_k.shape, device=device, generator=gen).to(DTYPE),
-                        torch.randn(out_v.shape, device=device, generator=gen).to(DTYPE),
-                    )
-                )
-            for (out_k, out_v), grad in zip(reversed(outs), reversed(grads), strict=True):
-                torch.autograd.backward((out_k, out_v), grad)
+            grads = [
+                [torch.randn(t.shape, device=device, generator=gen).to(DTYPE) for t in pair]
+                for pair in outs
+            ]
+            for out, grad in zip(reversed(outs), reversed(grads), strict=True):
+                torch.autograd.backward(out, grad)
                 if rank == 2:
                     torch.cuda._sleep(20_000_000)
             for out, want in zip(outs, refs, strict=True):
                 _check(out, want)
             for (k, v), grad in zip(layers, grads, strict=True):
-                want_k, want_v = _reference_backward(grad, assembled_blocks, rank)
-                torch.testing.assert_close(k.grad, want_k, rtol=0, atol=0)
-                torch.testing.assert_close(v.grad, want_v, rtol=0, atol=0)
+                want = _reference_backward(grad, assembled_blocks, rank)
+                torch.testing.assert_close((k.grad, v.grad), want, rtol=0, atol=0)
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -248,35 +235,34 @@ def _graph_worker(rank: int, store_path: str, mode: str, symm_mem_backend: str |
     device = _init(rank, store_path, symm_mem_backend)
     try:
         exchange, assembled_blocks = _exchange("zigzag", rank, device)
-        k, v = (t.detach().requires_grad_(True) for t in _inputs(0, device))
+        inputs = _inputs(0, device)
         with torch.no_grad():
-            out_k, out_v = exchange.exchange_and_assemble(k, v)
-        grad_k, grad_v = torch.zeros_like(out_k), torch.zeros_like(out_v)
+            grads = [torch.zeros_like(t) for t in _apply(exchange, *inputs, mode)]
+
+        def step():
+            out = _apply(exchange, *inputs, mode)
+            return out, torch.autograd.grad(out, inputs, grads)
+
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             for _ in range(2):
-                out_k, out_v = _apply(exchange, k, v, mode)
-                torch.autograd.grad((out_k, out_v), (k, v), (grad_k, grad_v))
-        torch.cuda.current_stream().wait_stream(stream)
+                step()
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            out_k, out_v = _apply(exchange, k, v, mode)
-            dk, dv = torch.autograd.grad((out_k, out_v), (k, v), (grad_k, grad_v))
+            out, actual_grads = step()
         gen = torch.Generator(device=device).manual_seed(rank)
         for seed in (1, 2, 3):
-            new_k, new_v = _inputs(seed, device)
             with torch.no_grad():
-                k.copy_(new_k), v.copy_(new_v)
-                grad_k.copy_(torch.randn(grad_k.shape, device=device, generator=gen))
-                grad_v.copy_(torch.randn(grad_v.shape, device=device, generator=gen))
+                for dst, src in zip(inputs, _inputs(seed, device), strict=True):
+                    dst.copy_(src)
+                for grad in grads:
+                    grad.copy_(torch.randn(grad.shape, device=device, generator=gen))
             graph.replay()
-            want = _reference_forward((k.detach(), v.detach()), assembled_blocks, rank)
-            _check((out_k, out_v), want)
-            want_k, want_v = _reference_backward((grad_k, grad_v), assembled_blocks, rank)
-            torch.testing.assert_close(dk, want_k, rtol=0, atol=0)
-            torch.testing.assert_close(dv, want_v, rtol=0, atol=0)
+            _check(out, _reference_forward(inputs, assembled_blocks, rank))
+            want = _reference_backward(grads, assembled_blocks, rank)
+            torch.testing.assert_close(actual_grads, want, rtol=0, atol=0)
         graph.reset()
         dist.barrier()
     finally:
@@ -306,7 +292,7 @@ def _device_worker(rank: int, store_path: str) -> None:
         with torch.cuda.stream(torch.cuda.Stream(device)):
             for seed, mode in enumerate(("fused", "split")):
                 k, v = _inputs(seed, device)
-                want = _reference_forward((k.detach(), v.detach()), layouts, rank)
+                want = _reference_forward((k, v), layouts, rank)
                 # Without a wait on this producer stream, peers read the zeros instead.
                 inputs = [torch.zeros_like(t) for t in (k, v)]
                 torch.cuda.synchronize(device)
@@ -392,20 +378,7 @@ def test_fake_process_group_runs_local_work(mode: str) -> None:
     rank, world_size = 1, 4
     dist.init_process_group("fake", rank=rank, world_size=world_size, store=FakeStore())
     try:
-        ranges = local_ranges(
-            world_size * BLOCKS_PER_RANK * BLOCK_TOKENS, world_size, head_tail=True
-        )
-        plan, _ = build_sliding_window_plan(
-            ranges, rank=rank, block_tokens=BLOCK_TOKENS, sliding_window_size=BLOCK_TOKENS + 1
-        )
-        exchange = CopyEngineBlockExchange(
-            dist.group.WORLD,
-            plan,
-            k_token_shape=(HEADS, K_DIM),
-            v_token_shape=(HEADS, V_DIM),
-            dtype=DTYPE,
-            device=torch.device("cuda"),
-        )
+        exchange, _ = _exchange("zigzag", rank, torch.device("cuda"))
         k, v = _inputs(0, torch.device("cuda"))
         with pytest.raises(ValueError, match="device"):
             _apply(exchange, k.cpu(), v, mode)
@@ -420,11 +393,14 @@ def test_fake_process_group_runs_local_work(mode: str) -> None:
         out = _apply(exchange, k, v, mode)
         for got, local in zip(out, (k, v), strict=True):
             got_blocks = _blocks(got)
-            for block, destination in enumerate(plan.local_destination_blocks):
+            for block, destination in enumerate(exchange.plan.local_destination_blocks):
                 torch.testing.assert_close(
                     got_blocks[destination], _blocks(local)[block], rtol=0, atol=0
                 )
-        torch.autograd.backward(out, [torch.ones_like(t) for t in out])
-        assert k.grad.isfinite().all() and v.grad.isfinite().all()
+        grads = [torch.ones_like(t, requires_grad=True) for t in out]
+        dk, dv = torch.autograd.grad(out, (k, v), grads, create_graph=True)
+        assert dk.isfinite().all() and dv.isfinite().all()
+        with pytest.raises(RuntimeError, match="once_differentiable"):
+            (dk.sum() + dv.sum()).backward()
     finally:
         dist.destroy_process_group()

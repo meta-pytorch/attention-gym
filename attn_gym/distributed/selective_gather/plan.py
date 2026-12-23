@@ -9,16 +9,11 @@
 Each rank lists the blocks of its assembled K/V, the K/V that attention reads. Every rank
 builds its plan from the same lists, so all ranks derive the same buffer slots without
 communication.
-
-Send slots group this rank's outgoing blocks by consumer, then by block number. Receive
-slots group incoming blocks by owner, then by block number. Send slots are entries in
-``send_source_blocks``; the local blocks they name need not be contiguous. Receive slots are
-buffer rows, so each owner's blocks land in one contiguous range.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import NamedTuple, TypeAlias
+from typing import NamedTuple
 
 
 class BlockLocation(NamedTuple):
@@ -28,33 +23,23 @@ class BlockLocation(NamedTuple):
     block_number: int
 
 
+class _Push(NamedTuple):
+    """Copy a source block to a slot in a peer's landing zone."""
+
+    peer: int
+    source: int
+    slot: int
+
+
 @dataclass(frozen=True)
 class BlockExchangePlan:
     """One rank's exchange and assembly layout.
 
-    Build it with `BlockExchangePlan.from_assembled_blocks`. Send and receive counts for this
-    rank are zero.
-
-    Attributes:
-        rank: This rank in the group.
-        world_size: Number of ranks in the group.
-        block_tokens: Tokens per block.
-        blocks_per_rank: Local blocks on every rank.
-        num_assembled_blocks: Blocks in every rank's assembled K/V.
-        send_source_blocks: ``[sum(send_counts)]`` local block of each send slot.
-        send_offsets: ``[world_size]`` first send slot for each consumer.
-        send_counts: ``[world_size]`` blocks sent to each consumer.
-        peer_recv_offsets: ``[world_size]`` first receive slot on each consumer for blocks from
-            this rank. Forward writes there.
-        recv_offsets: ``[world_size]`` first receive slot for each owner.
-        recv_counts: ``[world_size]`` blocks received from each owner.
-        peer_send_offsets: ``[world_size]`` first send slot on each owner for blocks to this
-            rank. Backward writes gradients there.
-        local_destination_blocks: ``[blocks_per_rank]`` assembled block of each local block.
-        remote_destination_blocks: ``[sum(recv_counts)]`` assembled block of each receive slot.
-        max_send_blocks: Largest send count over all ranks.
-        max_recv_blocks: Largest receive count over all ranks. Shared buffers are sized by
-            these maxima, so they have the same size on every rank.
+    Use BlockExchangePlan.from_assembled_blocks rather than constructing this directly.
+    All ranks hold blocks_per_rank local blocks of block_tokens tokens each. Assembly
+    places local block i at local_destination_blocks[i] and received block j at
+    remote_destination_blocks[j]. Only the prefix filled by these blocks is valid;
+    num_assembled_blocks is the padded capacity shared by every rank.
     """
 
     rank: int
@@ -62,17 +47,19 @@ class BlockExchangePlan:
     block_tokens: int
     blocks_per_rank: int
     num_assembled_blocks: int
-    send_source_blocks: tuple[int, ...]
-    send_offsets: tuple[int, ...]
-    send_counts: tuple[int, ...]
-    peer_recv_offsets: tuple[int, ...]
-    recv_offsets: tuple[int, ...]
-    recv_counts: tuple[int, ...]
-    peer_send_offsets: tuple[int, ...]
     local_destination_blocks: tuple[int, ...]
-    remote_destination_blocks: tuple[int, ...]
-    max_send_blocks: int
-    max_recv_blocks: int
+    _forward: tuple[_Push, ...]
+    _backward: tuple[_Push, ...]
+    _max_send_blocks: int
+
+    @property
+    def _max_recv_blocks(self) -> int:
+        return self.num_assembled_blocks - self.blocks_per_rank
+
+    @property
+    def remote_destination_blocks(self) -> tuple[int, ...]:
+        """Assembled positions in receive order, also the sources of gradient pushes."""
+        return tuple(push.source for push in self._backward)
 
     @classmethod
     def from_assembled_blocks(
@@ -119,71 +106,50 @@ class BlockExchangePlan:
         if block_tokens <= 0 or blocks_per_rank <= 0:
             raise ValueError("Block size and blocks per rank must be positive.")
 
-        # Visiting consumers in rank order and their blocks in (owner, block) order
-        # gives matching slot order on both sides, independent of assembly order.
-        send_counts = [[0] * world_size for _ in range(world_size)]
-        send_blocks: list[int] = []
-        recv_blocks: list[BlockLocation] = []
+        # Assign both slots when visiting an edge. The owner sends K/V to the
+        # consumer's next receive slot; the gradient returns to the owner's send slot.
+        # Visiting consumers in order and sorting by owner groups both lists by peer.
+        sent = [0] * world_size
+        forward, backward = [], []
+        position = {loc: i for i, loc in enumerate(assembled_blocks[rank])}
         for consumer, locations in enumerate(assembled_blocks):
             if len(set(locations)) != len(locations):
                 raise ValueError(f"Rank {consumer} lists a block twice.")
-            local_count = 0
-            for location in sorted(locations):
-                owner, block = location
+            received = 0
+            for owner, block in sorted(locations):
                 if not (0 <= owner < world_size and 0 <= block < blocks_per_rank):
                     raise ValueError(f"Rank {consumer} lists an invalid block {(owner, block)}.")
                 if owner == consumer:
-                    local_count += 1
                     continue
-                send_counts[owner][consumer] += 1
                 if owner == rank:
-                    send_blocks.append(block)
+                    forward.append(_Push(consumer, block, received))
                 if consumer == rank:
-                    recv_blocks.append(location)
-            if local_count != blocks_per_rank:
+                    backward.append(_Push(owner, position[owner, block], sent[owner]))
+                sent[owner] += 1
+                received += 1
+            if len(locations) - received != blocks_per_rank:
                 raise ValueError(f"Rank {consumer} must list all of its own blocks.")
 
-        recv_counts = tuple(zip(*send_counts))
-        position = {location: index for index, location in enumerate(assembled_blocks[rank])}
-        local_destinations = tuple(
-            position[BlockLocation(rank, b)] for b in range(blocks_per_rank)
-        )
-
-        peers = range(world_size)
         return cls(
             rank=rank,
             world_size=world_size,
             block_tokens=block_tokens,
             blocks_per_rank=blocks_per_rank,
             num_assembled_blocks=max(map(len, assembled_blocks)),
-            send_source_blocks=tuple(send_blocks),
-            send_offsets=tuple(sum(send_counts[rank][:p]) for p in peers),
-            send_counts=tuple(send_counts[rank]),
-            peer_recv_offsets=tuple(sum(recv_counts[p][:rank]) for p in peers),
-            recv_offsets=tuple(sum(recv_counts[rank][:p]) for p in peers),
-            recv_counts=recv_counts[rank],
-            peer_send_offsets=tuple(sum(send_counts[p][:rank]) for p in peers),
-            local_destination_blocks=local_destinations,
-            remote_destination_blocks=tuple(position[location] for location in recv_blocks),
-            max_send_blocks=max(map(sum, send_counts)),
-            max_recv_blocks=max(map(sum, recv_counts)),
+            local_destination_blocks=tuple(position[rank, b] for b in range(blocks_per_rank)),
+            _forward=tuple(forward),
+            _backward=tuple(backward),
+            _max_send_blocks=max(sent),
         )
 
 
-TokenRanges: TypeAlias = Sequence[tuple[int, int]]
-"""One CP rank's global ``[start, end)`` token fragments, in local span order."""
-
-GlobalBlocks: TypeAlias = tuple[int, ...]
-"""Global block IDs of one rank's assembled K/V, in assembled order."""
-
-
 def build_sliding_window_plan(
-    fragments_global: Sequence[TokenRanges],
+    fragments_global: Sequence[Sequence[tuple[int, int]]],
     *,
     rank: int,
     block_tokens: int,
     sliding_window_size: int,
-) -> tuple[BlockExchangePlan, tuple[GlobalBlocks, ...]]:
+) -> tuple[BlockExchangePlan, tuple[tuple[int, ...], ...]]:
     """Build one rank's plan for causal sliding-window attention, and every rank's layout.
 
     Each rank assembles the blocks its queries can see: its own blocks plus the earlier blocks
@@ -202,9 +168,8 @@ def build_sliding_window_plan(
             itself. A value of 4 means three earlier tokens plus the current token.
 
     Returns:
-        tuple[BlockExchangePlan, tuple[GlobalBlocks, ...]]: The plan for ``rank``, and the
-        global block IDs of every rank's assembled K/V. Assembled block ``i`` of rank ``r``
-        holds global block ``global_blocks_by_rank[r][i]``.
+        The plan for ``rank`` and the global block IDs in each rank's assembled K/V.
+        Entry ``global_blocks_by_rank[r][i]`` identifies assembled block ``i`` on rank ``r``.
 
     Raises:
         ValueError: If a count is invalid, or the fragments do not tile the stream in whole
@@ -250,7 +215,7 @@ def build_sliding_window_plan(
     if len(set(block_counts)) != 1:
         raise ValueError("Every rank must hold the same number of blocks.")
 
-    global_blocks_by_rank: list[GlobalBlocks] = []
+    global_blocks_by_rank: list[tuple[int, ...]] = []
     for fragments in fragments_global:
         needed: set[int] = set()
         for start, end in fragments:
