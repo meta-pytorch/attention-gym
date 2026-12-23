@@ -6,7 +6,7 @@ undefined step (V1) and no unordered conflict on its storage (V2), for every lau
 every interleaving and every trip count. No kernel has Lean of its own.
 
 **Stop-rule verdict: go, for `Gemm()`.** Both managed channels of the shipped GEMM pass in 3.4 s with zero
-lines of GEMM-specific Lean, and 37 broken copies of its PTX are refused with a line of the module. The result
+lines of GEMM-specific Lean, and 39 broken copies of its PTX are refused with a line of the module. The result
 is conditional on four named assumptions, and it is not yet broad: no other shipped kernel in the survey
 [below](#beyond-the-three-kernels) is verified.
 
@@ -28,6 +28,11 @@ registers and `%r7` by name in every scope, so it accepts only:
 Any other declaration in the body, such as `.shared` or `.param`, is unreadable, and so is a parameter or a variable
 of the module that takes one of these names. A string that holds `//` or a line break is unreadable. So is an instruction
 with a blank inside its opcode, such as `bar.sync .aligned`, or none behind it, such as `add.s32%r1, ...`.
+
+An `ld.param` reads a value that every lane shares only if its address is a plain name that is no register, with or
+without an offset. From any other address, such as a register or a name with a form feed beside it, it reads an unknown
+value. No form feed or vertical tab is removed from an operand, so an operand that holds one is never taken for a
+register, a number or a name.
 
 The module header is every line ahead of the first line that is only `{`. That line must open the entry's body, so
 these rules apply, and breaking one is exit 2:
@@ -205,6 +210,7 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | The same with `.reg .b32 %r<2000>` in the nested block | module | parameterized declaration in a nested block |
 | The wrong word computed by a statement behind `.reg` or `.pragma`, or before a label, on one line | module | cannot read the line |
 | A write to the EMPTY word's register, with a form feed for the blank behind `add.s32` | both | unreadable operands |
+| Lane 0 branches around the first `tcgen05.ld.sync.aligned`, by an `ld.param` from `[\faddr]` or `[addr\f]`, where `addr` is a register that holds `%laneid` | both | cannot show that the lanes agree |
 | `@p` on `tcgen05.dealloc`, with a blank ahead of its `.aligned` | module | cannot tell the opcode from the operands |
 | A write to the EMPTY word's register with no blank behind `add.s32` | module | cannot tell the opcode from the operands |
 | Commit through `%r2000`, with `%r2000` and `%r02000` declared one by one in the entry | module | the entry may declare only ranges |
