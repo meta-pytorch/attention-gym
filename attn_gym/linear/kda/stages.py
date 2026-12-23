@@ -32,6 +32,7 @@ Which tokens a device owns and how summaries travel are the caller's decisions;
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -49,6 +50,7 @@ from attn_gym.linear._delta_rule.span import (
     zero_state,
 )
 from attn_gym.linear._delta_rule.summaries import build_state_grad_summaries, build_state_summaries
+from attn_gym.linear._delta_rule.tape import inherit_option, tape_type
 from attn_gym.linear._delta_rule.validation import resolve_chunk_backend, tracks_grad
 from attn_gym.linear.kda.impl.chunk import (
     ChunkKDABwdPrepared,
@@ -86,7 +88,9 @@ class ChunkKDASaved(NamedTuple):
 
     Every field is a tensor or ``None`` so the tuple can be splatted into
     ``ctx.save_for_backward`` and rebuilt from ``ctx.saved_tensors``. ``aqk``/``akk`` are
-    ``None`` when the forward did not materialize them; backward recomputes them.
+    ``None`` when the forward did not materialize them; backward recomputes them. The forward's
+    options are on the tape's type (NOTE [Tape policy] in ``attn_gym.linear._delta_rule.tape``),
+    so rebuild it with ``type(saved)._make``.
     """
 
     q: torch.Tensor
@@ -100,6 +104,7 @@ class ChunkKDASaved(NamedTuple):
     chunk_offsets: torch.Tensor | None
 
     batch_invariant = False
+    policy = MappingProxyType({})
 
 
 class ChunkKDAInvariantSaved(ChunkKDASaved):
@@ -120,8 +125,9 @@ class ChunkKDAWarpdriveSaved(NamedTuple):
     states a chain backward reads (NOTE [Piece entry states] in the warpdrive KDA driver),
     recorded by the handle's ``run``; ``None`` when no such pair of plans runs. A pinned forward
     returns a :class:`ChunkKDAWarpdriveInvariantSaved`, and an ``exact_recompute`` one whose
-    ``run`` takes the public op's plan a :class:`ChunkKDAWarpdriveExactSaved`. Encoding the flags
-    in the type preserves them when context parallelism reconstructs the tape from saved tensors
+    ``run`` takes the public op's plan a :class:`ChunkKDAWarpdriveExactSaved`. These flags and the
+    forward's options are on the tape's type (NOTE [Tape policy] in
+    ``attn_gym.linear._delta_rule.tape``), which context parallelism keeps by rebuilding the tape
     with ``type(saved)._make``.
     """
 
@@ -138,7 +144,9 @@ class ChunkKDAWarpdriveSaved(NamedTuple):
     entry_states: torch.Tensor | None = None
 
     batch_invariant = False
+    # Whether ``run`` records piece entry states. The option itself is in ``policy``.
     exact_recompute = False
+    policy = MappingProxyType({})
 
 
 class ChunkKDAWarpdriveInvariantSaved(ChunkKDAWarpdriveSaved):
@@ -393,7 +401,7 @@ def chunk_kda_prepare(
     dimension must be one so token offsets index one packed span (NOTE [Terminology] in
     ``attn_gym.linear.context_parallel``).
     ``fastmath`` follows ``chunk_kda`` and applies to preparation, summaries, and ``run``.
-    Pass the same value to ``chunk_kda_prepare_backward``. Backend selection, autotuning and
+    The backward inherits it and ``kernel_options`` from the handle's ``saved``. Backend selection, autotuning and
     operand precision follow ``chunk_kda`` for both the local pass and summaries. The staged API
     does not accept split schedules or ``device_plan``. ``batch_invariant`` keeps
     a sequence's summaries and local ``run`` bitwise independent of its neighbors.
@@ -439,6 +447,9 @@ def chunk_kda_prepare(
             tape = ChunkKDAWarpdriveInvariantSaved
         elif exact_recompute and pieces is None:
             tape = ChunkKDAWarpdriveExactSaved
+        tape = tape_type(
+            tape, fastmath=fastmath, intra_chunk_dtypes=intra_chunk_dtypes, exact_recompute=exact_recompute
+        )
         saved = tape(q, k, v, gate, beta, cu_seqlens, *staged.plan_tables(launch))
         return ChunkKDAWarpdrivePrepared(saved, scale, fastmath, intra_chunk_dtypes, exact_recompute, pieces)
     q, k, v, beta, metadata, cu_seqlens, chunk_offsets, scale = prepare_span(
@@ -457,7 +468,12 @@ def chunk_kda_prepare(
         schedule=schedule,
         fastmath=fastmath,
     )
-    tape = ChunkKDAInvariantSaved if options.batch_invariant else ChunkKDASaved
+    tape = tape_type(
+        ChunkKDAInvariantSaved if options.batch_invariant else ChunkKDASaved,
+        fastmath=fastmath,
+        autotune=autotune,
+        schedule=schedule.value,
+    )
     saved = tape(q, k, v, cumulative_gate, beta, factors.aqk, factors.akk, cu_seqlens, chunk_offsets)
     return ChunkKDAPrepared(saved, factors, metadata, scale, autotune, schedule, fastmath)
 
@@ -660,7 +676,7 @@ def chunk_kda_prepare_backward(
     initial_state: torch.Tensor | None,
     *,
     scale: float,
-    fastmath: bool = True,
+    fastmath: bool | None = None,
     kernel_options: KDAStagedOptions | None = None,
 ) -> ChunkKDABackward | ChunkKDAWarpdriveBackward:
     """Recompute the local backward tensors before any reverse-summary exchange.
@@ -669,13 +685,12 @@ def chunk_kda_prepare_backward(
     forward handle's resolved ``prepared.scale``; there is no default because a silently
     re-derived scale would corrupt every gradient. Both live outside ``saved`` because the
     caller's autograd function owns them. ``d_output`` must have the saved values' shape and
-    device and ``scale`` must be finite and positive. Pass the forward's ``fastmath`` and
-    ``kernel_options`` so recomputation and gradients use the same math, operand precision,
-    schedule and tuning policy. The tape selects the backend: a warpdrive tape
+    device and ``scale`` must be finite and positive. The tape selects the backend: a warpdrive tape
     (:class:`ChunkKDAWarpdriveSaved`) returns :class:`ChunkKDAWarpdriveBackward`.
-    ``"backend"`` may be omitted or ``"auto"``; ``"fused"`` or ``"warpdrive"`` must name the tape's
-    backend. Backward reuses the forward's summary plan and inherits its
-    ``batch_invariant`` setting. Requesting ``True`` after an unpinned forward raises. Pass a
+    Recomputation and gradients run the forward's ``fastmath`` and ``kernel_options``, which
+    ``saved`` carries, so both may be omitted. Repeating them is allowed; a value that contradicts
+    the forward raises ``ValueError``. ``"auto"``, ``"autotune": True`` and ``"batch_invariant": False``
+    pin nothing and inherit. Backward also reuses the forward's summary plan. Pass a
     warpdrive ``exact_recompute`` tape read after the ``run`` being differentiated (NOTE
     [Staged entry states]); one read before any ``run`` raises when that run records piece
     entry states.
@@ -686,13 +701,21 @@ def chunk_kda_prepare_backward(
         kernel_options,
         KDA_STAGED_OPTION_SPEC,
         op_name="chunk_kda_prepare_backward",
-        tape=("warpdrive" if warpdrive else "fused", saved.batch_invariant),
+        saved={
+            "backend": "warpdrive" if warpdrive else "fused",
+            "batch_invariant": saved.batch_invariant,
+            **saved.policy,
+        },
     )
-    intra_chunk_dtypes = resolve_intra_chunk_dtypes(
-        options.intra_chunk_dtypes,
-        kernel_dtype(saved.q, saved.k, saved.v),
-        op_name="chunk_kda_prepare_backward",
-    )
+    if "fastmath" in saved.policy:
+        fastmath = inherit_option("fastmath", fastmath, saved.policy["fastmath"], op_name="chunk_kda_prepare_backward")
+    elif fastmath is None:
+        fastmath = True
+    intra_chunk_dtypes = options.intra_chunk_dtypes
+    if "intra_chunk_dtypes" not in saved.policy:
+        intra_chunk_dtypes = resolve_intra_chunk_dtypes(
+            intra_chunk_dtypes, kernel_dtype(saved.q, saved.k, saved.v), op_name="chunk_kda_prepare_backward"
+        )
     if options.split_backward or options.split_forward:
         raise ValueError("split schedules are not supported by chunk_kda_prepare_backward")
     if warpdrive:

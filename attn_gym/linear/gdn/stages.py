@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property
+from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -33,6 +34,7 @@ from attn_gym.linear._delta_rule.span import (
     zero_state,
 )
 from attn_gym.linear._delta_rule.summaries import build_state_grad_summaries, build_state_summaries
+from attn_gym.linear._delta_rule.tape import tape_type
 from attn_gym.linear._delta_rule.validation import (
     resolve_chunk_backend,
     resolve_chunk_kernel_options,
@@ -64,7 +66,11 @@ if TYPE_CHECKING:
 
 
 class ChunkGDNSaved(NamedTuple):
-    """Forward tensors an autograd function stores for ``chunk_gdn_prepare_backward``."""
+    """Forward tensors an autograd function stores for ``chunk_gdn_prepare_backward``.
+
+    Rebuild it with ``type(saved)._make``, whose type carries the forward's options (NOTE [Tape
+    policy] in ``attn_gym.linear._delta_rule.tape``).
+    """
 
     q: torch.Tensor
     k: torch.Tensor
@@ -76,6 +82,7 @@ class ChunkGDNSaved(NamedTuple):
     chunk_offsets: torch.Tensor | None
 
     batch_invariant = False
+    policy = MappingProxyType({})
 
 
 class ChunkGDNInvariantSaved(ChunkGDNSaved):
@@ -107,6 +114,7 @@ class ChunkGDNWarpdriveSaved(NamedTuple):
     plan_main_rows: torch.Tensor | None = None
 
     batch_invariant = False
+    policy = MappingProxyType({})
 
 
 class ChunkGDNWarpdriveInvariantSaved(ChunkGDNWarpdriveSaved):
@@ -312,7 +320,7 @@ def chunk_gdn_prepare(
         _plain_gate_scan_op(gate.float().unsqueeze(-1), cu_seqlens, chunk_offsets, False).squeeze(-1)
     )
     factors = _prepare_chunk_gdn_fwd(k, v, cumulative_gate, beta, metadata, autotune=should_autotune(autotune))
-    tape = ChunkGDNInvariantSaved if options["batch_invariant"] else ChunkGDNSaved
+    tape = tape_type(ChunkGDNInvariantSaved if options["batch_invariant"] else ChunkGDNSaved, autotune=autotune)
     saved = tape(q, k, v, cumulative_gate, beta, factors.inverse, cu_seqlens, chunk_offsets)
     return ChunkGDNPrepared(saved, factors, metadata, scale, autotune)
 
@@ -498,18 +506,20 @@ def chunk_gdn_prepare_backward(
 
     ``initial_state`` is the entry state the forward ``run`` consumed and ``scale`` is the forward
     handle's resolved ``prepared.scale``; see ``chunk_kda_prepare_backward``.
-    ``kernel_options`` accepts the forward's options; ``"autotune"`` follows ``chunk_gdn``. The
-    tape selects the backend: a warpdrive tape (:class:`ChunkGDNWarpdriveSaved`) returns
-    :class:`ChunkGDNWarpdriveBackward`. ``"backend"`` may be omitted or ``"auto"``; ``"fused"`` or
-    ``"warpdrive"`` must name the tape's backend. ``d_output``, ``scale`` and the plans
-    (``"batch_invariant"``) follow ``chunk_kda_prepare_backward``.
+    The tape selects the backend: a warpdrive tape (:class:`ChunkGDNWarpdriveSaved`) returns
+    :class:`ChunkGDNWarpdriveBackward`. ``d_output``, ``scale`` and ``kernel_options``, which the
+    backward inherits from ``saved``, follow ``chunk_kda_prepare_backward``.
     """
     warpdrive = isinstance(saved, ChunkGDNWarpdriveSaved)
     options = resolve_chunk_kernel_options(
         kernel_options,
         SPLIT_OPTION_SPEC,
         op_name="chunk_gdn_prepare_backward",
-        tape=("warpdrive" if warpdrive else "fused", saved.batch_invariant),
+        saved={
+            "backend": "warpdrive" if warpdrive else "fused",
+            "batch_invariant": saved.batch_invariant,
+            **saved.policy,
+        },
     )
     if options["split_backward"] or options["split_forward"]:
         raise ValueError("split schedules are not supported by chunk_gdn_prepare_backward")

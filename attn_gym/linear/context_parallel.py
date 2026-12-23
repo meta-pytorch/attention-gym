@@ -753,7 +753,8 @@ class StagedOp(NamedTuple):
     backward handle inherits that choice through ``saved``.
     ``prepare_backward(saved, d_output, initial_state, *, scale)`` returns a
     :class:`PreparedBackward`, where ``saved`` is the forward handle's ``saved`` NamedTuple
-    rebuilt from ``ctx.saved_tensors`` and ``scale`` is the forward handle's resolved value.
+    rebuilt from ``ctx.saved_tensors`` and ``scale`` is the forward handle's resolved value. The type of
+    ``saved`` must carry the options the forward ran, because the backward is given no others.
     """
 
     prepare: Callable[..., PreparedForward]

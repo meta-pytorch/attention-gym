@@ -20,6 +20,7 @@ from attn_gym.linear._delta_rule.paged_state import (
     validate_state_indices,
     validate_state_pool,
 )
+from attn_gym.linear._delta_rule.tape import inherit_option
 from attn_gym.linear.types import ReplayState, StateCheckpoints
 from attn_gym.types import KernelOptionSpec, validate_kernel_options
 
@@ -116,7 +117,7 @@ def resolve_chunk_kernel_options(
     spec: KernelOptionSpec,
     *,
     op_name: str,
-    tape: tuple[str, bool] | None = None,
+    saved: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     """Resolve chunk options using ``SPLIT_OPTION_SPEC`` or an extension of it.
 
@@ -125,23 +126,14 @@ def resolve_chunk_kernel_options(
     ``device_plan`` excludes ``batch_invariant``, since its pick depends on the neighbors' lengths,
     and ``split_forward``, which replaces the plans it picks between.
 
-    A staged backward inherits its saved forward's backend when the caller omits the backend
-    or requests ``"auto"``. An explicit backend must match the saved one. The tape also
-    records whether the forward was invariant; a backward cannot change that plan.
+    A staged backward passes the options its forward ``saved``, which replace omitted ones; a
+    request that contradicts a saved option raises (``inherit_option``).
     """
     options = validate_kernel_options(kernel_options, spec, op_name=op_name)
-    if tape is not None:
-        tape_backend, invariant = tape
-        if options["backend"] not in ("auto", tape_backend):
-            raise ValueError(
-                f"kernel_options['backend']={options['backend']!r} does not match the saved {tape_backend!r} tape"
-            )
-        options["backend"] = tape_backend
-        if options["batch_invariant"] and not invariant:
-            raise ValueError(
-                "kernel_options['batch_invariant']=True does not match the saved tape, whose forward ran without it"
-            )
-        options["batch_invariant"] = invariant
+    if saved is not None:
+        requested = kernel_options or {}
+        for name in saved.keys() & options.keys():
+            options[name] = inherit_option(name, requested.get(name), saved[name], op_name=op_name)
     for name in ("split_backward", "split_forward", "device_plan"):
         if options.get(name) and options["backend"] != "warpdrive":
             raise ValueError(f"{name} requires kernel_options['backend']='warpdrive'")

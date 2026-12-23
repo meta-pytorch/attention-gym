@@ -48,7 +48,7 @@ def context_parallel_kda(
     forward_options = {"exact_recompute": True, **(kernel_options or {})}
     stages = StagedOp(
         partial(chunk_kda_prepare, scale=scale, fastmath=fastmath, kernel_options=forward_options),
-        partial(chunk_kda_prepare_backward, fastmath=fastmath, kernel_options=kernel_options),
+        chunk_kda_prepare_backward,  # inherits the forward's options from its tape
     )
     return context_parallel_chunk(stages, q, k, v, gate, beta, routing=routing, group=group)
 

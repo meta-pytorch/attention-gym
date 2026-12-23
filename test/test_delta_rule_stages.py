@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import itertools
+import pickle
 from collections.abc import Callable
 from functools import partial
 from typing import NamedTuple
@@ -14,6 +15,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 pytest.importorskip("cutlass")
 
+import attn_gym.linear.context_parallel as cp_impl
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear._delta_rule.span import CHUNK_SIZE
 from attn_gym.linear.context_parallel import (
@@ -25,9 +27,9 @@ from attn_gym.linear.context_parallel import (
     merge_state,
     summary_slots,
 )
-from attn_gym.linear.gdn import chunk_gdn
+from attn_gym.linear.gdn import chunk_gdn, context_parallel_gdn
 from attn_gym.linear.gdn.stages import chunk_gdn_prepare, chunk_gdn_prepare_backward
-from attn_gym.linear.kda import chunk_kda
+from attn_gym.linear.kda import chunk_kda, context_parallel_kda
 from attn_gym.linear.kda.constants import LOG2_E
 from attn_gym.linear.kda.stages import chunk_kda_prepare, chunk_kda_prepare_backward
 from attn_gym.testing.gdn import make_gdn_test_inputs
@@ -667,6 +669,120 @@ def test_prepare_backward_takes_the_backend_from_the_tape(op):
         mismatch = {"backend": "warpdrive", "batch_invariant": True}
     with pytest.raises(ValueError, match="does not match the saved"):
         backward(kernel_options=mismatch)
+
+
+def staged_backward(op: Op, inputs: Inputs, forward: dict, backward: dict) -> tuple[torch.Tensor, ...]:
+    """Gradients of a packed pack, through a tape rebuilt from its tensors as autograd does."""
+    cu_seqlens = torch.tensor([0, 72, 200], dtype=torch.int32, device="cuda")
+    prepared = op.prepare(*inputs, cu_seqlens=cu_seqlens, **forward)
+    prepared.run(None, output_final_state=True)
+    saved = type(prepared.saved)._make(tuple(prepared.saved))
+    grads = op.prepare_backward(saved, torch.ones_like(inputs[2]), None, scale=prepared.scale, **backward)
+    return grads.run(None)[:5]
+
+
+@requires_kda_target
+@requires_warpdrive
+def test_staged_backward_inherits_operand_precision():
+    """An omitted option runs the forward's value, not the default."""
+    inputs = KDA_WARPDRIVE.make_inputs(200, seed=8)
+    forward = {"kernel_options": {**WARPDRIVE, "intra_chunk_dtypes": "tf32"}}
+    omitted = staged_backward(KDA_WARPDRIVE, inputs, forward, {})
+    repeated = staged_backward(KDA_WARPDRIVE, inputs, forward, forward)
+    default = staged_backward(KDA_WARPDRIVE, inputs, {}, {})
+    for got, want in zip(omitted, repeated, strict=True):
+        assert torch.equal(got, want)
+    assert any(not torch.equal(got, other) for got, other in zip(omitted, default, strict=True))
+
+
+@requires_kda_target
+@pytest.mark.parametrize("op", [KDA, GDN], ids=["kda", "gdn"])
+def test_staged_backward_inherits_pinned_tuning(op, no_benchmarking):
+    inputs = op.make_inputs(200, seed=8)
+    staged_backward(op, inputs, {"kernel_options": {**FUSED, "autotune": False}}, {})
+
+
+@requires_kda_target
+@pytest.mark.parametrize(
+    ("op", "contradiction"),
+    [
+        pytest.param(KDA, {"fastmath": False}, id="kda-fastmath"),
+        pytest.param(KDA, {"kernel_options": {"autotune": False}}, id="kda-autotune"),
+        pytest.param(KDA, {"kernel_options": {"schedule": "persistent"}}, id="kda-schedule"),
+        pytest.param(GDN, {"kernel_options": {"autotune": False}}, id="gdn-autotune"),
+        pytest.param(
+            KDA_WARPDRIVE,
+            {"kernel_options": {"intra_chunk_dtypes": "bf16"}},
+            id="kda-warpdrive-intra_chunk_dtypes",
+            marks=requires_warpdrive,
+        ),
+        pytest.param(
+            KDA_WARPDRIVE,
+            {"kernel_options": {"exact_recompute": True}},
+            id="kda-warpdrive-exact_recompute",
+            marks=requires_warpdrive,
+        ),
+    ],
+)
+def test_staged_backward_rejects_options_its_forward_did_not_run(op, contradiction):
+    inputs = op.make_inputs(200, seed=8)
+    with pytest.raises(ValueError, match="does not match the saved"):
+        staged_backward(op, inputs, {}, contradiction)
+
+
+@requires_kda_target
+def test_staged_backward_accepts_options_that_pin_nothing():
+    """The invariant forward pinned tuning itself, so permitting it again contradicts nothing."""
+    inputs = KDA.make_inputs(200, seed=8)
+    forward = {"kernel_options": {**FUSED, "batch_invariant": True, "schedule": "static"}}
+    permissive = {"backend": "auto", "autotune": True, "batch_invariant": False, "schedule": "auto"}
+    expected = staged_backward(KDA, inputs, forward, {})
+    actual = staged_backward(KDA, inputs, forward, {"kernel_options": permissive})
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got, want)
+
+
+@requires_kda_target
+@pytest.mark.parametrize("op", [KDA, GDN], ids=["kda", "gdn"])
+def test_saved_tape_pickles_with_its_policy(op):
+    saved = op.prepare(*op.make_inputs(64, seed=8), kernel_options={**FUSED, "autotune": False}).saved
+    restored = pickle.loads(pickle.dumps(saved))
+    assert type(restored) is type(saved)
+    assert restored.policy == saved.policy
+    assert torch.equal(restored.q, saved.q)
+
+
+def context_parallel_gradients(monkeypatch, operation, inputs: Inputs, options: dict, edit: dict):
+    """One-rank context-parallel gradients, with ``options`` edited after the forward."""
+    monkeypatch.setattr(cp_impl.dist, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(cp_impl.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(cp_impl, "_all_gather_slots", lambda slots, group: slots[None])
+    routing = ContextParallelPlan.from_fragments((0, 72, 200), [[(0, 200)]], 0).routing(inputs[0].device)
+    leaves = tuple(tensor.detach().requires_grad_() for tensor in inputs)
+    options = dict(options)
+    output, _ = operation(*leaves, routing=routing, group=None, kernel_options=options)
+    options.update(edit)
+    return torch.autograd.grad(output, leaves, torch.ones_like(output))
+
+
+@requires_kda_target
+@pytest.mark.parametrize(
+    ("op", "operation"), [(KDA, context_parallel_kda), (GDN, context_parallel_gdn)], ids=["kda", "gdn"]
+)
+def test_context_parallel_backward_keeps_pinned_tuning(op, operation, no_benchmarking, monkeypatch):
+    """Editing the caller's options after the forward must not let its backward benchmark."""
+    inputs = op.make_inputs(200, seed=8)
+    context_parallel_gradients(monkeypatch, operation, inputs, {**FUSED, "autotune": False}, {"autotune": True})
+
+
+@requires_kda_target
+@requires_warpdrive
+def test_context_parallel_backward_keeps_operand_precision(monkeypatch):
+    inputs = KDA.make_inputs(200, seed=8)
+    options = {**WARPDRIVE, "intra_chunk_dtypes": "tf32"}
+    run = partial(context_parallel_gradients, monkeypatch, context_parallel_kda, inputs, options)
+    for got, want in zip(run({"intra_chunk_dtypes": "bf16"}), run({}), strict=True):
+        assert torch.equal(got, want)
 
 
 @requires_kda_target
