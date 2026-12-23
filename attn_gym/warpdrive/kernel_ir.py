@@ -14,6 +14,7 @@ import itertools
 import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 
 from cutlass import cute
 from cutlass._mlir import ir
@@ -47,6 +48,16 @@ class KernelIR:
     @property
     def text(self) -> str:
         return zlib.decompress(self.data).decode()
+
+
+@cache
+def tiled_copy_layout(kind: str, side: str) -> str | None:
+    """Where CuTe puts each thread's values in the tile on one ``side``, "src" or "dst", of a ``cute.tiled_copy`` type: a
+    layout over ``(thread, value)``. The type prints only the layout asked for. None if CuTe cannot read the type."""
+    try:
+        return str(getattr(ir.Type.parse(kind, ir.Context()), f"layout_{side}_tv_tiled"))
+    except (ir.MLIRError, AttributeError):
+        return None
 
 
 class _Capture:

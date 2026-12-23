@@ -25,7 +25,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 
-from attn_gym.warpdrive import int_range
+from attn_gym.warpdrive import int_range, kernel_ir
 from attn_gym.warpdrive.int_range import UNBOUNDED, Range
 from attn_gym.warpdrive.kernel_ir import MARK, Place, ValueRef
 
@@ -791,20 +791,20 @@ class _Scan:
     def partition(self, op: Op, whole: Linear) -> None:
         """A thread's part of a tensor is inside the tensor if the thread is one of those that the copy or the MMA names,
         and whole tiles fill the tensor. CuTe rounds their number up, so otherwise a part may end past the tensor."""
-        out, (tiler, kind, *_), (part,) = op.results[0], *op.types
+        out, (_, kind, *_), (part,) = op.results[0], *op.types
         ends = _extent_of(kind), _extent_of(part)
-        parties = _parties(tiler)
+        shared = _tile(op)
         if (
             None not in ends
             and ends[0] >= ends[1]
             and _layout_swizzle(part)[0] == 1
-            and parties is not None
-            and _fills(_tile(tiler, op.attribute("operand_id")), _layout(kind)[0])
+            and shared is not None
+            and _fills(shared[1], _layout(kind)[0])
             and len(op.operands) == 3
         ):
             thread = self.leaf(op.operands[2], op.types[0][2])
             bounded = thread is not None and _tree(_quoted(op.types[0][2])) != _WIDE
-            if bounded and int_range.within(self.bounds(thread), (0, parties - 1)):
+            if bounded and int_range.within(self.bounds(thread), (0, shared[0] - 1)):
                 self.ranges[f"+{out}"] = 0, ends[0] - ends[1]
         self.set(out, self.moved_in(kind, whole, Linear(terms=((f"+{out}", 1),))))
 
@@ -1177,39 +1177,41 @@ def _layout_swizzle(kind: str) -> tuple[int, int]:
     return _swizzles(_quoted(kind) or "", _element_bytes(kind) or 1)
 
 
-def _parties(tiler: str) -> int | None:
-    """How many threads or CTAs share the tile of a tiled copy or MMA."""
-    if found := re.search(r'layout_copy_tv = <"([^"]*)">', tiler):
-        shape = _tree(found[1].split(":")[0])
-        threads = [n for n, _ in _modes(shape[0], None)] if isinstance(shape, tuple) else []
-        return math.prod(threads) if threads and all(type(n) is int for n in threads) else None
-    found = re.search(r'num_cta = (\d+).*atom_layout_MNK = <"\(1,1,1\):\(0,0,0\)">', tiler)
-    return int(found[1]) if found else None
-
-
-def _tile(tiler: str, operand: str | None) -> list[list[tuple]] | None:
-    """The tile of a tiled copy, or of an MMA for its ``operand``: for each mode of a tensor, the ``(size, stride)`` pairs
-    of the coordinates it takes. None if a thread's value may be outside it."""
-    if found := re.search(r"\bmma<(\d+)x(\d+)x(\d+), num_cta", tiler):
-        m, n, k = map(int, found.groups())
-        modes = {"0": (m, k), "1": (n, k), "2": (m, n)}.get(operand)
-        return modes and [[(size, 1)] for size in modes]
-    found = re.search(r'layout_copy_tv = <"([^":]*):([^":]*)">, tiler_mn = <"\[([^"]*)\]">', tiler)
-    modes = [mode.split(":") for mode in found[3].split(";")] if found else []
-    if not modes or any(len(mode) != 2 for mode in modes):
+def _tile(op: Op) -> tuple[int, list[list[tuple]]] | None:
+    """How many threads or CTAs share the tile that a tiled copy or an MMA partitions a tensor by, and that tile: for each
+    mode of the tensor, the ``(size, stride)`` pairs of the coordinates it takes. None if a value may be outside it."""
+    tiler = op.types[0][0]
+    if op.name == "cute.tiled.mma.partition":  # one atom, whose values are in their own order
+        found = re.search(
+            r"\bmma<(\d+)x(\d+)x(\d+), num_cta = (\d+).*"
+            r'atom_layout_MNK = <"\(1,1,1\):\(0,0,0\)">, permutation_MNK = <"\[_;_;_\]">',
+            tiler,
+        )
+        if found is None:
+            return None
+        m, n, k, ctas = map(int, found.groups())
+        modes = {"0": (m, k), "1": (n, k), "2": (m, n)}.get(op.attribute("operand_id"))
+        return modes and (ctas, [[(size, 1)] for size in modes])
+    side = {"cute.tiled.copy.partition_S": "src", "cute.tiled.copy.partition_D": "dst"}.get(op.name)
+    found = re.search(r'tiler_mn = <"\[([^"]*)\]">', tiler)
+    modes = [mode.split(":") for mode in found[1].split(";")] if found else []
+    # Not ``layout_copy_tv``, the layout asked for: an atom with more threads or values than that has a larger one.
+    layout = _layout(kernel_ir.tiled_copy_layout(tiler, side) or "") if side else None
+    if layout is None or not modes or any(len(mode) != 2 for mode in modes):
         return None
     tile = [list(_modes(_tree(shape), _tree(stride))) for shape, stride in modes]
     sizes = [n for mode in tile for n, _ in mode]
-    last = _extent(_tree(found[1]), _tree(found[2]), 1)
+    last = _extent(*layout, 1)
     if last is None or any(type(n) is not int for n in sizes) or last >= math.prod(sizes):
         return None
-    return tile
+    (threads, _), _ = layout
+    return math.prod(n for n, _ in _modes(threads, None)), tile
 
 
-def _fills(tile: list[list[tuple]] | None, shape) -> bool:
+def _fills(tile: list[list[tuple]], shape) -> bool:
     """Whether copies of ``tile`` fill a tensor of ``shape`` and end where it does."""
     modes = shape if isinstance(shape, tuple) else (shape,)
-    if tile is None or len(tile) > len(modes):
+    if len(tile) > len(modes):
         return False
     for taken, mode in zip(tile, modes, strict=False):  # the tile has one element in the tensor's other modes
         sizes = [n for n, _ in _modes(mode, None)]

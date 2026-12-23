@@ -25,6 +25,8 @@ from cutlass import cute
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith
 from cutlass.cute.arch import inline_ptx
+from cutlass.cute.nvgpu import CopyUniversalOp, tcgen05
+from cutlass.cute.nvgpu.warp import LdMatrix8x8x16bOp, StMatrix8x8x16bOp
 from test_warpdrive_fences import Model, OtherChannelFence, RefilledRing, StoresForAsyncReader, StoresOverAccumulator
 from test_warpdrive_fences import trace as trace_model
 
@@ -823,15 +825,18 @@ def digits_past_the_stage(n, x, z, h):
     x[offset_in((7, 3), (1, 8), tid() % 6 * 4) + 10, h.index] = cutlass.Int32(0)
 
 
+def store_last(part):
+    part[cute.size(part.layout) - 1] = cutlass.Int32(0)
+
+
 def store_part(x, h, threads, shape, start=0):
     """Store the last element of a thread's part of a tensor of ``shape``, ``start`` elements into the stage. The
     copy's tile has one element per thread. CuTe rounds up the number of tiles that cover the tensor."""
     whole = cute.make_tensor(x.iterator + 32 * h.index + start, cute.make_layout(shape))
-    atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Int32)
+    atom = cute.make_copy_atom(CopyUniversalOp(), cutlass.Int32)
     values = cute.make_layout((1,) * len(threads))
     copy = cute.make_tiled_copy_tv(atom, cute.make_layout(threads), values)
-    part = copy.get_slice(tid() % cute.size(threads)).partition_D(whole)
-    part[cute.size(part.layout) - 1] = cutlass.Int32(0)
+    store_last(copy.get_slice(tid() % cute.size(threads)).partition_D(whole))
 
 
 @cute.jit
@@ -966,6 +971,63 @@ STAGE_EDGES = (
 )
 
 
+def whole_stage(x, h, shape):
+    return cute.make_tensor(x.iterator + cute.size(shape) * h.index, cute.make_layout(shape))
+
+
+def mma_part(shape, operand, **permuted):
+    """Store the last element of a CTA's part of an operand of a 256x128x16 MMA on two CTAs. ``permuted`` has the shape and
+    stride of the permutation of a mode, M, N or K."""
+
+    @cute.jit
+    def use(n, x, z, h):
+        major = tcgen05.OperandMajorMode.K
+        op = tcgen05.MmaF16BF16Op(
+            *(cutlass.BFloat16, cutlass.Float32, (256, 128, 16), tcgen05.CtaGroup.TWO),
+            *(tcgen05.OperandSource.SMEM, major, major),
+        )
+        permutation = tuple(
+            cute.make_layout(permuted[mode][0], stride=permuted[mode][1]) if mode in permuted else None
+            for mode in "MNK"
+        )
+        mma = cute.make_tiled_mma(op, cute.make_layout((1, 1, 1)), permutation).get_slice(tid() % 2)
+        store_last(getattr(mma, f"partition_{operand}")(whole_stage(x, h, shape)))
+
+    return use
+
+
+def copy_part(shape, side, op, threads, values, dtype=cutlass.BFloat16, **atom):
+    """Store the last element of a thread's part of the source or the destination of a copy with ``values`` per thread."""
+
+    @cute.jit
+    def use(n, x, z, h):
+        copy = cute.make_tiled_copy_tv(
+            cute.make_copy_atom(op, dtype, **atom), cute.make_layout(threads), cute.make_layout(values)
+        ).get_slice(tid() % cute.size(threads))
+        store_last(getattr(copy, f"partition_{side}")(whole_stage(x, h, shape)))
+
+    return use
+
+
+# Parts of a tensor that fills X's stage: ``(elements, use, whether the part is inside)``. A permutation may put a value of
+# an MMA outside its tile. So may an atom with more threads or values than its copy was asked for: a 128-bit copy has 4
+# i32 values, and a matrix copy has 32 threads, with 2 values for each matrix.
+PARTS = (
+    (4096, mma_part((256, 16), "A"), True),
+    (4096, mma_part((256, 16), "A", M=((128, 2), (1, 256))), False),
+    (4096, mma_part((256, 16), "A", M=(256, 2)), False),
+    (2048, mma_part((128, 16), "B"), True),
+    (2048, mma_part((128, 16), "B", N=(128, 2)), False),
+    (64, copy_part((64,), "D", CopyUniversalOp(), (32,), (2,), cutlass.Int32, num_bits_per_copy=64), True),
+    (64, copy_part((64,), "D", CopyUniversalOp(), (32,), (2,), cutlass.Int32, num_bits_per_copy=128), False),
+    (64, copy_part((64,), "S", CopyUniversalOp(), (32,), (2,), cutlass.Int32, num_bits_per_copy=128), False),
+    (128, copy_part((32, 4), "D", StMatrix8x8x16bOp(), (32, 1), (1, 4)), True),
+    (64, copy_part((16, 4), "D", StMatrix8x8x16bOp(), (16, 1), (1, 4)), False),
+    (256, copy_part((32, 8), "S", LdMatrix8x8x16bOp(num_matrices=4), (32, 1), (1, 8)), True),
+    (128, copy_part((32, 4), "S", LdMatrix8x8x16bOp(num_matrices=4), (32, 1), (1, 4)), False),
+)
+
+
 class RawAddress(RawBuffer):
     """The reader also runs ``held`` before it returns its stage and ``late`` after. ``layout`` is X's, of ``depth``
     stages."""
@@ -1081,7 +1143,10 @@ OPERAND = "async_relay mma_reuse"
         *((partial(RawAddress, late=use), "conditional", "raw_buffer", "") for use in AFTER_RELEASE),
         *(
             (partial(RawAddress, held=use, layout=layout, depth=depth), *expected, "")
-            for layout, depth, use, inside in STAGE_EDGES
+            for layout, depth, use, inside in (
+                *STAGE_EDGES,
+                *((partial(cute.make_layout, (n, 2)), 2, use, inside) for n, use, inside in PARTS),
+            )
             for expected in [("proved", "") if inside else ("conditional", "raw_buffer")]
         ),
         *(
