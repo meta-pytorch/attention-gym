@@ -24,7 +24,7 @@ replays the same transfers with the current K/V values.
 # V: value head dimensions
 # R: received tokens
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 import torch
 import torch.distributed as dist
@@ -33,26 +33,40 @@ import torch.distributed._symmetric_memory as symm_mem
 from ..copy_engine import DEFAULT_TIMEOUT_MS, _check_timeout
 from .plan import BlockExchangePlan
 
+_CopyRuns = list[tuple[int, int, int]]
 
-def _build_copy_runs(pairs: Sequence[tuple[int, int]]) -> list[tuple[int, int, int]]:
+
+def _build_copy_runs(pairs: Iterable[tuple[int, int]]) -> _CopyRuns:
     """Merge ``(source_block, destination_block)`` pairs into ``(source, destination, count)``
     runs of consecutive blocks, keeping the pair order."""
-    runs: list[tuple[int, int, int]] = []
+    runs: _CopyRuns = []
     for source, destination in pairs:
-        if (
-            runs
-            and runs[-1][0] + runs[-1][2] == source
-            and runs[-1][1] + runs[-1][2] == destination
-        ):
-            runs[-1] = (runs[-1][0], runs[-1][1], runs[-1][2] + 1)
-        else:
-            runs.append((source, destination, 1))
+        if runs:
+            src, dst, count = runs[-1]
+            if src + count == source and dst + count == destination:
+                runs[-1] = (src, dst, count + 1)
+                continue
+        runs.append((source, destination, 1))
     return runs
 
 
-def _execute_copy_runs(
-    destination: torch.Tensor, source: torch.Tensor, runs: Sequence[tuple[int, int, int]]
-) -> None:
+def _peer_runs(
+    sources: Sequence[int],
+    offsets: Sequence[int],
+    counts: Sequence[int],
+    peer_offsets: Sequence[int],
+) -> dict[int, _CopyRuns]:
+    """Map this rank's slots for each peer to consecutive slots on that peer."""
+    return {
+        peer: _build_copy_runs(
+            (sources[offsets[peer] + i], peer_offsets[peer] + i) for i in range(count)
+        )
+        for peer, count in enumerate(counts)
+        if count
+    }
+
+
+def _execute_copy_runs(destination: torch.Tensor, source: torch.Tensor, runs: _CopyRuns) -> None:
     for source_block, destination_block, count in runs:
         destination[destination_block : destination_block + count].copy_(
             source[source_block : source_block + count]
@@ -70,15 +84,17 @@ class _LandingZone:
         v_block_numel: int,
         dtype: torch.dtype,
         device: torch.device,
-        peers: Sequence[int],
+        peers: Iterable[int],
     ):
         self.num_blocks, self.k_block_numel = num_blocks, k_block_numel
         self.v_block_numel = v_block_numel
         numel = num_blocks * (k_block_numel + v_block_numel)
+        # num_blocks is the group maximum. If zero, every rank can skip rendezvous;
+        # NCCL cannot register a zero-byte buffer.
         # A fake process group has no peers. Keep the buffer size and local copies,
         # write peer copies into this rank's own buffer, and skip barriers. Zeros keep
         # slots that no peer fills finite.
-        if dist.get_backend(group) == "fake":
+        if num_blocks == 0 or dist.get_backend(group) == "fake":
             self.buffer = torch.zeros(numel, dtype=dtype, device=device)
             self.handle = None
         else:
@@ -121,6 +137,8 @@ class CopyEngineBlockExchange:
     Landing zones hold the largest per-rank receive and send counts, because symmetric memory
     needs the same size on every rank. One instance can serve every layer with the same plan
     and shapes, one call at a time; every rank must make the same calls in the same order.
+    When switching caller streams (including graph replay), make the new stream wait for
+    the previous one with ``wait_stream``.
     Create it before any CUDA graph capture, and keep it alive while graphs that use it are
     captured or replayed: freeing symmetric memory during capture invalidates the capture.
     Barriers give up after ``timeout_ms``: a timed-out barrier reports the ranks and traps, so
@@ -148,12 +166,16 @@ class CopyEngineBlockExchange:
             )
             assembled_k, assembled_v = exchange.exchange_and_assemble(k, v)
 
-        Under activation checkpointing, save only the received blocks::
+        Checkpoint assembly together with attention so backward recomputes assembled K/V
+        without repeating the forward exchange. Attention outside the checkpoint would
+        still save the assembled tensors::
+
+            def attend(q, k, v, remote_k, remote_v):
+                assembled_k, assembled_v = exchange.assemble(k, v, remote_k, remote_v)
+                return attention(q, assembled_k, assembled_v)
 
             remote_k, remote_v = exchange.exchange(k, v)
-            assembled_k, assembled_v = checkpoint(
-                exchange.assemble, k, v, remote_k, remote_v, use_reentrant=False
-            )
+            out = checkpoint(attend, q, k, v, remote_k, remote_v, use_reentrant=False)
     """
 
     def __init__(
@@ -179,68 +201,43 @@ class CopyEngineBlockExchange:
         k_block_numel = plan.block_tokens * torch.Size(k_token_shape).numel()
         v_block_numel = plan.block_tokens * torch.Size(v_token_shape).numel()
 
-        send_blocks = plan.send_source_blocks
-        send_offsets, send_counts = plan.send_offsets, plan.send_counts
-        recv_offsets, recv_counts = plan.recv_offsets, plan.recv_counts
-        peer_recv_offsets, peer_send_offsets = plan.peer_recv_offsets, plan.peer_send_offsets
-        local_destinations = plan.local_destination_blocks
-        remote_destinations = plan.remote_destination_blocks
-        self.num_recv = len(remote_destinations)
-        self.consumers = [p for p, count in enumerate(send_counts) if count]
-        self.owners = [p for p, count in enumerate(recv_counts) if count]
+        local = plan.local_destination_blocks
+        remote = plan.remote_destination_blocks
+        self.num_recv = len(remote)
+        self.local_copy_runs = _build_copy_runs(enumerate(local))
+        self.recv_copy_runs = _build_copy_runs(enumerate(remote))
+        self.push_copy_runs = _peer_runs(
+            plan.send_source_blocks, plan.send_offsets, plan.send_counts, plan.peer_recv_offsets
+        )
+        # Backward reverses the routes. Add contributions in send-slot order.
+        self.grad_push_copy_runs = _peer_runs(
+            remote, plan.recv_offsets, plan.recv_counts, plan.peer_send_offsets
+        )
+        self.owned_grad_copy_runs = _build_copy_runs((d, b) for b, d in enumerate(local))
+        self.grad_accumulation_runs = _build_copy_runs(enumerate(plan.send_source_blocks))
+        self.accumulate_float32 = len(set(plan.send_source_blocks)) < len(plan.send_source_blocks)
 
-        # Forward: local blocks to the assembled K/V; send slots to each consumer's receive
-        # slots; receive slots to the assembled K/V.
-        self.local_copy_runs = _build_copy_runs(list(enumerate(local_destinations)))
-        self.push_copy_runs = {
-            p: _build_copy_runs(
-                [
-                    (send_blocks[send_offsets[p] + i], peer_recv_offsets[p] + i)
-                    for i in range(send_counts[p])
-                ]
+        with torch.cuda.device(device):
+            self.stream = torch.cuda.Stream(device)
+            self.device = self.stream.device  # Resolve an unindexed "cuda" once.
+            self.forward_zone = _LandingZone(
+                group,
+                plan.max_recv_blocks,
+                k_block_numel,
+                v_block_numel,
+                dtype,
+                self.device,
+                self.push_copy_runs,
             )
-            for p in self.consumers
-        }
-        self.recv_copy_runs = _build_copy_runs(list(enumerate(remote_destinations)))
-        # Backward: assembled gradients of received blocks back to each owner's send slots;
-        # owned gradients from the assembled gradient; contributions from send slots in slot
-        # order.
-        self.grad_push_copy_runs = {
-            p: _build_copy_runs(
-                [
-                    (remote_destinations[recv_offsets[p] + i], peer_send_offsets[p] + i)
-                    for i in range(recv_counts[p])
-                ]
+            self.backward_zone = _LandingZone(
+                group,
+                plan.max_send_blocks,
+                k_block_numel,
+                v_block_numel,
+                dtype,
+                self.device,
+                self.grad_push_copy_runs,
             )
-            for p in self.owners
-        }
-        self.owned_grad_copy_runs = _build_copy_runs(
-            [(d, b) for b, d in enumerate(local_destinations)]
-        )
-        self.grad_accumulation_runs = _build_copy_runs(
-            [(slot, b) for slot, b in enumerate(send_blocks)]
-        )
-        self.accumulate_float32 = len(set(send_blocks)) < len(send_blocks)
-
-        self.forward_zone = _LandingZone(
-            group,
-            plan.max_recv_blocks,
-            k_block_numel,
-            v_block_numel,
-            dtype,
-            device,
-            self.consumers,
-        )
-        self.backward_zone = _LandingZone(
-            group,
-            plan.max_send_blocks,
-            k_block_numel,
-            v_block_numel,
-            dtype,
-            device,
-            self.owners,
-        )
-        self.stream = torch.cuda.Stream(device)
 
     def exchange_and_assemble(
         self, k_THK: torch.Tensor, v_THV: torch.Tensor
@@ -258,8 +255,8 @@ class CopyEngineBlockExchange:
             tuple[torch.Tensor, torch.Tensor]: Assembled K and V,
             ``[num_assembled_blocks * block_tokens, ...]``.
         """
-        self._check(k_THK, v_THV)
-        return _ExchangeAndAssemble.apply(self, k_THK, v_THV)
+        self._check(k_THK, v_THV, self.plan.blocks_per_rank)
+        return _Assemble.apply(self, k_THK, v_THV, None, None)
 
     def exchange(
         self, k_THK: torch.Tensor, v_THV: torch.Tensor
@@ -279,10 +276,10 @@ class CopyEngineBlockExchange:
             tuple[torch.Tensor, torch.Tensor]: Received K and V in receive-slot order,
             ``[sum(recv_counts) * block_tokens, ...]``.
         """
-        self._check(k_THK, v_THV)
+        self._check(k_THK, v_THV, self.plan.blocks_per_rank)
         recv_tokens = self.num_recv * self.block_tokens
         zone = self.forward_zone
-        with torch.no_grad():
+        with torch.cuda.device(self.device), torch.no_grad():
             self._push(
                 zone,
                 self._blocks(k_THK, self.k_token_shape),
@@ -316,23 +313,25 @@ class CopyEngineBlockExchange:
             tuple[torch.Tensor, torch.Tensor]: Assembled K and V,
             ``[num_assembled_blocks * block_tokens, ...]``.
         """
-        self._check(k_THK, v_THV)
+        self._check(k_THK, v_THV, self.plan.blocks_per_rank)
+        self._check(remote_k_RHK, remote_v_RHV, self.num_recv)
         return _Assemble.apply(self, k_THK, v_THV, remote_k_RHK, remote_v_RHV)
 
-    def _check(self, k_THK: torch.Tensor, v_THV: torch.Tensor) -> None:
-        local_tokens = self.plan.blocks_per_rank * self.block_tokens
-        if k_THK.shape != (local_tokens, *self.k_token_shape) or v_THV.shape != (
-            local_tokens,
-            *self.v_token_shape,
-        ):
+    def _check(self, k: torch.Tensor, v: torch.Tensor, blocks: int) -> None:
+        if k.device != self.device or v.device != self.device:
             raise ValueError(
-                f"Expected K {(local_tokens, *self.k_token_shape)} and V "
-                f"{(local_tokens, *self.v_token_shape)}, got {tuple(k_THK.shape)} and "
-                f"{tuple(v_THV.shape)}."
+                f"Expected K and V on device {self.device}, got {k.device} and {v.device}."
             )
-        if k_THK.dtype != self.dtype or v_THV.dtype != self.dtype:
+        tokens = blocks * self.block_tokens
+        k_shape = (tokens, *self.k_token_shape)
+        v_shape = (tokens, *self.v_token_shape)
+        if k.shape != k_shape or v.shape != v_shape:
+            raise ValueError(
+                f"Expected K {k_shape} and V {v_shape}, got {tuple(k.shape)} and {tuple(v.shape)}."
+            )
+        if k.dtype != self.dtype or v.dtype != self.dtype:
             raise ValueError(f"K and V must be {self.dtype}.")
-        if not (k_THK.is_contiguous() and v_THV.is_contiguous()):
+        if not (k.is_contiguous() and v.is_contiguous()):
             raise ValueError("K and V must be contiguous.")
 
     def _blocks(self, tensor: torch.Tensor, token_shape: tuple[int, ...]) -> torch.Tensor:
@@ -343,7 +342,7 @@ class CopyEngineBlockExchange:
         zone: _LandingZone,
         k_blocks: torch.Tensor,
         v_blocks: torch.Tensor,
-        copy_runs: dict[int, list[tuple[int, int, int]]],
+        copy_runs: dict[int, _CopyRuns],
     ) -> None:
         """Write each peer's copy runs into its landing zone on the side stream.
 
@@ -363,26 +362,8 @@ class CopyEngineBlockExchange:
         self,
         k_THK: torch.Tensor,
         v_THV: torch.Tensor,
-        remote_k_RHK: torch.Tensor,
-        remote_v_RHV: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        assembled_tokens = self.plan.num_assembled_blocks * self.block_tokens
-        assembled_k_AHK = k_THK.new_empty((assembled_tokens, *self.k_token_shape))
-        assembled_v_AHV = v_THV.new_empty((assembled_tokens, *self.v_token_shape))
-        out_k = self._blocks(assembled_k_AHK, self.k_token_shape)
-        out_v = self._blocks(assembled_v_AHV, self.v_token_shape)
-        _execute_copy_runs(out_k, self._blocks(k_THK, self.k_token_shape), self.local_copy_runs)
-        _execute_copy_runs(out_v, self._blocks(v_THV, self.v_token_shape), self.local_copy_runs)
-        _execute_copy_runs(
-            out_k, self._blocks(remote_k_RHK, self.k_token_shape), self.recv_copy_runs
-        )
-        _execute_copy_runs(
-            out_v, self._blocks(remote_v_RHV, self.v_token_shape), self.recv_copy_runs
-        )
-        return assembled_k_AHK, assembled_v_AHV
-
-    def _exchange_and_assemble_fwd(
-        self, k_THK: torch.Tensor, v_THV: torch.Tensor
+        remote_k_RHK: torch.Tensor | None,
+        remote_v_RHV: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assembled_tokens = self.plan.num_assembled_blocks * self.block_tokens
         assembled_k_AHK = k_THK.new_empty((assembled_tokens, *self.k_token_shape))
@@ -391,14 +372,20 @@ class CopyEngineBlockExchange:
         v_blocks = self._blocks(v_THV, self.v_token_shape)
         out_k = self._blocks(assembled_k_AHK, self.k_token_shape)
         out_v = self._blocks(assembled_v_AHV, self.v_token_shape)
-        zone = self.forward_zone
-        self._push(zone, k_blocks, v_blocks, self.push_copy_runs)
+        if remote_k_RHK is None:
+            self._push(self.forward_zone, k_blocks, v_blocks, self.push_copy_runs)
         # The local copies overlap the pushes.
         _execute_copy_runs(out_k, k_blocks, self.local_copy_runs)
         _execute_copy_runs(out_v, v_blocks, self.local_copy_runs)
-        torch.cuda.current_stream().wait_stream(self.stream)
-        _execute_copy_runs(out_k, zone.k, self.recv_copy_runs)
-        _execute_copy_runs(out_v, zone.v, self.recv_copy_runs)
+        if remote_k_RHK is None:
+            torch.cuda.current_stream().wait_stream(self.stream)
+            remote_k, remote_v = self.forward_zone.k, self.forward_zone.v
+        else:
+            assert remote_v_RHV is not None
+            remote_k = self._blocks(remote_k_RHK, self.k_token_shape)
+            remote_v = self._blocks(remote_v_RHV, self.v_token_shape)
+        _execute_copy_runs(out_k, remote_k, self.recv_copy_runs)
+        _execute_copy_runs(out_v, remote_v, self.recv_copy_runs)
         return assembled_k_AHK, assembled_v_AHV
 
     def _exchange_and_assemble_bwd(
@@ -427,23 +414,15 @@ class CopyEngineBlockExchange:
         return grad_k_THK, grad_v_THV
 
 
-class _ExchangeAndAssemble(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, exchange: CopyEngineBlockExchange, k_THK, v_THV):
-        ctx.exchange = exchange
-        return exchange._exchange_and_assemble_fwd(k_THK, v_THV)
-
-    @staticmethod
-    def backward(ctx, grad_k_AHK, grad_v_AHV):
-        return None, *ctx.exchange._exchange_and_assemble_bwd(grad_k_AHK, grad_v_AHV)
-
-
 class _Assemble(torch.autograd.Function):
     @staticmethod
     def forward(ctx, exchange: CopyEngineBlockExchange, k_THK, v_THV, remote_k_RHK, remote_v_RHV):
         ctx.exchange = exchange
-        return exchange._assemble_fwd(k_THK, v_THV, remote_k_RHK, remote_v_RHV)
+        with torch.cuda.device(exchange.device):
+            return exchange._assemble_fwd(k_THK, v_THV, remote_k_RHK, remote_v_RHV)
 
     @staticmethod
     def backward(ctx, grad_k_AHK, grad_v_AHV):
-        return None, *ctx.exchange._exchange_and_assemble_bwd(grad_k_AHK, grad_v_AHV), None, None
+        with torch.cuda.device(ctx.exchange.device):
+            dk, dv = ctx.exchange._exchange_and_assemble_bwd(grad_k_AHK, grad_v_AHV)
+        return None, dk, dv, None, None

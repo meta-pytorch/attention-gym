@@ -168,10 +168,10 @@ def test_rejects_invalid_group(
         _plan([[]] * world_size, rank=rank, blocks_per_rank=blocks_per_rank)
 
 
-# (global_tokens, world_size, block_tokens, sliding_window_size, head_tail)
+# (global_tokens, world_size, block_tokens, sliding_window_size, zigzag)
 SLIDING_WINDOW_CASES = (
-    (16, 2, 2, 3, False),  # the docstring example
-    (32, 4, 2, 3, True),  # head-tail; ranks receive different counts
+    (16, 2, 2, 3, False),  # contiguous shards
+    (32, 4, 2, 3, True),  # zigzag; ranks receive different counts
     (16, 2, 2, 1, False),  # window 1: no remote blocks
     (32, 4, 2, 1, True),
     (32, 2, 4, 3, False),  # window smaller than a block
@@ -185,11 +185,11 @@ SLIDING_WINDOW_CASES = (
 
 @pytest.mark.parametrize("case", SLIDING_WINDOW_CASES)
 def test_sliding_window_plan(case) -> None:
-    global_tokens, world_size, block_tokens, window, head_tail = case
-    ranges = local_ranges(global_tokens, world_size, head_tail=head_tail)
+    global_tokens, world_size, block_tokens, window, zigzag = case
+    fragments_global = local_ranges(global_tokens, world_size, head_tail=zigzag)
     results = [
         build_sliding_window_plan(
-            ranges, rank=rank, block_tokens=block_tokens, sliding_window_size=window
+            fragments_global, rank=rank, block_tokens=block_tokens, sliding_window_size=window
         )
         for rank in range(world_size)
     ]
@@ -198,7 +198,7 @@ def test_sliding_window_plan(case) -> None:
     assert all(layout == global_blocks_by_rank for _, layout in results)
 
     # Each rank's global token IDs in local order.
-    local_tokens = [[t for start, end in r for t in range(start, end)] for r in ranges]
+    local_tokens = [[t for start, end in r for t in range(start, end)] for r in fragments_global]
     for rank, tokens in enumerate(local_tokens):
         # Token oracle: the blocks of every key that some local query can see.
         visible = {
@@ -209,22 +209,18 @@ def test_sliding_window_plan(case) -> None:
         assert global_blocks_by_rank[rank] == tuple(sorted(visible))
 
     # Each block carries its global ID. Assembled block i must hold global_blocks_by_rank[r][i].
-    blocks = [tokens[::block_tokens] for tokens in local_tokens]
-    blocks = [[token // block_tokens for token in rank_blocks] for rank_blocks in blocks]
+    blocks = [[t // block_tokens for t in tokens[::block_tokens]] for tokens in local_tokens]
+    # Consumer c returns 1000 * (c + 1) + g for global block g, so the owner's sum is known.
+    grads = [
+        [1000 * (c + 1) + global_blocks_by_rank[c][i] for i in plan.remote_destination_blocks]
+        for c, plan in enumerate(plans)
+    ]
+    outputs, reduced = _simulate(plans, blocks, grads)
     num_assembled = max(map(len, global_blocks_by_rank))
-    zero_grads = [[0] * plan.max_recv_blocks for plan in plans]
-    outputs, _ = _simulate(plans, blocks, zero_grads)
     for rank, layout in enumerate(global_blocks_by_rank):
         assert plans[rank].num_assembled_blocks == num_assembled
         assert outputs[rank] == list(layout) + [-1] * (num_assembled - len(layout))
 
-    # Consumer c returns 1000 * (c + 1) + g for global block g, so the owner's sum is known.
-    grads = [
-        [1000 * (c + 1) + outputs[c][slot] for slot in plan.remote_destination_blocks]
-        + [0] * (plan.max_recv_blocks - len(plan.remote_destination_blocks))
-        for c, plan in enumerate(plans)
-    ]
-    _, reduced = _simulate(plans, blocks, grads)
     for rank, rank_blocks in enumerate(blocks):
         expected = [
             sum(
@@ -239,42 +235,36 @@ def test_sliding_window_plan(case) -> None:
         assert all(plan.max_send_blocks == plan.max_recv_blocks == 0 for plan in plans)
 
 
-def test_sliding_window_plan_examples() -> None:
-    def build(global_tokens, world_size, rank, head_tail):
-        ranges = local_ranges(global_tokens, world_size, head_tail=head_tail)
-        return build_sliding_window_plan(ranges, rank=rank, block_tokens=2, sliding_window_size=3)
-
-    plan, layout = build(16, 2, 0, head_tail=False)
-    assert layout == ((0, 1, 2, 3), (3, 4, 5, 6, 7))
-    assert plan.num_assembled_blocks == 5
-    plans = [build(32, 4, rank, head_tail=True)[0] for rank in range(4)]
-    layout = build(32, 4, 0, head_tail=True)[1]
-    assert layout[0] == (0, 1, 13, 14, 15)
-    assert layout[3] == (5, 6, 7, 8, 9)
-    assert plans[0].num_assembled_blocks == 6
-    # Block value 10 * owner + local block: rank 0 receives block 3 of rank 1 as global block 13.
-    blocks = [[10 * owner + block for block in range(4)] for owner in range(4)]
-    outputs, _ = _simulate(plans, blocks, [[0] * p.max_recv_blocks for p in plans])
-    assert outputs[0] == [0, 1, 13, 2, 3, -1]
+def test_sliding_window_preserves_local_span_order() -> None:
+    # Rank 0 stores global block 3 before block 0. Its query at token 6 also needs block 2.
+    plan, layout = build_sliding_window_plan(
+        fragments_global=[[(6, 8), (0, 2)], [(2, 6)]],
+        rank=0,
+        block_tokens=2,
+        sliding_window_size=3,
+    )
+    assert layout == ((0, 2, 3), (0, 1, 2))
+    assert plan.local_destination_blocks == (2, 0)
+    assert plan.remote_destination_blocks == (1,)
 
 
 @pytest.mark.parametrize(
-    ("ranges", "rank", "block_tokens", "window", "message"),
+    ("fragments_global", "rank", "block_tokens", "window", "message"),
     (
         ([[(0, 8)]], 0, 2, 3, "multi-rank"),
         ([[(0, 8)], [(8, 16)]], 2, 2, 3, "multi-rank"),
         ([[(0, 8)], [(8, 16)]], 0, 0, 3, "positive"),
         ([[(0, 8)], [(8, 16)]], 0, 2, 0, "positive"),
         ([[(0, 7)], [(7, 16)]], 0, 2, 3, "whole blocks"),
-        ([[(0, 8)], [(6, 14)]], 0, 2, 3, "more than one range"),
+        ([[(0, 8)], [(6, 14)]], 0, 2, 3, "more than one fragment"),
         ([[(0, 8)], [(10, 18)]], 0, 2, 3, "tile"),
         ([[(0, 4)], [(4, 16)]], 0, 2, 3, "same number"),
     ),
 )
 def test_sliding_window_plan_rejects_invalid_inputs(
-    ranges, rank, block_tokens, window, message: str
+    fragments_global, rank, block_tokens, window, message: str
 ) -> None:
     with pytest.raises(ValueError, match=message):
         build_sliding_window_plan(
-            ranges, rank=rank, block_tokens=block_tokens, sliding_window_size=window
+            fragments_global, rank=rank, block_tokens=block_tokens, sliding_window_size=window
         )

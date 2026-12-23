@@ -4,6 +4,7 @@ import os
 import random
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -56,8 +57,8 @@ def _init(rank: int, store_path: str, symm_mem_backend: str | None = None) -> to
     return device
 
 
-def _plans(name: str) -> list[BlockExchangePlan]:
-    """Every rank's plan for a named pattern."""
+def _plan(name: str, rank: int) -> tuple[BlockExchangePlan, list[list[BlockLocation]]]:
+    """This rank's plan and all ranks' layouts, independent of the plan's routing slots."""
     if name == "random":
         # Dense random reads: blocks reach several consumers, so the owner adds several
         # contributions per block.
@@ -71,44 +72,28 @@ def _plans(name: str) -> list[BlockExchangePlan]:
             ]
             for consumer in range(WORLD)
         ]
-        return [
-            BlockExchangePlan.from_assembled_blocks(
-                assembled_blocks,
-                rank=rank,
-                blocks_per_rank=BLOCKS_PER_RANK,
-                block_tokens=BLOCK_TOKENS,
-            )
-            for rank in range(WORLD)
-        ]
-    # A window of window_blocks * BLOCK_TOKENS + 1 tokens reaches exactly window_blocks blocks
-    # before each chunk.
-    window_blocks = {"sliding": 2, "head-tail": 1, "head-tail-full-chunk": 2}[name]
-    ranges = local_ranges(
+        plan = BlockExchangePlan.from_assembled_blocks(
+            assembled_blocks, rank=rank, blocks_per_rank=BLOCKS_PER_RANK, block_tokens=BLOCK_TOKENS
+        )
+        return plan, assembled_blocks
+
+    # A window of n * BLOCK_TOKENS + 1 tokens reaches n blocks before each fragment.
+    window_blocks = {"local": 0, "sliding": 2, "zigzag": 1, "zigzag-full-fragment": 2}[name]
+    fragments = local_ranges(
         WORLD * BLOCKS_PER_RANK * BLOCK_TOKENS, WORLD, head_tail=name != "sliding"
     )
-    return [
-        build_sliding_window_plan(
-            ranges,
-            rank=rank,
-            block_tokens=BLOCK_TOKENS,
-            sliding_window_size=window_blocks * BLOCK_TOKENS + 1,
-        )[0]
-        for rank in range(WORLD)
-    ]
-
-
-def _assembled_blocks(plans: list[BlockExchangePlan]) -> list[list[BlockLocation]]:
-    """Each rank's assembled blocks in slot order, read from every rank's plan."""
-    layouts = []
-    for rank, plan in enumerate(plans):
-        slots = {d: BlockLocation(rank, b) for b, d in enumerate(plan.local_destination_blocks)}
-        for owner, owner_plan in enumerate(plans):
-            for i in range(plan.recv_counts[owner]):
-                block = owner_plan.send_source_blocks[owner_plan.send_offsets[rank] + i]
-                slot = plan.remote_destination_blocks[plan.recv_offsets[owner] + i]
-                slots[slot] = BlockLocation(owner, block)
-        layouts.append([slots[slot] for slot in range(len(slots))])
-    return layouts
+    plan, layouts = build_sliding_window_plan(
+        fragments,
+        rank=rank,
+        block_tokens=BLOCK_TOKENS,
+        sliding_window_size=window_blocks * BLOCK_TOKENS + 1,
+    )
+    locations = {}
+    for owner, spans in enumerate(fragments):
+        starts = (t for start, end in spans for t in range(start, end, BLOCK_TOKENS))
+        for block, token in enumerate(starts):
+            locations[token // BLOCK_TOKENS] = BlockLocation(owner, block)
+    return plan, [[locations[b] for b in layout] for layout in layouts]
 
 
 def _gather(tensor: torch.Tensor) -> list[torch.Tensor]:
@@ -122,12 +107,13 @@ def _blocks(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _reference_forward(parts, assembled_blocks, rank):
-    """Assembled blocks filled from every rank's local blocks, and the indices they fill."""
+    """Gather only the valid prefix of each assembled tensor; padding is uninitialized."""
     outs = []
     for part in parts:
         gathered = [_blocks(t) for t in _gather(part)]
-        outs.append([gathered[owner][block] for owner, block in assembled_blocks[rank]])
-    return outs, range(len(assembled_blocks[rank]))
+        blocks = [gathered[owner][block] for owner, block in assembled_blocks[rank]]
+        outs.append(torch.cat(blocks))
+    return outs
 
 
 def _reference_backward(grads, assembled_blocks, rank):
@@ -162,34 +148,56 @@ def _inputs(seed: int, device: torch.device):
 
 
 def _exchange(name: str, rank: int, device: torch.device, **kwargs):
-    plans = _plans(name)
+    plan, layouts = _plan(name, rank)
     exchange = CopyEngineBlockExchange(
         dist.group.WORLD,
-        plans[rank],
+        plan,
         k_token_shape=(HEADS, K_DIM),
         v_token_shape=(HEADS, V_DIM),
         dtype=DTYPE,
         device=device,
         **kwargs,
     )
-    return exchange, _assembled_blocks(plans)
+    return exchange, layouts
 
 
 def _apply(exchange, k, v, mode: str):
-    if mode == "remat":
-        # Checkpointing saves only the received blocks and recomputes the assembly.
-        remote_k, remote_v = exchange.exchange(k, v)
-        return torch.utils.checkpoint.checkpoint(
-            exchange.assemble, k, v, remote_k, remote_v, use_reentrant=False
-        )
+    if mode == "split":
+        return exchange.assemble(k, v, *exchange.exchange(k, v))
     return exchange.exchange_and_assemble(k, v)
 
 
-def _check(out, want, mapped):
+def _check(out, want):
     for got, ref in zip(out, want, strict=True):
-        got_blocks = _blocks(got)
-        for block in mapped:
-            torch.testing.assert_close(got_blocks[block], ref[block], rtol=0, atol=0)
+        torch.testing.assert_close(got[: len(ref)], ref, rtol=0, atol=0)
+
+
+def _check_remat(exchange, assembled_blocks, rank: int, device: torch.device) -> None:
+    k, v = _inputs(0, device)
+    valid_tokens = len(assembled_blocks[rank]) * BLOCK_TOKENS
+
+    def loss(k, v, remote_k, remote_v):
+        # Square saves its inputs for backward. Exclude unused assembly slots.
+        out_k, out_v = exchange.assemble(k, v, remote_k, remote_v)
+        return out_k[:valid_tokens].square().sum() + out_v[:valid_tokens].square().sum()
+
+    with (
+        patch.object(exchange, "exchange", wraps=exchange.exchange) as communicate,
+        patch.object(exchange, "assemble", wraps=exchange.assemble) as assemble,
+    ):
+        remote = exchange.exchange(k, v)
+        result = torch.utils.checkpoint.checkpoint(loss, k, v, *remote, use_reentrant=False)
+        assert assemble.call_count == 1
+        result.backward()
+        assert assemble.call_count == 2
+        communicate.assert_called_once()
+
+    # Each consumer contributes 2*x to every block it read.
+    for tensor in (k, v):
+        for block, grad in enumerate(_blocks(tensor.grad)):
+            readers = sum(BlockLocation(rank, block) in layout for layout in assembled_blocks)
+            expected = _blocks(tensor.detach())[block] * (2 * readers)
+            torch.testing.assert_close(grad, expected, rtol=0, atol=0)
 
 
 def _training_order_worker(
@@ -197,8 +205,10 @@ def _training_order_worker(
 ) -> None:
     device = _init(rank, store_path, symm_mem_backend)
     try:
-        for name in ("sliding", "head-tail", "head-tail-full-chunk", "random"):
+        for name in ("local", "sliding", "zigzag", "zigzag-full-fragment", "random"):
             exchange, assembled_blocks = _exchange(name, rank, device)
+            if mode == "split" and name == "sliding":
+                _check_remat(exchange, assembled_blocks, rank, device)
             # Every layer's forward, then every backward in reverse. Layers share the landing
             # zones, so each write must wait until its reader freed them. Rank 1 reads slowly.
             # References first: no collective may resynchronize the ranks between calls.
@@ -223,8 +233,8 @@ def _training_order_worker(
                 torch.autograd.backward((out_k, out_v), grad)
                 if rank == 2:
                     torch.cuda._sleep(20_000_000)
-            for out, (want, mapped) in zip(outs, refs, strict=True):
-                _check(out, want, mapped)
+            for out, want in zip(outs, refs, strict=True):
+                _check(out, want)
             for (k, v), grad in zip(layers, grads, strict=True):
                 want_k, want_v = _reference_backward(grad, assembled_blocks, rank)
                 torch.testing.assert_close(k.grad, want_k, rtol=0, atol=0)
@@ -237,7 +247,7 @@ def _training_order_worker(
 def _graph_worker(rank: int, store_path: str, mode: str, symm_mem_backend: str | None) -> None:
     device = _init(rank, store_path, symm_mem_backend)
     try:
-        exchange, assembled_blocks = _exchange("head-tail", rank, device)
+        exchange, assembled_blocks = _exchange("zigzag", rank, device)
         k, v = (t.detach().requires_grad_(True) for t in _inputs(0, device))
         with torch.no_grad():
             out_k, out_v = exchange.exchange_and_assemble(k, v)
@@ -262,8 +272,8 @@ def _graph_worker(rank: int, store_path: str, mode: str, symm_mem_backend: str |
                 grad_k.copy_(torch.randn(grad_k.shape, device=device, generator=gen))
                 grad_v.copy_(torch.randn(grad_v.shape, device=device, generator=gen))
             graph.replay()
-            want, mapped = _reference_forward((k.detach(), v.detach()), assembled_blocks, rank)
-            _check((out_k, out_v), want, mapped)
+            want = _reference_forward((k.detach(), v.detach()), assembled_blocks, rank)
+            _check((out_k, out_v), want)
             want_k, want_v = _reference_backward((grad_k, grad_v), assembled_blocks, rank)
             torch.testing.assert_close(dk, want_k, rtol=0, atol=0)
             torch.testing.assert_close(dv, want_v, rtol=0, atol=0)
@@ -275,7 +285,7 @@ def _graph_worker(rank: int, store_path: str, mode: str, symm_mem_backend: str |
 
 @multi_gpu
 @pytest.mark.parametrize("symm_mem_backend", [None, "NCCL"], ids=["default", "nccl"])
-@pytest.mark.parametrize("mode", ["fused", "remat"])
+@pytest.mark.parametrize("mode", ["fused", "split"])
 @pytest.mark.parametrize(
     "worker", [_training_order_worker, _graph_worker], ids=["training-order", "cuda-graph"]
 )
@@ -283,6 +293,47 @@ def test_copy_engine_block_exchange_matches_reference(
     worker, mode: str, symm_mem_backend: str | None, tmp_path: Path
 ) -> None:
     _spawn(worker, str(tmp_path / "store"), mode, symm_mem_backend, seconds=300)
+
+
+def _device_worker(rank: int, store_path: str) -> None:
+    device = _init(rank, store_path)
+    try:
+        exchange, layouts = _exchange("sliding", rank, device)
+        other = (rank + 1) % WORLD
+        # Initialize the other device before delaying the producer.
+        torch.cuda.current_stream(other)
+        results = []
+        with torch.cuda.stream(torch.cuda.Stream(device)):
+            for seed, mode in enumerate(("fused", "split")):
+                k, v = _inputs(seed, device)
+                want = _reference_forward((k.detach(), v.detach()), layouts, rank)
+                # Without a wait on this producer stream, peers read the zeros instead.
+                inputs = [torch.zeros_like(t) for t in (k, v)]
+                torch.cuda.synchronize(device)
+                dist.barrier()
+                torch.cuda._sleep(50_000_000)
+                for dst, src in zip(inputs, (k, v), strict=True):
+                    dst.copy_(src)
+                with torch.cuda.device(other):
+                    out = _apply(exchange, *inputs, mode)
+                    grads = [torch.full_like(t, rank + 1) for t in out]
+                    torch.autograd.backward(out, grads)
+                    current = torch.cuda.current_device()
+                expected_grads = _reference_backward(grads, layouts, rank)
+                results.append((current, out, want, (k.grad, v.grad), expected_grads))
+            # Finish all collectives before a rank-local failure can strand a peer.
+            dist.barrier()
+            for current, out, want, actual_grads, expected_grads in results:
+                assert current == other
+                _check(out, want)
+                torch.testing.assert_close(actual_grads, expected_grads, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@multi_gpu
+def test_exchange_uses_configured_device(tmp_path: Path) -> None:
+    _spawn(_device_worker, str(tmp_path / "store"), seconds=120)
 
 
 def _desync_worker(rank: int, store_path: str, log_dir: str) -> None:
@@ -333,7 +384,7 @@ def _spawn(worker, *args, seconds: int) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-@pytest.mark.parametrize("mode", ["fused", "remat"])
+@pytest.mark.parametrize("mode", ["fused", "split"])
 def test_fake_process_group_runs_local_work(mode: str) -> None:
     """Under a fake process group, local blocks still land and backward runs."""
     from torch.testing._internal.distributed.fake_pg import FakeStore
@@ -356,6 +407,16 @@ def test_fake_process_group_runs_local_work(mode: str) -> None:
             device=torch.device("cuda"),
         )
         k, v = _inputs(0, torch.device("cuda"))
+        with pytest.raises(ValueError, match="device"):
+            _apply(exchange, k.cpu(), v, mode)
+        with pytest.raises(ValueError, match="device"):
+            _apply(exchange, k, v.cpu(), mode)
+        remote_k, remote_v = exchange.exchange(k, v)
+        with pytest.raises(ValueError, match="device"):
+            exchange.assemble(k, v, remote_k, remote_v.cpu())
+        # A single received block could otherwise broadcast across a longer copy run.
+        with pytest.raises(ValueError, match="Expected K"):
+            exchange.assemble(k, v, remote_k[:BLOCK_TOKENS], remote_v[:BLOCK_TOKENS])
         out = _apply(exchange, k, v, mode)
         for got, local in zip(out, (k, v), strict=True):
             got_blocks = _blocks(got)

@@ -22,7 +22,7 @@ from typing import NamedTuple, TypeAlias
 
 
 class BlockLocation(NamedTuple):
-    """Where a K/V block is stored: its owner rank and its block number on that rank."""
+    """Where a K/V block is stored: the owning CP rank and block index in its local span."""
 
     owner_rank: int
     block_number: int
@@ -119,41 +119,35 @@ class BlockExchangePlan:
         if block_tokens <= 0 or blocks_per_rank <= 0:
             raise ValueError("Block size and blocks per rank must be positive.")
 
-        # transfers holds (owner, block, consumer) for every block that crosses ranks.
-        transfers = []
+        # Visiting consumers in rank order and their blocks in (owner, block) order
+        # gives matching slot order on both sides, independent of assembly order.
+        send_counts = [[0] * world_size for _ in range(world_size)]
+        send_blocks: list[int] = []
+        recv_blocks: list[BlockLocation] = []
         for consumer, locations in enumerate(assembled_blocks):
             if len(set(locations)) != len(locations):
                 raise ValueError(f"Rank {consumer} lists a block twice.")
-            for owner, block in locations:
+            local_count = 0
+            for location in sorted(locations):
+                owner, block = location
                 if not (0 <= owner < world_size and 0 <= block < blocks_per_rank):
                     raise ValueError(f"Rank {consumer} lists an invalid block {(owner, block)}.")
-                if owner != consumer:
-                    transfers.append((owner, block, consumer))
-            if sum(owner == consumer for owner, _ in locations) != blocks_per_rank:
+                if owner == consumer:
+                    local_count += 1
+                    continue
+                send_counts[owner][consumer] += 1
+                if owner == rank:
+                    send_blocks.append(block)
+                if consumer == rank:
+                    recv_blocks.append(location)
+            if local_count != blocks_per_rank:
                 raise ValueError(f"Rank {consumer} must list all of its own blocks.")
 
-        # transfer_counts[owner][consumer] is the number of blocks from owner to consumer.
-        transfer_counts = [[0] * world_size for _ in range(world_size)]
-        # Sorted transfers list each consumer's blocks in block-number order.
-        send_blocks_by_consumer: list[list[int]] = [[] for _ in range(world_size)]
-        recv_blocks: list[BlockLocation] = []
-        for owner, block, consumer in sorted(transfers):
-            transfer_counts[owner][consumer] += 1
-            if owner == rank:
-                send_blocks_by_consumer[consumer].append(block)
-            if consumer == rank:
-                recv_blocks.append(BlockLocation(owner, block))
-
+        recv_counts = tuple(zip(*send_counts))
         position = {location: index for index, location in enumerate(assembled_blocks[rank])}
         local_destinations = tuple(
             position[BlockLocation(rank, b)] for b in range(blocks_per_rank)
         )
-
-        def send_offset(owner: int, consumer: int) -> int:
-            return sum(transfer_counts[owner][:consumer])
-
-        def recv_offset(consumer: int, owner: int) -> int:
-            return sum(transfer_counts[o][consumer] for o in range(owner))
 
         peers = range(world_size)
         return cls(
@@ -162,29 +156,29 @@ class BlockExchangePlan:
             block_tokens=block_tokens,
             blocks_per_rank=blocks_per_rank,
             num_assembled_blocks=max(map(len, assembled_blocks)),
-            send_source_blocks=tuple(b for blocks in send_blocks_by_consumer for b in blocks),
-            send_offsets=tuple(send_offset(rank, p) for p in peers),
-            send_counts=tuple(transfer_counts[rank]),
-            peer_recv_offsets=tuple(recv_offset(p, rank) for p in peers),
-            recv_offsets=tuple(recv_offset(rank, p) for p in peers),
-            recv_counts=tuple(transfer_counts[p][rank] for p in peers),
-            peer_send_offsets=tuple(send_offset(p, rank) for p in peers),
+            send_source_blocks=tuple(send_blocks),
+            send_offsets=tuple(sum(send_counts[rank][:p]) for p in peers),
+            send_counts=tuple(send_counts[rank]),
+            peer_recv_offsets=tuple(sum(recv_counts[p][:rank]) for p in peers),
+            recv_offsets=tuple(sum(recv_counts[rank][:p]) for p in peers),
+            recv_counts=recv_counts[rank],
+            peer_send_offsets=tuple(sum(send_counts[p][:rank]) for p in peers),
             local_destination_blocks=local_destinations,
             remote_destination_blocks=tuple(position[location] for location in recv_blocks),
-            max_send_blocks=max(sum(row) for row in transfer_counts),
-            max_recv_blocks=max(sum(transfer_counts[o][c] for o in peers) for c in peers),
+            max_send_blocks=max(map(sum, send_counts)),
+            max_recv_blocks=max(map(sum, recv_counts)),
         )
 
 
 TokenRanges: TypeAlias = Sequence[tuple[int, int]]
-"""One rank's global ``[start, end)`` token ranges, in local order."""
+"""One CP rank's global ``[start, end)`` token fragments, in local span order."""
 
 GlobalBlocks: TypeAlias = tuple[int, ...]
 """Global block IDs of one rank's assembled K/V, in assembled order."""
 
 
 def build_sliding_window_plan(
-    local_ranges: Sequence[TokenRanges],
+    fragments_global: Sequence[TokenRanges],
     *,
     rank: int,
     block_tokens: int,
@@ -198,13 +192,13 @@ def build_sliding_window_plan(
     edges.
 
     Args:
-        local_ranges (Sequence[TokenRanges]): ``local_ranges[r]`` lists rank ``r``'s global
-            ``[start, end)`` token ranges in local order: concatenated, they are its local K/V
-            and Q. The ranges must tile the sequence from token 0 in whole blocks, and every
-            rank must hold the same number of blocks.
-        rank (int): Rank whose plan is returned.
-        block_tokens (int): Tokens per transport block.
-        sliding_window_size (int): Maximum visible tokens per query, including the query
+        fragments_global: As in ``ContextParallelPlan.from_fragments``, entry ``cp_rank`` lists
+            that rank's global ``[start, end)`` token fragments in local Q/K/V span order.
+            Together they must tile the global stream from token 0 exactly once. This
+            transport also requires block-aligned endpoints and equal span lengths.
+        rank: CP rank whose plan is returned.
+        block_tokens: Tokens per transport block.
+        sliding_window_size: Maximum visible tokens per query, including the query
             itself. A value of 4 means three earlier tokens plus the current token.
 
     Returns:
@@ -213,7 +207,7 @@ def build_sliding_window_plan(
         holds global block ``global_blocks_by_rank[r][i]``.
 
     Raises:
-        ValueError: If a count is invalid, or the ranges do not tile the sequence in whole
+        ValueError: If a count is invalid, or the fragments do not tile the stream in whole
             blocks with the same number of blocks per rank.
 
     Example:
@@ -226,40 +220,44 @@ def build_sliding_window_plan(
 
         Rank 1's first query is token 8, which sees tokens 6 to 8, so rank 1 receives
         global block 3. Both assembled K/V have five blocks; rank 0's last block is unused.
-        With head-tail sharding, rank ``r`` would pass its head range, then its tail range.
+        With zigzag sharding, each rank lists its two fragments in local span order.
     """
-    world_size = len(local_ranges)
+    world_size = len(fragments_global)
     if world_size <= 1 or not 0 <= rank < world_size:
         raise ValueError("Block exchange needs a valid rank in a multi-rank group.")
     if block_tokens <= 0 or sliding_window_size <= 0:
         raise ValueError("Block size and window size must be positive.")
 
-    # location[g] is where global block g is stored: its owner and its local block number.
     location: dict[int, BlockLocation] = {}
     block_counts = []
-    for owner, ranges in enumerate(local_ranges):
+    for cp_rank, fragments in enumerate(fragments_global):
         local_block = 0
-        for start, end in ranges:
+        for start, end in fragments:
             if not 0 <= start < end or start % block_tokens or end % block_tokens:
-                raise ValueError(f"Rank {owner} range {(start, end)} is not made of whole blocks.")
+                raise ValueError(
+                    f"Rank {cp_rank} fragment {(start, end)} is not made of whole blocks."
+                )
             for block in range(start // block_tokens, end // block_tokens):
                 if block in location:
-                    raise ValueError(f"Global block {block} is in more than one range.")
-                location[block] = BlockLocation(owner, local_block)
+                    raise ValueError(f"Global block {block} is in more than one fragment.")
+                location[block] = BlockLocation(cp_rank, local_block)
                 local_block += 1
         block_counts.append(local_block)
-    if sorted(location) != list(range(len(location))):
-        raise ValueError("The ranges must tile the sequence from token 0.")
+
+    # Unique, nonnegative block IDs tile the stream iff the last ID is count - 1.
+    if max(location, default=-1) + 1 != len(location):
+        raise ValueError("The fragments must tile the global stream from token 0.")
     if len(set(block_counts)) != 1:
         raise ValueError("Every rank must hold the same number of blocks.")
 
-    global_blocks_by_rank = []
-    for ranges in local_ranges:
+    global_blocks_by_rank: list[GlobalBlocks] = []
+    for fragments in fragments_global:
         needed: set[int] = set()
-        for start, end in ranges:
+        for start, end in fragments:
             first_key = max(0, start - sliding_window_size + 1)
             needed.update(range(first_key // block_tokens, end // block_tokens))
         global_blocks_by_rank.append(tuple(sorted(needed)))
+
     plan = BlockExchangePlan.from_assembled_blocks(
         [[location[block] for block in blocks] for blocks in global_blocks_by_rank],
         rank=rank,
