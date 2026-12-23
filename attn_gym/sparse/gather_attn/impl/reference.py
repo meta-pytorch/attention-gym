@@ -9,10 +9,13 @@ def _softmax_with_sink(logits: Tensor, attention_sink: Tensor) -> tuple[Tensor, 
     sink = attention_sink.to(logits.dtype)[None, :, None, None]
     logits = torch.cat((logits, sink.expand(*logits.shape[:-1], 1)), dim=-1)
     empty = torch.isneginf(logits).all(dim=-1, keepdim=True)
-    # Avoid the undefined derivative of logsumexp(all -inf), even with zero dLSE.
-    safe_logits = torch.where(empty, 0, logits)
-    probabilities = torch.where(empty, 0, torch.softmax(safe_logits, dim=-1)[..., :-1])
-    lse = torch.where(empty.squeeze(-1), float("-inf"), torch.logsumexp(safe_logits, dim=-1))
+    # A +inf sink takes all the weight. Both special rows give every key zero weight and return the
+    # sink logit as LSE. Treat these infinite LSEs as constants and avoid undefined
+    # softmax/logsumexp derivatives even when their upstream gradients are zero.
+    special = empty | torch.isposinf(sink)
+    safe_logits = torch.where(special, 0, logits)
+    probabilities = torch.where(special, 0, torch.softmax(safe_logits, dim=-1)[..., :-1])
+    lse = torch.where(special.squeeze(-1), sink.detach().squeeze(-1), torch.logsumexp(safe_logits, dim=-1))
     return probabilities, lse
 
 

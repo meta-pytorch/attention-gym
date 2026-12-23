@@ -17,7 +17,9 @@ from .key_major_backward import _flat_cumsum
 from .primitives import (
     dense_tile_rows,
     load_document_bounds,
+    score_gradient,
     selection_bits,
+    sink_probability,
 )
 
 
@@ -161,8 +163,7 @@ def _gather_attn_bwd_dq_dense(
         scores = tl.dot(query, tl.trans(keys)) * (SCALE * LOG2E)
         probabilities = tl.where(selected, tl.math.exp2(scores - lse_log2[:, None]), 0.0)
         grad_probabilities = tl.dot(grad_output, tl.trans(values))
-        # Mask unselected keys too: a NaN value or a nonfinite delta must not reach them.
-        grad_scores = tl.where(selected, probabilities * (grad_probabilities - delta[:, None]), 0.0)
+        grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
         grad_query = tl.dot(grad_scores.to(keys.dtype), keys, grad_query)
 
     tl.store(
@@ -172,10 +173,9 @@ def _gather_attn_bwd_dq_dense(
     )
     if attention_sink_ptr is not None:
         sink = tl.load(attention_sink_ptr + heads, mask=row_mask, other=0.0)
-        sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
         tl.store(
             grad_sink_partials_ptr + ptr_offset((batch, heads, positions), GRAD_SINK_PARTIALS_STRIDES),
-            -sink_probability * delta,
+            -sink_probability(sink, lse) * delta,
             mask=row_mask,
         )
 
@@ -344,8 +344,7 @@ def _gather_attn_bwd_dsparse_kv_dense(
             scores = tl.dot(query, tl.trans(sparse_keys)) * (SCALE * LOG2E)
             probabilities = tl.where(selected, tl.math.exp2(scores - (lse * LOG2E)[:, None]), 0.0)
             grad_probabilities = tl.dot(grad_output, tl.trans(sparse_v))
-            # Mask unselected keys too: a NaN value or a nonfinite delta must not reach them.
-            grad_scores = tl.where(selected, probabilities * (grad_probabilities - delta[:, None]), 0.0)
+            grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
             grad_value = tl.dot(tl.trans(grad_output), probabilities.to(grad_output.dtype), grad_value)
             grad_key = tl.dot(tl.trans(query), grad_scores.to(query.dtype), grad_key)
 

@@ -15,6 +15,7 @@ import torch
 from torch import Tensor
 
 from attn_gym._cu_seqlens import validate_paged_metadata
+from attn_gym.utils import cdiv
 
 _SCHEMA_ARGS = (
     "(Tensor query, Tensor key_cache, Tensor value_cache, Tensor block_table, Tensor indices,"
@@ -176,6 +177,14 @@ def check_inputs(
                     f"The fused paged_sparse_decode needs {name} to be a power of two of at least "
                     f"16, got {dim}; use impl='reference'."
                 )
+        # KV heads are grid Y. Grid Z in _batch_invariant uses _head_tile = 16 for both fused dtypes.
+        kv_heads = key_cache.shape[2]
+        grid_heads = kv_heads * cdiv(query.shape[1] // kv_heads, 16) if batch_invariant else kv_heads
+        if grid_heads > 65535 and query.shape[0] and seqused_k.shape[0]:
+            raise ValueError(
+                f"The fused paged_sparse_decode needs at most 65535 {'16-head tiles' if batch_invariant else 'KV heads'}, "
+                f"the CUDA grid Y/Z limit, got {grid_heads}; use impl='reference'."
+            )
 
 
 @functools.cache

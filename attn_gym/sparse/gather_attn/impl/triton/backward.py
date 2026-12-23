@@ -29,7 +29,9 @@ from .primitives import (
     plan_dense_tiles,
     prune_wide_backward_configs,
     resolve_selected_rows,
+    score_gradient,
     select_tiles,
+    sink_probability,
     store_bhsd,
 )
 from .shared_backward import (
@@ -154,7 +156,7 @@ def _gather_attn_bwd_dq(
         scores = tl.sum(query.to(tl.float32) * sparse_value.to(tl.float32), axis=1) * SCALE
         probabilities = tl.where(valid, tl.exp(scores - lse), 0.0)
         grad_probs = tl.sum(grad_output.to(tl.float32) * sparse_value.to(tl.float32), axis=1)
-        grad_scores = probabilities * (grad_probs - delta)
+        grad_scores = score_gradient(probabilities, grad_probs, delta)
         grad_query += grad_scores[:, None] * sparse_value * SCALE
 
     if WINDOW:
@@ -182,7 +184,7 @@ def _gather_attn_bwd_dq(
             probabilities = tl.exp(scores - lse[:, None])
             probabilities = tl.where(valid, probabilities, 0.0)
             grad_probabilities = tl.dot(grad_output, tl.trans(local_values), input_precision="ieee")
-            grad_scores = probabilities * (grad_probabilities - delta[:, None])
+            grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
             grad_query += _weighted_grad_dot(grad_scores, local_values, "ieee") * SCALE
 
     store_bhsd(
@@ -198,8 +200,7 @@ def _gather_attn_bwd_dq(
 
     if attention_sink_ptr is not None:
         sink = tl.load(attention_sink_ptr + head)
-        sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
-        sink_gradient = tl.where(query_mask, -sink_probability * delta, 0.0)
+        sink_gradient = tl.where(query_mask, -sink_probability(sink, lse) * delta, 0.0)
         # Output-owned per-block partials, reduced afterwards in a fixed order, keep the
         # sink gradient deterministic; atomics across query blocks would not be.
         tl.store(
@@ -367,8 +368,7 @@ def _gather_attn_bwd_dlocal_kv(
         probabilities = tl.exp(scores - lse[:, None])
         probabilities = tl.where(valid, probabilities, 0.0)
         grad_probabilities = tl.dot(grad_output, tl.trans(local_v), input_precision=DOT_PRECISION)
-        # A masked query may have a nonfinite delta from another document.
-        grad_scores = tl.where(valid, probabilities * (grad_probabilities - delta[:, None]), 0.0)
+        grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
         grad_values += _weighted_grad_dot(tl.trans(probabilities), grad_output, DOT_PRECISION)
         grad_key_tile = _weighted_grad_dot(tl.trans(grad_scores), query, DOT_PRECISION) * SCALE
         if V_IS_K:
@@ -499,8 +499,7 @@ def _gather_attn_bwd_dlocal_kv_tma(
         scores = tl.dot(query, tl.trans(local_values), input_precision="tf32x3") * SCALE
         probabilities = tl.where(valid, tl.exp(scores - lse[:, None]), 0.0)
         grad_probabilities = tl.dot(grad_output, tl.trans(local_values), input_precision="tf32x3")
-        # A masked query may have a nonfinite delta from another document.
-        grad_scores = tl.where(valid, probabilities * (grad_probabilities - delta[:, None]), 0.0)
+        grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
         grad_values += _weighted_grad_dot(tl.trans(probabilities), grad_output, "tf32x3")
         grad_values += _weighted_grad_dot(tl.trans(grad_scores), query, "tf32x3") * SCALE
 
@@ -639,7 +638,7 @@ def _gather_attn_bwd_dsparse_kv(
         grad_probabilities = tl.sum(grad_probability_tile * (dot_rows[None, :] == 0), axis=1)
         delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
         probabilities = tl.where(query_mask, tl.exp(scores - lse), 0.0)
-        grad_scores = probabilities * (grad_probabilities - delta)
+        grad_scores = score_gradient(probabilities, grad_probabilities, delta)
         if query_ptr.dtype.element_ty == tl.float16:
             # Only one key owns this gradient. Accumulate P*dO and dS*Q before rounding.
             grad_value += tl.sum(probabilities[:, None] * grad_output + (grad_scores * SCALE)[:, None] * query, 0)

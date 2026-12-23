@@ -16,6 +16,8 @@ from .primitives import (
     in_dense_tile,
     load_document_bounds,
     prune_wide_backward_configs,
+    score_gradient,
+    sink_probability,
 )
 
 
@@ -177,7 +179,6 @@ def _gather_attn_bwd_dq_shared(
     tensor_offsets = ptr_offset((batch, offsets_h[:, None], sequence, offsets_d[None, :]), QUERY_STRIDES)
     query = tl.load(query_ptr + tensor_offsets, mask=matrix_mask, other=0.0)
     output = tl.load(output_ptr + tensor_offsets, mask=matrix_mask, other=0.0)
-    grad_output = tl.load(grad_output_ptr + tensor_offsets, mask=matrix_mask, other=0.0)
     if ROPE_DIM:
         offsets_rope = tl.arange(0, ROPE_DIM)
         rope_offsets = ptr_offset((batch, offsets_h[:, None], sequence, offsets_rope[None, :]), QUERY_ROPE_STRIDES)
@@ -188,6 +189,12 @@ def _gather_attn_bwd_dq_shared(
         mask=head_mask,
         other=0.0,
     )
+    # Mask once per query, before dO @ V.T can overflow, rather than in every key tile.
+    if attention_sink_ptr is not None:
+        grad_mask = matrix_mask & (lse[:, None] != float("inf"))
+    else:
+        grad_mask = matrix_mask
+    grad_output = tl.load(grad_output_ptr + tensor_offsets, mask=grad_mask, other=0.0)
     delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
     if STORE_DELTA:
         tl.store(
@@ -390,8 +397,7 @@ def _gather_attn_bwd_dq_shared(
 
     if attention_sink_ptr is not None:
         sink = tl.load(attention_sink_ptr + offsets_h, mask=head_mask, other=0.0)
-        sink_probability = tl.where(lse == -float("inf"), 0.0, tl.exp(sink - lse))
-        sink_gradient = -sink_probability * delta
+        sink_gradient = -sink_probability(sink, lse) * delta
         tl.store(
             grad_sink_partials_ptr + ptr_offset((batch, offsets_h, sequence), GRAD_SINK_PARTIALS_STRIDES),
             sink_gradient,
@@ -589,7 +595,7 @@ def _gather_attn_bwd_dsparse_kv_shared_atomic(
         input_precision="tf32x3",
     )
     delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
-    grad_scores = probabilities * (grad_probabilities - delta[:, None])
+    grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
     if V_IS_K:
         grad_values = tl.dot(
             tl.trans(probabilities.to(grad_output.dtype)),
@@ -763,7 +769,7 @@ def _gather_attn_bwd_dsparse_kv_shared(
         grad_probabilities = tl.sum(grad_probability_tile * (dot_rows[None, :] == 0), axis=1)
         delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
         probabilities = tl.where(flat_row_mask, tl.exp(scores - lse), 0.0)
-        grad_scores = probabilities * (grad_probabilities - delta)
+        grad_scores = score_gradient(probabilities, grad_probabilities, delta)
         combined_weights = tl.cat(probabilities, grad_scores * SCALE, dim=0)
         combined_values = tl.cat(grad_output, query, dim=0)
         combined_weight_tile = tl.where(

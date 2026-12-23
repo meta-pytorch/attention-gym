@@ -15,7 +15,10 @@ from attn_gym._backends.triton.utils import launch_addressed, offset_strides, pt
 from attn_gym.utils import cdiv, next_power_of_2
 
 from ..routing import query_map_offset_dtype
-from .primitives import SELECTION_BLOCK
+from .primitives import (
+    SELECTION_BLOCK,
+    score_gradient,
+)
 
 
 @triton.jit
@@ -589,8 +592,7 @@ def _gather_attn_bwd_dsparse_kv_grouped(
         scores = tl.dot(query, tl.trans(sparse_keys)) * SCALE
         probabilities = tl.where(selected, tl.exp(scores - lse[:, None]), 0.0)
         grad_probabilities = tl.dot(grad_output, tl.trans(sparse_v))
-        # Mask unselected keys too: a NaN value or a nonfinite delta must not reach them.
-        grad_scores = tl.where(selected, probabilities * (grad_probabilities - delta[:, None]), 0.0)
+        grad_scores = score_gradient(probabilities, grad_probabilities, delta[:, None])
         grad_value = tl.dot(tl.trans(grad_output), probabilities.to(grad_output.dtype), acc=grad_value)
         grad_key = tl.dot(tl.trans(query), grad_scores.to(query.dtype), acc=grad_key)
 

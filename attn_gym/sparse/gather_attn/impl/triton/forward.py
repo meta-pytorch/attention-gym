@@ -147,7 +147,7 @@ def _gather_attn_fwd(
         logit = tl.where(valid, logit, -float("inf"))
         new_max = tl.maximum(running_max, logit)
         safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        alpha = tl.exp(running_max - safe_max)
+        alpha = tl.where(running_max == float("inf"), 1.0, tl.exp(running_max - safe_max))
         probability = tl.exp(logit - safe_max)
         accumulator = accumulator * alpha[:, None] + probability[:, None] * sparse_value
         running_sum = running_sum * alpha + probability
@@ -176,7 +176,7 @@ def _gather_attn_fwd(
 
         logits = tl.where(valid, logits, -float("inf"))
         accumulator, running_max, running_sum = online_softmax_update(
-            accumulator, running_max, running_sum, logits, local_values
+            accumulator, running_max, running_sum, logits, local_values, SINGLE_HEAD=True
         )
 
     output = accumulator / tl.where(running_sum > 0, running_sum, 1.0)[:, None]
@@ -649,7 +649,7 @@ def _gather_attn_fwd_dense(
         logits = tl.where(selected, logits, -float("inf"))
         new_max = tl.maximum(running_max, tl.max(logits, axis=1))
         safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        alpha = tl.math.exp2(running_max - safe_max)
+        alpha = tl.where(running_max == float("inf"), 1.0, tl.math.exp2(running_max - safe_max))
         probabilities = tl.math.exp2(logits - safe_max[:, None])
         accumulator = tl.dot(probabilities.to(values.dtype), values, accumulator * alpha[:, None])
         running_sum = running_sum * alpha + tl.sum(probabilities, axis=1)
@@ -760,7 +760,7 @@ def _gather_attn_fwd_tma(
         logit = tl.where(valid, logit, -float("inf"))
         new_max = tl.maximum(running_max, logit)
         safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        alpha = tl.exp(running_max - safe_max)
+        alpha = tl.where(running_max == float("inf"), 1.0, tl.exp(running_max - safe_max))
         probability = tl.exp(logit - safe_max)
         accumulator = accumulator * alpha[:, None] + probability[:, None] * sparse_value
         running_sum = running_sum * alpha + probability
@@ -783,7 +783,7 @@ def _gather_attn_fwd_tma(
 
         logits = tl.where(valid, logits, -float("inf"))
         accumulator, running_max, running_sum = online_softmax_update(
-            accumulator, running_max, running_sum, logits, local_values
+            accumulator, running_max, running_sum, logits, local_values, SINGLE_HEAD=True
         )
 
     output_desc.store(

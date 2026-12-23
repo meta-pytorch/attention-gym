@@ -337,7 +337,15 @@ The optional per-head sink `s_h = attention_sink[h]` is **unscaled**: it adds on
 softmax denominator and LSE, never to the value numerator. Without a sink, `s_h = -inf`.
 A row with no real keys returns zero output and its sink logit as LSE, or `-inf` without a
 sink. In particular, when `Z = 0`, output is defined as zero rather than dividing by zero;
-that row's output-loss gradient contributions to all inputs are zero.
+that row's output-loss gradient contributions to all inputs are zero. In Triton and the
+reference, a `+inf` sink takes all the weight: output and output-loss gradients are zero,
+and LSE is `+inf`. This assumes finite values and finite scores throughout the kernel,
+including after conversion to base 2 where used.
+
+For packed training, keep Q, K, V and upstream gradients finite, including padding. A tile can
+span documents, and multiplying by a zero weight does not remove a NaN. Zero-fill unused input
+rows and mask outputs past `cu_seqlens[-1]` before the loss so those rows do not train the sink.
+Use a slice or `torch.where`, not multiplication by zero.
 
 The same query pair attends to both pools; each pool provides its own rotary keys. A shared latent KV tensor's
 gradient includes both its key and value contributions. The rotary components have separate
