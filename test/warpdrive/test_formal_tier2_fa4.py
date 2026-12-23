@@ -14,7 +14,7 @@ pytest.importorskip("flash_attn.cute")
 
 from kernel_ptx import compile_ptx
 from test_formal_cert import KERNELS
-from test_formal_tier2 import LANE_ZERO, PARTS, cut, past, pytestmark, refuses, wdcheck
+from test_formal_tier2 import LANE_ZERO, PARTS, before, cut, past, pytestmark, refuses, wdcheck
 
 from attn_gym.warpdrive import tier2_export
 
@@ -119,6 +119,7 @@ SKIP_SYNC = "{\n" + LANE_ZERO + "@zero bra SKIP;\nbar.warp.sync -1;\nSKIP:\n}\n"
 GRID = r"\tld\.param\.b32 \t%r1625, .*\n"
 OWED = "a signal is not the certified role's next operation; an access or a completion it owes is missing"
 UNHELD = "loads the channel's stage without holding it"
+MASK = "bar.warp.sync with a mask other than -1"
 
 
 def mma_fences(ptx: str) -> str:
@@ -182,3 +183,80 @@ def test_broken_fa4(fa4, tmp_path, mutant):
     ptx, cert = fa4("fa4_fwd" if channel in VERDICTS["fa4_fwd"][0] else "fa4_bwd", channel)
     ptx = change(ptx)
     refuses(wdcheck(tmp_path, ptx, cert), ptx, re.escape(channel), site, why)
+
+
+ALL_LANES = ["0xffffffff", "0xFFFFFFFF", "4294967295"]
+
+
+@pytest.mark.parametrize("mask", ALL_LANES)
+def test_full_mask_by_value(fa4, tmp_path, mask):
+    """However it is spelled, a mask of all lanes makes the ``bar.warp.sync`` that gives a stage back."""
+    ptx, cert = fa4("fa4_bwd", "dpsum")
+    result = wdcheck(tmp_path, edit(release(DPSUM), "-1;", f"{mask};")(ptx), cert)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "dpsum: verified\n" in result.stdout
+
+
+def extra_sync(*lines: str):
+    """One more ``bar.warp.sync`` in a block of its own, ahead of the one that gives the stage back."""
+    return edit(release(DPSUM), SYNC, "{\n" + "\n".join(lines) + "\n}\n\tbar.warp.sync \t-1;\n")
+
+
+@pytest.mark.parametrize("mask", ["-1", *ALL_LANES])
+def test_divergent_full_mask(fa4, tmp_path, mask):
+    """Lane 0 stays away from a ``bar.warp.sync`` that the others wait at."""
+    ptx, cert = fa4("fa4_bwd", "dpsum")
+    ptx = extra_sync(LANE_ZERO + "@zero bra SKIP;", f"bar.warp.sync {mask};", "SKIP:")(ptx)
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "dpsum", "@zero bra", PARTS)
+
+
+@pytest.mark.parametrize("mask", ["65535", "0", "1", "0xfffffffe", "mask"])
+def test_other_mask_is_undefined(fa4, tmp_path, mask):
+    """A lane outside of the mask makes it undefined. A register is not known to hold -1, even if it does."""
+    ptx, cert = fa4("fa4_bwd", "dpsum")
+    ptx = extra_sync(".reg .b32 mask;", "mov.b32 mask, -1;", f"bar.warp.sync {mask};")(ptx)
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "dpsum", f"bar.warp.sync {mask};", MASK)
+
+
+@pytest.mark.parametrize("channel", ["k", "dpsum"])
+@pytest.mark.parametrize(
+    "copy,size,wrong",
+    [
+        (r"cp\.async\.bulk\.shared::cluster\.global", 512, 511),
+        (r"cp\.async\.bulk\.shared::cluster\.global", 512, 520),
+        (r"cp\.reduce\.async\.bulk\.global\.shared::cta", 16384, 16383),
+    ],
+    ids=["copy_511", "copy_520", "reduce_16383"],
+)
+def test_uneven_bulk_copy(fa4, tmp_path, channel, copy, size, wrong):
+    """A bulk copy moves a multiple of 16 bytes or is undefined, whichever channel's storage it touches."""
+    ptx, cert = fa4("fa4_bwd", channel)
+    m = re.search(rf"\tmov\.b32 \t(%r\d+), ({size});\n(?:\t//.*\n)?\t{copy}.* \1[,;]", ptx)
+    ptx = ptx[: m.start(2)] + str(wrong) + ptx[m.end(2) :]
+    why = f"a bulk copy of {wrong} bytes, which is no multiple of 16"
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, channel, copy.replace("\\", ""), why)
+
+
+# Each lane stores its neighbor's word too, behind its own and in the same epoch.
+NEIGHBOR = (
+    "{",
+    ".reg .b32 to;",
+    "mov.u32 to, %laneid;",
+    "and.b32 to, to, 1;",
+    "shl.b32 to, to, 3;",
+    "sub.u32 to, 4, to;",
+    "add.s32 to, %r16, to;",
+    "st.shared.b32 [to+1760], 0;",
+    "}",
+)
+
+
+def test_race_of_two_stores(fa4, tmp_path):
+    """wdcheck cannot tell this race from lanes that swap bytes between epochs, so its message must allow for one."""
+    ptx, cert = fa4("fa4_fwd", "stats[1]")
+    (m,) = re.finditer(STATS_WRITE, ptx)
+    tail = before(r"tcgen05\.fence::before_thread_sync", *NEIGHBOR)(ptx[m.end() :])
+    result = wdcheck(tmp_path, ptx[: m.end()] + tail, cert)
+    assert "stats[1]: uncovered\n" in result.stdout, result.stdout + result.stderr
+    assert "two lanes store the same byte from different instructions" in result.stdout
+    assert "layout limit or possible race" in result.stdout

@@ -469,9 +469,11 @@ def operands (t pc : Nat) (a : Abs) (x y desc : Src) : Except String (Nat × Nat
     | .error _ => !C.kMajor.contains pc
   return (← C.operandAt t a mn x, ← C.operandAt t a mn y)
 
-/-- `Launch.moved`: by the instruction, or by the plan. -/
+/-- `Launch.moved`: by the instruction, which must not be `Uneven`, or by the plan. -/
 def moved (t pc : Nat) (a : Abs) : Option Src → Except String Nat
-  | some n => a.number t n
+  | some n => do
+    let n ← a.number t n
+    if n % 16 ≠ 0 then .error s!"a bulk copy of {n} bytes, which is no multiple of 16" else return n
   | none => match C.bytes.lookup pc with
     | some n => .ok n
     | none => .error "no size for this copy"

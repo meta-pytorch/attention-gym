@@ -530,8 +530,7 @@ def carried : List String := ["addc", "subc", "madc"]
 races), end a resource's lifetime, change a register budget or touch global memory. -/
 def inert : List String := ["setmaxnreg.dec.", "setmaxnreg.inc.", "fence.mbarrier_init.", "fence.proxy.",
   "fence.acq_rel.", "fence.sc.",
-  "membar.", "barrier.sync", "barrier.cta.sync", "bar.sync", "bar.cta.sync", "st.global.",
-  "tcgen05.relinquish_alloc_permit.", "tcgen05.dealloc.", "griddepcontrol."]
+  "membar.", "st.global.", "tcgen05.relinquish_alloc_permit.", "tcgen05.dealloc.", "griddepcontrol."]
 
 def bits (op : String) : Option Nat :=
   match op.splitOn "." |>.getLast? with
@@ -635,7 +634,9 @@ def parameter (n : Names) (op : String) (args : List Operand) : Option (List Ins
 
 def bulk (way : String) (op : String) : Bool :=
   (List.range 5).any fun d => op.startsWith s!"cp.async.bulk.tensor.{d + 1}d.{way}"
-def bulkCopy : String → Bool := bulk "shared::cta.global.tile.mbarrier::complete_tx::bytes"
+/-- A multicast copy also fills other CTAs of the cluster, and one CTA is all there is here. -/
+def bulkCopy (op : String) : Bool :=
+  bulk "shared::cta.global.tile.mbarrier::complete_tx::bytes" op && !(op.splitOn ".").any (·.startsWith "multicast::")
 def bulkStore : String → Bool := bulk "global.shared::cta.tile.bulk_group"
 
 /-- `shfl.sync` between the lanes of a warp, other than `Instr.cast`. What a lane receives is left arbitrary, so it matters
@@ -648,10 +649,30 @@ def shuffles (n : Names) : List String → List Operand → Bool
   | ["shfl", "sync", "bfly", "b32"], [_, _, _, .atom "31", .atom "-1"] => true
   | _, _ => false
 
+/-- The value of an integer literal of 32 bits. `-1` and `0xffffffff` are one mask, `0` and `0x0` one barrier. -/
+def constant : Operand → Option Nat
+  | .atom s => literal 32 s
+  | _ => none
+
+/-- The spellings of `barrier.sync`: `bar.sync` is `barrier.sync.aligned`, and `.cta` changes nothing (PTX ISA 9.5
+§9.7.15.1). -/
+def ctaBarriers : List String := ["bar.sync", "bar.cta.sync", "barrier.sync", "barrier.sync.aligned", "barrier.cta.sync",
+  "barrier.cta.sync.aligned"]
+
+/-- Barrier 0 is modeled where the whole CTA takes part. On another of the 16 barriers nobody waits here, which only adds
+interleavings. A thread count must be a multiple of the warp size. An operand of another form may name barrier 0. -/
+def ctaBarrier (op : String) (args : List Operand) : Instr :=
+  match args.map constant with
+  | [some 0] => .sync
+  | [some i] => if i < 16 then .nop else .bad s!"{op} on barrier {i}, and there are 16"
+  | [some 0, _] => .bad s!"{op} on barrier 0 with a thread count"
+  | [some i, some n] => if i < 16 && 0 < n && n % 32 == 0 then .nop else .bad s!"{op} on barrier {i} for {n} threads"
+  | _ => .bad s!"{op} with an operand that is no literal"
+
 /-- Memory and synchronization. -/
 def effectful (n : Names) (op : String) (args : List Operand) : Option (List Instr) := do
   let dests := args.head?.bind n.dests
-  if ["bar.sync", "bar.cta.sync", "barrier.sync", "barrier.cta.sync"].contains op && args == [.atom "0"] then return [.sync]
+  if ctaBarriers.contains op then return [ctaBarrier op args]
   match op, args with
   | "elect.sync", [.alt d p, all] => guard (all == .atom "-1"); return [.elect (← n.dests (.atom d)) (← n.reg (.atom p))]
   | "mbarrier.init.shared.b64", [a, c] | "mbarrier.init.shared::cta.b64", [a, c] => return [.init (← n.addr a) (← n.src 32 c)]
@@ -661,9 +682,9 @@ def effectful (n : Names) (op : String) (args : List Operand) : Option (List Ins
     return [.wait (← n.reg p) (← n.addr a) (← n.src 32 x)]
   | "mbarrier.arrive.shared.b64", [d, a, c] => return [.arrive (← n.dests d) (← n.addr a) (← n.src 32 c)]
   | "mbarrier.arrive.expect_tx.shared.b64", [d, a, c] => return [.expect (← n.dests d) (← n.addr a) (← n.src 32 c)]
-  | "bar.warp.sync", [.atom "-1"] => return [.rally, .disperse]
-  -- Of a part of the warp nothing is known, and nothing is concluded.
-  | "bar.warp.sync", _ => return [.nop]
+  -- A lane outside of the mask makes it undefined, and which lanes come here is known for a whole warp only.
+  | "bar.warp.sync", [mask] =>
+    return if constant mask == some (2 ^ 32 - 1) then [.rally, .disperse] else [.bad "bar.warp.sync with a mask other than -1"]
   | "cp.async.bulk.commit_group", [] => return [.group]
   | "cp.async.bulk.wait_group", [.atom n] | "cp.async.bulk.wait_group.read", [.atom n] => return [.drain (← literal 32 n)]
   | "fence.proxy.async", [] | "fence.proxy.async.shared::cta", [] => return [.fence .smemAsync]
@@ -741,7 +762,7 @@ def decodeOp (n : Names) (op : String) (args : List Operand) : List Instr :=
     | none, none => [.bad s!"unreadable operands of {op}"]
   else [.bad s!"unmodeled instruction {op}"]
 
-/-- A lane that runs this needs the rest of its warp: PTX defines `bar.sync` as `barrier.cta.sync.aligned`. -/
+/-- A lane that runs this needs the rest of its warp: PTX defines `bar.sync` as `barrier.sync.aligned`. -/
 def together (op : String) : Bool := (op.splitOn ".").contains "aligned" || op.startsWith "bar.sync" ||
   op.startsWith "bar.cta.sync"
 

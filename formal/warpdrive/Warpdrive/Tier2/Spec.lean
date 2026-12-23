@@ -12,7 +12,8 @@ Over-approximations, each of which only adds behaviors or conflicts:
 
 * registers start arbitrary, and an instruction decoded as `havoc` writes arbitrary values;
 * a load returns an arbitrary value, unless `Launch.steady` ties it to what the rest of the warp reads;
-* lanes interleave freely; `elect.sync` and `barrier.sync` make nobody wait and order nothing;
+* lanes interleave freely; `elect.sync` and the barriers 1 to 15 of the CTA make nobody wait, and no `barrier.sync` orders
+  anything;
 * the CTA's TMEM allocation is one cell, which every `tcgen05.ld` and `tcgen05.mma` touches.
 
 Lanes that interleave freely never converge, so what `.aligned` asks of a warp is a condition on histories:
@@ -313,6 +314,10 @@ inductive Local (l : Launch) (t : Nat) : Instr → Lane → Lane → Prop where
 def Addr.eval (l : Launch) (t : Nat) (q : Lane) (a : Addr) : Nat := (a.reg.eval l t q + a.disp) % 2 ^ 32
 def Addr.off (l : Launch) (t : Nat) (q : Lane) (a : Addr) : Nat := a.eval l t q - l.base
 
+/-- The size operand of a bulk copy is no multiple of 16, for which "the behavior is undefined" (PTX ISA 9.5 §9.7.10.28.4.1,
+and §9.7.10.28.4.2 for `cp.reduce.async.bulk`). A tensor copy has none. -/
+def Uneven (l : Launch) (t : Nat) (q : Lane) (size : Option Src) : Prop := ∃ n, size = some n ∧ n.eval l t q % 16 ≠ 0
+
 /-- What the copy about to run moves. -/
 def Launch.moved (l : Launch) (t : Nat) (q : Lane) : Option Src → Nat
   | some n => n.eval l t q
@@ -398,7 +403,8 @@ def State.ready (s : State) (f : Flight) : Prop :=
   | _ => ∀ g ∈ s.flight, g.tid = f.tid → g.pos < f.pos → ∀ a na b nb, g.act ≠ .mma a na b nb
 
 /-- What lane `t` waits for before `a`: the bulk stores that it issued before it closed a group, once `n` newer groups
-are closed. Which are "all but N most recent bulk async-groups" (PTX ISA 9.5 §9.7.10.28.6.2). -/
+are closed. It waits "until only N or fewer of the most recent bulk async-groups are pending and all the prior bulk
+async-groups committed by the executing threads are complete" (PTX ISA 9.5 §9.7.10.28.6.2). -/
 def State.drained (s : State) (t : Nat) (a : Act) : Prop :=
   ∀ n p, a = .drain n → (s.lane t).groups[n]? = some p →
     ∀ f ∈ s.flight, f.tid = t → (∃ x m, f.act = .bulkStore x m) → p ≤ f.pos
@@ -479,16 +485,20 @@ inductive Node where
   | at (i : Nat)
   | phase (w g : Nat)
 
-/-- Base order. Nothing leaves an asynchronous effect except toward the phase that counts it
-(PTX §8.9.1.1), and only `asyncRelay` lets that phase carry what the effect's issuer did before. -/
+/-- Base order. An asynchronous effect comes after what its issuer did before it, but it is "not part of the program order"
+(PTX ISA 9.5 §8.9.1.1). Order leaves it only toward a completion that covers it: the phase that counts a copy (`fill`) or
+that a later commit of the lane signals (`commit`), and for a bulk store the wait for its group (`drain`). Only
+`asyncRelay` lets a phase carry what the effect's issuer did before. -/
 inductive Edge (P : Policy) (tr : List Event) : Node → Node → Prop where
   | po {i j t : Nat} {a b : Act} : tr[i]? = some (.step t a) → tr[j]? = some (.step t b) → i < j → Edge P tr (.at i) (.at j)
   | issue {i j k t g : Nat} {a b : Act} : tr[i]? = some (.step t a) → tr[j]? = some (.land k t b g) → i ≤ k →
       Edge P tr (.at i) (.at j)
-  /-- `bar.warp.sync` orders what a lane did before it reached one before what another does after it left that one. -/
+  /-- `bar.warp.sync` orders what a lane did before it reached one before what another does after it left that one, for
+  "memory ordering among threads participating in barrier" (PTX ISA 9.5 §9.7.15.2). §8.9.4 does not list it among what
+  synchronizes, so this is the assumption `electedLane`. -/
   | warp {i j t u n n' : Nat} : P.electedLane = true → u / 32 = t / 32 → tr[i]? = some (.step u (.rally n)) →
       tr[j]? = some (.step t (.disperse n')) → n ≤ n' → Edge P tr (.at i) (.at j)
-  /-- `cp.async.bulk.wait_group` returns once the bulk stores of a group are done. -/
+  /-- `cp.async.bulk.wait_group` returns once the bulk stores of a group are done (`State.drained`). -/
   | drain {i j k t x m g n : Nat} : tr[i]? = some (.land k t (.bulkStore x m) g) → tr[j]? = some (.step t (.drain n)) →
       n < groups tr t k j → Edge P tr (.at i) (.at j)
   | arrive {i t w g} : tr[i]? = some (.step t (.arrive w g)) → Edge P tr (.at i) (.phase w g)
@@ -619,8 +629,8 @@ def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
   | some (.arrive _ a _) => BadWord F s t a ∨ (F.cover.tmem = true ∧ q.loaded = true ∧ a.off l t q ∈ F.cover.words)
   | some (.expect _ a _) | some (.commit a) => BadWord F s t a
   | some (.tmemLoad _) | some .tmemStore => F.cover.tmem = true ∧ Unfenced F q
-  | some (.bulkStore a n) => BadSpan F l (a.eval l t q) (l.moved t q n)
-  | some (.copy d w n) => BadWord F s t w ∨ BadSpan F l (d.eval l t q) (l.moved t q n)
+  | some (.bulkStore a n) => BadSpan F l (a.eval l t q) (l.moved t q n) ∨ Uneven l t q n
+  | some (.copy d w n) => BadWord F s t w ∨ BadSpan F l (d.eval l t q) (l.moved t q n) ∨ Uneven l t q n
   | some (.mma a b desc) =>
     let mn := mnMajor (desc.eval l t q) && !F.kMajor.contains q.pc
     BadSpan F l (operand (a.eval l t q)) (l.span q.pc).1 ∨

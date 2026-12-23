@@ -50,6 +50,7 @@ def test_gdn_recompute(recompute, tmp_path):
         assert f"{channel}: verified\n  {assumes}" in result.stdout
     for channel in ("sched", "ckpt"):
         assert f"{channel}: uncovered\n  its producer side signals through Warps" in result.stdout
+    assert "different instructions (layout limit or possible race)" in result.stdout
     assert "4 verified, 0 refused, 2 uncovered" in result.stdout
 
 

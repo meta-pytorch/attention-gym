@@ -129,3 +129,80 @@ def test_unread_literal_of_mma(kernel, tmp_path):
     ptx, count = re.subn(r"(\ttcgen05\.mma\.\S+\s+\[%r\d+\], %rd\d+, %rd\d+, )%r\d+", r"\g<1>0X8000", ptx)
     assert count
     refuses(wdcheck(tmp_path, ptx, cert), ptx, "ab", "tcgen05.mma", "unmodeled instruction tcgen05.mma")
+
+
+BAR_SYNC = "\tbar.sync \t0;\n"
+FIRST_INIT = r"mov\.u32 \t%r3, %laneid"
+WHOLE_CTA = [
+    "bar.sync 0;",
+    "bar.sync 0x0;",
+    "bar.cta.sync 0x0;",
+    "barrier.sync 0x0;",
+    "barrier.cta.sync 0;",
+    "barrier.sync.aligned 0;",
+    "barrier.cta.sync.aligned 0;",
+]
+
+
+@pytest.mark.parametrize("sync", WHOLE_CTA)
+def test_barrier_zero_by_value(kernel, tmp_path, sync):
+    ptx, cert = kernel("second")
+    result = wdcheck(tmp_path, swap(BAR_SYNC, f"\t{sync}\n")(ptx), cert)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("sync", WHOLE_CTA)
+def test_barrier_zero_ahead_of_init(kernel, tmp_path, sync):
+    """Warp 0 waits once more, ahead of its inits: warp 1 passes its own barrier with that and finds no mbarriers."""
+    ptx, cert = kernel("second")
+    ptx = before(FIRST_INIT, sync)(ptx)
+    why = "initializes an mbarrier twice or after bar.sync"
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "tiles", "mbarrier.init", why)
+
+
+OTHER_BARRIERS = [
+    "bar.sync 1;",
+    "bar.sync 0xf, 64;",
+    "bar.cta.sync 2;",
+    "barrier.sync 2, 32;",
+    "barrier.cta.sync 3;",
+    "barrier.sync.aligned 4;",
+    "barrier.cta.sync.aligned 15;",
+]
+
+
+@pytest.mark.parametrize("sync", OTHER_BARRIERS)
+def test_other_barriers_make_nobody_wait(kernel, tmp_path, sync):
+    ptx, cert = kernel("second")
+    result = wdcheck(tmp_path, before(FIRST_INIT, sync)(ptx), cert)
+    assert result.returncode == 0, result.stdout + result.stderr
+    ptx = swap(BAR_SYNC, f"\t{sync}\n")(ptx)
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "tiles", "expect_tx", "arms before bar.sync")
+
+
+UNKNOWN_BARRIERS = {
+    "bar.sync %r16;": "bar.sync with an operand that is no literal",
+    "barrier.sync %r16, 64;": "barrier.sync with an operand that is no literal",
+    "bar.sync 1, %r16;": "bar.sync with an operand that is no literal",
+    "bar.sync 0, 64;": "bar.sync on barrier 0 with a thread count",
+    "barrier.cta.sync.aligned 0x0, 64;": "barrier.cta.sync.aligned on barrier 0 with a thread count",
+    "bar.sync 16;": "bar.sync on barrier 16, and there are 16",
+    "barrier.sync.aligned -1;": "barrier.sync.aligned on barrier 4294967295, and there are 16",
+    "bar.sync 1, 5;": "bar.sync on barrier 1 for 5 threads",
+}
+
+
+@pytest.mark.parametrize("sync", UNKNOWN_BARRIERS)
+def test_unknown_barrier(kernel, tmp_path, sync):
+    """Each may be barrier 0, or is undefined."""
+    ptx, cert = kernel("second")
+    ptx = before(FIRST_INIT, "mov.b32 %r16, 0;", sync)(ptx)
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "tiles", sync, UNKNOWN_BARRIERS[sync])
+
+
+@pytest.mark.parametrize("multicast", ["", "::16b", "::32b"])
+def test_multicast_copy(kernel, tmp_path, multicast):
+    ptx, cert = kernel("second")
+    ptx = swap("complete_tx::bytes.L2", f"complete_tx::bytes.multicast::cluster{multicast}.L2")(ptx)
+    why = "unmodeled instruction cp.async.bulk.tensor.2d.shared::cta"
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "tiles", "multicast::cluster", why)
