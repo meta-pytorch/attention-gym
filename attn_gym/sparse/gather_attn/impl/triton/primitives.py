@@ -15,6 +15,7 @@ from attn_gym._backends.triton.utils import (
     offset_strides,
     ptr_offset,
 )
+from attn_gym.utils import cdiv, next_power_of_2
 
 
 def can_use_shared_kv_schedule(
@@ -133,11 +134,11 @@ def shared_forward_tiles(query: torch.Tensor, rope_dim: int) -> tuple[int, int]:
     """
     _, heads, _, head_dim = query.shape
     # A smaller head tile keeps D=512 accumulators within on-chip resources.
-    block_h = max(16, triton.next_power_of_2(heads))
+    block_h = max(16, next_power_of_2(heads))
     if head_dim > 128:
         block_h = min(32, block_h)
     candidates = [TileConfig(block_h, key_rows, 4, 1, shared_rows=block_h + 2 * key_rows) for key_rows in (64, 32, 16)]
-    row_width = max(16, triton.next_power_of_2(head_dim)) + rope_dim
+    row_width = max(16, next_power_of_2(head_dim)) + rope_dim
     tile = select_tiles(candidates, row_width, query.element_size(), query.device)
     return block_h, tile.block_n
 
@@ -467,7 +468,7 @@ def dense_tile_shape(heads: int, kv_heads: int, topk: int, sliding_window_size: 
     if sliding_window_size or topk == 0 or group > DENSE_TILE_ROWS:
         return None
     # Whole 128-bit (4-word) rows keep every BLOCK_N-key read inside its query's bitmap.
-    mask_words = triton.cdiv(DENSE_SPAN_RATIO * topk, 128) * 4
+    mask_words = cdiv(DENSE_SPAN_RATIO * topk, 128) * 4
     if mask_words > tl.TRITON_MAX_TENSOR_NUMEL:
         raise ValueError(f"Gather topk={topk} exceeds the dense selection bitmap's Triton tile limit.")
     return DENSE_TILE_ROWS // group, mask_words
@@ -632,7 +633,7 @@ def plan_dense_tiles(
     end -1) for the dense dK/dV kernel; otherwise it is None.
     """
     batch, seq_len = counts.shape
-    num_tiles = triton.cdiv(seq_len, tile_queries)
+    num_tiles = cdiv(seq_len, tile_queries)
     tile_spans = torch.empty((batch, num_tiles, 2), device=counts.device, dtype=torch.int32)
     bounds = None
     if document_bounds:
@@ -655,7 +656,7 @@ def plan_dense_tiles(
         # bounded by the bitmap width per query, independently of the counts tensor's extent.
         int64_offsets=32 * mask_words * tile_queries >= 2**31,
         TILE_QUERIES=tile_queries,
-        BLOCK_Q=triton.next_power_of_2(tile_queries),
+        BLOCK_Q=next_power_of_2(tile_queries),
         SPAN_RATIO=DENSE_SPAN_RATIO,
         num_warps=1,
     )

@@ -18,6 +18,7 @@ from attn_gym._backends.triton.utils import (
     offset_strides,
     ptr_offset,
 )
+from attn_gym.utils import cdiv, next_power_of_2
 
 
 @triton.jit
@@ -432,7 +433,7 @@ def launch(
         raise ValueError("the fused paged indexer requires heads <= 128 and head_dim <= 256.")
     page_count = 1 if block_table is None else block_table.shape[1]
     capacity = page_count * key_cache.shape[1]
-    block = min(4096, max(256, triton.next_power_of_2(capacity)))
+    block = min(4096, max(256, next_power_of_2(capacity)))
     if topk > 2**31 - block:
         raise ValueError("The paged indexer's block-rounded topk must fit in int32.")
     output = query.new_empty((tokens, topk), dtype=torch.int32)
@@ -446,7 +447,7 @@ def launch(
     if compress_ratio > 2**31 - 1:
         return output.fill_(-1)
     # Pair-shaped scratch shares the existing cached CuTe radix kernel's ABI.
-    pairs = min(triton.cdiv(tokens, 2), (32 * 1024 * 1024) // (8 * capacity))
+    pairs = min(cdiv(tokens, 2), (32 * 1024 * 1024) // (8 * capacity))
     slab = 2 * pairs
     scores = query.new_empty((pairs, 2, capacity) if capacity > topk else (0,), dtype=torch.float32)
     use_cute = backend == "cute" and capacity > topk
@@ -541,7 +542,7 @@ def launch(
         work = tokens * capacity
         bn = 32 if work <= 32768 or key_cache.shape[1] % 64 else 64
         tiles = 1 if work <= 32768 else 4 if work <= 262144 else 8
-        bh, bd = max(16, triton.next_power_of_2(heads)), max(16, triton.next_power_of_2(dim))
+        bh, bd = max(16, next_power_of_2(heads)), max(16, next_power_of_2(dim))
         query_desc = TensorDescriptor.from_tensor(query, [1, bh, bd])
         key_desc = TensorDescriptor.from_tensor(key_cache, [1, bn, bd])
     with on_tensor_device(query):
@@ -551,7 +552,7 @@ def launch(
                 warpdrive_score(start, rows)
             elif tma:
                 launch_addressed(
-                    paged_score_tma_kernel[(rows, triton.cdiv(capacity, bn * tiles))],
+                    paged_score_tma_kernel[(rows, cdiv(capacity, bn * tiles))],
                     query_desc,
                     key_desc,
                     weights,
@@ -590,7 +591,7 @@ def launch(
                     if batch_invariant
                     else {}
                 )
-                tiles_per_row = triton.cdiv(capacity, bn)
+                tiles_per_row = cdiv(capacity, bn)
                 # A slab holds at most 32 MiB: where tile count exceeds grid Y, its row count fits.
                 large_pool = tiles_per_row > 65535
                 grid = (tiles_per_row, rows) if large_pool else (rows, tiles_per_row)
@@ -622,8 +623,8 @@ def launch(
                     compress_ratio,
                     query_positions is not None,
                     bn,
-                    max(16, triton.next_power_of_2(heads)),
-                    max(16, triton.next_power_of_2(dim)),
+                    max(16, next_power_of_2(heads)),
+                    max(16, next_power_of_2(dim)),
                     query.stride(-1) == 1,
                     key_cache.stride(-1) == 1,
                     # The slab's absolute row is not a storage offset on broadcast inputs.
@@ -634,7 +635,7 @@ def launch(
                 )
             if use_cute:
                 topk_kernel(
-                    scores[: triton.cdiv(rows, 2)],
+                    scores[: cdiv(rows, 2)],
                     cute_output,
                     integer(start // 2),
                     bounds,

@@ -33,6 +33,7 @@ from attn_gym._backends.triton.utils import (
     offset_strides,
     ptr_offset,
 )
+from attn_gym.utils import cdiv, next_power_of_2
 
 from . import triton_tiles
 from ._triton_common import finish_attention, natural_lse, selection_budget, sink_weight, window_start
@@ -551,7 +552,7 @@ def paged_sparse_decode(
     kv_heads = key_cache.shape[2]
     group = num_heads // kv_heads
     head_dim_v = value_cache.shape[-1]
-    block_m = max(16, triton.next_power_of_2(group))
+    block_m = max(16, next_power_of_2(group))
     if block_m * max(head_dim, head_dim_v) > 64 * 256:
         raise ValueError(
             f"The fused paged_sparse_decode keeps {group} query heads per KV head of width "
@@ -575,7 +576,7 @@ def paged_sparse_decode(
         # Key counts are int32. An oversized request covers the whole window source.
         window_size = min(window_capacity, 2**31 - 1)
     max_window = window_size + (index_block_size - 1 if shared_window else 0)
-    num_tiles = triton.cdiv(sparse_entries, block_n) + triton.cdiv(max_window, block_n)
+    num_tiles = cdiv(sparse_entries, block_n) + cdiv(max_window, block_n)
     single_tile = shared_window and k_rows and num_tiles <= _MAX_SPLITS
     num_tiles = max(num_tiles, 1)
     if k_rows:
@@ -683,7 +684,7 @@ def paged_sparse_decode(
         num_stages=num_stages,
     )
     if num_splits > 1:
-        block_splits = triton.next_power_of_2(num_splits)
+        block_splits = next_power_of_2(num_splits)
         # A 2-warp merge can hold 8K elements (32 x 256); larger tiles spilled, so cap each
         # value tile at 4K elements. _MAX_SPLITS keeps tiles at least 16 features wide, and
         # power-of-two dimensions leave no partial value tile.
