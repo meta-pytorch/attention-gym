@@ -529,6 +529,238 @@ class RawBuffer(Model):
             x[0, 0] = cutlass.Int32(0)
 
 
+def raw_store(address, code="st.shared.u32 [$0], $1;"):
+    inline_ptx(code, read_only_args=[address, cutlass.Int32(0)])
+
+
+def tid():
+    return cute.arch.thread_idx()[0]
+
+
+# Uses of the tensors x and z over both 128-byte stages of X and Z, while a reader holds stage h.index of X or after
+# it returned it. Warp 1 runs them, so tid() is in [32, 64).
+
+
+@cute.jit
+def remainder(n, x, z, h):
+    x[tid() % 32, h.index] = cutlass.Int32(0)
+    x[(tid() & 31) // 4, h.index] = cutlass.Int32(0)
+
+
+@cute.jit
+def tab(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128, "st.shared.u32\t[$0], $1;")
+
+
+@cute.jit
+def branch_bounds(n, x, z, h):
+    if (n >= 0) & (n < 32):
+        x[n, h.index] = cutlass.Int32(0)
+
+
+@cute.jit
+def seven_steps(n, x, z, h):
+    p = x.iterator.toint() + h.index * 128
+    for _ in cutlass.range(7, unroll=1):
+        p += 16
+    raw_store(p)
+
+
+@cute.jit
+def eight_steps(n, x, z, h):
+    p = x.iterator.toint() + h.index * 128
+    for _ in cutlass.range(8, unroll=1):
+        p += 16
+    raw_store(p)
+
+
+@cute.jit
+def n_steps(n, x, z, h):
+    offset = cutlass.Int32(0)
+    for _ in cutlass.range(n, unroll=1):
+        raw_store(x.iterator.toint() + h.index * 128 + offset)
+        offset += 4
+
+
+@cute.jit
+def stage_plus_quotient(n, x, z, h):
+    if h.index == 0:
+        x[0, h.index + (tid() >> 5)] = cutlass.Int32(0)
+
+
+@cute.jit
+def address_plus_quotient(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 + tid() // 32 * 128)
+
+
+@cute.jit
+def quotient_of_another_role(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 + tid() // 16 * 64)
+
+
+@cute.jit
+def unbounded(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 + tid() * 4)
+
+
+@cute.jit
+def sum_past_the_stage(n, x, z, h):
+    t = tid() % 32
+    raw_store(x.iterator.toint() + h.index * 128 + t * 4 + t * 4)
+
+
+@cute.jit
+def negative_remainder(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 + (tid() - 64) % 32 * 4)
+
+
+@cute.jit
+def branch_left(n, x, z, h):
+    if (n >= 0) & (n < 32):
+        pass
+    x[n, h.index] = cutlass.Int32(0)
+
+
+@cute.jit
+def truncated(n, x, z, h):
+    raw_store(x.iterator.toint() + cutlass.Int32(cutlass.Int8(h.index * 128)))
+
+
+@cute.jit
+def swizzled_then_moved(n, x, z, h):
+    raw_store((x.iterator.toint() + h.index * 128 ^ (tid() & 63)) + 100)
+
+
+@cute.jit
+def swizzled_off_its_block(n, x, z, h):
+    layout = cute.make_composed_layout(cute.make_swizzle(3, 2, 3), 0, cute.make_layout(31))
+    cute.make_tensor(x.iterator + 32 * h.index + 1, layout)[tid() % 31] = cutlass.Int32(0)
+
+
+@cute.jit
+def vector_across_stages(n, x, z, h):
+    raw_store(x.iterator.toint() + h.index * 128 + 120, "st.shared.v4.u32 [$0], {$1, $1, $1, $1};")
+
+
+@cute.jit
+def assigned_in_a_loop(n, x, z, h):
+    p = z.iterator.toint()
+    for _ in cutlass.range(n, unroll=1):
+        p = x.iterator.toint()
+    raw_store(p)
+
+
+@cute.jit
+def assigned_for_the_next_trip(n, x, z, h):
+    p = z.iterator.toint()
+    for _ in cutlass.range(n, unroll=1):
+        raw_store(p)
+        p = x.iterator.toint()
+
+
+@cute.jit
+def assigned_in_a_while(n, x, z, h):
+    p, i = z.iterator.toint(), cutlass.Int32(0)
+    while i < n:
+        p = x.iterator.toint()
+        i += 1
+    raw_store(p)
+
+
+@cute.jit
+def assigned_in_a_nest(n, x, z, h):
+    p = z.iterator.toint()
+    for _ in cutlass.range(n, unroll=1):
+        for j in cutlass.range(n, unroll=1):
+            if j == 3:
+                p = x.iterator.toint()
+    raw_store(p)
+
+
+@cute.jit
+def rotated(n, x, z, h):
+    p, q = z.iterator.toint(), z.iterator.toint()
+    for _ in cutlass.range(n, unroll=1):
+        p, q = q, x.iterator.toint()
+    raw_store(p)
+
+
+@cute.jit
+def tab_separator(n, x, z, h):
+    raw_store(x.iterator.toint(), "st.shared.u32\t[$0], $1;")
+
+
+@cute.jit
+def newline_separator(n, x, z, h):
+    raw_store(x.iterator.toint(), "st.shared.u32\n[$0], $1;")
+
+
+@cute.jit
+def no_separator(n, x, z, h):
+    raw_store(x.iterator.toint(), "st.shared.u32[$0], $1;")
+
+
+@cute.jit
+def comment_separator(n, x, z, h):
+    raw_store(x.iterator.toint(), "st.shared.u32/**/[$0], $1;")
+
+
+@cute.jit
+def predicated_move(n, x, z, h):
+    code = (
+        "{ .reg .pred p; .reg .u32 t; setp.ne.s32 p, $2, 0; mov.u32 t, $0; @p mov.u32 t, $1; st.shared.u32 [t], $2; }"
+    )
+    inline_ptx(code, read_only_args=[x.iterator.toint(), z.iterator.toint(), tid()])
+
+
+@cute.jit
+def unpacked(n, x, z, h):
+    code = "{ .reg .u32 lo, hi; mov.b64 {lo, hi}, $0; st.shared.u32 [lo], $1; }"
+    raw_store(cutlass.Int64(x.iterator.toint()), code)
+
+
+STAYS_IN_STAGE = (remainder, tab, branch_bounds, seven_steps)
+MAY_LEAVE_STAGE = (
+    *(eight_steps, n_steps, stage_plus_quotient, address_plus_quotient, quotient_of_another_role, unbounded),
+    *(sum_past_the_stage, negative_remainder, branch_left, truncated, swizzled_then_moved, swizzled_off_its_block),
+    *(vector_across_stages,),
+)
+AFTER_RELEASE = (
+    *(assigned_in_a_loop, assigned_for_the_next_trip, assigned_in_a_while, assigned_in_a_nest, rotated),
+    *(tab_separator, newline_separator, no_separator, comment_separator, predicated_move, unpacked),
+)
+
+
+class RawAddress(RawBuffer):
+    """The reader also runs ``held`` before it returns its stage and ``late`` after."""
+
+    def __init__(self, held=None, late=None):
+        super().__init__("")
+        self.held, self.late = held, late
+
+    @role(warps=0)
+    @cute.jit
+    def store(self, ctx, *, ring: Producer):
+        self.buffer("Z")[tid() // 16, 0] = cutlass.Int32(0)  # the reader's own quotient is not this one
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.produce() as h:
+                h.access(write=True)
+        return ring
+
+    @role(warps=1)
+    @cute.jit
+    def read(self, ctx, *, ring: Consumer):
+        x, z = self.buffer("X"), self.buffer("Z")
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with ring.consume() as h:
+                h.access(read=True)
+                if cutlass.const_expr(self.held is not None):
+                    self.held(ctx.n, x, z, h)
+            if cutlass.const_expr(self.late is not None):
+                self.late(ctx.n, x, z, h)
+        return ring
+
+
 class RetiredFill(RefilledRing):
     """The producer retires its stage, whose bytes complete FULL all the same."""
 
@@ -602,6 +834,9 @@ OPERAND = "async_relay mma_reuse"
         (lambda: RefilledRing((), "raw_release"), "conditional", WARP_FILL, "compute signals ring itself"),
         *((partial(RawBuffer, mode), "proved", "", "") for mode in RAW_IN_LEASE),
         *((partial(RawBuffer, mode), "conditional", "raw_buffer", "") for mode in RAW_ANYWHERE),
+        *((partial(RawAddress, held=use), "proved", "", "") for use in STAYS_IN_STAGE),
+        *((partial(RawAddress, held=use), "conditional", "raw_buffer", "") for use in MAY_LEAVE_STAGE),
+        *((partial(RawAddress, late=use), "conditional", "raw_buffer", "") for use in AFTER_RELEASE),
         (lambda: StoresForAsyncReader(Umma, None), "conditional", OPERAND, ""),
         (lambda: StoresForAsyncReader(Umma, ()), "refused", "", "write: producer signal at .*still owing smem_async"),
         (
@@ -685,7 +920,7 @@ def test_models(model, status, keys, detail):
 def test_a_theorem_states_its_assumptions():
     """The policy is in the theorem, not only in the report. A fill that the TMA check verified is no premise."""
     report = certify.check_kernel(traced("gemm"))
-    assert premises(report.verdicts["ab"])[0] == {"async_relay", "mma_reuse"}
+    assert premises(report.verdicts["ab"])[0] == {"async_relay", "mma_reuse", "mma_extent"}
     assert "theorem ch_ab : Certified {asyncRelay := true, mmaReuse := true} ch_ab.view" in report.lean
     assert "theorem ch_acc : Certified {} ch_acc.view" in report.lean
 

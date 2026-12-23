@@ -69,6 +69,7 @@ channels [below](#coverage).
 | `wait_st`: `tcgen05.wait::st` completes an earlier load of the same lane if a store came between them. | Hardware assumption, the one [`alias.py`](../../attn_gym/warpdrive/alias.py) makes. FA4's score slots need it. | 6 |
 | `tma_fill_unverified`: a copy fills each stage and completes its FULL barrier with the declared bytes. | Named unless the TMA check verified every fill of the channel. The check does not run on the layer's own cluster and CLC rings. A producer that issues no copy lands here. | 27 |
 | `raw_buffer`: a tensor from `self.buffer()` is used only as the accesses under the channel's handles say. | Named when a role that binds the channel, or the kernel before its roles run, takes the tensor of a buffer that may overlap the channel's, and the IR does not show [every access inside a lease](#whole-buffer-tensors). The verdict lists the accesses not shown. | 10 |
+| `mma_extent`: an MMA whose descriptor starts in a stage reads nothing outside that stage. | The author. The scan shows where the descriptor starts; the IR does not say how far the MMA reads from there. Named for every channel whose stage an MMA reads through a tensor of `self.buffer()`. | 56 |
 | The others name a role and what it must do, e.g. that it only loads from a stage it does not annotate, that an MMA role passes raw views only to MMAs, or that a TMEM slot is the one of the stage held. | The author. | 50 |
 
 **What strict PTX leaves.** Without `async_relay`, happens-before (`HB`) has no path through an asynchronous
@@ -90,8 +91,9 @@ These channels are not known to be broken. PTX does not justify them.
 [`raw_use.py`](../../attn_gym/warpdrive/raw_use.py) finds them in the kernel's IR: it follows the buffer's address to
 every instruction that takes it. The access is shown to be in a lease if
 
-- the address is `h.index * stage_stride` plus coordinates that are each smaller than a stage, for a handle `h` of
-  this channel, or for one of several handles on the arms of a branch;
+- the address is `h.index * stage_stride` plus an offset that keeps every byte of the access in that stage, for a
+  handle `h` of this channel, or for one of several handles on the arms of a branch. For an MMA descriptor this
+  covers only where it starts, and the channel names `mma_extent`;
 - the instruction stands between that handle's wait and its release. A TMA fill must also complete on that handle's
   FULL barrier.
 
@@ -99,8 +101,20 @@ A shown access joins the operations of its handle in the view, so Lean checks it
 annotated one. One that is not shown keeps the premise. So does anything the scan does not know: an operation outside
 its tables, an address it cannot follow, or a kernel without IR. The scan is part of the trusted emitter.
 
-It assumes that a coordinate inside the stage is in range, which the IR does not say. An indexed `h.data` rests
-on the same assumption.
+**Offsets have to be bounded.** The scan does not assume that a coordinate is in range. It computes the exact range of
+each integer ([`int_range.py`](../../attn_gym/warpdrive/int_range.py)) from constants, remainders, masks, trip counts and
+the branches around the access. The offset is the sum of all terms but `h.index * stage_stride`, so `h.index + tid // 32`
+or two small terms that add up past the stage are not shown. Arithmetic that may wrap has no known range.
+
+**Loops are followed to a fixpoint.** A pointer that some trip may take from another buffer is lost: every buffer it may
+point into gets an access that proves nothing. One that moves inside its buffer is bounded by its step and the trip count.
+
+**Inline PTX is parsed into statements**, whatever whitespace or comments separate their parts. Code with a branch,
+a predicate operand or an operand that is read and written is unknown, as is any instruction outside the tables.
+
+The scan assumes the launch that `launch_config` does: `tid.x` is below the kernel's thread count, `tid.y` and `tid.z` are
+0, and a CTA's rank is below the cluster's size. An indexed `h.data` is not in the scan. It still rests on its author
+for coordinates in range.
 
 **The 10 that remain:**
 
@@ -281,8 +295,8 @@ PATH=$HOME/.elan/bin:$PATH pytest -n 6 test/warpdrive/test_formal_cert.py
 
 1. `Policy`, `Follows`, `HB` and `Protects` in [Spec.lean](Warpdrive/Cert/Spec.lean): are these the races that matter,
    and does `HB` under `{}` claim nothing beyond §8.9.1.1 and X2?
-2. `_payload`, `_body`, `_fills` and `_raw_buffers` in the emitter, and all of `raw_use.py`: a missed access is the way
-   to a false `proved`.
+2. `_payload`, `_body`, `_fills`, `_raw_buffers` and `_descriptors` in the emitter, and all of `raw_use.py` and
+   `int_range.py`: a missed access, or a range that is too narrow, is the way to a false `proved`.
 3. `_unmodeled`: anything it lets through must be modeled.
 4. `Step`, `Wired` and `Counted` in [Compose.lean](Warpdrive/Cert/Compose.lean): is this what the barrier words do?
 
@@ -293,6 +307,13 @@ Changed after the [final sign-off](#final-sign-off), and not reviewed. `Spec.lea
 - **`raw_buffer`: 81 channels before, 10 after.** The emitter reads whole-buffer accesses
   [from the IR](#whole-buffer-tensors). `RAW_ANYWHERE` in the tests lists 13 accesses outside a lease, each still
   `conditional`; the 7 of `RAW_IN_LEASE` are `proved`.
+- **The first version of that scan gave false `proved` verdicts**, now closed. A review found three: a store after
+  release whose PTX has a tab after the mnemonic, a stage index plus `tid >> 5`, and a pointer that a loop assigns from
+  another buffer. An audit found more of each kind, e.g. predicated moves, unpacked 64-bit addresses, offsets with no
+  bound, truncated integers, and stores wider than what is left of the stage. The scan now [bounds every offset and
+  follows loops to a fixpoint](#whole-buffer-tensors). `MAY_LEAVE_STAGE` (13) and `AFTER_RELEASE` (11) in the tests are
+  `conditional`, and the 4 of `STAYS_IN_STAGE` are `proved`. No shipped kernel's verdict or `raw_buffer` count changed.
+- **`mma_extent`** is a new name for something the scan had assumed silently. All 56 channels were already `conditional`.
 - **Verdicts moved.** `gdn_prefill` `gate` and `kda_bprop` `da_diag` are `proved`, `gdn_prefill` `v` is
   [`refused`](#coverage), and `gdn_bprop` `v` and `kda_bprop` `raw` now need `async_relay`, because their generic
   reads are visible.

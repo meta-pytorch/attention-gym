@@ -327,6 +327,7 @@ class _Translator:
         self.work_rings = {st._channel_name(name, "ring") for name, st in kernel._ws_streams.items()}
         self.assumed: dict[int, dict[str, None]] = {v: {} for v in range(len(self.slots))}  # premises, by view
         self.tmem, self.unleased = self._attribute_tmem()
+        self.described: set[str] = set()  # channels whose stages an MMA reads through a whole-buffer descriptor
         self.raw_uses, self.loose = self._attribute_raw_uses()
 
     def certificate(self) -> Certificate:
@@ -452,6 +453,8 @@ class _Translator:
                 return [], True
             effect, text = Effect("smem", *site.access), f"{site.op.name} on {buffer}"
             ops.append((k, Op("use", text, where, view=v, side=_side(h), handle=h, effect=effect)))
+        if ops and site.descriptor:
+            self.described.add(chan.name)
         return ops, bool(held)
 
     def _holders(self, uses, site, held: list[tuple], buffer: str) -> list:
@@ -462,8 +465,8 @@ class _Translator:
         # An overlapping buffer has to be split into stages as the channel's own is.
         names = {buffer, *(b.name for b in chan.buffers.values() if alias.smem_overlap(self.kernel, b.name, buffer))}
         strides = {smem[name].stage_stride for name in names}
-        stride = strides.pop() if len(strides) == 1 else None
-        holders = uses.holders(site, held, stride, chan.n)
+        stride = smem[buffer].nbytes if chan.n == 1 else strides.pop() if len(strides) == 1 else None
+        holders = uses.holders(site, held, stride)
         if site.access == ("tma", True) and not all(uses.completes(site, h, chan.name) for h in holders):
             return []
         return holders
@@ -699,7 +702,10 @@ class _Translator:
             storages = tuple(
                 sorted({f"unnamed {op.effect.storage}" for r in roles for op in r.ops if op.kind == "use"})
             )
-        premises = (*self._fills(chan), *self._raw_buffers(chan), *self._raw_signals(chan, slot), *self.assumed[v])
+        premises = (
+            *(*self._fills(chan), *self._raw_buffers(chan), *self._descriptors(chan)),
+            *(*self._raw_signals(chan, slot), *self.assumed[v]),
+        )
         return View(chan.name, slot, data, roles, storages, premises)
 
     def _fills(self, chan) -> tuple[str, ...]:
@@ -735,6 +741,12 @@ class _Translator:
                 if (chan.name, name) in self.loose
             )
         )
+
+    def _descriptors(self, chan) -> tuple[str, ...]:
+        """The premise that an MMA stays in the stage that its descriptor starts in: the IR does not size its tile."""
+        if chan.name not in self.described:
+            return ()
+        return (f"mma_extent: an MMA whose descriptor starts in a stage of {chan.name} reads nothing outside it",)
 
     def _raw_signals(self, chan, slot) -> tuple[str, ...]:
         """The premise that each signal a role issues itself stands where its handle closes."""
