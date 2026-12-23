@@ -281,10 +281,10 @@ class GdnPrefill(WarpSpecialized):
             external="consumer",
             override={"empty_counts": 1},
         )
-        # compute1 consumes V into registers (ldmatrix) and publishes Y (tcgen05.wait::st)
-        # before it releases the stage, so no generic read is pending: no proxy fence (as
-        # CUTLASS's PipelineTmaAsync consumer release).
-        self.v = Ring(V_STAGES, Tma(B_T * d_v * 2), Threads, release_fence=(), buffer=v_buf)
+        # compute1 reads V with generic ldmatrix and the next TMA fill writes it through the async
+        # proxy: the derived release fence (smem_async) orders the two. tcgen05.wait::st completes
+        # only TMEM stores, and the EMPTY arrive/wait pair carries no proxy ordering.
+        self.v = Ring(V_STAGES, Tma(B_T * d_v * 2), Threads, buffer=v_buf)
         self.gate = Ring(GATE_STAGES, Threads, Threads, buffer=gate_buf)
         if compute:
             # cp.async fills: one noinc arrival per gate lane, as the Threads count expects.
@@ -1184,6 +1184,7 @@ class GdnPrefill(WarpSpecialized):
         skip = "both" if valid_state else "before"
         reason = BOTH_FENCES_COVERED if valid_state else BEFORE_FENCE_COVERED
         vh = v.wait(skip_fence=skip, reason=reason)
+        vh.access(read=True)  # the raw ldmatrix reads below: the fence check rejects a release_fence=() override
         v_stage = params.sV.iterator.toint() + vh.index * (B_T * self.d_v * 2)
         v_frag = []
         for half in cutlass.range_constexpr(dv_halves):

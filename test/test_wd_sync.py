@@ -837,6 +837,20 @@ def test_dropped_audited_fence_fails(requires_blackwell, tmp_path):
         assert f"tmem_load: cg2 read {operand}" in failure
 
 
+@pytest.mark.parametrize("cls", ["GdnPrefillCompute", "GdnPrefillGmem"])
+def test_gdn_prefill_v_requires_proxy_fence(requires_blackwell, cls):
+    """compute1 reads V with ldmatrix and the next TMA fill overwrites the stage: the ring derives
+    the proxy fence, and the strict check rejects opting out of it."""
+    from attn_gym.linear._delta_rule.warpdrive import gdn_prefill
+    from attn_gym.warpdrive.protocol import ProtocolError
+
+    op = getattr(gdn_prefill, cls)("bf16", "fp32", 128, 128, 1, True, True, False, alias_check="strict")
+    assert op.v.release_fence == ("smem_async",)
+    op.v.release_fence, op.v.release_fence_overridden = (), True
+    with pytest.raises(ProtocolError, match="v release_fence none  missing fence"):
+        gdn_prefill.compile_gdn_prefill.__wrapped__(op)
+
+
 def test_kda_bprop_dstate_requires_proxy_fence(requires_blackwell):
     """Both the seed and capture stores must publish Dstate to the MMA's async proxy."""
     from attn_gym.linear._delta_rule.warpdrive.kda_bprop import KdaBprop, compile_kda_bprop
