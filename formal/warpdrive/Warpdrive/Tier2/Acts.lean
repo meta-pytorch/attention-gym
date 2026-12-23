@@ -7,6 +7,7 @@ open Cert (Stmt Op View Effect upd)
 
 def Act.accesses : Act → Cell → Prop
   | .load a n, .smem x | .store a n, .smem x | .copy a n _, .smem x => within a n x
+  | .init w, .smem x => within w 8 x
   | .mma a na b nb, .smem x => within a na x ∨ within b nb x
   | .mma .., .tmem | .tmemLoad, .tmem => True
   | _, _ => False
@@ -62,7 +63,7 @@ theorem perform_cases {sd g g' a} (h : C.perform sd g a = .ok g') :
     (g' = g ∧ ¬ C.Touches a ∧ (∀ w c, a ≠ .pass w c) ∧ ∀ w, a.word = some w → C.free w = true) ∨ ∃ s, sd = some s ∧ C.Acts s g a g' := by
   have no_tmem : C.tmem = false → ¬ C.profile.cover.has .tmem := fun h => by simp [Cover.has, Plan.profile, h]
   cases a with
-  | quiet | pass | arrive | expect => cases h
+  | quiet | init | pass | arrive | expect => cases h
   | fence k =>
     simp only [Plan.perform] at h
     have q : ¬ C.Touches (.fence k) := by rintro ⟨c, -, h⟩; cases c <;> exact h

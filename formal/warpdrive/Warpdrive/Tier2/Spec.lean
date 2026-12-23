@@ -14,6 +14,10 @@ Over-approximations, each of which only adds behaviors or conflicts:
 * lanes interleave freely; `elect.sync` and `barrier.sync` make nobody wait and order nothing;
 * the CTA's TMEM allocation is one cell, which every `tcgen05.ld` and `tcgen05.mma` touches.
 
+Lanes that interleave freely never converge, so what `.aligned` asks of a warp is a condition on histories:
+its lanes run the same aligned instructions and take the same way at each branch that decides whether one runs
+(`Astray`).
+
 `Tier2.md` lists what is outside: global memory, TMEM lifetime, descriptor contents, liveness. -/
 namespace Warpdrive.Tier2
 open FencePolicy (Kind pairRequires)
@@ -21,9 +25,10 @@ open Cert (Effect Policy mmaPair)
 
 /-! ## Programs -/
 
-/-- An operand. `base` is the address of `__dynamic_shmem__0`. -/
+/-- An operand. `base` is the address of `__dynamic_shmem__0`. `launch` names a value that every lane of the CTA
+reads alike: a kernel parameter, or a special register such as `%ctaid.x`. -/
 inductive Src where
-  | reg (r : Nat) | imm (n : Nat) | base | tid | laneid
+  | reg (r : Nat) | imm (n : Nat) | base | tid | laneid | launch (name : String)
   deriving DecidableEq, Repr
 
 inductive Cmp where
@@ -33,7 +38,7 @@ inductive Cmp where
 /-- Register operations with an exact meaning; `w` is the width in bits. A predicate holds a number
 that is true when nonzero. -/
 inductive Alu where
-  | mov (w : Nat) | add (w : Nat) | sub (w : Nat) | shl (w : Nat) | shr (w : Nat)
+  | mov (w : Nat) | add (w : Nat) | sub (w : Nat) | mad (w : Nat) | shl (w : Nat) | shr (w : Nat)
   | and | or | xor
   | pand | por | pxor | pnot
   | sel | cmp (c : Cmp) (signed : Bool) (w : Nat)
@@ -54,6 +59,10 @@ inductive Instr where
   | ret
   /-- `guard = (p, b)`: taken when `p` is `b`. `uni`: written `bra.uni`. -/
   | br (guard : Option (Nat × Bool)) (uni : Bool) (target : Nat)
+  /-- The start of an `.aligned` instruction (`bar.sync` is one): every lane of the warp runs it, together. -/
+  | meet
+  /-- A branch taken when `p` is `b`, on which it depends whether a lane reaches some `meet`. -/
+  | steer (p : Nat) (b : Bool) (target : Nat)
   | sync
   | elect (ds : List Nat) (p : Nat)
   /-- `shfl.sync.idx d, a, 0` over the whole warp: every lane gets lane 0's value. -/
@@ -76,6 +85,13 @@ inductive Instr where
   | bad (why : String)
   deriving DecidableEq, Inhabited
 
+/-- Where control can go from the instruction at `pc`. -/
+def Instr.successors (pc : Nat) : Instr → List Nat
+  | .ret => []
+  | .br none _ n => [n]
+  | .br (some _) _ n | .steer _ _ n => [n, pc + 1]
+  | _ => [pc + 1]
+
 structure Program where
   threads : Nat
   code : Array Instr
@@ -94,6 +110,11 @@ structure Launch where
   bytes : Nat → Nat
   /-- Extents of the A and B operands of the MMA at a program counter. -/
   span : Nat → Nat × Nat
+  /-- The values `Src.launch` names. -/
+  fixed : String → Nat
+
+/-- An aligned instruction a lane ran, or a branch that decides about one with whether its guard held. -/
+abbrev Turn := Nat × Bool
 
 structure Lane where
   pc : Nat
@@ -106,6 +127,8 @@ structure Lane where
   waited : List Nat := []
   /-- A `tcgen05.ld` ran since the last `tcgen05.fence::before_thread_sync`. -/
   loaded : Bool := false
+  /-- In order. -/
+  turns : List Turn := []
 
 /-- An mbarrier: completed phases, arrivals to the current one, and bytes it still expects. A zero
 `count` means it was never initialized. -/
@@ -119,6 +142,8 @@ structure Word where
 /-- What an instruction did. Addresses are byte offsets from `Launch.base`. -/
 inductive Act where
   | quiet
+  /-- `mbarrier.init` writes the 8 bytes at `w`. -/
+  | init (w : Nat)
   /-- A wait that returned true after `c` completed phases. -/
   | pass (w c : Nat)
   /-- An arrival to phase `g`. -/
@@ -173,6 +198,7 @@ def Src.eval (l : Launch) (t : Nat) (q : Lane) : Src → Nat
   | .base => l.base
   | .tid => t
   | .laneid => t % 32
+  | .launch n => l.fixed n
 
 def toInt (w x : Nat) : Int := if 2 * (x % 2 ^ w) < 2 ^ w then (x % 2 ^ w : Nat) else (x % 2 ^ w : Nat) - (2 ^ w : Nat)
 
@@ -186,6 +212,7 @@ def Alu.eval : Alu → List Nat → Nat
   | .mov w, [x] => x % 2 ^ w
   | .add w, [x, y] => (x + y) % 2 ^ w
   | .sub w, [x, y] => (x + (2 ^ w - y % 2 ^ w)) % 2 ^ w
+  | .mad w, [x, y, z] => (x * y + z) % 2 ^ w
   | .shl w, [x, y] => (x <<< y) % 2 ^ w
   | .shr w, [x, y] => (x % 2 ^ w) >>> y
   | .and, [x, y] => x &&& y
@@ -207,7 +234,7 @@ def Lane.put (q : Lane) (d v : Nat) : Lane := { q with pc := q.pc + 1, reg := fu
 /-- `q'` is `q` one instruction later with arbitrary values in `ds`. -/
 def Havoc (ds : List Nat) (q q' : Lane) : Prop :=
   q'.pc = q.pc + 1 ∧ q'.syncs = q.syncs ∧ q'.casts = q.casts ∧ (∀ r, r ∉ ds → q'.reg r = q.reg r) ∧
-    q'.waited = q.waited ∧ q'.loaded = q.loaded
+    q'.waited = q.waited ∧ q'.loaded = q.loaded ∧ q'.turns = q.turns
 
 /-- Instructions that touch only their lane. A timed wait may always time out. -/
 inductive Local (l : Launch) (t : Nat) : Instr → Lane → Lane → Prop where
@@ -219,6 +246,9 @@ inductive Local (l : Launch) (t : Nat) : Instr → Lane → Lane → Prop where
   | goto {u n q} : Local l t (.br none u n) q { q with pc := n }
   | jump {p b u n q} : decide (q.reg p ≠ 0) = b → Local l t (.br (some (p, b)) u n) q { q with pc := n }
   | fall {p b u n q} : decide (q.reg p ≠ 0) ≠ b → Local l t (.br (some (p, b)) u n) q { q with pc := q.pc + 1 }
+  | meet {q} : Local l t .meet q { q with pc := q.pc + 1, turns := q.turns ++ [(q.pc, true)] }
+  | steer {p b n q} : Local l t (.steer p b n) q
+      { q with pc := if decide (q.reg p ≠ 0) = b then n else q.pc + 1, turns := q.turns ++ [(q.pc, decide (q.reg p ≠ 0))] }
   | elect {ds p q q'} : Havoc (p :: ds) q q' → q'.reg p = (if l.leader (t / 32) = t then 1 else 0) →
       Local l t (.elect ds p) q q'
   | timeout {p w x q} : Local l t (.wait p w x) q (q.put p 0)
@@ -294,7 +324,7 @@ inductive Step (k : Program) : State → Event → State → Prop where
       (s.sent (t / 32))[(s.lane t).casts]? = some v →
       Step k s (.step t .quiet) (s.move t { (s.lane t).put d v with casts := (s.lane t).casts + 1 })
   | init {s t a n} : t < k.threads → k.code[(s.lane t).pc]? = some (.init a n) →
-      Step k s (.step t .quiet) ((s.move t { s.lane t with pc := (s.lane t).pc + 1 }).set
+      Step k s (.step t (.init (a.off s.launch t (s.lane t)))) ((s.move t { s.lane t with pc := (s.lane t).pc + 1 }).set
         (a.off s.launch t (s.lane t)) { count := n.eval s.launch t (s.lane t) })
   /-- `try_wait.parity` returns true when the last completed phase has that parity. On a barrier with
   no completed phase, parity 1 passes; PTX does not document that case (`Profile.fresh`). -/
@@ -326,7 +356,7 @@ inductive Step (k : Program) : State → Event → State → Prop where
 /-- The accesses of an event, in the vocabulary of the fence rules. -/
 def Event.effects : Event → List Effect
   | .step _ (.load ..) => [⟨.smem, .threads, false⟩]
-  | .step _ (.store ..) => [⟨.smem, .threads, true⟩]
+  | .step _ (.store ..) | .step _ (.init _) => [⟨.smem, .threads, true⟩]
   | .step _ .tmemLoad => [⟨.tmem, .threads, false⟩]
   | .land _ _ (.copy ..) _ => [⟨.smem, .tma, true⟩]
   | .land _ _ (.mma ..) _ => [⟨.smem, .umma, false⟩, ⟨.tmem, .umma, true⟩]
@@ -414,6 +444,7 @@ def Event.reads : Event → Cell → Prop
 
 def Event.writes : Event → Cell → Prop
   | .step _ (.store a n), .smem x => within a n x
+  | .step _ (.init w), .smem x => within w 8 x
   | .land _ _ (.copy a n _) _, .smem x => within a n x
   | .land _ _ (.mma ..) _, .tmem => True
   | _, _ => False
@@ -422,15 +453,25 @@ def Event.writes : Event → Cell → Prop
 def Cover.hits (c : Cover) (w : Nat) : Prop := ∃ o ∈ c.words, o < w + 8 ∧ w < o + 8
 def Cover.touches (c : Cover) (a n : Nat) : Prop := ∃ o ∈ c.words, o < a + n ∧ a < o + 8
 
-/-- A barrier instruction is misplaced: below the window, or not on an initialized covered mbarrier
+/-- The 8-byte mbarrier at address `v` leaves the window, is misaligned, or overlaps a covered stage. -/
+def Stray (F : Profile) (l : Launch) (v : Nat) : Prop :=
+  v < l.base ∨ l.base + F.size < v + 8 ∨ v % 8 ≠ 0 ∨ ∃ r ∈ F.cover.smem, r.1 < v - l.base + 8 ∧ v - l.base < r.1 + r.2
+
+/-- A barrier instruction is misplaced: on no mbarrier's place, or not on an initialized covered mbarrier
 although it touches one. -/
 def BadWord (F : Profile) (s : State) (t : Nat) (a : Addr) : Prop :=
-  a.eval s.launch t (s.lane t) < s.launch.base ∨ (F.cover.hits (a.off s.launch t (s.lane t)) ∧
+  Stray F s.launch (a.eval s.launch t (s.lane t)) ∨ (F.cover.hits (a.off s.launch t (s.lane t)) ∧
     (a.off s.launch t (s.lane t) ∉ F.cover.words ∨ (s.word (a.off s.launch t (s.lane t))).count = 0))
 
 /-- An access leaves the window or overlaps a covered mbarrier. -/
 def BadSpan (F : Profile) (l : Launch) (v n : Nat) : Prop :=
   v < l.base ∨ l.base + F.size < v + n ∨ F.cover.touches (v - l.base) n
+
+/-- Lane `t` is about to add to its turns, which makes them `h`, and a lane of its warp went or ended elsewhere.
+PTX leaves an `.aligned` instruction undefined unless all lanes of the warp run it together. -/
+def Astray (k : Program) (s : State) (t : Nat) (h : List Turn) : Prop :=
+  ∃ u < k.threads, u / 32 = t / 32 ∧ ¬ h <+: (s.lane u).turns ∧
+    (¬ (s.lane u).turns <+: (s.lane t).turns ∨ k.code[(s.lane u).pc]? = some .ret)
 
 /-- A covered mbarrier's wait passed, and no `tcgen05.fence::after_thread_sync` followed. PTX gives a tcgen05
 operation no order after that wait; here it is undefined. -/
@@ -442,8 +483,11 @@ def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
   let l := s.launch
   match k.code[q.pc]? with
   | none | some (.bad _) => True
+  | some .ret => ∃ u < k.threads, u / 32 = t / 32 ∧ ¬ (s.lane u).turns <+: q.turns
+  | some .meet => Astray k s t (q.turns ++ [(q.pc, true)])
+  | some (.steer p _ _) => Astray k s t (q.turns ++ [(q.pc, decide (q.reg p ≠ 0))])
   | some (.br (some _) true _) => F.uniform = false
-  | some (.init a _) => a.eval l t q < l.base ∨ (F.cover.hits (a.off l t q) ∧
+  | some (.init a _) => Stray F l (a.eval l t q) ∨ (F.cover.hits (a.off l t q) ∧
       (a.off l t q ∉ F.cover.words ∨ (s.word (a.off l t q)).count ≠ 0))
   | some (.wait _ a x) => BadWord F s t a ∨ (a.off l t q ∈ F.cover.words ∧ F.fresh = false ∧
       x.eval l t q % 2 = 1 ∧ (s.word (a.off l t q)).phase = 0)
@@ -454,7 +498,8 @@ def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
   | some (.copy d w) => BadWord F s t w ∨ BadSpan F l (d.eval l t q) (l.bytes q.pc)
   | some (.mma a b) => BadSpan F l (operand (a.eval l t q)) (l.span q.pc).1 ∨
       BadSpan F l (operand (b.eval l t q)) (l.span q.pc).2 ∨ Unfenced F q
-  | some (.load _ a n) | some (.store a n) => BadSpan F l (a.eval l t q) n
+  -- PTX requires natural alignment.
+  | some (.load _ a n) | some (.store a n) => BadSpan F l (a.eval l t q) n ∨ a.eval l t q % n ≠ 0
   | _ => False
 
 /-- Launches with a 1 KiB-aligned SMEM window inside the 256 KiB a descriptor can address, a leader
@@ -477,7 +522,7 @@ def semantics (decode : String → Option Program) (F : Profile) : Verified.Sema
   Cell := Cell
   Observation := Unit
   decode := decode
-  init k l s := ∃ q : Nat → Lane, (∀ t, (q t).pc = 0 ∧ (q t).syncs = 0 ∧ (q t).casts = 0 ∧ (q t).waited = [] ∧ (q t).loaded = false) ∧ s = (k, { launch := l, lane := q })
+  init k l s := ∃ q : Nat → Lane, (∀ t, (q t).pc = 0 ∧ (q t).syncs = 0 ∧ (q t).casts = 0 ∧ (q t).waited = [] ∧ (q t).loaded = false ∧ (q t).turns = []) ∧ s = (k, { launch := l, lane := q })
   step s e s' := s'.1 = s.1 ∧ Step s.1 s.2 e s'.2
   reads e c := F.cover.has c ∧ e.reads c
   writes e c := F.cover.has c ∧ e.writes c

@@ -104,6 +104,47 @@ def past(access: str, signal: str) -> Callable[[str], str]:
     return edit
 
 
+def before(pattern: str, *lines: str) -> Callable[[str], str]:
+    """Put PTX statements in front of the first line that starts with ``pattern``."""
+
+    def edit(ptx: str) -> str:
+        m = re.search(rf"^\t{pattern}", ptx, re.MULTILINE)
+        assert m, pattern
+        return ptx[: m.start()] + "".join(f"\t{line}\n" for line in lines) + ptx[m.start() :]
+
+    return edit
+
+
+def around_load(head: str, tail: str = "") -> Callable[[str], str]:
+    """Wrap the first ``tcgen05.ld`` in a block with registers and labels of its own."""
+
+    def edit(ptx: str) -> str:
+        m = re.search(r"\t(tcgen05\.ld\.sync\.aligned\..*;\n)", ptx)
+        assert m
+        return ptx[: m.start()] + "{\n" + head + m[1] + tail + "}\n" + ptx[m.end() :]
+
+    return edit
+
+
+LANE_ZERO = ".reg .b32 lane;\n.reg .pred zero;\nmov.u32 lane, %laneid;\nsetp.eq.b32 zero, lane, 0;\n"
+# Every lane loads once: lane 0 in the first iteration, the others in the second.
+TAKE_TURNS = """.reg .b32 lane, mine, i;
+.reg .pred p;
+mov.u32 lane, %laneid;
+setp.ne.b32 p, lane, 0;
+selp.b32 mine, 1, 0, p;
+mov.b32 i, 0;
+AGAIN:
+setp.ne.b32 p, mine, i;
+@p bra SKIP;
+"""
+NEXT_TURN = """SKIP:
+add.s32 i, i, 1;
+setp.lt.u32 p, i, 2;
+@p bra AGAIN;
+"""
+
+
 def test_reuse_kernels(kernel, tmp_path):
     for name, channel in (("second", "tiles"), ("first", "ld")):
         result = wdcheck(tmp_path, *kernel(name))
@@ -126,6 +167,10 @@ REUSE = {
     ),
     "phase_flip": (cut(r"(\txor\.b32 .*\n)", last=True), "try_wait", "its next stage needs parity 1"),
     "empty_arrive": (cut(r"(\tmbarrier\.arrive\.shared\.b64 .*\n)"), "try_wait", "waits again while it holds a stage"),
+    "init_in_stage": (
+        *(before(r"fence\.mbarrier_init", "mbarrier.init.shared.b64 [%r1+128], 1;"), "mbarrier.init"),
+        "the mbarrier at offset 128 overlaps the channel's stages",
+    ),
 }
 
 
@@ -138,6 +183,12 @@ def test_broken_reuse_kernels(kernel, tmp_path, name, channel, mutant):
     refuses(wdcheck(tmp_path, ptx, cert), ptx, channel, site, why)
 
 
+def test_misaligned_load(kernel, tmp_path):
+    ptx, cert = kernel("second")
+    ptx = swap("+2314]", "+2315]")(ptx)
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "tiles", "ld.shared.b16", "offset 2315 is not aligned to 2 bytes")
+
+
 def test_gemm(kernel, tmp_path):
     """The stop rule: every managed channel of the shipped GEMM, with no Lean about it."""
     result = wdcheck(tmp_path, *kernel("gemm"))
@@ -147,7 +198,48 @@ def test_gemm(kernel, tmp_path):
     assert "2 verified, 0 refused, 0 uncovered" in result.stdout
 
 
+PARTS = "the warp's lanes part here, and this branch decides whether they run an aligned instruction"
+INIT = r"fence\.mbarrier_init"
 GEMM = {
+    "divergent_tmem_load": (around_load(LANE_ZERO + "@zero bra SKIP;\n", "SKIP:\n"), "acc", "@zero bra", PARTS),
+    "tmem_loads_take_turns": (around_load(TAKE_TURNS, NEXT_TURN), "acc", "@p bra SKIP", PARTS),
+    "predicated_tmem_load": (
+        around_load(LANE_ZERO + "@!zero "),
+        "acc",
+        "tcgen05.ld",
+        "guarded tcgen05.ld.sync.aligned",
+    ),
+    "elected_drain": (
+        *(before(r"tcgen05\.wait::ld", "elect.sync %r1039|%p814, -1;", "@!%p814 bra $L__BB0_542;"), "acc"),
+        *("@!%p814 bra", PARTS),
+    ),
+    # The grid guard around the loads: a formula over parameters and %ctaid until these change it.
+    "lane_in_guard": (before(r"setp\.ge\.s32 \t%p23,", "add.s32 %r208, %r208, %r4;"), "acc", "@%p23 bra", PARTS),
+    "loaded_guard": (
+        *(before(r"setp\.ge\.s32 \t%p23,", "ld.global.b32 %r208, [%rd3];"), "acc", "@%p23 bra"),
+        "cannot show that the warp's lanes go the same way here",
+    ),
+    "divergent_bar_sync": (before(r"bar\.sync \t0", "@%p15 bra $L__BB0_571;"), "ab", "@%p15 bra", PARTS),
+    "predicated_dealloc": (
+        *(swap("\ttcgen05.dealloc", "\t@!%p793 tcgen05.dealloc"), "acc", "tcgen05.dealloc"),
+        "guarded tcgen05.dealloc",
+    ),
+    "misaligned_load": (
+        *(swap("%r209, [%r1+64]", "%r209, [%r1+66]"), "ab", "ld.shared.b32"),
+        "offset 66 is not aligned to 4 bytes",
+    ),
+    "misaligned_store": (
+        *(before(INIT, "st.shared.b32 [%r1+74], 0;"), "ab", "st.shared.b32"),
+        "offset 74 is not aligned to 4 bytes",
+    ),
+    "init_in_stage": (
+        *(before(INIT, "mbarrier.init.shared.b64 [%r1+1024], 1;"), "ab", "mbarrier.init"),
+        "the mbarrier at offset 1024 overlaps the channel's stages",
+    ),
+    "misaligned_init": (
+        *(before(INIT, "mbarrier.init.shared.b64 [%r1+76], 1;"), "ab", "mbarrier.init"),
+        "offset 76 is not aligned to 8 bytes",
+    ),
     "mma_after_fence": (
         *(cut(r"(\ttcgen05\.fence::after_thread_sync;\n)", last=True), "ab", "tcgen05.mma"),
         "no tcgen05.fence::after_thread_sync since the channel's wait",

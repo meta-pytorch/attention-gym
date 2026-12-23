@@ -107,7 +107,8 @@ def attempt (bufs : List (Nat × Nat × Nat)) (k : Program) (c : Channel) : Exce
   for C in tries do
     match Search.run bufs k C with
     | .ok f => return f
-    | .error e => if e.1 > worst.1 || worst.2.2.isEmpty then worst := e
+    -- The try that came furthest: through the most lanes, then to the last instruction.
+    | .error e => if worst.2.2.isEmpty || e.2.1 > worst.2.1 || (e.2.1 == worst.2.1 && e.1 > worst.1) then worst := e
   throw worst
 
 def at_ (k : Program) (pc : Nat) : String :=
@@ -133,7 +134,8 @@ def judge (bufs : List (Nat × Nat × Nat)) (k : Program) (c : Channel) : Bool �
 def Warpdrive.Tier2.Instr.kind (i : Instr) (text : String) : String :=
   match i with
   | .alu .. | .havoc _ => if (text.splitOn ".global").length > 1 then "global memory" else "register"
-  | .br .. | .ret => "control"
+  | .br .. | .steer .. | .ret => "control"
+  | .meet => "part of the next"
   | .nop => if (text.splitOn ".global").length > 1 then "global memory" else "no effect here"
   | .bad _ => "unmodeled"
   | _ => "synchronization and SMEM/TMEM"
@@ -162,7 +164,7 @@ def main (args : List String) : IO UInt32 := do
   match input with
   | .error e => IO.eprintln e; return 2
   | .ok (k, bufs, channels, uncovered) =>
-    IO.println s!"{k.code.size} instructions, {k.threads} lanes: {", ".intercalate (inventory k)}"
+    IO.println s!"{k.code.countP (· != .meet)} instructions, {k.threads} lanes: {", ".intercalate (inventory k)}"
     let tasks ← channels.mapM fun c => IO.asTask do
       let start ← IO.monoMsNow
       let (good, out) := judge bufs k c

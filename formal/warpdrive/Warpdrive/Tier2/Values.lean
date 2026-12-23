@@ -13,6 +13,7 @@ def AVal.holds (l : Launch) (size : Nat) : AVal → Nat → Prop
   | .ptr c, v => v = l.base + c ∧ c < size
   | .dsc c, v => v = l.base / 16 + c ∧ 16 * c < size
   | .wide c, v => v % 2 ^ 14 = l.base / 16 + c ∧ 16 * c < size
+  | .sym e, v => v = e.eval l
 
 /-- What is known of a value, if anything, is true. -/
 def Knows (l : Launch) (size : Nat) (a : Option AVal) (v : Nat) : Prop := ∀ x, a = some x → x.holds l size v
@@ -29,7 +30,7 @@ theorem consts_sound : ∀ {as : List (Option AVal)} {vs ns : List Nat}, KnowsAl
   | [], _ :: _, _, h, _ | _ :: _, [], _, h, _ => h.elim
   | a :: as, v :: vs, ns, ⟨k, h⟩, c => by
     match a with
-    | none | some (.ptr _) | some (.dsc _) | some (.wide _) => simp [consts] at c
+    | none | some (.ptr _) | some (.dsc _) | some (.wide _) | some (.sym _) => simp [consts] at c
     | some (.const n) =>
       simp only [consts, Option.map_eq_some'] at c
       obtain ⟨ms, e, rfl⟩ := c
@@ -76,12 +77,14 @@ theorem known_sound (W : Window l size) {op : Alu} {as : List (Option AVal)} {vs
     obtain ⟨v, rfl, k⟩ := one h
     split at e <;> cases e
     rename_i hw
+    obtain ⟨hw, ns⟩ := hw
     have := k _ rfl
     cases x <;> simp only [AVal.holds, Alu.eval, AVal.fits, decide_eq_true_eq] at this f ⊢
     · simp [consts] at nc
     · rw [small hw (by omega)]; exact this
     · rw [small hw (by omega)]; exact this
     · rw [mod14 hw]; exact this
+    · simp [AVal.sym?] at ns
   · obtain ⟨v, w, rfl, k, k'⟩ := two h
     split at e <;> cases e
     have := k' _ rfl; simp only [AVal.holds] at this; subst this
@@ -182,19 +185,42 @@ theorem known_sound (W : Window l size) {op : Alu} {as : List (Option AVal)} {vs
     · rw [if_neg ‹_›]; exact k2 _ e
   · cases e
 
-theorem Alu.abs_sound (W : Window l size) (op : Alu) {as : List (Option AVal)} {vs : List Nat}
-    (h : KnowsAll l size as vs) : Knows l size (op.abs size as) (op.eval vs) := by
+theorem Knows.sym_sound {a : Option AVal} {v e} (k : Knows l size a v) (h : ∃ x, a = some x ∧ x.sym? = some e) : v = e.eval l := by
+  obtain ⟨x, rfl, h⟩ := h
+  cases x <;> cases h <;> exact k _ rfl
+
+theorem Alu.sym_sound {op : Alu} {as : List (Option AVal)} {vs : List Nat} (h : KnowsAll l size as vs) {e} (s : op.sym as = some e) :
+    op.eval vs = e.eval l := by
+  unfold Alu.sym at s
+  split at s
+  · obtain ⟨v, rfl, k⟩ := one h
+    simp only [bind, Option.bind_eq_some, pure, Option.some.injEq] at s
+    obtain ⟨x, hx, rfl⟩ := s
+    rw [k.sym_sound hx]; rfl
+  · obtain ⟨v, w, rfl, k, k'⟩ := two h
+    simp only [bind, Option.bind_eq_some, pure, Option.some.injEq] at s
+    obtain ⟨x, hx, y, hy, rfl⟩ := s
+    rw [k.sym_sound hx, k'.sym_sound hy]; rfl
+  · obtain ⟨v, w, u, rfl, k, k', k''⟩ := three h
+    simp only [bind, Option.bind_eq_some, pure, Option.some.injEq] at s
+    obtain ⟨x, hx, y, hy, z, hz, rfl⟩ := s
+    rw [k.sym_sound hx, k'.sym_sound hy, k''.sym_sound hz]; rfl
+  · cases s
+
+theorem Alu.abs_sound (W : Window l size) {track : Bool} (op : Alu) {as : List (Option AVal)} {vs : List Nat}
+    (h : KnowsAll l size as vs) : Knows l size (op.abs size track as) (op.eval vs) := by
   intro x e
   unfold Alu.abs at e
   split at e
   · rename_i ns c
     cases e; rw [consts_sound h c]; rfl
   · rename_i nc
-    cases k : op.known as with
-    | none => simp [k] at e
-    | some y =>
-      simp only [k, Option.filter] at e
-      split at e <;> cases e
-      exact known_sound W h nc k ‹_›
+    rcases Option.or_eq_some.mp e with q | ⟨-, q⟩
+    · obtain ⟨q, f⟩ := Option.filter_eq_some.mp q
+      exact known_sound W h nc q f
+    · split at q
+      · obtain ⟨y, q', rfl⟩ := Option.map_eq_some'.mp q
+        exact Alu.sym_sound h (Option.filter_eq_some.mp q').1
+      · cases q
 
 end Warpdrive.Tier2

@@ -3,8 +3,8 @@ import Warpdrive.Tier2.Check
 /-! # Finding what `Plan.check` checks
 
 Untrusted. The search walks every lane through `Plan.step` and records the states it meets. Along the
-way it fills the plan's tables: who initializes each mbarrier, what lane 0 broadcasts, how many bytes a
-copy brings. A mistake here can only make `Plan.check` refuse. -/
+way it fills the plan's tables: who initializes each mbarrier, what lane 0 broadcasts, what a warp runs together,
+how many bytes a copy brings. A mistake here can only make `Plan.check` refuse. -/
 namespace Warpdrive.Tier2.Search
 open FencePolicy (Side)
 
@@ -18,7 +18,7 @@ def needs : Instr → List Nat
   | .copy a w => srcs [a.reg, w.reg]
   | .mma a b => srcs [a, b]
   | .commit a | .load _ a _ | .store a _ => srcs [a.reg]
-  | .br (some (p, _)) .. => [p]
+  | .br (some (p, _)) .. | .steer p .. => [p]
   | .cast _ a => [a]
   | _ => []
 
@@ -29,14 +29,22 @@ def defs : Instr → List Nat
   | .wait p .. => [p]
   | i => i.defs
 
-def successors (pc : Nat) : Instr → List Nat
-  | .ret | .bad _ => []
-  | .br none _ n => [n]
-  | .br (some _) _ n => [n, pc + 1]
-  | _ => [pc + 1]
+/-- Registers that a deciding branch's guard is computed from. -/
+def tracked (code : Array Instr) : List Nat := Id.run do
+  let mut out : Regs := code.foldl (fun s i => match i with | .steer p .. => s.insert p | _ => s) {}
+  let mut old := 0
+  while out.size != old do
+    old := out.size
+    for i in code.reverse do
+      match i with
+      | .alu d _ xs => if out.contains d then out := (srcs xs).foldl .insert out
+      | .cast d a => if out.contains d then out := out.insert a
+      | _ => pure ()
+  return out.toList
 
-/-- Live registers at each instruction, following only values that reach an address, a parity or a branch. -/
-partial def live (code : Array Instr) : Array Regs := go (Array.replicate (code.size + 1) {})
+/-- Live registers at each instruction, following only values that reach an address, a parity or a branch. Products
+matter in formulas alone, so other ones are not followed. -/
+partial def live (code : Array Instr) (track : List Nat) : Array Regs := go (Array.replicate (code.size + 1) {})
 where
   go (l : Array Regs) : Array Regs := Id.run do
     let mut l := l
@@ -44,8 +52,9 @@ where
     for j in [0:code.size] do
       let pc := code.size - 1 - j
       let i := code[pc]!
-      let out := (successors pc i).foldl (fun (s : Regs) n => s.union (l[n]?.getD {})) {}
+      let out := (i.successors pc).foldl (fun (s : Regs) n => s.union (l[n]?.getD {})) {}
       let use := match i with
+        | .alu d (.mad _) xs => if out.contains d && track.contains d then srcs xs else []
         | .alu d _ xs => if out.contains d then srcs xs else []
         | i => needs i
       let new := use.foldl .insert ((defs i).foldl .erase out)
@@ -76,6 +85,11 @@ def busiest (xs : List Abs) : Option Nat :=
 def bufferAt (bufs : List (Nat × Nat × Nat)) (x : Nat) : Option Nat :=
   (bufs.find? fun (o, b, d) => o ≤ x && x < o + b * d).map (·.2.1)
 
+/-- What the warp of lane `t` does next, unless another lane said so before. -/
+def agree (C : Plan) (t : Nat) (a : Abs) (x : Option (Nat × Sym)) : Plan :=
+  if (C.turn (t / 32) a.turns).isSome then C else
+  { C with turns := (C.turns ++ List.replicate (t / 32 + 1 - C.turns.length) []).modify (t / 32) ((a.turns, x) :: ·) }
+
 /-- Fill the plan's tables for the instruction a lane is about to run. `bufs`: offset, stage bytes and
 stages of every SMEM buffer of the kernel. -/
 def learn (bufs : List (Nat × Nat × Nat)) (k : Program) (C : Plan) (t pc : Nat) (a : Abs) : Plan :=
@@ -83,6 +97,11 @@ def learn (bufs : List (Nat × Nat × Nat)) (k : Program) (C : Plan) (t pc : Nat
   | some (.init x _) => match C.offset t a x with
     | .ok w => if C.words.contains w && (C.initBy.lookup w).isNone then { C with initBy := (w, t) :: C.initBy } else C
     | _ => C
+  | some .ret => agree C t a none
+  | some .meet => agree C t a (some (pc, .const 1))
+  | some (.steer p ..) => match (a.env.lookup p).bind AVal.sym? with
+    | some g => agree C t a (some (pc, g))
+    | none => C
   | some (.cast _ r) =>
     let row := C.casts.getD (t / 32) []
     if t % 32 == 0 && row.length == a.casts then match a.env.lookup r with
@@ -128,10 +147,11 @@ def lane (bufs : List (Nat × Nat × Nat)) (k : Program) (keep : Array (List Nat
 
 /-- The buffer of a TMA ring that names none: `tx` bytes per stage, placed by the first copy its producer issues. -/
 def place (k : Program) (C : Plan) (tx : Nat) : Except (Nat × Nat × String) Plan := do
-  let keep := (live k.code).map (·.toList.mergeSort)
-  -- Any address passes here; the search that follows checks the result.
+  let track := tracked k.code
+  let keep := (live k.code track).map (·.toList.mergeSort)
+  -- The stage lies past the window, so any address passes here; the search that follows checks the result.
   let base := C
-  let mut C := { C with bufs := [(0, tx)], size := 2 ^ 18, fresh := true }
+  let mut C := { C with track, bufs := [(2 ^ 18, tx)], size := 2 ^ 18, fresh := true }
   let mut worst := (0, C.producer.first, "no copy places this channel's stages")
   let mut work := #[(0, C.start C.producer.first true)]
   let mut i := 0
@@ -157,16 +177,17 @@ structure Found where
   tables : Array Table  -- lane 2t: elected, 2t + 1: not
 
 partial def run (bufs : List (Nat × Nat × Nat)) (k : Program) (C : Plan) : Except (Nat × Nat × String) Found :=
-  go (live k.code) 0
+  let track := tracked k.code
+  go { C with track } (live k.code track) 0
 where
-  go (l : Array Regs) (tries : Nat) : Except (Nat × Nat × String) Found := do
+  go (C : Plan) (l : Array Regs) (tries : Nat) : Except (Nat × Nat × String) Found := do
     let keep := l.map (·.toList.mergeSort)
-    match lanes keep with
+    match lanes C keep with
     | .ok f => .ok f
     | .error (.refused pc t why) => .error (pc, t, why)
     | .error (.counter r) =>
-      if tries > 200 then .error (0, 0, "too many counters") else go (l.map (·.erase r)) (tries + 1)
-  lanes (keep : Array (List Nat)) : Except Stop Found := do
+      if tries > 200 then .error (0, 0, "too many counters") else go C (l.map (·.erase r)) (tries + 1)
+  lanes (C : Plan) (keep : Array (List Nat)) : Except Stop Found := do
     let mut C := C
     let mut tables := #[]
     for t in [0:k.threads] do

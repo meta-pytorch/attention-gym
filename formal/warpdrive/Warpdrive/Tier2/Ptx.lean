@@ -116,6 +116,9 @@ def comparison : String → Option Cmp
   | "eq" => some .eq | "ne" => some .ne | "lt" => some .lt | "le" => some .le | "gt" => some .gt | "ge" => some .ge
   | _ => none
 
+/-- Special registers with one value in the whole CTA. -/
+def ctaWide : List String := ["%ctaid.x", "%ctaid.y", "%ctaid.z", "%nctaid.x", "%nctaid.y", "%nctaid.z", "%ntid.x", "%ntid.y", "%ntid.z"]
+
 /-- Register operations modeled exactly. -/
 def exact (n : Names) (op : String) (args : List String) : Option (List Instr) := do
   let un (f : Alu) (w : Nat) (d a : String) := do return [Instr.alu (← n.reg d) f [← n.src w a]]
@@ -130,6 +133,7 @@ def exact (n : Names) (op : String) (args : List String) : Option (List Instr) :
   | ["mov", _], [d, a] =>
     guard integer
     let w ← bits op
+    if ctaWide.contains a then return [.alu (← n.reg d) (.mov w) [.launch a]]
     if let some parts := inside "{" "}" a then
       guard (w == 64)
       let [x, y] := operands parts | none
@@ -153,6 +157,8 @@ def exact (n : Names) (op : String) (args : List String) : Option (List Instr) :
       | "shl" => bin (.shl w) w d a b (v := 32)
       | "shr" => guard (ty.startsWith "u" || ty.startsWith "b"); bin (.shr w) w d a b (v := 32)
       | _ => none
+  | ["mad", "lo", _], [d, a, b, c] => guard integer; let w ← bits op; return [.alu (← n.reg d) (.mad w) [← n.src w a, ← n.src w b, ← n.src w c]]
+  | ["mul", "lo", _], [d, a, b] => guard integer; let w ← bits op; return [.alu (← n.reg d) (.mad w) [← n.src w a, ← n.src w b, .imm 0]]
   | ["neg", _], [d, a] => guard integer; let w ← bits op; return [.alu (← n.reg d) (.sub w) [.imm 0, ← n.src w a]]
   | ["not", "pred"], [d, a] => un .pnot 1 d a
   | ["selp", _], [d, a, b, p] =>
@@ -166,6 +172,16 @@ def exact (n : Names) (op : String) (args : List String) : Option (List Instr) :
   | ["cvt", "u64", "u32"], [d, a] => un (.mov 32) 32 d a
   | ["shfl", "sync", "idx", "b32"], [d, a, "0", "31", "-1"] => return [.cast (← n.reg d) (← n.reg a)]
   | _, _ => none
+
+/-- `ld.param` from a constant address: each register gets a value of the launch. -/
+def parameter (n : Names) (op : String) (args : List String) : Option (List Instr) := do
+  guard (op.startsWith "ld.param.")
+  let [d, a] := args | none
+  let w ← bits op
+  let x ← ((← inside "[" "]" a).splitOn "+").head?
+  guard (!x.trim.startsWith "%" && (n.reg x.trim).isNone)
+  let ds := match inside "{" "}" d with | some b => operands b | none => [d]
+  (ds.mapIdx fun i r => (i, r)).filter (·.2 != "_") |>.mapM fun (i, r) => return .alu (← n.reg r) (.mov w) [.launch s!"{op} {a} {i}"]
 
 def bulkCopy (op : String) : Bool :=
   (List.range 5).any fun d => op.startsWith
@@ -212,12 +228,16 @@ def effectful (n : Names) (op : String) (args : List String) : Option (List Inst
 
 def decodeOp (n : Names) (op : String) (args : List String) : List Instr :=
   if let some is := exact n op args then is
+  else if let some is := parameter n op args then is
   else if let some is := effectful n op args then is
   else if registerOps.contains ((op.splitOn ".").head?.getD "") then
     match n.dests (args.head?.getD "") with
     | some ds => [.havoc ds]
     | none => [.bad s!"unreadable operands of {op}"]
   else [.bad s!"unmodeled instruction {op}"]
+
+/-- A lane that runs this needs the rest of its warp: PTX defines `bar.sync` as `barrier.cta.sync.aligned`. -/
+def together (op : String) : Bool := (op.splitOn ".").contains "aligned" || op.startsWith "bar.sync" || op.startsWith "bar.cta.sync"
 
 /-! ## The module -/
 
@@ -256,6 +276,8 @@ def Body.instruction (b : Body) (line : Nat) (text : String) : Except String Bod
   | "ret", [] | "exit", [] => return push [.op (if guard.isSome then .bad "guarded return" else .ret)]
   | _, _ =>
     let is := decodeOp b.names op args
+    if together op then
+      return push (if guard.isNone then .op .meet :: is.map .op else [.op (.bad s!"guarded {op}, which a warp must run together")])
     if guard.isNone then return push (is.map .op)
     -- A guarded register write may or may not happen; anything else guarded is not modeled.
     return push (is.map fun
@@ -293,6 +315,49 @@ def Body.link (b : Body) : Except String (Array Instr) :=
       | some n => .ok (.br g u n)
       | none => .error s!"line {line}: no label {l}"
 
+/-! ## Branches that decide about aligned instructions
+
+Such a branch can lead a lane past the instruction to `ret` on one side but not on the other: the instruction is
+control dependent on it. What such a branch depends on decides as well. Any other branch rejoins first,
+like the poll loop of a wait or an `elect.sync` block. -/
+
+/-- The instructions from which some path returns without running `x`. -/
+def returns (code : Array Instr) (before : Array (List Nat)) (x : Nat) : Array Bool := Id.run do
+  let mut out := Array.replicate code.size false
+  let mut work := #[]
+  for i in [0:code.size] do
+    if i != x && code[i]! == .ret then
+      out := out.set! i true
+      work := work.push i
+  while !work.isEmpty do
+    let i := work.back!
+    work := work.pop
+    for j in before[i]! do
+      if j != x && !out[j]! then
+        out := out.set! j true
+        work := work.push j
+  return out
+
+/-- Turn the deciding branches into `Instr.steer`. Every instruction must be able to return, or a path that never does
+could avoid an aligned instruction unnoticed; the error is one that cannot. -/
+def steer (code : Array Instr) : Except Nat (Array Instr) := do
+  let mut before := Array.replicate code.size []
+  for i in [0:code.size] do
+    for j in code[i]!.successors i do before := before.modify j (i :: ·)
+  if let some i := (returns code before code.size).findIdx? (!·) then throw i
+  let forks := (Array.range code.size).filter fun i => code[i]! matches .br (some _) ..
+  let mut code := code
+  let mut work := (Array.range code.size).filter fun i => code[i]! == .meet
+  while !work.isEmpty do
+    let out := returns code before work.back!
+    work := work.pop
+    for i in forks do
+      if let .br (some (p, b)) _ n := code[i]! then
+        if out.getD n false != out.getD (i + 1) false then
+          code := code.set! i (.steer p b n)
+          work := work.push i
+  return code
+
 /-- Numbered lines without comments. -/
 def lines (text : String) : List (Nat × String) :=
   ((text.splitOn "\n").mapIdx fun i s => (i + 1, (s.splitOn "//").head!.trim)).filter (!·.2.isEmpty)
@@ -313,6 +378,8 @@ def decode (text : String) : Except String Program := do
   if !(head.any (·.2 == s!".extern .shared .align 1024 .b8 {shmem}[];")) then .error "no 1 KiB-aligned dynamic SMEM window"
   let body ← (ls.drop (head.length + 1)).foldlM (fun b (k, s) => b.line k s) ({} : Body)
   if !body.closed then .error "the entry is not closed"
-  return { threads := n, code := ← body.link, source := body.items.map (·.2) }
+  let source := body.items.map (·.2)
+  let code ← (steer (← body.link)).mapError fun i => s!"line {(source.getD i (0, "")).1}: no path from here returns"
+  return { threads := n, code, source }
 
 end Warpdrive.Tier2.Ptx
