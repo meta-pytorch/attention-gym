@@ -12,6 +12,7 @@ from types import FrameType
 import cutlass
 from cutlass._mlir import ir
 
+from attn_gym.warpdrive import kernel_ir
 from attn_gym.warpdrive._copy_drain import mark_copy_drain_site
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -378,6 +379,7 @@ class Event:
     where: tuple
     open: tuple
     opted_out: bool = False
+    place: kernel_ir.Place | None = None  # in the kernel's IR
 
 
 def _region_kind(block) -> str:
@@ -474,6 +476,8 @@ class RoleTrace:
         self.teardown_skip = None  # TmemView.skip_teardown_drain's FenceSkip
         self._blocks: list = []  # (block, key, kind) of every region an event was recorded in
         self.root = current_block()
+        self.start = kernel_ir.here()
+        self.end = None  # with ``start``, where the body is in the kernel's IR; set once it is traced
 
     def where(self) -> tuple:
         """The enclosing dynamic regions of the current insertion point, outermost first."""
@@ -500,7 +504,7 @@ class RoleTrace:
             opted_out = self.opt_out("liveness", f"{what} at {site}")
         elif kind == "unbound_buffer":
             opted_out = self.opt_out("raw-buffer", f"self.buffer({data['buffer']!r}) at {site}")
-        ev = Event(kind, data, site, self.where(), tuple(self.open), opted_out)
+        ev = Event(kind, data, site, self.where(), tuple(self.open), opted_out, kernel_ir.here())
         self.events.append(ev)
         return ev
 
@@ -525,12 +529,13 @@ class RoleTrace:
         count: int | None = 1,
         order: int | None = None,
         span: bool = False,
+        index: kernel_ir.ValueRef | None = None,
     ):
         """Record a channel op. ``count``: a skip's epochs (None if dynamic), else 1;
         ``order``: the end's acquires, waits and skips before it (an acquire or wait), or the
         closing handle's (a close); ``span``: an acquire or wait that takes a span's epoch
-        without waiting."""
-        self.event("op", chan=chan, op=op, slot=slot, count=count, order=order, span=span)
+        without waiting; ``index``: a peek's ring stage in the kernel's IR."""
+        self.event("op", chan=chan, op=op, slot=slot, count=count, order=order, span=span, index=index)
 
     def channel_ops(self) -> list[Event]:
         return [ev for ev in self.events if ev.kind == "op"]

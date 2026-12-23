@@ -20,7 +20,7 @@ import cutlass
 from cutlass import Int32, Uint32, cute, pipeline
 from cutlass._mlir.dialects import llvm, nvvm
 
-from attn_gym.warpdrive import alias, fences, liveness, named, ownership, tracing
+from attn_gym.warpdrive import alias, fences, kernel_ir, liveness, named, ownership, tracing
 from attn_gym.warpdrive.alias import AliasReport, RoleEvents
 from attn_gym.warpdrive.bounds import indexing, set_checking
 from attn_gym.warpdrive.cache._key import canonical_key, module_source_digest
@@ -840,7 +840,9 @@ class WarpSpecialized(metaclass=_KernelType):
         self._ws_role_events = []  # RoleEvents of every dispatched role
         self._ws_epoch_seqs = {}  # (owned-epoch channel, role) -> RoleTrace.epoch_sequence
         self._ws_raw_barriers = {}  # barriers handed out by barrier_ptr(): last site by name
-        self._ws_raw_buffers = {}  # buffers handed out by buffer() before roles run: (channels, last site) by name
+        self._ws_raw_buffers = {}  # buffers handed out by buffer() outside the roles: (channels, last site) by name
+        self._ws_ir = None  # kernel_ir.KernelIR of a kernel that handed out a buffer
+        self._ws_ir_values = {}  # where the IR defines ("smem", buffer) tensors and ("full", channel) barrier pointers
 
     def _bind_stream(
         self, name: str, st: WorkStream, roles: list, chans: dict, cluster, scheduler_plan: SmemPlan
@@ -1270,7 +1272,7 @@ class WarpSpecialized(metaclass=_KernelType):
         before its ``begin_roles()``: the trace starts here, so a failure there leaves no reports,
         and that function is traced with the kernel's ``checked`` setting."""
         self._reset_trace()
-        with indexing(self.checked):
+        with indexing(self.checked), kernel_ir.capturing():
             yield
         self._ws_results.opt_outs += take_opt_outs()  # launch function opt-outs
 
@@ -1614,6 +1616,8 @@ class WarpSpecialized(metaclass=_KernelType):
                     )
                 bound[key] = StageBuffer(res.tensor, buf.stage_axis, buf.name)
             self._ws_buffers[name] = bound
+        self._ws_ir_values = {("smem", name): kernel_ir.ref(res.tensor.value) for name, res in resolved.items()}
+        self._ws_ir_values |= {("full", name): kernel_ir.ref(bars.value) for name, bars in self._ws_bars.items()}
 
     def buffer(self, name: str):
         """The whole tensor of ``smem_plan`` buffer ``name`` (valid after ``begin_roles``).
@@ -1734,6 +1738,7 @@ class WarpSpecialized(metaclass=_KernelType):
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
         self._finish_trace()
+        kernel_ir.capture_at_end(self)
 
     def _start_trace(self, buffer):
         """Kernel-wide trace state that makes each role's ranges: ``tracing.GlobaltimerTrace``
@@ -1882,6 +1887,7 @@ class WarpSpecialized(metaclass=_KernelType):
                 positional.append(arg)
         with tracing_role(trace):
             result = r.fn(self, *positional, **keywords)
+        trace.end = kernel_ir.here()
         if not r.raw:
             state_args = [(pname, arg) for (pname, _), arg in zip(r.params, args) if isinstance(arg, _ROLE_STATE_TYPES)]
             final = _returned_state(r, result, state_args)

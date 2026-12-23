@@ -73,6 +73,7 @@ from cutlass._mlir.dialects import llvm, scf
 from cutlass._mlir.dialects import nvvm as _nvvm
 from cutlass.cutlass_dsl import dsl_user_op, if_generate
 
+from attn_gym.warpdrive import kernel_ir
 from attn_gym.warpdrive.cluster import (
     ALL,
     MULTICAST_MODES,
@@ -402,9 +403,7 @@ class Channel:
         if self.wait not in WAIT_KINDS:
             raise ValueError(f"channel wait must be one of {WAIT_KINDS}, got {self.wait!r}")
         if self.wait != "suspend" and self.sync == "named":
-            raise ValueError(
-                f"wait={self.wait!r} selects an mbarrier wait; named channels have none"
-            )
+            raise ValueError(f"wait={self.wait!r} selects an mbarrier wait; named channels have none")
         if self.per_role:
             self._check_per_role()
         if self.turnstile is not None and not (self.named and self.rotates):
@@ -733,6 +732,7 @@ class HandleRecord(Lifetime):
     slot: int | None = None  # the Slots slot; None for a Ring stage (dynamic)
     producer: bool = False
     role: str = ""  # the role whose end opened it: its mechanism and fences close it
+    index: kernel_ir.ValueRef | None = None  # a Ring stage's index in the kernel's IR
     order: int = 0  # how many acquires/waits/skips of its end (and slot) were traced before it
     resets: int = 0  # its end's raw state accesses before it opened
     # (op, site, epochs apart) of the first later wait on its own end (and slot) whose epoch is
@@ -884,6 +884,7 @@ class Handle(_Stage):
             slot=key,
             producer=is_producer,
             role=end._role,
+            index=kernel_ir.ref(getattr(index, "value", None)),
             order=end._rec.taken(key) - 1,  # its own acquire/wait already counted
             resets=end._rec.resets,
         )
@@ -1397,9 +1398,7 @@ class _End:
         self._trace = trace
         self._bound = bound_slot
         self._state = state
-        self._wrapped = (
-            Boolean(False) if chan.wait == "reuse" and isinstance(self, ProducerEnd) else None
-        )
+        self._wrapped = Boolean(False) if chan.wait == "reuse" and isinstance(self, ProducerEnd) else None
         self._cta = cta
         self._rec = _EndRecord()
         self._views = {}  # {buffer name: StageView} registered with views()
@@ -1417,9 +1416,7 @@ class _End:
         if self._chan.fixed:
             state = Int32(values[0])
         else:
-            state = self._state.__new_from_mlir_values__(
-                values if self._wrapped is None else values[:-1]
-            )
+            state = self._state.__new_from_mlir_values__(values if self._wrapped is None else values[:-1])
         new = self._rebuilt(state, self._views)
         if self._wrapped is not None:
             new._wrapped = Boolean(values[-1])
@@ -2131,7 +2128,7 @@ class ConsumerEnd(_End):
         self._check_slot(slot, "peek")
         index, phase, label = self._current(slot)
         self._check_hold(slot, "peek")
-        self._trace.record(self._chan.name, "peek", label)
+        self._trace.record(self._chan.name, "peek", label, index=kernel_ir.ref(getattr(index, "value", None)))
         with wait_range(self._trace, f"{self._chan.name}.peek"):
             _parity_wait(self._full(index), phase, self._chan.wait, self._wait_scope())
         after_sync(self._trace, skip)

@@ -8,8 +8,10 @@ import json
 import re
 import shutil
 import warnings
+import zlib
 from collections import Counter
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +21,7 @@ pytest.importorskip("cutlass.cute")
 import cutlass
 import test_wd_sync as delta_rule
 from cutlass import cute
+from cutlass.cute.arch import inline_ptx
 from test_warpdrive_fences import Model, OtherChannelFence, RefilledRing, StoresForAsyncReader, StoresOverAccumulator
 from test_warpdrive_fences import trace as trace_model
 
@@ -39,6 +42,7 @@ from attn_gym.warpdrive import (
     certify,
     fence_async_shared,
     fences,
+    kernel_ir,
     role,
 )
 from attn_gym.warpdrive.channels import SIDES
@@ -84,16 +88,16 @@ CHANNELS = {
     "fa4_bwd": ("", "k v q do s dp ds", "lse dpsum dq dkv", ""),
     "fa4_bwd_2cta": ("", "k kt v q qt do s dp", "lse dpsum dq dkv", "ds"),
     "sparse_mla": ("bitmask final_stats work_ring", "q qv p_ready o", "s stats work_cluster work_clc", "k v"),
-    "gdn_bprop": ("", "a tinv dm u z", "sched k q v do dq dk dv", "gate beta state"),
+    "gdn_bprop": ("", "v a tinv dm u z", "sched k q do dq dk dv", "gate beta state"),
     "gdn_bprop_summary": ("a_acc", "q k tinv do_prime a_tile trip dstate dstate_in", "dout gate", ""),
-    "gdn_prefill": ("", "tinv a", "ticket v gate beta cg0 o", "kq state cg1 qs qs_scaled state_in slot0 slot1"),
+    "gdn_prefill": ("gate", "tinv a", "ticket beta cg0 o", "kq state cg1 qs qs_scaled state_in slot0 slot1"),
     "gdn_recompute": ("", "k tinv", "v sched gate ckpt", ""),
     "gdn_summary": ("", "k tinv trip_m trip_h", "v gate", ""),
     "gdn_tinv": ("", "k", "acc gate tile", ""),
     "kda_bprop": (
-        "dqk",
-        "tinv a da dm",
-        "raw state decay qk_raw state_in da_diag dstate dq dk dgate sched",
+        "da_diag dqk",
+        "raw tinv a da dm",
+        "state decay qk_raw state_in dstate dq dk dgate sched",
         "do beta dv",
     ),
     "kda_bprop_summary": ("", "raw dout tinv a trip", "beta dscale kk qk", ""),
@@ -107,6 +111,9 @@ CHANNELS = {
     "kda_recompute": ("", "restore tinv", "sched kk", "raw exchange beta ckpt"),
     "kda_summary": ("", "kr tinv", "sched kk", "raw exchange beta"),
 }
+# Refused channels. compute1 loads V into registers and releases it with no proxy fence before the next TMA fill, by
+# design (gdn_prefill.py, at the ring): PTX orders the fill after those loads only with one.
+REFUSED = {"gdn_prefill": ["v"]}
 
 
 def traced(name: str):
@@ -240,7 +247,7 @@ def test_shipped_kernels(name, record_property):
     rest = [n for n in report.channels("conditional") if n not in relay]
     found = tuple(" ".join(names) for names in (report.channels("proved"), relay, rest, report.channels("uncovered")))
     assert found == CHANNELS[name], report.describe()
-    assert not report.channels("refused"), report.describe()
+    assert report.channels("refused") == REFUSED.get(name, []), report.describe()
     for verdict in report.verdicts.values():
         assert (verdict.status == "proved") == (not verdict.detail), verdict
 
@@ -382,14 +389,35 @@ class TwoRings(Model):
         return a, b
 
 
+# Uses of a whole-buffer tensor that the kernel's IR shows under the lease of their stage, and ones it does not.
+RAW_IN_LEASE = ("no tensor", "shape", "held", "held address", "held overlap", "producer held", "late disjoint")
+RAW_ANYWHERE = (
+    *("late", "late index", "late helper", "late overlap", "late prologue", "producer late"),
+    *("after", "after prologue", "bystander prologue"),
+    *("other stage", "other stage address", "every stage", "next stage in a loop"),
+)
+
+
 class RawBuffer(Model):
-    """The reader annotates its read and releases the stage. Under ``late`` it then writes the stage through
-    ``self.buffer()``; under ``prologue`` it does so through a tensor the kernel took before the roles."""
+    """Each side annotates its access and hands the stage on. ``mode`` says what also happens through the tensor of
+    ``self.buffer()`` over both stages, or of Y, declared over X."""
 
     def __init__(self, mode: str):
         self.mode = mode
         self.smem_plan = SmemPlan()
-        self.ring = Ring(2, Threads, Threads, buffer=self.smem_plan.buffer("X", cutlass.Int32, align=128))
+        x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
+        self.smem_plan.buffer("Y", cutlass.Int32, align=128, overlaps=x)
+        self.smem_plan.buffer("Z", cutlass.Int32, align=128)
+        self.ring = Ring(2, Threads, Threads, buffer=x)
+
+    def layouts(self):
+        return dict.fromkeys("XYZ", cute.make_layout((32, 2)))
+
+    def tensor(self, ctx):
+        """The tensor of ``mode``: taken here, or before the roles under ``prologue``."""
+        if "prologue" in self.mode:
+            return ctx.x
+        return self.buffer("Y" if "overlap" in self.mode else "Z" if "disjoint" in self.mode else "X")
 
     @role(warps=0)
     @cute.jit
@@ -397,6 +425,12 @@ class RawBuffer(Model):
         for _ in cutlass.range(ctx.n, unroll=1):
             with ring.produce() as h:
                 h.access(write=True)
+                if cutlass.const_expr(self.mode == "producer held"):
+                    x = self.tensor(ctx)
+                    x[cute.arch.thread_idx()[0], h.index] = cutlass.Int32(0)
+            if cutlass.const_expr(self.mode == "producer late"):
+                x = self.tensor(ctx)
+                x[0, 0] = cutlass.Int32(0)
         return ring
 
     @role(warps=1)
@@ -405,15 +439,64 @@ class RawBuffer(Model):
         for _ in cutlass.range(ctx.n, unroll=1):
             with ring.consume() as h:
                 h.access(read=True)
-            if cutlass.const_expr(self.mode != "handle"):
-                x = self.buffer("X") if self.mode == "late" else ctx.x
+                if cutlass.const_expr(self.mode == "shape"):
+                    x = self.tensor(ctx)
+                    assert cutlass.const_expr(cute.size(x.layout) == 64)
+                if cutlass.const_expr(self.mode == "held"):
+                    x = self.tensor(ctx)
+                    if ctx.n > 1:
+                        x[cute.arch.thread_idx()[0] % 32, h.index]
+                if cutlass.const_expr(self.mode == "held address"):
+                    x = self.tensor(ctx)
+                    self.clear(x.iterator.toint() + h.index * 128)
+                if cutlass.const_expr(self.mode == "held overlap"):
+                    x = self.tensor(ctx)
+                    x[0, h.index] = cutlass.Int32(0)
+                if cutlass.const_expr(self.mode == "other stage"):
+                    x = self.tensor(ctx)
+                    x[0, 1 - h.index] = cutlass.Int32(0)
+                if cutlass.const_expr(self.mode == "other stage address"):
+                    x = self.tensor(ctx)
+                    self.clear(x.iterator.toint() + (h.index * 128 ^ 128))
+                if cutlass.const_expr(self.mode == "every stage"):
+                    x = self.tensor(ctx)
+                    for i in cutlass.range(2, unroll=1):
+                        x[0, i] = cutlass.Int32(0)
+                if cutlass.const_expr(self.mode == "next stage in a loop"):
+                    x = self.tensor(ctx)
+                    for i in cutlass.range(2, unroll=1):
+                        x[32 * i, h.index] = cutlass.Int32(0)
+            if cutlass.const_expr(self.mode in ("late", "late overlap", "late disjoint", "late prologue")):
+                x = self.tensor(ctx)
                 x[0, 0] = cutlass.Int32(0)
+            if cutlass.const_expr(self.mode == "late helper"):
+                x = self.tensor(ctx)
+                self.clear(x.iterator.toint())
+            if cutlass.const_expr(self.mode == "late index"):
+                x = self.tensor(ctx)
+                x[0, h.index] = cutlass.Int32(0)
         return ring
+
+    @cute.jit
+    def clear(self, address):
+        inline_ptx("st.shared.u32 [$0], $1;", read_only_args=[address, cutlass.Int32(0)])
+
+    @role(warps=2)
+    @cute.jit
+    def bystander(self, ctx):
+        if cutlass.const_expr(self.mode == "bystander prologue"):
+            x = self.tensor(ctx)
+            x[0, 0] = cutlass.Int32(0)
 
     @cute.kernel
     def kernel(self, n: cutlass.Int32):
         self.begin_roles(layouts=self.layouts())
-        self.run_roles(SimpleNamespace(n=n, x=self.buffer("X") if self.mode == "prologue" else None))
+        x = self.buffer("X") if "prologue" in self.mode else None
+        self.run_roles(SimpleNamespace(n=n, x=x))
+        if cutlass.const_expr(self.mode == "after"):
+            self.buffer("X")[0, 0] = cutlass.Int32(0)
+        if cutlass.const_expr(self.mode == "after prologue"):
+            x[0, 0] = cutlass.Int32(0)
 
 
 class RetiredFill(RefilledRing):
@@ -487,9 +570,8 @@ OPERAND = "async_relay mma_reuse"
         (lambda: RefilledRing((), "unannotated"), "conditional", WARP_FILL, "compute runs fence.proxy.async before"),
         (lambda: RefilledRing((), "opted_out"), "conditional", WARP_FILL, "compute runs fence.proxy.async before"),
         (lambda: RefilledRing((), "raw_release"), "conditional", WARP_FILL, "compute signals ring itself"),
-        (lambda: RawBuffer("handle"), "proved", "", ""),
-        (lambda: RawBuffer("late"), "conditional", "raw_buffer", ""),
-        (lambda: RawBuffer("prologue"), "conditional", "raw_buffer", ""),
+        *((partial(RawBuffer, mode), "proved", "", "") for mode in RAW_IN_LEASE),
+        *((partial(RawBuffer, mode), "conditional", "raw_buffer", "") for mode in RAW_ANYWHERE),
         (lambda: StoresForAsyncReader(Umma, None), "conditional", OPERAND, ""),
         (lambda: StoresForAsyncReader(Umma, ()), "refused", "", "write: producer signal at .*still owing smem_async"),
         (
@@ -573,9 +655,23 @@ def test_models(model, status, keys, detail):
 def test_a_theorem_states_its_assumptions():
     """The policy is in the theorem, not only in the report. A fill that the TMA check verified is no premise."""
     report = certify.check_kernel(traced("gemm"))
-    assert premises(report.verdicts["ab"])[0] == {"async_relay", "mma_reuse", "raw_buffer"}
+    assert premises(report.verdicts["ab"])[0] == {"async_relay", "mma_reuse"}
     assert "theorem ch_ab : Certified {asyncRelay := true, mmaReuse := true} ch_ab.view" in report.lean
     assert "theorem ch_acc : Certified {} ch_acc.view" in report.lean
+
+
+@pytest.mark.parametrize("damage", ["missing", "unreadable", "unplaced"])
+def test_without_the_ir_every_whole_buffer_tensor_is_a_premise(damage):
+    op = RawBuffer("held")
+    trace_model(op)
+    assert certify.check_kernel(op).channels("proved") == ["ring"]
+    if damage == "missing":
+        op._ws_ir = None
+    else:
+        old, new = ("wd.mark", "gone") if damage == "unplaced" else ('"scf.for"', '"scf.parallel"')
+        assert old in op._ws_ir.text
+        op._ws_ir = kernel_ir.KernelIR(zlib.compress(op._ws_ir.text.replace(old, new).encode()))
+    assert premises(certify.check_kernel(op).verdicts["ring"])[0] == {"raw_buffer"}
 
 
 def test_a_refusal_leaves_the_other_channels_alone():

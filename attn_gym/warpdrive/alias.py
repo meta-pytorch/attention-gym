@@ -190,6 +190,7 @@ class RoleEvents:
     raw: bool
     events: list
     item_key: int | None
+    span: tuple = (None, None)  # the kernel_ir.Place where its body starts, and where it ends
 
     @cached_property
     def raw_state_channels(self) -> set[str]:
@@ -204,7 +205,7 @@ class RoleEvents:
     @classmethod
     def from_trace(cls, trace, ri) -> RoleEvents:
         item = trace.block_key(trace.item_block) if trace.item_block is not None else None
-        return cls(ri.name, tuple(ri.warps), ri.raw, list(trace.events), item)
+        return cls(ri.name, tuple(ri.warps), ri.raw, list(trace.events), item, (trace.start, trace.end))
 
 
 @dataclass
