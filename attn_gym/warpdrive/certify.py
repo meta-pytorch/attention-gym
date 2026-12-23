@@ -17,6 +17,7 @@ process; a cached build has no trace.
 
 from __future__ import annotations
 
+import bisect
 import functools
 import json
 import re
@@ -27,7 +28,7 @@ from itertools import combinations
 from pathlib import Path
 from typing import Literal
 
-from attn_gym.warpdrive import alias, fences
+from attn_gym.warpdrive import alias, fences, raw_use
 from attn_gym.warpdrive.channels import SIDES, Threads, Tma, Umma, Warps
 from attn_gym.warpdrive.protocol import ProtocolError
 
@@ -326,6 +327,7 @@ class _Translator:
         self.work_rings = {st._channel_name(name, "ring") for name, st in kernel._ws_streams.items()}
         self.assumed: dict[int, dict[str, None]] = {v: {} for v in range(len(self.slots))}  # premises, by view
         self.tmem, self.unleased = self._attribute_tmem()
+        self.raw_uses, self.loose = self._attribute_raw_uses()
 
     def certificate(self) -> Certificate:
         bodies = [(ri, [] if ri.raw else self._body(ri, role)) for ri, role in self.roles]
@@ -395,6 +397,76 @@ class _Translator:
             if a := next(stray, None):
                 self.uncovered[chan.name] = f"{a.role.name} touches TMEM {a.storage[1]} at {a.site} without holding it"
         return handed, unleased
+
+    def _attribute_raw_uses(self) -> tuple[dict, dict]:
+        """The accesses through ``self.buffer()`` tensors over covered channels.
+
+        ``{role: [(event, use)]}`` holds each one that runs, by the kernel's IR, while its role holds the stage it
+        addresses, as an operation just before the event at that index. ``{(channel, buffer): [why]}`` says why others
+        may be anywhere.
+        """
+        outside = self.kernel._ws_raw_buffers
+        taken = [(channel, name) for name, (channels, _) in outside.items() for channel in channels]
+        for _, role in self.roles:
+            for ev in role.events:
+                if ev.kind == "raw_buffer":
+                    taken += [(channel, ev.data["buffer"]) for channel in ev.data["channels"]]
+        taken = [key for key in dict.fromkeys(taken) if key[0] not in self.uncovered]
+        if not taken:
+            return {}, {}
+        uses = raw_use.scan(self.kernel)
+        if uses is None:
+            return {}, {key: ["the kernel's IR was not kept"] for key in taken}
+        traces = [(ri, _Trace(uses, role)) for ri, role in self.roles]
+        placed: dict[str, list[tuple[int, Op]]] = {}
+        loose: dict[tuple[str, str], list[str]] = {}
+        for channel, buffer in taken:
+            chan = self.kernel._ws_chans[channel]
+            why: dict[str, None] = {}
+            for site in uses.sites.get(buffer, ()):
+                what = f"{'' if site.access else 'unknown '}{site.op.name}"
+                running = [(ri, trace) for ri, trace in traces if trace.runs(site)]
+                if not running:
+                    why[f"{what} outside the roles"] = None
+                for ri, trace in running:
+                    if any(ri is r for side in SIDES for r, _ in chan.bound(side)):
+                        ops, held = self._leased_uses(uses, site, chan, buffer, trace)
+                        if ops:
+                            placed.setdefault(ri.name, []).extend(ops)
+                        else:
+                            lease = "at a stage it is not shown to hold" if held else "outside its leases"
+                            why[f"{what} in {ri.name} {lease}"] = None
+                    elif buffer in outside or not trace.takes(buffer):  # else a boundary
+                        why[f"{what} in {ri.name}, which does not bind {channel}"] = None
+            if why:
+                loose[channel, buffer] = list(why)
+        return placed, loose
+
+    def _leased_uses(self, uses, site, chan, buffer: str, trace) -> tuple[list[tuple[int, Op]], bool]:
+        """``site`` under each lease of ``chan`` that may cover it, or none; and whether the role holds a stage there."""
+        k, where = trace.at(site)
+        held = [(h, index) for h, index in trace.held(k, site) if h.chan is chan]
+        ops = []
+        for h in self._holders(uses, site, held, buffer):
+            if (v := self._id(chan, h.slot)) is None:
+                return [], True
+            effect, text = Effect("smem", *site.access), f"{site.op.name} on {buffer}"
+            ops.append((k, Op("use", text, where, view=v, side=_side(h), handle=h, effect=effect)))
+        return ops, bool(held)
+
+    def _holders(self, uses, site, held: list[tuple], buffer: str) -> list:
+        """The handles of one channel that hold what ``site``, a known access, touches through ``buffer``."""
+        if site.access is None or not held:
+            return []
+        chan, smem = held[0][0].chan, self.kernel._ws_results.smem
+        # An overlapping buffer has to be split into stages as the channel's own is.
+        names = {buffer, *(b.name for b in chan.buffers.values() if alias.smem_overlap(self.kernel, b.name, buffer))}
+        strides = {smem[name].stage_stride for name in names}
+        stride = strides.pop() if len(strides) == 1 else None
+        holders = uses.holders(site, held, stride, chan.n)
+        if site.access == ("tma", True) and not all(uses.completes(site, h, chan.name) for h in holders):
+            return []
+        return holders
 
     def _tmem_payload(self, v: int) -> bool:
         """Whether view ``v`` hands over TMEM columns that no access under it names."""
@@ -468,7 +540,26 @@ class _Translator:
         stores: dict[int, Op] = {}  # bulk stores annotated but not yet in a committed group, by view
         edges: dict[str, list[tuple[int, list[Op]]]] = {"open": [], "close": []}  # spans' waits and signals, by view
         previewed: set[int] = set()  # views with a peek that no wait has adopted
+        raw_uses = sorted(self.raw_uses.get(ri.name, ()), key=lambda use: use[0])
+        # A bulk store and the ones after it may be committed on branches whose relation the trace does not show: unless
+        # it is annotated, its handle's signal finds it unfinished.
+        unfinished = {
+            id(op.handle)
+            for _, op in raw_uses
+            if op.effect == BULK_READ and BULK_READ not in annotated.get(id(op.handle), ())
+        }
+        raw_uses = [(k, op) for k, op in raw_uses if op.effect != BULK_READ or id(op.handle) not in unfinished]
+        for _, op in raw_uses:
+            annotated.setdefault(id(op.handle), set()).add(op.effect)
+
+        def place_raw_uses(before: int) -> None:
+            while raw_uses and raw_uses[0][0] <= before:
+                _, op = raw_uses.pop(0)
+                self._check_agent(ri, op.handle, op.effect, op.site)
+                ops.append(op)
+
         for i, ev in enumerate(role.events):
+            place_raw_uses(i)
             d, at = ev.data, {"site": ev.site, "where": ev.where}
             if ev.kind == "op" and d["op"] == "peek":
                 if (v := self._id(self.kernel._ws_chans[d["chan"]], d["slot"])) is not None:
@@ -486,7 +577,8 @@ class _Translator:
                         previewed.discard(v)
                 else:
                     stores.pop(v, None)
-                    new = self._closing(ri, v, ev, annotated.get(id(h), set()), id(h) in raw)
+                    seen = annotated.get(id(h), set())
+                    new = self._closing(ri, v, ev, seen, id(h) in raw, id(h) in unfinished)
                     edge = d["once"] == "last"
                 ops += new
                 if edge:
@@ -499,10 +591,7 @@ class _Translator:
                     if v is None or (access.handle is None and v not in handed):
                         continue
                     for effect in _effects(ev):
-                        if effect.agent == "threads" and h.chan.mechanism(_side(h), ri.role) is Umma:
-                            self.uncovered[h.chan.name] = (
-                                f"{ri.name} loads or stores at {ev.site} but signals with one elected tcgen05.commit"
-                            )
+                        self._check_agent(ri, h, effect, ev.site)
                         use = Op("use", view=v, side=_side(h), handle=h, effect=effect, **at)
                         use.optional, use.unseen = bool(d.get("warps")), ev.opted_out
                         if effect == BULK_READ:
@@ -526,6 +615,7 @@ class _Translator:
                 ops.append(Op("fence", fence=".bulkCommit", **at))
             elif ev.kind == "bulk_wait":
                 ops.append(Op("fence", fence=f".bulkWait {d['n']}", **at))
+        place_raw_uses(len(role.events))
         for _, wait in edges["open"]:
             _hoist_wait(ops, wait)
         last = [op for _, signal in edges["close"] for op in signal]
@@ -536,7 +626,13 @@ class _Translator:
                 )
         return ops
 
-    def _closing(self, ri, v: int, ev, annotated: set[Effect], raw: bool) -> list[Op]:
+    def _check_agent(self, ri, handle, effect: Effect, site: str) -> None:
+        if effect.agent == "threads" and handle.chan.mechanism(_side(handle), ri.role) is Umma:
+            self.uncovered[handle.chan.name] = (
+                f"{ri.name} loads or stores at {site} but signals with one elected tcgen05.commit"
+            )
+
+    def _closing(self, ri, v: int, ev, annotated: set[Effect], raw: bool, unfinished: bool) -> list[Op]:
         """A close: what the role may still access, the signal's fences, then the signal."""
         chan, _ = self.slots[v]
         h, side = ev.data["handle"], _side(ev.data["handle"])
@@ -548,8 +644,10 @@ class _Translator:
             self.assumed[v][f"{ri.name} passes the raw views it takes only to MMAs"] = None
         payload = self._payload(v, side, ri)
         generic = GENERIC_WRITE if side == "producer" else GENERIC_READ
-        if not raw and (annotated or not ev.data["fenced"]):  # annotated, or consumed unread
+        if not raw and (annotated or unfinished or not ev.data["fenced"]):  # annotated, or consumed unread
             payload = [e for e in payload if e not in (generic, *annotated)]
+        if unfinished and BULK_READ not in payload:
+            payload.append(BULK_READ)
         owned = chan.internal or chan.name in self.work_rings  # the layer's own loads
         generic_fill = any(m in (Threads, Warps) for m in chan.mechanisms("producer"))
         if GENERIC_READ in payload and BULK_READ not in payload and generic_fill and not owned:
@@ -616,7 +714,8 @@ class _Translator:
         return (f"tma_fill_unverified: {fills} (TMA check: {found})",)
 
     def _raw_buffers(self, chan) -> tuple[str, ...]:
-        """The premise for each ``self.buffer()`` tensor over the channel's stages that its roles may use."""
+        """The premise for each ``self.buffer()`` tensor over the channel's stages with an access that the kernel's
+        IR does not show under the lease of its stage."""
         taken = [
             (role.name, ev.data["buffer"], ev.site)
             for _, role in self.roles
@@ -631,8 +730,9 @@ class _Translator:
         return tuple(
             dict.fromkeys(
                 f"raw_buffer: {who} touches self.buffer({name!r}), taken at {site}, only as its accesses under "
-                f"{chan.name}'s handles say"
+                f"{chan.name}'s handles say (not shown: {'; '.join(self.loose[chan.name, name])})"
                 for who, name, site in taken
+                if (chan.name, name) in self.loose
             )
         )
 
@@ -663,6 +763,56 @@ class _Translator:
                 elif ev.kind == "unbound_buffer":
                     out.append(f"smem {ev.data['buffer']}: {ri.name} at {ev.site} does not bind its channel")
         return list(dict.fromkeys(out))
+
+
+class _Trace:
+    """One role's events against the kernel's IR."""
+
+    def __init__(self, uses: raw_use.RawUses, role):
+        self.uses = uses
+        self.events = role.events
+        self.places = [uses.position(ev.place) for ev in role.events]
+        if self.places != sorted(self.places):
+            raise CertificateError(f"{role.name}: its events are out of order in the kernel's IR")
+        # The event-bearing regions; the innermost around a use is the one that starts last.
+        self.regions = {uses.region(ev.place): ev.where for ev in role.events}
+        start, end = role.span
+        self.span = (uses.position(start), uses.position(end))
+
+    def runs(self, site: raw_use.Site) -> bool:
+        return self.span[0] < site.op.position < self.span[1]
+
+    def takes(self, buffer: str) -> bool:
+        return any(ev.kind == "unbound_buffer" and ev.data["buffer"] == buffer for ev in self.events)
+
+    def at(self, site: raw_use.Site) -> tuple[int, tuple]:
+        """How many events precede the site, and the innermost regions around it that an event names."""
+        at = site.op.position
+        holding = [r for r in self.regions if r[0] < at < r[1]]
+        return bisect.bisect(self.places, at), self.regions[max(holding)] if holding else ()
+
+    def held(self, k: int, site: raw_use.Site) -> list[tuple]:
+        """The stages ``site`` may touch before event ``k``: each open handle with its stage's index, and, for a peek in
+        the site's own trip, the handle of the wait that adopts it with the index it peeked at."""
+        out: list[tuple] = []
+        peeks: dict[tuple, object] = {}
+        for ev in self.events[:k]:
+            h = ev.data.get("handle")
+            if ev.kind == "open":
+                out.append((h, h.index))
+                if not h.producer:
+                    peeks.pop((h.chan.name, h.slot), None)
+            elif ev.kind == "close":
+                out = [(other, index) for other, index in out if other is not h]
+            elif ev.kind == "op" and ev.data["op"] == "peek":
+                slot = ev.data["slot"]
+                peeks[ev.data["chan"], slot if isinstance(slot, int) else None] = ev
+        for (chan, slot), ev in peeks.items():
+            waits = (e.data["handle"] for e in self.events[k:] if e.kind == "open" and not e.data["handle"].producer)
+            wait = next((h for h in waits if (h.chan.name, h.slot) == (chan, slot)), None)
+            if wait is not None and self.uses.runs_once_in(site, ev.place):
+                out.append((wait, ev.data["index"]))
+        return out
 
 
 def _hoist_wait(ops: list[Op], wait: list[Op]) -> None:
