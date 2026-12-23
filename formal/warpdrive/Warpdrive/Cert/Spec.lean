@@ -200,7 +200,7 @@ def Awaits (d : Nat) (s : Side) (m n : Nat) : Prop :=
 
 /-- **The grant premise**, the one fact taken from the barrier primitive: when `p`'s wait for
 epoch `n` passes, every opposite lane that owns the awaited epoch and signals `p`'s CTA has
-closed it. `Cert/Grant.lean` derives it from per-word arrival and phase facts. -/
+closed it. `Cert/Compose.lean` proves it for roles coupled to their barrier words. -/
 def Grant (V : View) (tr : List Event) (s : Side) (p : Part) (n : Nat) : Prop :=
   ∀ q m, Awaits V.chan.depth s m n → V.owns s.flip q m → p.cta ∈ V.chan.sent s.flip q.cta →
     ∃ x ∈ tr, x.act = .close s.flip ∧ x.who = q ∧ x.epoch = m
@@ -298,17 +298,18 @@ def Chan.asyncSignal (c : Chan) (f : Event) : Bool :=
 
 /-- Whether the order of a lane's operations orders `e` before `f` in PTX. Asynchronous effects are
 "not part of the program order" (§8.9.1.1). One is followed only by its completion: the signal of
-its own lease, or a bulk wait for its group. An asynchronous signal is preceded by those effects only. -/
+its own lease, or a bulk wait for its group. An asynchronous signal precedes nothing in its lane. It is preceded by
+those effects and, with `asyncRelay`, by its lane's earlier synchronous steps. -/
 def Follows (P : Policy) (V : View) (tr : List Event) (e f : Event) : Prop :=
   (e.async = false ∧ V.chan.asyncSignal e = false ∧ (P.asyncRelay = true ∨ V.chan.asyncSignal f = false)) ∨
   (e.async = true ∧ V.chan.asyncSignal f = true ∧ f.epoch = e.epoch ∧ ∃ s x, e.act = .use s x ∧ f.act = .close s) ∨
   ((∃ s x, e.act = .use s x ∧ x.isBulkRead = true) ∧ Drained tr e f)
 
-/-- Happens-before through this channel alone. Without `asyncRelay` no path passes through an
-asynchronous effect: §8.9.1.1 orders the effect after its issuer's earlier instructions, and its
-completion after the effect, but the completion "does not transitively establish ordering with
-respect to prior instructions from the issuing thread". With it, a signal of any mechanism extends
-the order of its lane. The two differ where an MMA or a fill stands between two accesses. -/
+/-- Happens-before through this channel alone. No path passes through an asynchronous effect: §8.9.1.1
+orders the effect after its issuer's earlier instructions, and its completion after the effect, but the
+completion "does not transitively establish ordering with respect to prior instructions from the
+issuing thread". `asyncRelay` assumes that order for the signal alone: a wait that observes an asynchronous
+signal is then also after what its lane did before signalling. -/
 inductive HB (P : Policy) (V : View) (generic : Bool) (tr : List Event) : Event → Event → Prop where
   | po {e f} : e ∈ tr → f ∈ tr → e.who = f.who → e.time < f.time → Follows P V tr e f →
       HB P V generic tr e f
