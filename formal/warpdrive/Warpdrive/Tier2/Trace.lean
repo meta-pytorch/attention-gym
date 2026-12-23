@@ -182,8 +182,8 @@ theorem fit {k : Program} (ok : C.ok k = true) (leader : ∀ w, l.leader w / 32 
   unfold Plan.ok at ok
   simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, List.all_eq_true, Bool.not_eq_true', beq_iff_eq,
     bne_iff_ne, Bool.or_assoc] at ok
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨dp, sp⟩, sc⟩, rl⟩, lp⟩, lc⟩, sep⟩, mp⟩, mc⟩, t1⟩, t2⟩, t3⟩, t4⟩, ap⟩, -⟩, dj⟩, pt⟩, sp'⟩,
-    fd⟩, tm⟩, it⟩, ws⟩, ck⟩ := ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨dp, sp⟩, sc⟩, rl⟩, lp⟩, lc⟩, sep⟩, mp⟩, mc⟩, t1⟩, t2⟩, t3⟩, t4⟩, ap⟩, -⟩, dj⟩, pt⟩, sp'⟩,
+    fd⟩, tm⟩, -⟩, it⟩, ws⟩, ck⟩ := ok
   have sd : ∀ s, C.view.chan.seats s = [⟨(C.crew s).role, 0, 1, (C.crew s).mech⟩] := by
     intro s
     have one : ∀ (c : Crew) (x : List Cert.Seat), (match x with
