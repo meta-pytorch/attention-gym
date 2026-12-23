@@ -11,6 +11,7 @@ and payload cells the clauses V1 and V2 speak about, and under which named assum
 Over-approximations, each of which only adds behaviors or conflicts:
 
 * registers start arbitrary, and an instruction decoded as `havoc` writes arbitrary values;
+* a load returns an arbitrary value, unless `Launch.steady` ties it to what the rest of the warp reads;
 * lanes interleave freely; `elect.sync` and `barrier.sync` make nobody wait and order nothing;
 * the CTA's TMEM allocation is one cell, which every `tcgen05.ld` and `tcgen05.mma` touches.
 
@@ -55,13 +56,18 @@ inductive Instr where
   | alu (d : Nat) (op : Alu) (args : List Src)
   /-- A register operation whose results are left arbitrary, e.g. a load from global memory. -/
   | havoc (ds : List Nat)
+  /-- A register operation the semantics does not interpret: `d` is some function `f` of the operands. -/
+  | app (d : Nat) (f : String) (x y z : Src)
+  /-- A load from global memory. -/
+  | fetch (ds : List Nat) (a : Addr)
   | nop
   | ret
   /-- `guard = (p, b)`: taken when `p` is `b`. `uni`: written `bra.uni`. -/
   | br (guard : Option (Nat × Bool)) (uni : Bool) (target : Nat)
   /-- The start of an `.aligned` instruction (`bar.sync` is one): every lane of the warp runs it, together. -/
   | meet
-  /-- A branch taken when `p` is `b`, on which it depends whether a lane reaches some `meet`. -/
+  /-- A branch taken when `p` is `b`, on which it depends whether a lane reaches some `meet` or what the guard of such
+  a branch is made of. -/
   | steer (p : Nat) (b : Bool) (target : Nat)
   | sync
   | elect (ds : List Nat) (p : Nat)
@@ -72,13 +78,17 @@ inductive Instr where
   | arrive (ds : List Nat) (w : Addr) (n : Src)
   | expect (ds : List Nat) (w : Addr) (bytes : Src)
   | copy (dst w : Addr)
-  /-- `a`, `b`: the SMEM operand descriptors. -/
-  | mma (a b : Src)
+  /-- A bulk copy out of SMEM. -/
+  | bulkStore (src : Addr)
+  /-- `a`, `b`: the SMEM operand descriptors, twice the same if the other operand is in TMEM. `mn`: the
+  instruction descriptor makes an operand MN-major. -/
+  | mma (a b : Src) (mn : Bool)
   | commit (w : Addr)
   | fence (k : Kind)
   /-- `tcgen05.fence::after_thread_sync`, or `::before_thread_sync`. -/
   | tfence (after : Bool)
   | tmemLoad (ds : List Nat)
+  | tmemStore
   | load (ds : List Nat) (a : Addr) (n : Nat)
   | store (a : Addr) (n : Nat)
   /-- Anything the decoder does not model. Reaching it is undefined. -/
@@ -106,12 +116,21 @@ structure Launch where
   base : Nat
   /-- The lane each warp's `elect.sync` picks: the same one every time (PTX ISA 9.5 §9.7.15.15). -/
   leader : Nat → Nat
-  /-- Bytes the copy at a program counter writes: its tensor map's box. -/
+  /-- Bytes the copy at a program counter moves: its tensor map's box. -/
   bytes : Nat → Nat
   /-- Extents of the A and B operands of the MMA at a program counter. -/
   span : Nat → Nat × Nat
   /-- The values `Src.launch` names. -/
   fixed : String → Nat
+  /-- The functions `Instr.app` names. -/
+  fn : String → Nat → Nat → Nat → Nat
+  /-- What lane 0 of a warp broadcasts, by warp and position. A launch fixes it ahead of the run, and a broadcast of
+  another value does not run. A claim about every launch covers every run, since one launch foresees it. -/
+  air : Nat → Nat → Nat
+  /-- The lanes of a warp that run the same load from the same address after the same turns read the same value: `read`,
+  by warp, turns, loads since the last turn, program counter and address. -/
+  steady : Bool
+  read : Nat → List (Nat × Bool) → Nat → Nat → Nat → Nat
 
 /-- An aligned instruction a lane ran, or a branch that decides about one with whether its guard held. -/
 abbrev Turn := Nat × Bool
@@ -129,6 +148,8 @@ structure Lane where
   loaded : Bool := false
   /-- In order. -/
   turns : List Turn := []
+  /-- Loads from global memory and SMEM since the last turn. -/
+  reads : Nat := 0
 
 /-- An mbarrier: completed phases, arrivals to the current one, and bytes it still expects. A zero
 `count` means it was never initialized. -/
@@ -153,14 +174,16 @@ inductive Act where
   | load (a n : Nat)
   | store (a n : Nat)
   | tmemLoad
+  | tmemStore
   | copy (a n w : Nat)
+  | bulkStore (a n : Nat)
   | mma (a na b nb : Nat)
   | commit (w : Nat)
   deriving DecidableEq
 
 /-- Instructions whose effect happens later. -/
 def Act.async : Act → Bool
-  | .copy .. | .mma .. | .commit _ => true
+  | .copy .. | .bulkStore .. | .mma .. | .commit _ => true
   | _ => false
 
 /-- The barrier an asynchronous effect signals. -/
@@ -185,8 +208,6 @@ structure State where
   launch : Launch
   lane : Nat → Lane
   word : Nat → Word := fun _ => {}
-  /-- What lane 0 of each warp has broadcast. -/
-  sent : Nat → List Nat := fun _ => []
   flight : List Flight := []
   now : Nat := 0
 
@@ -223,7 +244,8 @@ def Alu.eval : Alu → List Nat → Nat
   | .pxor, [x, y] => ofBool ((x != 0) != (y != 0))
   | .pnot, [x] => ofBool (x == 0)
   | .sel, [x, y, p] => if p ≠ 0 then x else y
-  | .cmp c s w, [x, y] => ofBool (c.holds (if s then toInt w x else (x % 2 ^ w : Nat)) (if s then toInt w y else (y % 2 ^ w : Nat)))
+  | .cmp c s w, [x, y] => ofBool (c.holds (if s then toInt w x else (x % 2 ^ w : Nat))
+      (if s then toInt w y else (y % 2 ^ w : Nat)))
   | .lo, [x] => x % 2 ^ 32
   | .hi, [x] => x / 2 ^ 32 % 2 ^ 32
   | .pack, [x, y] => x % 2 ^ 32 + 2 ^ 32 * (y % 2 ^ 32)
@@ -234,21 +256,34 @@ def Lane.put (q : Lane) (d v : Nat) : Lane := { q with pc := q.pc + 1, reg := fu
 /-- `q'` is `q` one instruction later with arbitrary values in `ds`. -/
 def Havoc (ds : List Nat) (q q' : Lane) : Prop :=
   q'.pc = q.pc + 1 ∧ q'.syncs = q.syncs ∧ q'.casts = q.casts ∧ (∀ r, r ∉ ds → q'.reg r = q.reg r) ∧
-    q'.waited = q.waited ∧ q'.loaded = q.loaded ∧ q'.turns = q.turns
+    q'.waited = q.waited ∧ q'.loaded = q.loaded ∧ q'.turns = q.turns ∧ q'.reads = q.reads
+
+/-- `q` after another turn, at `n`. -/
+def Lane.turn (q : Lane) (d : Bool) (n : Nat) : Lane := { q with pc := n, turns := q.turns ++ [(q.pc, d)], reads := 0 }
+
+/-- `q` after a broadcast of `v`, which is a turn. -/
+def Lane.cast (q : Lane) (d v : Nat) : Lane :=
+  { q.put d v with turns := q.turns ++ [(q.pc, true)], reads := 0, casts := q.casts + 1 }
+
+/-- What a load of lane `t` from `a` into `ds` took `q` to. Of a vector's elements nothing is said. -/
+def Launch.Reads (l : Launch) (t : Nat) (ds : List Nat) (a : Addr) (q q' : Lane) : Prop :=
+  l.steady = true → ∀ d, ds = [d] → q'.reg d = l.read (t / 32) q.turns q.reads q.pc (a.reg.eval l t q + a.disp)
 
 /-- Instructions that touch only their lane. A timed wait may always time out. -/
 inductive Local (l : Launch) (t : Nat) : Instr → Lane → Lane → Prop where
   | alu {d op xs q} : Local l t (.alu d op xs) q (q.put d (op.eval (xs.map (Src.eval l t q))))
   | havoc {ds q q'} : Havoc ds q q' → Local l t (.havoc ds) q q'
+  | app {d f x y z q} : Local l t (.app d f x y z) q (q.put d (l.fn f (x.eval l t q) (y.eval l t q) (z.eval l t q)))
+  | fetch {ds a q q'} : Havoc ds q q' → l.Reads t ds a q q' → Local l t (.fetch ds a) q { q' with reads := q.reads + 1 }
   | nop {q} : Local l t .nop q { q with pc := q.pc + 1 }
   | after {q} : Local l t (.tfence true) q { q with pc := q.pc + 1, waited := [] }
   | before {q} : Local l t (.tfence false) q { q with pc := q.pc + 1, loaded := false }
   | goto {u n q} : Local l t (.br none u n) q { q with pc := n }
   | jump {p b u n q} : decide (q.reg p ≠ 0) = b → Local l t (.br (some (p, b)) u n) q { q with pc := n }
   | fall {p b u n q} : decide (q.reg p ≠ 0) ≠ b → Local l t (.br (some (p, b)) u n) q { q with pc := q.pc + 1 }
-  | meet {q} : Local l t .meet q { q with pc := q.pc + 1, turns := q.turns ++ [(q.pc, true)] }
+  | meet {q} : Local l t .meet q (q.turn true (q.pc + 1))
   | steer {p b n q} : Local l t (.steer p b n) q
-      { q with pc := if decide (q.reg p ≠ 0) = b then n else q.pc + 1, turns := q.turns ++ [(q.pc, decide (q.reg p ≠ 0))] }
+      (q.turn (decide (q.reg p ≠ 0)) (if decide (q.reg p ≠ 0) = b then n else q.pc + 1))
   | elect {ds p q q'} : Havoc (p :: ds) q q' → q'.reg p = (if l.leader (t / 32) = t then 1 else 0) →
       Local l t (.elect ds p) q q'
   | timeout {p w x q} : Local l t (.wait p w x) q (q.put p 0)
@@ -265,24 +300,36 @@ def operandOff (l : Launch) (v : Nat) : Nat := operand v - l.base
 /-- Where in its first atom the operand starts. -/
 def inAtom (v : Nat) : Nat := 16 * (v % 2 ^ 14) % 1024
 /-- One MMA reads 32 bytes along K of each 128-byte row (`GemmOperand.md`). If the first slice, at byte `x` of its
-atom, is not in row 0, some row of every atom falls into the next one, and at the end past the atoms `operand` counts. -/
-def OffRow (x : Nat) : Prop := 128 < x + 32
-instance (x : Nat) : Decidable (OffRow x) := inferInstanceAs (Decidable (128 < x + 32))
+atom, is not in row 0, some row of every atom falls into the next one, and at the end past the atoms `operand` counts.
+Of an MN-major operand it reads whole rows, so that one must start with its atom. -/
+def OffRow (mn : Bool) (x : Nat) : Prop := if mn then x ≠ 0 else 128 < x + 32
+instance (mn : Bool) (x : Nat) : Decidable (OffRow mn x) := by unfold OffRow; infer_instance
 
 /-- The instructions that leave more than registers behind, other than the barrier's own. -/
 def Instr.act (l : Launch) (t : Nat) (q : Lane) : Instr → Option Act
   | .copy d w => some (.copy (d.off l t q) (l.bytes q.pc) (w.off l t q))
-  | .mma a b => some (.mma (operandOff l (a.eval l t q)) (l.span q.pc).1 (operandOff l (b.eval l t q)) (l.span q.pc).2)
+  | .bulkStore a => some (.bulkStore (a.off l t q) (l.bytes q.pc))
+  | .mma a b _ => some (.mma (operandOff l (a.eval l t q)) (l.span q.pc).1 (operandOff l (b.eval l t q)) (l.span q.pc).2)
   | .commit w => some (.commit (w.off l t q))
   | .fence k => some (.fence k)
   | .tmemLoad _ => some .tmemLoad
+  | .tmemStore => some .tmemStore
   | .load _ a n => some (.load (a.off l t q) n)
   | .store a n => some (.store (a.off l t q) n)
   | _ => none
 
+/-- Whether it is a generic access to TMEM. -/
 def Instr.loads : Instr → Bool
-  | .tmemLoad _ => true
+  | .tmemLoad _ | .tmemStore => true
   | _ => false
+
+def Instr.reads : Instr → Nat
+  | .load .. => 1
+  | _ => 0
+
+def Instr.Steady (l : Launch) (t : Nat) (q q' : Lane) : Instr → Prop
+  | .load ds a _ => l.Reads t ds a q q'
+  | _ => True
 
 def Instr.defs : Instr → List Nat
   | .tmemLoad ds | .load ds _ _ | .arrive ds _ _ | .expect ds _ _ => ds
@@ -311,7 +358,7 @@ def State.set (s : State) (w : Nat) (v : Word) : State :=
 /-- An MMA completes after the earlier MMAs of its lane, and a commit signals after them. -/
 def State.ready (s : State) (f : Flight) : Prop :=
   match f.act with
-  | .copy .. => True
+  | .copy .. | .bulkStore .. => True
   | _ => ∀ g ∈ s.flight, g.tid = f.tid → g.pos < f.pos → ∀ a na b nb, g.act ≠ .mma a na b nb
 
 inductive Step (k : Program) : State → Event → State → Prop where
@@ -323,13 +370,11 @@ inductive Step (k : Program) : State → Event → State → Prop where
         ((s.lane u).syncs = (s.lane t).syncs ∧ k.code[(s.lane u).pc]? = some .sync)) →
       Step k s (.step t .quiet)
         (s.move t { s.lane t with pc := (s.lane t).pc + 1, syncs := (s.lane t).syncs + 1 })
-  | send {s t d a} : t < k.threads → k.code[(s.lane t).pc]? = some (.cast d a) → t % 32 = 0 →
-      Step k s (.step t .quiet)
-        { s.move t { (s.lane t).put d ((s.lane t).reg a) with casts := (s.lane t).casts + 1 } with
-          sent := fun w => if w = t / 32 then s.sent w ++ [(s.lane t).reg a] else s.sent w }
-  | recv {s t d a v} : t < k.threads → k.code[(s.lane t).pc]? = some (.cast d a) → t % 32 ≠ 0 →
-      (s.sent (t / 32))[(s.lane t).casts]? = some v →
-      Step k s (.step t .quiet) (s.move t { (s.lane t).put d v with casts := (s.lane t).casts + 1 })
+  /-- Lane 0 of a warp broadcasts; the others receive after it did. -/
+  | cast {s t d a} : t < k.threads → k.code[(s.lane t).pc]? = some (.cast d a) →
+      (if t % 32 = 0 then (s.lane t).reg a = s.launch.air (t / 32) (s.lane t).casts
+        else (s.lane t).casts < (s.lane (32 * (t / 32))).casts) →
+      Step k s (.step t .quiet) (s.move t ((s.lane t).cast d (s.launch.air (t / 32) (s.lane t).casts)))
   | init {s t a n} : t < k.threads → k.code[(s.lane t).pc]? = some (.init a n) →
       Step k s (.step t (.init (a.off s.launch t (s.lane t)))) ((s.move t { s.lane t with pc := (s.lane t).pc + 1 }).set
         (a.off s.launch t (s.lane t)) { count := n.eval s.launch t (s.lane t) })
@@ -348,9 +393,10 @@ inductive Step (k : Program) : State → Event → State → Prop where
         ((s.move t q).set (a.off s.launch t (s.lane t))
           ((s.word (a.off s.launch t (s.lane t))).expect (n.eval s.launch t (s.lane t))))
   | act {s t i a q} : t < k.threads → k.code[(s.lane t).pc]? = some i → i.act s.launch t (s.lane t) = some a →
-      Havoc i.defs (s.lane t) q →
+      Havoc i.defs (s.lane t) q → i.Steady s.launch t (s.lane t) q →
       Step k s (.step t a)
-        { s.move t { q with loaded := q.loaded || i.loads } with flight := if a.async then s.flight ++ [⟨s.now, t, a⟩] else s.flight }
+        { s.move t { q with loaded := q.loaded || i.loads, reads := q.reads + i.reads } with
+          flight := if a.async then s.flight ++ [⟨s.now, t, a⟩] else s.flight }
   | land {s f} : f ∈ s.flight → s.ready f →
       Step k s (.land f.pos f.tid f.act (f.act.word.elim 0 fun w => (s.word w).phase))
         { s with
@@ -365,7 +411,9 @@ def Event.effects : Event → List Effect
   | .step _ (.load ..) => [⟨.smem, .threads, false⟩]
   | .step _ (.store ..) | .step _ (.init _) => [⟨.smem, .threads, true⟩]
   | .step _ .tmemLoad => [⟨.tmem, .threads, false⟩]
+  | .step _ .tmemStore => [⟨.tmem, .threads, true⟩]
   | .land _ _ (.copy ..) _ => [⟨.smem, .tma, true⟩]
+  | .land _ _ (.bulkStore ..) _ => [⟨.smem, .tma, false⟩]
   | .land _ _ (.mma ..) _ => [⟨.smem, .umma, false⟩, ⟨.tmem, .umma, true⟩]
   | _ => []
 
@@ -430,6 +478,8 @@ structure Profile where
   fresh : Bool
   /-- A guarded `bra.uni` is taken uniformly. -/
   uniform : Bool
+  /-- `Launch.steady` holds. -/
+  steady : Bool
 
 inductive Cell where
   | smem (x : Nat)
@@ -445,6 +495,7 @@ def within (a n x : Nat) : Prop := a ≤ x ∧ x < a + n
 def Event.reads : Event → Cell → Prop
   | .step _ (.load a n), .smem x => within a n x
   | .step _ .tmemLoad, .tmem => True
+  | .land _ _ (.bulkStore a n) _, .smem x => within a n x
   | .land _ _ (.mma a na b nb) _, .smem x => within a na x ∨ within b nb x
   | .land _ _ (.mma ..) _, .tmem => True
   | _, _ => False
@@ -452,6 +503,7 @@ def Event.reads : Event → Cell → Prop
 def Event.writes : Event → Cell → Prop
   | .step _ (.store a n), .smem x => within a n x
   | .step _ (.init w), .smem x => within w 8 x
+  | .step _ .tmemStore, .tmem => True
   | .land _ _ (.copy a n _) _, .smem x => within a n x
   | .land _ _ (.mma ..) _, .tmem => True
   | _, _ => False
@@ -491,7 +543,7 @@ def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
   match k.code[q.pc]? with
   | none | some (.bad _) => True
   | some .ret => ∃ u < k.threads, u / 32 = t / 32 ∧ ¬ (s.lane u).turns <+: q.turns
-  | some .meet => Astray k s t (q.turns ++ [(q.pc, true)])
+  | some .meet | some (.cast ..) => Astray k s t (q.turns ++ [(q.pc, true)])
   | some (.steer p _ _) => Astray k s t (q.turns ++ [(q.pc, decide (q.reg p ≠ 0))])
   | some (.br (some _) true _) => F.uniform = false
   | some (.init a _) => Stray F l (a.eval l t q) ∨ (F.cover.hits (a.off l t q) ∧
@@ -501,23 +553,26 @@ def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
   -- A signal gives an earlier `tcgen05.ld` no order without `tcgen05.fence::before_thread_sync`; a commit fences itself.
   | some (.arrive _ a _) => BadWord F s t a ∨ (F.cover.tmem = true ∧ q.loaded = true ∧ a.off l t q ∈ F.cover.words)
   | some (.expect _ a _) | some (.commit a) => BadWord F s t a
-  | some (.tmemLoad _) => F.cover.tmem = true ∧ Unfenced F q
+  | some (.tmemLoad _) | some .tmemStore => F.cover.tmem = true ∧ Unfenced F q
+  | some (.bulkStore a) => BadSpan F l (a.eval l t q) (l.bytes q.pc)
   | some (.copy d w) => BadWord F s t w ∨ BadSpan F l (d.eval l t q) (l.bytes q.pc)
-  | some (.mma a b) => BadSpan F l (operand (a.eval l t q)) (l.span q.pc).1 ∨
+  | some (.mma a b mn) => BadSpan F l (operand (a.eval l t q)) (l.span q.pc).1 ∨
       BadSpan F l (operand (b.eval l t q)) (l.span q.pc).2 ∨ Unfenced F q ∨
-      OffRow (inAtom (a.eval l t q)) ∨ OffRow (inAtom (b.eval l t q))
+      OffRow mn (inAtom (a.eval l t q)) ∨ OffRow mn (inAtom (b.eval l t q))
   -- PTX requires natural alignment.
   | some (.load _ a n) | some (.store a n) => BadSpan F l (a.eval l t q) n ∨ a.eval l t q % n ≠ 0
   | _ => False
 
 /-- Launches with a 1 KiB-aligned SMEM window inside the 256 KiB a descriptor can address, a leader
-in each warp, and the copy and operand sizes in the tables. -/
-structure Domain (size : Nat) (bytes : List (Nat × Nat)) (spans : List (Nat × Nat × Nat)) (l : Launch) : Prop where
+in each warp, the copy and operand sizes in the tables, and steady loads if that is assumed. -/
+structure Domain (size : Nat) (steady : Bool) (bytes : List (Nat × Nat)) (spans : List (Nat × Nat × Nat)) (l : Launch) :
+    Prop where
   aligned : l.base % 1024 = 0
   fits : l.base + size ≤ 2 ^ 18
   leader : ∀ w, l.leader w / 32 = w
   copies : ∀ x ∈ bytes, l.bytes x.1 = x.2
   operands : ∀ x ∈ spans, l.span x.1 = x.2
+  steadies : steady = true → l.steady = true
 
 /-- The semantics for one channel. Only V1 and V2 are claimed, so completion, fairness and
 observation are placeholders. -/
@@ -530,7 +585,8 @@ def semantics (decode : String → Option Program) (F : Profile) : Verified.Sema
   Cell := Cell
   Observation := Unit
   decode := decode
-  init k l s := ∃ q : Nat → Lane, (∀ t, (q t).pc = 0 ∧ (q t).syncs = 0 ∧ (q t).casts = 0 ∧ (q t).waited = [] ∧ (q t).loaded = false ∧ (q t).turns = []) ∧ s = (k, { launch := l, lane := q })
+  init k l s := ∃ q : Nat → Lane, (∀ t, (q t).pc = 0 ∧ (q t).syncs = 0 ∧ (q t).casts = 0 ∧ (q t).waited = [] ∧
+    (q t).loaded = false ∧ (q t).turns = [] ∧ (q t).reads = 0) ∧ s = (k, { launch := l, lane := q })
   step s e s' := s'.1 = s.1 ∧ Step s.1 s.2 e s'.2
   reads e c := F.cover.has c ∧ e.reads c
   writes e c := F.cover.has c ∧ e.writes c
@@ -543,7 +599,7 @@ def semantics (decode : String → Option Program) (F : Profile) : Verified.Sema
 
 def contract (decode : String → Option Program) (F : Profile) (bytes : List (Nat × Nat))
     (spans : List (Nat × Nat × Nat)) : Verified.Contract (semantics decode F) where
-  domain := Domain F.size bytes spans
+  domain := Domain F.size F.steady bytes spans
   mayWrite _ _ := True
   spec _ _ := True
 
