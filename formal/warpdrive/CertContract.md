@@ -97,7 +97,8 @@ These hold behind `proved` too, and no verdict repeats them.
 
 ### Grant
 
-`Step.take` assumes `Grant`. [Grant.lean](Warpdrive/Cert/Grant.lean) reduces it but does not discharge it:
+[Tier 2](Tier2.md) derives `Grant` for a channel that `wdcheck` verifies. In this tier it is a premise:
+`Step.take` assumes it. [Grant.lean](Warpdrive/Cert/Grant.lean) reduces it but does not discharge it:
 
 - `grant_of_words` proves `Grant` from `Paid` and `Passed`, two facts about each barrier word. `phase_paid` and
   `phase_passed` are those facts for one word in the model of [`phaseContract`](PhaseContract.md);
@@ -105,8 +106,8 @@ These hold behind `proved` too, and no verdict repeats them.
 - `ring_grant_single` proves `Grant` for the counter-indexed trace `counted who s`: the closes that the counters of
   a ring with one lane per side imply. It is not a statement about the trace of a run.
 
-**Open, for every channel:** binding a run in `Cert.Reach` to one in `RingFifo.Reachable` or `Phase.Reachable`, so
-that `Paid` and `Passed` hold of the kernel's words, with the arrival counts of
+**Open in this tier, for every channel:** binding a run in `Cert.Reach` to one in `RingFifo.Reachable` or
+`Phase.Reachable`, so that `Paid` and `Passed` hold of the kernel's words, with the arrival counts of
 [`arrivalContract`](ArrivalContract.md) and, for a fill, its byte count. No instance of `Paid` or `Passed` exists yet.
 
 ## Not claimed
@@ -116,7 +117,8 @@ that `Paid` and `Passed` hold of the kernel's words, with the arrival counts of
 - Order between accesses of **one side in one epoch**: joined roles, the lanes of a role, or one lane that stores a
   stage and then bulk-stores from it. A fence missing there is not refused.
 - Loads and stores by a role that signals with `tcgen05.commit`. One elected lane commits, so they are `uncovered`.
-- `tcgen05` `before`/`after_thread_sync` fences, which `ptx_check.check_tcgen05_sync` checks on the PTX.
+- `tcgen05` `before`/`after_thread_sync` fences, which `ptx_check.check_tcgen05_sync` and
+  [`wdcheck`](Tier2.md) check on the PTX.
 - TMEM regions with fewer slots than their ring has stages, buffers of one channel whose stages overlap crosswise,
   and spans whose loop goes on after the last signal.
 - Named barriers, exclusive consumers, `external=` sides, overridden counts, and channels whose barrier
