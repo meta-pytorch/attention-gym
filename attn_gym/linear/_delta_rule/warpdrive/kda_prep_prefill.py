@@ -127,9 +127,7 @@ from .kda_common import (
     solve_type,
     spin_wait,
     stage_address,
-    state_align_suffix,
     store_solve_operand,
-    store_tmem_state,
     umma_commit,
     uncut_work,
     value_residual,
@@ -145,6 +143,7 @@ from .ptx import (
 )
 from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, checkpoint_row, paged_commit, store_checkpoint, store_on_exit
+from .state_rows import state_align_suffix, store_tmem_state
 from .state_seed import kda_seed_tiles, seed_kda
 from .tmem_tiles import lane_half, load_tmem, pack_operand, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc

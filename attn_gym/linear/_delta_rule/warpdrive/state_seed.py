@@ -25,8 +25,9 @@ import cutlass
 from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import tcgen05
 
-from .kda_common import load_state, warp_arrive
+from .kda_common import warp_arrive
 from .ptx import fmul2, fp32_to_fp16, ld_global_v, ld_shared_f32, opaque_f32_zero
+from .state_rows import load_state
 from .tmem_tiles import tmem_instruction, tmem_tile
 
 STORE_OPS = {"32x32b": tcgen05.St32x32bOp, "16x128b": tcgen05.St16x128bOp, "16x256b": tcgen05.St16x256bOp}

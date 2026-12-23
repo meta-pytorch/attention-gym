@@ -145,7 +145,6 @@ from .common import (
 )
 from .common import GDN_B_T as B_T
 from .gate_scan import copy_beta, log2_cumsum
-from .kda_common import state_align_suffix, store_tmem_state
 from .ptx import (
     f16x2_to_f32,
     fadd2,
@@ -160,6 +159,7 @@ from .ptx import (
 )
 from .ragged import make_ragged_tmas
 from .state_checkpoints import CheckpointTensors, chain_commit, commit_position, item_checkpoint_row, store_checkpoint
+from .state_rows import state_align_suffix, store_tmem_state
 from .state_seed import clear_state, seed_gdn
 from .tmem_tiles import lane_half, load_tmem, pack_operand, store_operand, store_tmem, tmem_tile
 from .work_item import WorkItem, chunk_rows
@@ -223,7 +223,7 @@ class GdnPrefill(WarpSpecialized):
 
     ``d_v`` is one tile's value width: ``tiles_per_head`` 2 runs every head as two 64-column
     tiles (the d_v split). ``state_align`` is the byte alignment of every state row: below 16
-    only for a paged pool with unaligned rows (NOTE [Unaligned state rows] in kda_common)."""
+    only for a paged pool with unaligned rows (NOTE [Unaligned state rows] in state_rows)."""
 
     tinv_source = ""
 

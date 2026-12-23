@@ -10,7 +10,7 @@ from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE
 
 from .bundles.tvm_ffi import make_counter_signature, make_dynamic_signature_tensor
 from .common import resolve_paged_state
-from .kda_common import store_tmem_state
+from .state_rows import store_tmem_state
 
 
 class CheckpointTensors(NamedTuple):
