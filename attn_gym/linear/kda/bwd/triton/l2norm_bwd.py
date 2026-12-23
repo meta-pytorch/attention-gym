@@ -25,6 +25,7 @@ import triton.language as tl
 
 from attn_gym._backends.triton.tune import TritonTuner
 from attn_gym._backends.triton.utils import ptr_offset
+from attn_gym.utils import next_power_of_2
 
 
 @triton.jit(
@@ -107,7 +108,7 @@ L2NORM_BWD = TritonTuner(
     key=lambda args: (
         args["x"].dtype,
         args["D"],
-        triton.next_power_of_2(args["N_ROWS"]),
+        next_power_of_2(args["N_ROWS"]),
         args["IS_VARLEN"],
     ),
 )

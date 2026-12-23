@@ -30,6 +30,7 @@ from attn_gym.linear.short_conv.fused import (
     strided_layout,
 )
 from attn_gym.linear.short_conv.validation import validate_decode_inputs, validate_triton_activation
+from attn_gym.utils import cdiv, next_power_of_2
 
 
 # The sequence count reaches the kernel only through the grid. The x and pool strides are fixed by
@@ -109,9 +110,9 @@ def triton_short_conv_decode_cuda(
     # Two channels per thread; decode is never tuned. On GB300 (BF16, W=4, C in {8192, 12288},
     # CUDA-graph replay) 256 channels on four warps were fastest or within 4% of the fastest of
     # 128-2048 channels on one to eight warps, for 1 to 256 sequences.
-    block_c = min(256, triton.next_power_of_2(channels))
+    block_c = min(256, next_power_of_2(channels))
     num_warps = max(1, block_c // 64)
-    grid = (sequences * triton.cdiv(channels, block_c),)
+    grid = (sequences * cdiv(channels, block_c),)
     check_grid("causal_conv1d_decode", x.device, grid, num_warps)
     output = x.new_empty(x.shape)
     launch_addressed(

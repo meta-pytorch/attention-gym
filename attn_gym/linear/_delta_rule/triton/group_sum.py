@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from attn_gym.utils import cdiv, next_power_of_2
+
 
 @triton.jit(do_not_specialize=["rows"])
 def group_sum_kernel(
@@ -58,13 +60,13 @@ def group_sum(x: torch.Tensor, groups: int, *, out_dtype: torch.dtype) -> torch.
         return out
     # GB200, [40960, 48, 128] -> [40960, 16, 128]: ~7 TB/s for BF16 inputs.
     block_rows = 4
-    group_sum_kernel[(triton.cdiv(rows, block_rows),)](
+    group_sum_kernel[(cdiv(rows, block_rows),)](
         x,
         out,
         rows,
         G=groups,
         D=dim,
-        D_POW2=triton.next_power_of_2(dim),
+        D_POW2=next_power_of_2(dim),
         BLOCK_R=block_rows,
         num_warps=4,
     )

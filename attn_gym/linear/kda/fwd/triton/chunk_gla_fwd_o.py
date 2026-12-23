@@ -35,6 +35,7 @@ from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
 )
 from attn_gym.linear.kda.utils import exp2
 from attn_gym.linear.kda.validation import validate_output_chunk_grid
+from attn_gym.utils import cdiv, next_power_of_2
 
 
 @triton.jit(
@@ -494,7 +495,7 @@ def _fwd_o_tuning_key(args: dict[str, Any]) -> tuple[Any, ...]:
         args["K"],
         args["V"],
         # The grid scales with the chunk count; tune per power of two of it, not per T.
-        triton.next_power_of_2(triton.cdiv(args["T"], args["BT"])),
+        next_power_of_2(cdiv(args["T"], args["BT"])),
         args["BT"],
         args["FASTMATH"],
         args["IS_VARLEN"],
@@ -549,7 +550,7 @@ def chunk_gla_fwd_o_gk(
     value_dim = v.shape[-1]
     if metadata is None and tokens % chunk_size:
         raise ValueError(f"the dense KDA output kernel requires complete chunks, got T={tokens}")
-    chunks = triton.cdiv(tokens, chunk_size) if metadata is None else metadata.capacity
+    chunks = cdiv(tokens, chunk_size) if metadata is None else metadata.capacity
     validate_output_chunk_grid(chunks, ScheduleRequest.STATIC if metadata is None else schedule)
     if g.shape != q.shape:
         raise ValueError("g must have the same shape as q")
@@ -571,7 +572,7 @@ def chunk_gla_fwd_o_gk(
         and can_use_tensor_descriptors(q, v, g, h, output, A)
     )
     if metadata is not None:
-        subtasks = heads * triton.cdiv(value_dim, 64)  # 64 = the persistent kernel's BV tile
+        subtasks = heads * cdiv(value_dim, 64)  # 64 = the persistent kernel's BV tile
         workers = GridScheduler(metadata).resolve_flat(
             schedule,
             subtasks,
@@ -587,7 +588,7 @@ def chunk_gla_fwd_o_gk(
     ):
         block_key_dim = 32
         block_value_dim = 64
-        chunk_gla_fwd_kernel_o_tma[(triton.cdiv(value_dim, block_value_dim), chunks, batch * heads)](
+        chunk_gla_fwd_kernel_o_tma[(cdiv(value_dim, block_value_dim), chunks, batch * heads)](
             TensorDescriptor.from_tensor(q, [1, chunk_size, 1, block_key_dim]),
             TensorDescriptor.from_tensor(v, [1, chunk_size, 1, block_value_dim]),
             TensorDescriptor.from_tensor(g, [1, chunk_size, 1, block_key_dim]),
@@ -610,7 +611,7 @@ def chunk_gla_fwd_o_gk(
         if ragged_tma:
             block_key_dim = 32
             block_value_dim = 64
-            value_tiles = triton.cdiv(value_dim, block_value_dim)
+            value_tiles = cdiv(value_dim, block_value_dim)
             args = (
                 TensorDescriptor.from_tensor(q, [1, chunk_size, 1, block_key_dim]),
                 TensorDescriptor.from_tensor(v, [1, chunk_size, 1, block_value_dim]),
@@ -662,7 +663,7 @@ def chunk_gla_fwd_o_gk(
             return output
 
         def grid(meta):
-            return (triton.cdiv(value_dim, meta["BV"]), chunks, batch * heads)
+            return (cdiv(value_dim, meta["BV"]), chunks, batch * heads)
 
         cu_seqlens = None if metadata is None else metadata.cu_seqlens
         chunk_offsets = None if metadata is None else metadata.chunk_offsets

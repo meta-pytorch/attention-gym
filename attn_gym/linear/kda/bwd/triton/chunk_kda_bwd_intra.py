@@ -50,6 +50,7 @@ from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     load_ragged_chunk_work,
 )
 from attn_gym.linear.kda.utils import exp2
+from attn_gym.utils import cdiv, next_power_of_2
 
 _CHUNK_SIZE = 64
 _SUBCHUNK_SIZE = 16
@@ -250,7 +251,7 @@ def _tuning_key(args: dict[str, Any]) -> tuple[Any, ...]:
     return (
         args["q"].dtype,
         args["H"],
-        triton.next_power_of_2(triton.cdiv(args["dq"].shape[1], args["BT"])),
+        next_power_of_2(cdiv(args["dq"].shape[1], args["BT"])),
         args["IS_RAGGED"],
         args["USE_INT64_OFFSETS"],
         args["FASTMATH"],

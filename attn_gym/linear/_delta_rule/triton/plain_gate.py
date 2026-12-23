@@ -25,6 +25,7 @@ from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     load_ragged_chunk_count,
     load_ragged_chunk_work,
 )
+from attn_gym.utils import cdiv
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -170,7 +171,7 @@ def _plain_gate_scan_cuda(
             if reverse:
                 chunks += 1
             launch_addressed(
-                _plain_gate_scan_ragged_kernel[(chunks, heads, triton.cdiv(head_dim, block_dim))],
+                _plain_gate_scan_ragged_kernel[(chunks, heads, cdiv(head_dim, block_dim))],
                 values,
                 output,
                 cu_seqlens,
@@ -191,9 +192,9 @@ def _plain_gate_scan_cuda(
             assert chunk_offsets is None and values.shape[0] == 1
             _plain_gate_scan_dense_kernel[
                 (
-                    triton.cdiv(tokens, DEFAULT_CHUNK_SIZE),
+                    cdiv(tokens, DEFAULT_CHUNK_SIZE),
                     heads,
-                    triton.cdiv(head_dim, block_dim),
+                    cdiv(head_dim, block_dim),
                 )
             ](
                 values,

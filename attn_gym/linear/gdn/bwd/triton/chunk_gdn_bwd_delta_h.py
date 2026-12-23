@@ -21,6 +21,7 @@ from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     load_ragged_chunk_work,
     load_ragged_sequence_work,
 )
+from attn_gym.utils import cdiv, next_power_of_2
 
 
 @triton.jit(do_not_specialize=["num_sequences"])
@@ -307,7 +308,7 @@ _delta_h = TritonTuner(
     # sequence count is bucketed. ``dh`` may be bfloat16 for float16 inputs, but only when
     # packed, which the key already holds.
     key=lambda a: (
-        triton.next_power_of_2(a["num_sequences"]),
+        next_power_of_2(a["num_sequences"]),
         a["H"],
         a["HK"],
         a["K"],
@@ -435,7 +436,7 @@ def chunk_gdn_bwd_delta_h(
         )
 
     def grid(meta):
-        return (num_sequences * value_heads, triton.cdiv(value_dim, meta["BV"]))
+        return (num_sequences * value_heads, cdiv(value_dim, meta["BV"]))
 
     launch_addressed(
         _delta_h[grid],

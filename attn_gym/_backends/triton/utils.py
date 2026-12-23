@@ -254,47 +254,53 @@ def launch_addressed(launcher, *args, int64_offsets: bool = False, **kwargs) -> 
     )
 
 
-def can_use_tensor_descriptor(tensor: torch.Tensor, *, require_address: bool = False) -> bool:
-    """Check descriptor layout, optionally requiring a verifiably aligned runtime address."""
+def _descriptor_outer_strides(tensor: torch.Tensor) -> list[int] | None:
+    """Return the outer byte strides of a layout a descriptor accepts, or None for any other layout."""
     shape = tensor.shape
     if not tensor.is_cuda or not 1 <= len(shape) <= 5:
-        return False
-
-    strides = tensor.stride()
+        return None
+    *outer_strides, inner_stride = tensor.stride()
+    if shape[-1] > 256 or inner_stride != 1 or 0 in shape:
+        return None
     element_size = tensor.element_size()
-    if shape[-1] > 256 or strides[-1] != 1 or 0 in shape or any(stride * element_size % 16 for stride in strides[:-1]):
-        return False
+    outer_strides = [stride * element_size for stride in outer_strides]
+    for stride in outer_strides:
+        if stride % 16:
+            return None
+    return outer_strides
 
+
+def can_use_tensor_descriptor(tensor: torch.Tensor, *, require_address: bool = False) -> bool:
+    """Check descriptor layout, optionally requiring a verifiably aligned runtime address."""
+    return _descriptor_outer_strides(tensor) is not None and _descriptor_address_aligned(tensor, require_address)
+
+
+def _descriptor_address_aligned(tensor: torch.Tensor, require_address: bool) -> bool:
     # Dynamo preflights descriptor metadata; the address is only known at launch.
     if torch.compiler.is_compiling():
         return not require_address
     # A fake tensor is a subclass; an exact Tensor skips the probe.
     if type(tensor) is not torch.Tensor and is_fake(tensor):
-        return not require_address and tensor.storage_offset() * element_size % 16 == 0
+        return not require_address and tensor.storage_offset() * tensor.element_size() % 16 == 0
     # A DLPack import may start at a misaligned address even with zero storage_offset.
     return tensor.data_ptr() % 16 == 0
 
 
-def descriptor_extents_fit(tensor: torch.Tensor) -> bool:
-    """Return whether a descriptor can represent the tensor's sizes and strides.
+def can_use_tma(tensor: torch.Tensor) -> bool:
+    """Return whether a real tensor can be passed to Triton's hardware TMA path.
 
-    Triton passes global extents to the kernel as signed i32, and cuTensorMapEncodeTiled needs
-    outer byte strides below 2**40, even for singletons; zero broadcasts are legal. A descriptor
+    Triton passes a descriptor's global extents to the kernel as signed i32, and cuTensorMapEncodeTiled
+    needs outer byte strides below 2**40, even for singletons; zero broadcasts are legal. A descriptor
     has no element offset, so this bound replaces the int64 offset decision for tensors a kernel
     reaches only through one.
     """
-    element_size = tensor.element_size()
-    return all(size < 2**31 for size in tensor.shape) and all(
-        stride * element_size < 2**40 for stride in tensor.stride()[:-1]
-    )
-
-
-def can_use_tma(tensor: torch.Tensor) -> bool:
-    """Return whether a real tensor can be passed to Triton's hardware TMA path."""
+    outer_strides = _descriptor_outer_strides(tensor)
     return (
-        can_use_tensor_descriptor(tensor, require_address=True)
+        outer_strides is not None
+        and _descriptor_address_aligned(tensor, require_address=True)
+        and max(tensor.shape) < 2**31
+        and max(outer_strides, default=0) < 2**40
         and get_device_properties(tensor.device).major >= 9
-        and descriptor_extents_fit(tensor)
     )
 
 

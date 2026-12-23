@@ -96,6 +96,7 @@ from attn_gym.linear._delta_rule.chunk_schedule import (
     prepare_ragged_chunk_metadata,
     validate_schedule_request,
 )
+from attn_gym.utils import next_power_of_2
 
 # Default persistent worker cap; individual kernels can override it where measured.
 PERSISTENT_CTAS_PER_SM = 4
@@ -340,7 +341,7 @@ def _prepare_ragged_chunk_offsets(
     # One single-CTA binary serves every batch of up to 128 sequences. The wider arange costs
     # at most ~0.4 us per launch (GB200), negligible next to the chunk kernels, while each
     # power-of-two block is a separate compile.
-    block = max(128, triton.next_power_of_2(num_sequences))
+    block = max(128, next_power_of_2(num_sequences))
     with on_tensor_device(cu_seqlens):
         launch_addressed(
             _prepare_ragged_chunk_offsets_kernel[(1,)],

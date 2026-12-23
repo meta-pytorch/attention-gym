@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.triton.utils import launch_addressed, offset_strides, ptr_offset
+from attn_gym.utils import cdiv, next_power_of_2
 
 from ..routing import query_map_offset_dtype
 from .primitives import SELECTION_BLOCK
@@ -200,8 +201,8 @@ def _build_sorted_tile_query_map(
     device = selected_rows.device
     # Triton specializes integer arguments that are 1 or divisible by 16; a nonzero multiple of
     # 16 keeps every shape on the same compiled map kernels.
-    entries = max(1, triton.cdiv(seq_len * topk, 16)) * 16
-    num_tiles = triton.cdiv(sparse_seq_len, tile)
+    entries = max(1, cdiv(seq_len * topk, 16)) * 16
+    num_tiles = cdiv(sparse_seq_len, tile)
     query_bits = max(1, (seq_len - 1).bit_length())
     offset_dtype = query_map_offset_dtype(seq_len, topk)
     # int64 as torch promotes: the map kernels stay on one offsets type.
@@ -222,7 +223,7 @@ def _build_sorted_tile_query_map(
         TILE=tile,
         BLOCK=SELECTION_BLOCK,
     )
-    grid = (triton.cdiv(entries, 1024), batch)
+    grid = (cdiv(entries, 1024), batch)
     sorted_keys = torch.sort(keys, dim=-1).values
     del keys
     starts = torch.empty((batch, entries), device=device, dtype=torch.int32)
@@ -407,8 +408,8 @@ def _build_prefix_tile_query_map(selected_rows, counts, sparse_seq_len, tile):
     """
     batch, seq_len, topk = selected_rows.shape
     device = selected_rows.device
-    num_tiles = triton.cdiv(sparse_seq_len, tile)
-    entries = max(1, triton.cdiv(seq_len * topk, 16)) * 16
+    num_tiles = cdiv(sparse_seq_len, tile)
+    entries = max(1, cdiv(seq_len * topk, 16)) * 16
     offset_dtype = query_map_offset_dtype(seq_len, topk)
     total = counts.sum()
     sorted_rows = torch.empty(selected_rows.shape, device=device, dtype=torch.int32)
@@ -417,8 +418,8 @@ def _build_prefix_tile_query_map(selected_rows, counts, sparse_seq_len, tile):
     tile_offsets = torch.empty((batch, num_tiles + 1), device=device, dtype=offset_dtype)
     pair_queries = torch.empty((batch, entries), device=device, dtype=torch.int32)
     pair_masks = torch.empty_like(pair_queries)
-    block_k = triton.next_power_of_2(topk)
-    bins = triton.next_power_of_2(num_tiles)
+    block_k = next_power_of_2(topk)
+    bins = next_power_of_2(num_tiles)
     _query_tile_counts[(batch * seq_len,)](
         selected_rows,
         counts,
@@ -473,7 +474,7 @@ def build_tile_query_map(
     """Build deterministic key-major pairs, avoiding a full-capacity sort for bounded pools."""
     assert tile <= 32 and tile & (tile - 1) == 0, tile
     topk = selected_rows.shape[-1]
-    num_tiles = triton.cdiv(sparse_seq_len, tile)
+    num_tiles = cdiv(sparse_seq_len, tile)
     # Bound the histogram and ensure its matrix is no larger than the selection capacity.
     # Larger pools favor the global sort: with 32K keys and top-k 2051, the query-prefix
     # matrix and local sorts cost more than sorting the packed selections.

@@ -31,6 +31,7 @@ from attn_gym.linear.short_conv.fused import (
     strided_layout,
 )
 from attn_gym.linear.short_conv.validation import validate_paged_inputs, validate_triton_activation
+from attn_gym.utils import cdiv, next_power_of_2
 
 # NOTE [Paged prefill history ownership]
 # Output rows near a sequence start read the slot's old history, and the slot then receives the
@@ -221,10 +222,10 @@ def triton_short_conv_paged_fwd_cuda(
     batches, tokens, channels = x.shape
     width = weight.shape[1]
     # Fixed tiles: prefill is never tuned.
-    block_t, block_c, num_warps, history_warps = 32, min(128, triton.next_power_of_2(channels)), 4, 4
-    channel_blocks = triton.cdiv(channels, block_c)
+    block_t, block_c, num_warps, history_warps = 32, min(128, next_power_of_2(channels)), 4, 4
+    channel_blocks = cdiv(channels, block_c)
     # Grid axis 1 holds the channel blocks of both launches.
-    output_grid = (batches * triton.cdiv(tokens, block_t), channel_blocks)
+    output_grid = (batches * cdiv(tokens, block_t), channel_blocks)
     history_grid = (state_indices.shape[0], channel_blocks)
     for grid, warps in ((output_grid, num_warps), (history_grid, history_warps)):
         check_grid("paged_causal_conv1d", x.device, grid, warps)
@@ -267,7 +268,7 @@ def triton_short_conv_paged_fwd_cuda(
         state.stride(),
         C=channels,
         W=width,
-        BLOCK_H=triton.next_power_of_2(width - 1),
+        BLOCK_H=next_power_of_2(width - 1),
         BLOCK_C=block_c,
         num_warps=history_warps,
         **LAUNCH_OPTIONS,

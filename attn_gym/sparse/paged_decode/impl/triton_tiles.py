@@ -41,6 +41,7 @@ from attn_gym._backends.triton.utils import (
     offset_strides,
     ptr_offset,
 )
+from attn_gym.utils import cdiv
 
 from ._triton_common import finish_attention, natural_lse, selection_budget, window_start
 
@@ -501,7 +502,7 @@ def launch(
     # cover the blocks below both; rows with more blocks before their window use per-row
     # programs.
     capacity = block_table.shape[1] * page_size
-    num_words = triton.cdiv(triton.cdiv(min(tile_limit, capacity), index_block_size), 32)
+    num_words = cdiv(cdiv(min(tile_limit, capacity), index_block_size), 32)
     bitmap = _selection_bitmap(
         indices,
         cu_seqlens_q,
@@ -514,7 +515,7 @@ def launch(
     )
     handled = torch.empty(num_rows, kv_heads, dtype=torch.int8, device=query.device)
     launch_addressed(
-        _query_tile_kernel[(triton.cdiv(num_rows, query_rows), kv_heads)],
+        _query_tile_kernel[(cdiv(num_rows, query_rows), kv_heads)],
         query,
         key_cache,
         value_cache,

@@ -47,6 +47,7 @@ from attn_gym.linear._delta_rule.triton.state_checkpoints import (
     store_checkpoint,
 )
 from attn_gym.linear.types import StateCheckpoints
+from attn_gym.utils import cdiv, next_power_of_2
 
 configure_triton_allocator()
 
@@ -99,7 +100,7 @@ def _prune_recurrent_configs(configs: list[triton.Config], args: dict[str, Any])
     )
     # BV=1 serves only V=1, where the pinned tile has no padding.
     min_block_v = min(2, args["V"])
-    max_block_v = max(8, triton.next_power_of_2(args["V"]))
+    max_block_v = max(8, next_power_of_2(args["V"]))
     tuned = (
         config for config in configs if config.maxnreg is None and min_block_v <= config.kwargs["BV"] <= max_block_v
     )
@@ -108,7 +109,7 @@ def _prune_recurrent_configs(configs: list[triton.Config], args: dict[str, Any])
 
 def _average_tokens(tokens: int, num_sequences: int, is_varlen: bool) -> int:
     """Tokens per sequence: ``tokens`` is the packed total when ``is_varlen``."""
-    return triton.cdiv(tokens, num_sequences) if is_varlen else tokens
+    return cdiv(tokens, num_sequences) if is_varlen else tokens
 
 
 def _recurrent_tuning_key(args: dict[str, Any]) -> tuple[Any, ...]:
@@ -123,7 +124,7 @@ def _recurrent_tuning_key(args: dict[str, Any]) -> tuple[Any, ...]:
     operands = ("q", "k", "v", "gate", "beta", "h0", "cu_seqlens")
     average_tokens = _average_tokens(args["T"], args["N"], args["IS_VARLEN"])
     return (
-        min(triton.next_power_of_2(average_tokens), _TOKENS_BUCKET_LIMIT),
+        min(next_power_of_2(average_tokens), _TOKENS_BUCKET_LIMIT),
         *(args[name] for name in _RECURRENT_TUNING_ARGS),
         *(None if args[name] is None else args[name].dtype for name in operands),
     )
@@ -369,7 +370,7 @@ def _pinned_launch_options(
         block_v_limit, num_warps = 16, 2
     else:
         block_v_limit, num_warps = 32, 2
-    block_v = min(triton.next_power_of_2(value_dim), block_v_limit)
+    block_v = min(next_power_of_2(value_dim), block_v_limit)
     return block_v, num_warps, _ONE_WARP_MAXNREG if num_warps == 1 else None
 
 
@@ -464,7 +465,7 @@ def launch_recurrent_delta_rule_fwd(
         final_state = None
     state_batch_stride = initial_state.stride(0) if initial_state is not None else heads * key_dim * value_dim
     # One flat launch dimension avoids the 65,535 grid-Y limit for large batches.
-    grid = lambda meta: (triton.cdiv(value_dim, meta["BV"]) * num_sequences * heads,)
+    grid = lambda meta: (cdiv(value_dim, meta["BV"]) * num_sequences * heads,)
 
     sequence_heads = num_sequences * heads
     average_tokens = _average_tokens(tokens, num_sequences, cu_seqlens is not None)
@@ -494,7 +495,7 @@ def launch_recurrent_delta_rule_fwd(
         "HK": key_heads,
         "K": key_dim,
         "V": value_dim,
-        "BK": triton.next_power_of_2(key_dim),
+        "BK": next_power_of_2(key_dim),
         "USE_INITIAL_STATE": initial_state is not None,
         "STORE_FINAL_STATE": final_state is not None,
         "IS_VARLEN": cu_seqlens is not None,

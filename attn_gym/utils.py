@@ -300,6 +300,15 @@ def cdiv(a: int, b: int) -> int:
     return -(a // -b)
 
 
+def next_power_of_2(n: int) -> int:
+    """Return the smallest power of two at or above ``n`` (0 for ``n <= 0``).
+
+    Host code uses this and ``cdiv``: Triton's functions of the same names unwrap constexprs, which
+    makes each host call 15-25 times slower.
+    """
+    return 1 << (n - 1).bit_length() if n > 0 else 0
+
+
 # =============================================================================
 # Flash Backend Utilities
 # =============================================================================

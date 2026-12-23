@@ -30,6 +30,7 @@ import triton
 import triton.language as tl
 
 from attn_gym._backends.triton.utils import launch_addressed, ptr_offset
+from attn_gym.utils import cdiv, next_power_of_2
 
 # GB200, H=64: 32-row blocks with 8 warps beat 16 (fewer transition reloads) and 64 (occupancy).
 _BLOCK_ROWS = 32
@@ -88,7 +89,7 @@ def fold_slots_fused(maps: torch.Tensor, sources: torch.Tensor) -> torch.Tensor:
     if rows == 0 or chain == 0:
         return states.zero_()
     launch_addressed(
-        fold_slots_kernel[(rows, heads, triton.cdiv(value_dim, _BLOCK_ROWS))],
+        fold_slots_kernel[(rows, heads, cdiv(value_dim, _BLOCK_ROWS))],
         maps.contiguous(),
         sources.contiguous(),
         states,
@@ -97,7 +98,7 @@ def fold_slots_fused(maps: torch.Tensor, sources: torch.Tensor) -> torch.Tensor:
         V=value_dim,
         K=key_dim,
         L=chain,
-        L_POW2=triton.next_power_of_2(chain),
+        L_POW2=next_power_of_2(chain),
         BM=_BLOCK_ROWS,
         num_warps=8,
     )
@@ -162,7 +163,7 @@ def fold_slots_linked(maps: torch.Tensor, sources: torch.Tensor, links: torch.Te
     states = maps.new_empty((rows, heads, value, key))
     if rows == 0 or chain == 0:
         return states.zero_()
-    fold_slots_linked_kernel[(rows, heads, triton.cdiv(value, _BLOCK_ROWS))](
+    fold_slots_linked_kernel[(rows, heads, cdiv(value, _BLOCK_ROWS))](
         maps.contiguous(),
         sources.contiguous(),
         links.contiguous(),

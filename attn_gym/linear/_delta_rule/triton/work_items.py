@@ -45,6 +45,8 @@ import torch
 import triton
 import triton.language as tl
 
+from attn_gym.utils import next_power_of_2
+
 CHUNK_SIZE = 64
 
 
@@ -244,7 +246,7 @@ def compose_work_items(
         range_ids,
         out,
         W=width,
-        W_PADDED=triton.next_power_of_2(width),
+        W_PADDED=next_power_of_2(width),
         REVERSE=reverse,
         H=heads,
         V=value_dim,

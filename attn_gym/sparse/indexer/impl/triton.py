@@ -22,6 +22,7 @@ from attn_gym._backends.triton.utils import (
     offset_strides,
     ptr_offset,
 )
+from attn_gym.utils import cdiv, next_power_of_2
 
 # Measured shared memory is (2 * BN + BH) * BD * elem_size: Triton double-buffers the TMA key
 # tile even at num_stages=1, plus one Q tile. Hopper/Blackwell allow 227 KiB per block; 192 KiB
@@ -141,9 +142,9 @@ def launch(
             "TMA requires 16-byte-aligned Q/K bases, sizes below 2**31, "
             "a contiguous last dimension, and 16-byte outer strides below 2**40 bytes."
         )
-    bh = max(16, triton.next_power_of_2(heads))
-    bd = max(16, triton.next_power_of_2(dim))
-    keep = max(128, triton.next_power_of_2(topk))
+    bh = max(16, next_power_of_2(heads))
+    bd = max(16, next_power_of_2(dim))
+    keep = max(128, next_power_of_2(topk))
     # Wider key tiles amortize the O(KEEP) merge (2.4-3.8x for K >= 512 on GB200).
     bn = 128
     while bn < keep and (2 * bn + bh) * bd * q.element_size() <= _TILE_SMEM_BUDGET:
@@ -220,7 +221,7 @@ def prepare_candidate_bounds(
         return bounds
     with on_tensor_device(cu_seqlens):
         launch_addressed(
-            _candidate_bounds_kernel[(triton.cdiv(tokens, 256),)],
+            _candidate_bounds_kernel[(cdiv(tokens, 256),)],
             cu_seqlens,
             cu_seqlens_k,
             bounds,
