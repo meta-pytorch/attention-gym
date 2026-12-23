@@ -59,7 +59,7 @@ theorem free_ne {w : Nat} (h : C.free w = true) (s : Side) (i : Nat) (hi : i < C
   rintro rfl; rw [not_free hi] at h; cases h
 
 theorem perform_cases {sd g g' a} (h : C.perform sd g a = .ok g') :
-    (g' = g ∧ ¬ C.Touches a ∧ (∀ w c, a ≠ .pass w c) ∧ ∀ s, ∀ i < C.depth, a.word ≠ some (C.word s i)) ∨ ∃ s, sd = some s ∧ C.Acts s g a g' := by
+    (g' = g ∧ ¬ C.Touches a ∧ (∀ w c, a ≠ .pass w c) ∧ ∀ w, a.word = some w → C.free w = true) ∨ ∃ s, sd = some s ∧ C.Acts s g a g' := by
   have no_tmem : C.tmem = false → ¬ C.profile.cover.has .tmem := fun h => by simp [Cover.has, Plan.profile, h]
   cases a with
   | quiet | pass | arrive | expect => cases h
@@ -148,7 +148,7 @@ theorem perform_cases {sd g g' a} (h : C.perform sd g a = .ok g') :
     split at h
     · rename_i f
       split at h <;> cases h
-      refine .inl ⟨rfl, ?_, by simp, fun s i hi e => free_ne f s i hi (Option.some.inj e)⟩
+      refine .inl ⟨rfl, ?_, by simp, fun w e => Option.some.inj e ▸ f⟩
       rintro ⟨c, hc, h⟩; cases c
       · exact apart_misses ‹_› h hc
       · exact h
@@ -178,7 +178,7 @@ theorem perform_cases {sd g g' a} (h : C.perform sd g a = .ok g') :
     simp only [Plan.perform] at h
     split at h
     · rename_i f; cases h
-      refine .inl ⟨rfl, ?_, by simp, fun s i hi e => free_ne f s i hi (Option.some.inj e)⟩
+      refine .inl ⟨rfl, ?_, by simp, fun w e => Option.some.inj e ▸ f⟩
       rintro ⟨c, -, h⟩; cases c <;> exact h
     split at h; · cases h
     split at h; · cases h
@@ -224,7 +224,7 @@ theorem Core.perform (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (V : 
   have len : (tr ++ [Event.step t a]).length = tr.length + 1 := by simp
   have last : (tr ++ [Event.step t a])[tr.length]? = some (.step t a) := by simp
   rcases perform_cases h with ⟨rfl, nt, np, nw⟩ | ⟨s, sd, h⟩
-  · obtain ⟨R', B'⟩ := B.event F t a nw (fun w c e => absurd e (np w c)) (fun _ _ _ => ⟨rfl, rfl, rfl⟩) (fun _ _ _ => rfl)
+  · obtain ⟨R', B'⟩ := B.event F t a (fun s i hi e => free_ne (nw _ e) s i hi rfl) (fun w c e => absurd e (np w c)) (fun _ _ _ => ⟨rfl, rfl, rfl⟩) (fun _ _ _ => rfl)
     exact ⟨cs, pos, R', by rw [setg_id]; exact B', V.step .refl fun h => absurd h nt⟩
   have m := F.side.mpr sd
   cases h with

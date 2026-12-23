@@ -127,25 +127,29 @@ def lane (bufs : List (Nat × Nat × Nat)) (k : Program) (keep : Array (List Nat
   return (C, { states := T, size := work.size })
 
 /-- The buffer of a TMA ring that names none: `tx` bytes per stage, placed by the first copy its producer issues. -/
-def place (k : Program) (C : Plan) (tx : Nat) : Option Plan := Id.run do
+def place (k : Program) (C : Plan) (tx : Nat) : Except (Nat × Nat × String) Plan := do
   let keep := (live k.code).map (·.toList.mergeSort)
   -- Any address passes here; the search that follows checks the result.
-  let mut C := { C with bufs := [(0, tx)], size := 2 ^ 18 }
+  let base := C
+  let mut C := { C with bufs := [(0, tx)], size := 2 ^ 18, fresh := true }
+  let mut worst := (0, C.producer.first, "no copy places this channel's stages")
   let mut work := #[(0, C.start C.producer.first true)]
   let mut i := 0
   while i < work.size && i < 100 * k.code.size do
-    let some (pc, a) := work[i]? | return none
+    let some (pc, a) := work[i]? | throw worst
     i := i + 1
     C := learn [] k C C.producer.first pc a
     if let some (.copy d _) := k.code[pc]? then
-      let .ok x := C.offset C.producer.first a d | return none
+      let x ← (C.offset C.producer.first a d).mapError (pc, C.producer.first, ·)
       let o := x - tx * C.slot a.ghost
-      return some { C with bufs := [(o, tx)], size := o + tx * C.depth, initBy := [], casts := [] }
-    if let .ok next := C.step k C.producer.first true pc a then
+      return { base with bufs := [(o, tx)], size := o + tx * C.depth }
+    match C.step k C.producer.first true pc a with
+    | .error why => if pc ≥ worst.1 then worst := (pc, C.producer.first, why)
+    | .ok next =>
       for (pc', a') in next do
         let s := (pc', a'.keep (keep[pc']?.getD []))
         if !work.contains s then work := work.push s
-  return none
+  throw worst
 
 structure Found where
   plan : Plan
