@@ -250,8 +250,13 @@ theorem known_sound (W : Window l size) {op : Alu} {as : List (Option AVal)} {vs
     have k := k _ rfl; have k' := k' _ rfl
     simp only [AVal.holds, Form.holds, Alu.eval, AVal.fits, decide_eq_true_eq] at k k' f ⊢
     subst k'
-    rw [Nat.or_mod_two_pow, hn, Nat.or_zero, Nat.mod_eq_of_lt (by omega)]
-    exact k
+    have al := W.aligned
+    rw [Nat.or_mod_two_pow, Nat.mod_eq_of_lt (a := v) (by omega)]
+    rcases hn with hn | ⟨hc, hn⟩
+    · rw [hn, Nat.or_zero]; omega
+    · have := Nat.two_pow_add_eq_or_of_lt (i := 6) hn (v / 64)
+      rw [show 2 ^ 6 * (v / 64) = v by omega] at this
+      omega
   · -- lo
     obtain ⟨v, rfl, k⟩ := one h
     cases e

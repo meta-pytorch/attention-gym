@@ -96,7 +96,8 @@ def Alu.known : Alu → List (Option AVal) → Option AVal
     if ((n = 16320 ∨ n = 32704) ∧ c % 64 = 0) ∨ (n = 16352 ∧ c % 32 = 0) ∨ (n = 16368 ∧ c % 16 = 0) then some (.dsc c)
     else none
 
-  | .or, [some (.dsc c), some (.const n)] => if n % 2 ^ 14 = 0 then some (.wide c) else none
+  | .or, [some (.dsc c), some (.const n)] => 
+    if n % 2 ^ 14 = 0 ∨ c % 64 = 0 ∧ n % 2 ^ 14 < 64 then some (.wide (c + n % 2 ^ 14)) else none
   | .lo, [some (.wide c)] | .pack, [some (.wide c), _] | .pack, [some (.dsc c), _] => some (.wide c)
   | .pand, [some (.const 0), _] | .pand, [_, some (.const 0)] => some (.const 0)
   | .por, [some (.const n), _] | .por, [_, some (.const n)] => if n ≠ 0 then some (.const 1) else none
