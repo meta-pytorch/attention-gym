@@ -187,23 +187,56 @@ theorem Ext.refl : Ext cs pos cs pos := ⟨List.Subset.refl _, fun _ _ => rfl⟩
 theorem Ext.trans {c1 c2 c3 p1 p2 p3} (a : Ext c1 p1 c2 p2) (b : Ext c2 p2 c3 p3) : Ext c1 p1 c3 p3 :=
   ⟨List.Subset.trans a.1 b.1, fun x m => (b.2 x (a.1 m)).trans (a.2 x m)⟩
 
+/-- The event completes bulk stores, or closes a group of them. -/
+def _root_.Warpdrive.Cert.Act.groups : Cert.Act → Bool
+  | .fence .bulkCommit | .fence (.bulkWait _) => true
+  | _ => false
+
+/-- The newer events are none about groups. -/
+def Calm (cs cs' : Cert.State) : Prop :=
+  ∃ es, cs'.tr = es ++ cs.tr ∧ ∀ x ∈ es, x.act.groups = false ∧ cs.tr.length ≤ x.time
+
+theorem Calm.refl : Calm cs cs := ⟨[], rfl, by simp⟩
+theorem Calm.trans {c1 c2 c3} (a : Calm c1 c2) (b : Calm c2 c3) : Calm c1 c3 := by
+  obtain ⟨es, e, h⟩ := a; obtain ⟨es', e', h'⟩ := b
+  refine ⟨es' ++ es, by rw [e', e, List.append_assoc], fun x m => ?_⟩
+  rcases List.mem_append.mp m with m | m
+  · have := h' x m; rw [e, List.length_append] at this; exact ⟨this.1, by omega⟩
+  · exact h x m
+theorem Calm.one {c1 c2 : Cert.State} {x} (e : c2.tr = x :: c1.tr) (h : x.act.groups = false) (le : c1.tr.length ≤ x.time) :
+    Calm c1 c2 := ⟨[x], e, fun y m => by rw [List.mem_singleton] at m; subst m; exact ⟨h, le⟩⟩
+
 /-- No lane of a warp that signals through its elected one gave a stage back. -/
 structure Keeps (C : Plan) (cs : Cert.State) (pos : Nat → Nat) (R : Ring) (cs' : Cert.State) (pos' : Nat → Nat) (R' : Ring) :
     Prop where
   ext : Ext cs pos cs' pos'
   shut : ∀ s, (C.crew s).mech = .warps → R'.shut s = R.shut s
   closes : ∀ s, (C.crew s).mech = .warps → ∀ x ∈ cs'.tr, x.act = .close s → x ∈ cs.tr
+  calm : Calm cs cs'
 
-theorem Keeps.refl : Keeps C cs pos R cs pos R := ⟨.refl, fun _ _ => rfl, fun _ _ _ h _ => h⟩
+theorem Keeps.refl : Keeps C cs pos R cs pos R := ⟨.refl, fun _ _ => rfl, fun _ _ _ h _ => h, .refl⟩
 theorem Keeps.trans {c1 c2 c3 p1 p2 p3 R1 R2 R3} (a : Keeps C c1 p1 R1 c2 p2 R2) (b : Keeps C c2 p2 R2 c3 p3 R3) :
     Keeps C c1 p1 R1 c3 p3 R3 :=
-  ⟨a.ext.trans b.ext, fun s h => (b.shut s h).trans (a.shut s h), fun s h x m c => a.closes s h x (b.closes s h x m c) c⟩
+  ⟨a.ext.trans b.ext, fun s h => (b.shut s h).trans (a.shut s h), fun s h x m c => a.closes s h x (b.closes s h x m c) c,
+    a.calm.trans b.calm⟩
 
 theorem Keeps.other {cs' pos'} {R' : Ring} {s t v} (ex : Ext cs pos cs' pos') (ne : (C.crew s).mech ≠ .warps)
-    (sh : R'.shut = set2 R.shut s t v) (cx : ∀ x ∈ cs'.tr, ∀ s', x.act = .close s' → x ∈ cs.tr ∨ s' = s) :
-    Keeps C cs pos R cs' pos' R' :=
+    (sh : R'.shut = set2 R.shut s t v) (cx : ∀ x ∈ cs'.tr, ∀ s', x.act = .close s' → x ∈ cs.tr ∨ s' = s)
+    (cm : Calm cs cs') : Keeps C cs pos R cs' pos' R' :=
   ⟨ex, fun s' h => by rw [sh]; exact funext fun u => set2_other fun c => ne (c.1 ▸ h),
-    fun s' h x m c => (cx x m s' c).resolve_right fun e => ne (e ▸ h)⟩
+    fun s' h x m c => (cx x m s' c).resolve_right fun e => ne (e ▸ h), cm⟩
+
+/-- What a lane's step does to the Tier 1 trace: no lane of a warp gave a stage back, and an event about groups is the
+only new one, of the newest instruction. -/
+structure Grown (C : Plan) (cs : Cert.State) (pos : Nat → Nat) (R : Ring) (cs' : Cert.State) (pos' : Nat → Nat) (R' : Ring)
+    (n : Nat) : Prop where
+  ext : Ext cs pos cs' pos'
+  shut : ∀ s, (C.crew s).mech = .warps → R'.shut s = R.shut s
+  closes : ∀ s, (C.crew s).mech = .warps → ∀ x ∈ cs'.tr, x.act = .close s → x ∈ cs.tr
+  groups : Calm cs cs' ∨ ∃ x, cs'.tr = x :: cs.tr ∧ x.time = cs.tr.length ∧ pos' x.time + 1 = n
+
+theorem Keeps.grown {cs' pos'} {R' : Ring} {n} (K : Keeps C cs pos R cs' pos' R') : Grown C cs pos R cs' pos' R' n :=
+  ⟨K.ext, K.shut, K.closes, .inl K.calm⟩
 
 /-- A lane takes its next epoch at the newest instruction: a wait that passed, or a first-lap access, which awaits
 nothing. -/
@@ -237,7 +270,7 @@ theorem Core.take (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p a
     (by rw [F.seats]; exact .head _) rfl rfl rfl t2 (B.grant F all)
   refine ⟨rfl, rfl, cs', fun i => if i = cs.tr.length then p else pos i,
     { R with taken := set2 R.taken s t (R.taken s t + 1) }, ⟨B.log, B.good.take m rfl i1.symm all, B.wired, B.air,
-    B.kinds, r', ?_, ?_, B.norest, ?_, ?_, ?_, ?_, ?_, ?_⟩, ⟨⟨?_, ?_⟩, fun _ _ => rfl, ?_⟩, i1.symm⟩
+    B.kinds, r', ?_, ?_, B.norest, ?_, ?_, ?_, ?_, ?_, ?_⟩, ⟨⟨?_, ?_⟩, fun _ _ => rfl, ?_, .one etr rfl (Nat.le_refl _)⟩, i1.symm⟩
   · refine ties_update F m B.ties ⟨by simp [ct], ?_, ?_, ?_, by simp, ⟨fun _ => nd, t6.even, t6.behind⟩⟩ (fun q h => by simp [ct, h])
       (fun s' q h => by rw [tk', upd_other h])
       (fun s' q h => by rw [hd', upd_other h]) (fun s' t' h => set2_other h) (fun _ _ _ => rfl)
@@ -319,14 +352,15 @@ theorem Core.also (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p a
     (m : t ∈ C.lanes l s) (len : tr.length = p + 1) (last : tr[p]? = some (.step t a)) (r' : Cert.Reach C.view cs')
     (dd : Did cs cs' (C.part s t) k ac n) (tk : cs'.taken = cs.taken) (hd : cs'.held = cs.held)
     (nf : ∀ s', ac ≠ .use s' fill) (nc : ∀ s', ac ≠ .close s') (mean : C.Means t s ⟨cs.tr.length, C.part s t, ac, n⟩ a) :
-    ∃ pos', Core C l tr word fl (setg gh t { gh t with cont := k }) cs' pos' R ∧ Keeps C cs pos R cs' pos' R ∧
-      pos' cs.tr.length = p := by
+    ∃ pos', Core C l tr word fl (setg gh t { gh t with cont := k }) cs' pos' R ∧ (ac.groups = false → Keeps C cs pos R cs' pos' R) ∧
+      Ext cs pos cs' pos' ∧ pos' cs.tr.length = p := by
   obtain ⟨ct, etr⟩ := dd
   have td : ∀ t', (setg gh t { gh t with cont := k } t').todo = (gh t').todo := setg_todo rfl
   have px : ∀ x ∈ cs.tr, (if x.time = cs.tr.length then p else pos x.time) = pos x.time := fun x xm =>
     if_neg (Nat.ne_of_lt (B.ledger.time x xm))
   refine ⟨fun i => if i = cs.tr.length then p else pos i, ⟨B.log, B.good, B.wired, B.air, B.kinds, r', ?_, ?_, B.norest,
-    ?_, ?_, ?_, ?_, B.once, ?_⟩, ⟨⟨?_, px⟩, fun _ _ => rfl, ?_⟩, if_pos rfl⟩
+    ?_, ?_, ?_, ?_, B.once, ?_⟩, fun cm => ⟨⟨by rw [etr]; exact List.subset_cons_self .., px⟩, fun _ _ => rfl, ?_,
+    .one etr cm (Nat.le_refl _)⟩, ⟨by rw [etr]; exact List.subset_cons_self .., px⟩, if_pos rfl⟩
   · obtain ⟨t1, t2, t3, t4, t5, t6⟩ := B.ties s t m
     exact ties_update F m B.ties ⟨by simp [ct], by rw [tk]; exact t2, t3, by rw [hd]; exact t4, by rw [hd]; exact t5,
         ⟨t6.held, t6.even, t6.behind⟩⟩
@@ -355,7 +389,6 @@ theorem Core.also (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p a
     · exact absurd xa (nc _)
     rw [px x xm]
     exact B.relayed s' man t' m' x xm xa xw xe
-  · rw [etr]; exact List.subset_cons_self ..
   · intro s' _ x xm xa
     rw [etr] at xm
     rcases List.mem_cons.mp xm with rfl | xm
@@ -378,19 +411,25 @@ theorem Core.use (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p a 
   obtain ⟨b1, b2⟩ := tie.busy hd
   rw [← tie.cont] at sk
   obtain ⟨cs', r', dd, tk', hd'⟩ := do_use B.reach sk b2
-  obtain ⟨pos', B', ex, px⟩ := B.also F m len last r' dd tk' hd' (fun s' h => by injection h with _ h; exact nf h) (by simp)
+  obtain ⟨pos', B', ex, -, px⟩ := B.also F m len last r' dd tk' hd' (fun s' h => by injection h with _ h; exact nf h) (by simp)
     ⟨rfl, by dsimp only; rw [← tie.slot F.depth hd]; exact dz⟩
-  exact ⟨hd, cs', pos', B', ex, _, by rw [dd.tr]; exact .head _, px, s, e, rfl⟩
+  exact ⟨hd, cs', pos', B', ex rfl, _, by rw [dd.tr]; exact .head _, px, s, e, rfl⟩
 
-/-- A lane fences. -/
-theorem Core.fence (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p k c} (m : t ∈ C.lanes l s)
+/-- A lane fences, closes a group of bulk stores, or waits for some. -/
+theorem Core.fence (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p a f c} (m : t ∈ C.lanes l s)
     (len : tr.length = p + 1)
-    (last : tr[p]? = some (.step t (.fence k))) (sk : seek (.fence (.run k)) (gh t).cont = some c) :
-    ∃ cs' pos', Core C l tr word fl (setg gh t { gh t with cont := c }) cs' pos' R ∧ Keeps C cs pos R cs' pos' R := by
+    (last : tr[p]? = some (.step t a)) (cp : a.completion = some f) (sk : seek (.fence f) (gh t).cont = some c) :
+    ∃ cs' pos', Core C l tr word fl (setg gh t { gh t with cont := c }) cs' pos' R ∧
+      Grown C cs pos R cs' pos' R tr.length := by
   rw [← (B.ties s t m).cont] at sk
   obtain ⟨cs', r', dd, tk', hd'⟩ := do_fence B.reach sk
-  obtain ⟨pos', B', ex, -⟩ := B.also F m len last r' dd tk' hd' (by simp) (by simp) (.inr rfl)
-  exact ⟨cs', pos', B', ex⟩
+  obtain ⟨pos', B', -, ex, px⟩ := B.also F m len last r' dd tk' hd' (by simp) (by simp)
+    (by cases a <;> cases cp <;> first | exact .inr rfl | rfl)
+  refine ⟨cs', pos', B', ex, fun _ _ => rfl, fun _ _ x xm xa => ?_, .inr ⟨_, dd.tr, rfl, by dsimp only; rw [px, len]⟩⟩
+  rw [dd.tr] at xm
+  rcases List.mem_cons.mp xm with rfl | xm
+  · cases xa
+  · exact xm
 
 /-! ## Signals -/
 
@@ -494,7 +533,7 @@ theorem Core.finish (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p
     (nc : ∀ x ∈ cs1.tr, ∀ s', x.act = .close s' → x ∈ cs.tr)
     (mean : ∀ tm, C.Means t s ⟨tm, C.part s t, .close s, R.shut s t⟩ a)
     (ph : (C.crew s).mech.manual = false → (R'.word s (R.shut s t % C.depth)).phase = R.shut s t / C.depth) :
-    ∃ cs' pos', Core C l tr' word' fl' (setg gh t { g with due }) cs' pos' R' ∧ Ext cs1 pos1 cs' pos' ∧
+    ∃ cs' pos', Core C l tr' word' fl' (setg gh t { g with due }) cs' pos' R' ∧ Ext cs1 pos1 cs' pos' ∧ Calm cs1 cs' ∧
       ∀ x ∈ cs'.tr, ∀ s', x.act = .close s' → x ∈ cs1.tr ∨
         (s' = s ∧ x.who = C.part s t ∧ x.epoch = R.shut s t ∧ pos' x.time = p) := by
   obtain ⟨t1', t2, t3, t4, -, t6⟩ := B.ties s t m
@@ -523,7 +562,7 @@ theorem Core.finish (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p
         · cases xa
         · exact xm
   have sub' : cs1.tr ⊆ cs'.tr := by rw [etr]; exact List.Subset.trans sub (List.subset_cons_self ..)
-  refine ⟨cs', pos', ⟨L', G', wired, air, kinds, r', ?_, ?_, ?_, ?_, ?_, by rw [etr]; exact led', ?_, ?_, ?_⟩, ⟨sub', px⟩, fun x xm s' xa => ?_⟩
+  refine ⟨cs', pos', ⟨L', G', wired, air, kinds, r', ?_, ?_, ?_, ?_, ?_, by rw [etr]; exact led', ?_, ?_, ?_⟩, ⟨sub', px⟩, ?_, fun x xm s' xa => ?_⟩
   · refine ties_update F m B.ties ⟨by rw [c']; simp, by rw [tk', t1, t2, tk], by rw [g3, tk]; exact t3, by simp [g1],
       ?_, ?_⟩ ?_ ?_ ?_ ?_ ?_ (fun _ _ _ _ => by rw [se])
     · intro _; rw [tk, sh, set2_self, hd', upd_self]; exact ⟨b1, rfl, g2⟩
@@ -603,6 +642,9 @@ theorem Core.finish (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) {s t p
       · rcases List.mem_cons.mp xm with rfl | xm
         · cases xa
         · exact old xm
+  · rcases ee with rfl | ⟨-, k, rfl⟩
+    · exact .one etr rfl (Nat.le_refl _)
+    · exact (Calm.one (c2 := { cs1 with tr := _ }) rfl rfl (Nat.le_refl _)).trans (.one etr rfl (Nat.le_refl _))
   · rw [etr] at xm
     rcases List.mem_cons.mp xm with rfl | xm
     · cases xa; exact .inr ⟨rfl, rfl, rfl, pp⟩

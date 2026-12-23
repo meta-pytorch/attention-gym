@@ -67,12 +67,18 @@ structure Joined (C : Plan) (k : Program) (l : Launch) (s : State) (tr : List Ev
     ∀ u ∈ C.lanes l sd, u / 32 = t / 32 → R.shut sd t ≤ R.shut sd u
 
 def Holds (C : Plan) (k : Program) (l : Launch) (T : Tables) (s : State) (tr : List Event) : Prop :=
-  ∃ gh cs pos R, Inv C k l T s tr gh cs pos R ∧ Joined C k l s tr gh cs pos R
+  ∃ gh cs pos R, Inv C k l T s tr gh cs pos R ∧ Joined C k l s tr gh cs pos R ∧ Grouped C l tr cs pos
+
+/-- The invariant after a step at `bar.warp.sync`. -/
+def Met (C : Plan) (k : Program) (l : Launch) (T : Tables) (cs : Cert.State) (pos : Nat → Nat) (s' : State) (tr' : List Event) :
+    Prop :=
+  ∃ gh' cs' pos' R', Inv C k l T s' tr' gh' cs' pos' R' ∧ Joined C k l s' tr' gh' cs' pos' R' ∧ Ext cs pos cs' pos' ∧
+    Calm cs cs'
 
 /-- The invariant after a step that is neither a `bar.warp.sync` nor a warp's signal. -/
 def Moved (C : Plan) (k : Program) (l : Launch) (T : Tables) (gh : Nat → Ghost) (cs : Cert.State) (pos : Nat → Nat) (R : Ring)
     (s' : State) (tr' : List Event) : Prop :=
-  ∃ gh' cs' pos' R', Inv C k l T s' tr' gh' cs' pos' R' ∧ Keeps C cs pos R cs' pos' R' ∧ ∀ u, 1 < (gh' u).due → 1 < (gh u).due
+  ∃ gh' cs' pos' R', Inv C k l T s' tr' gh' cs' pos' R' ∧ Grown C cs pos R cs' pos' R' tr'.length ∧ ∀ u, 1 < (gh' u).due → 1 < (gh u).due
 
 variable {T : Tables} {s s' : State} {tr : List Event} {gh gh' : Nat → Ghost} {cs cs' : Cert.State}
   {pos pos' : Nat → Nat} {R R' : Ring}
@@ -87,7 +93,7 @@ theorem Inv.count (I : Inv C k l T s tr gh cs pos R) {sd i} (hi : i < C.depth) (
 theorem Joined.next (J : Joined C k l s tr gh cs pos R) (led : ∀ x ∈ cs.tr, pos x.time < tr.length) {e : Event}
     (turns : ∀ sd, (C.crew sd).mech = .warps → ∀ u ∈ C.lanes l sd, (s'.lane u).turns = (s.lane u).turns ∨
       ∃ y, (s'.lane u).turns = (s.lane u).turns ++ [y] ∧ C.rallies.contains y.1 = false)
-    (keep : Keeps C cs pos R cs' pos' R') (due : ∀ u, 1 < (gh' u).due → 1 < (gh u).due) :
+    {n} (keep : Grown C cs pos R cs' pos' R' n) (due : ∀ u, 1 < (gh' u).due → 1 < (gh u).due) :
     Joined C k l s' (tr ++ [e]) gh' cs' pos' R' := by
   have pre : ∀ sd, (C.crew sd).mech = .warps → ∀ u ∈ C.lanes l sd, (s.lane u).turns <+: (s'.lane u).turns := fun sd w u m => by
     rcases turns sd w u m with h | ⟨y, h, -⟩ <;> rw [h]
@@ -160,9 +166,9 @@ theorem Inv.next (I : Inv C k l T s tr gh cs pos R) {e : Event} {t : Nat} {q : L
     (mem : ∃ c ∈ (T t (l.lead t))[q.pc]?.getD [], c.covers a = true) (fit : Fits C l s' (gh' t) t a)
     (ready : 0 < q.syncs → 0 < (s.lane t).syncs ∨ ∀ w ∈ C.words, (s.word w).count ≠ 0)
     (flew : ∀ f ∈ s'.flight, f ∈ s.flight ∨ ∀ w ∈ C.words, f.act.word = some w → (s.word w).count ≠ 0)
-    (keep : Keeps C cs pos R cs' pos' R') (due : 1 < (gh' t).due → 1 < (gh t).due) :
+    (keep : Grown C cs pos R cs' pos' R' (tr.length + 1)) (due : 1 < (gh' t).due → 1 < (gh t).due) :
     Moved C k l T gh cs pos R s' (tr ++ [e]) := by
-  refine ⟨gh', cs', pos', R', I.move ht lane launch now core covers gne mv mem fit ready flew, keep, fun u d => ?_⟩
+  refine ⟨gh', cs', pos', R', I.move ht lane launch now core covers gne mv mem fit ready flew, by simpa using keep, fun u d => ?_⟩
   by_cases eu : u = t
   · subst eu; exact due d
   · rwa [gne u eu] at d

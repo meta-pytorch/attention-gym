@@ -22,7 +22,7 @@ from attn_gym.warpdrive.certify import Certificate, CertificateError, Op, View
 from attn_gym.warpdrive.channels import SIDES, Tma
 
 WDCHECK = certify.PACKAGE / ".lake" / "build" / "bin" / "wdcheck"
-_FENCE_KIND = {text: kind for kind, text in certify.FENCES.items()}
+_FENCE_KIND = {text: kind for kind, text in certify.FENCES.items()} | {".bulkCommit": "bulk_commit"}
 
 
 def export(kernel, *, steady_loads: bool = False) -> dict:
@@ -108,8 +108,6 @@ def _unmodeled(kernel, chan, view: View) -> str | None:
             return f"{ri.name} elects one lane in each of {ri.num_warps} warps"
     if any(op.kind == "retire" or op.lease for op in ops):
         return "a lane holds two stages or drops one without a signal"
-    if any(op.kind == "fence" and op.fence not in _FENCE_KIND for op in ops):
-        return "bulk-store groups are not in the PTX semantics"
     if _in_tmem(view) and chan.n != 1:
         return f"the PTX semantics has one TMEM cell, which cannot tell its {chan.n} stages apart"
     if not chan.buffers and not isinstance(chan.producer, Tma) and not _in_tmem(view):
@@ -215,7 +213,11 @@ def _block(ops: list[Op], depth: int) -> list[dict]:
 
 def _op(op: Op) -> dict:
     if op.kind == "fence":
-        out = {"kind": "fence", "fence": _FENCE_KIND[op.fence]}
+        out = {"kind": "fence"}
+        if op.fence in _FENCE_KIND:
+            out["fence"] = _FENCE_KIND[op.fence]
+        else:
+            out |= {"fence": "bulk_wait", "groups": int(op.fence.removeprefix(".bulkWait "))}
     else:
         out = {"kind": op.kind, "side": op.side}
         if op.kind != "take":

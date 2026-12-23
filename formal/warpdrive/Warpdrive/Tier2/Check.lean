@@ -292,25 +292,35 @@ def close (s : Side) (g : Ghost) : Except String Ghost := do
       else .error s!"{e}; an access or a completion it owes is missing"
   return { g with held := false, todo := none }
 
+/-- Why a store is refused whose bytes `owners` gives to another lane. -/
+def taken (x : Nat) : String := s!"another lane also stores the bytes at offset {x}"
+
 /-- Lane `t` alone stores these bytes, in every lap. -/
 def owns (t a n : Nat) : Bool := (List.range n).all fun i => C.owners.lookup ((a + i) / 4) == some t
+
+/-- The completion it is to Tier 1. -/
+def _root_.Warpdrive.Tier2.Act.completion : Act → Option Cert.Fence
+  | .fence k => some (.run k)
+  | .group => some .bulkCommit
+  | .drain n => some (.bulkWait n)
+  | _ => none
 
 /-- What lane `t` of the crew `side` does by `a`, an act on known offsets. -/
 def perform (t : Nat) (side : Option Side) (g : Ghost) (a : Act) : Except String Ghost :=
   match a with
   | .quiet | .init _ | .pass .. | .arrive .. | .expect .. | .rally _ | .disperse _ => .error "not an access"
-  | .fence k => match side with
-    | none => .ok g
-    | some _ => match seek (.fence (.run k)) g.cont with
+  | .fence _ | .group | .drain _ => match side, a.completion with
+    | some _, some f => match seek (.fence f) g.cont with
       | some c => .ok { g with cont := c }
       | none => .ok g
+    | _, _ => .ok g
   | .store x n => if !C.clear x n then .error "store leaves the SMEM window or hits an mbarrier" else
     if C.apart x n then .ok g else match side with
     | some .producer =>
       if !C.producer.mech.manual then .error "generic store into the channel's stages" else do
       let g ← C.lease .producer g
       if !C.inStage (C.slot g) x n then .error s!"store at offset {x} is outside held stage {C.slot g}" else
-      if !C.owns t x n then .error s!"another lane also stores the bytes at offset {x}" else
+      if !C.owns t x n then .error (taken x) else
       g.use .producer ⟨.smem, .threads, true⟩
     | _ => .error "generic store into the channel's stages"
   | .load x n => if !C.clear x n then .error "load leaves the SMEM window or hits an mbarrier" else
@@ -329,7 +339,14 @@ def perform (t : Nat) (side : Option Side) (g : Ghost) (a : Act) : Except String
       if !g.held then .error "loads TMEM without holding it" else g.use s ⟨.tmem, .threads, false⟩
   | .tmemStore => if !C.tmem then .ok g else .error "tcgen05.st into the channel's TMEM"
   | .bulkStore x n => if !C.clear x n then .error "bulk copy leaves the SMEM window or hits an mbarrier" else
-    if C.apart x n then .ok g else .error "bulk copy out of the channel's stages"
+    if C.apart x n then .ok g else match side with
+    | none => .error "a lane of neither side copies the channel's stage out"
+    | some .producer => .error "the producer copies the channel's stage out"
+    | some s =>
+      if !(C.crew s).mech.manual then .error "this side makes no bulk copies" else
+      if !g.held then .error "copies the channel's stage out without holding it" else
+      if !C.inStage (C.slot g) x n then .error s!"copy out of offset {x} is outside held stage {C.slot g}" else
+      g.use s ⟨.smem, .tma, false⟩
   | .mma x nx y ny => if !C.clear x nx || !C.clear y ny then .error "MMA operand leaves the SMEM window or hits an mbarrier" else
     if !C.tmem && C.apart x nx && C.apart y ny then .ok g else match side with
     | none => .error "a lane of neither side issues an MMA on the channel"
@@ -474,6 +491,8 @@ def act (t pc : Nat) (a : Abs) : Instr → Except String Act
     return .mma u n.1 v n.2
   | .commit w => return .commit (← C.barrier t a w)
   | .fence k => return .fence k
+  | .group => return .group
+  | .drain n => return .drain n
   | .tmemLoad _ =>
     if C.tmem && a.waited then .error "no tcgen05.fence::after_thread_sync since the channel's wait" else .ok .tmemLoad
   | .tmemStore =>
@@ -582,7 +601,7 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
         if w ≠ C.word s (C.slot g) then .error s!"arms the mbarrier at {w}, not its stage's {C.word s (C.slot g)}"
         if (← a.number t n) ≠ C.total then .error s!"expects {← a.number t n} bytes, but its copies bring {C.total}"
         return [(pc + 1, { q with ghost := { g with todo := some C.fills } })]
-    | .copy .. | .bulkStore .. | .mma .. | .commit _ | .fence _ | .tmemLoad _ | .tmemStore | .load .. | .store .. => do
+    | .copy .. | .bulkStore .. | .mma .. | .commit _ | .fence _ | .group | .drain _ | .tmemLoad _ | .tmemStore | .load .. | .store .. => do
       let g ← C.perform t (C.side t lead) a.ghost (← C.act t pc a i)
       if g ≠ a.ghost && !a.synced then .error "uses the channel before bar.sync"
       return [(pc + 1, { a.kill i.defs with ghost := g, loaded := a.loaded || i.loads })]

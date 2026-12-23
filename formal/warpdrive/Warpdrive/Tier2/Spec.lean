@@ -77,6 +77,9 @@ inductive Instr where
   /-- Where a lane reaches `bar.warp.sync -1`, which every lane of the warp runs, together, and where it leaves. -/
   | rally
   | disperse
+  /-- `cp.async.bulk.commit_group`, and `cp.async.bulk.wait_group[.read] n`. -/
+  | group
+  | drain (n : Nat)
   | init (w : Addr) (count : Src)
   | wait (p : Nat) (w : Addr) (parity : Src)
   | arrive (ds : List Nat) (w : Addr) (n : Src)
@@ -155,6 +158,8 @@ structure Lane where
   loaded : Bool := false
   /-- In order. -/
   turns : List Turn := []
+  /-- When it closed each group of bulk stores, the newest first. -/
+  groups : List Nat := []
   /-- Loads from global memory and SMEM since the last turn. -/
   reads : Nat := 0
 
@@ -181,6 +186,9 @@ inductive Act where
   | rally (n : Nat)
   | disperse (n : Nat)
   | fence (k : Kind)
+  /-- The lane closed a group of bulk stores, or waited for all but its newest `n` groups. -/
+  | group
+  | drain (n : Nat)
   | load (a n : Nat)
   | store (a n : Nat)
   | tmemLoad
@@ -269,7 +277,7 @@ def Lane.put (q : Lane) (d v : Nat) : Lane := { q with pc := q.pc + 1, reg := fu
 /-- `q'` is `q` one instruction later with arbitrary values in `ds`. -/
 def Havoc (ds : List Nat) (q q' : Lane) : Prop :=
   q'.pc = q.pc + 1 ∧ q'.syncs = q.syncs ∧ q'.casts = q.casts ∧ (∀ r, r ∉ ds → q'.reg r = q.reg r) ∧
-    q'.waited = q.waited ∧ q'.loaded = q.loaded ∧ q'.turns = q.turns ∧ q'.reads = q.reads
+    q'.waited = q.waited ∧ q'.loaded = q.loaded ∧ q'.turns = q.turns ∧ q'.reads = q.reads ∧ q'.groups = q.groups
 
 /-- `q` after another turn, at `n`. -/
 def Lane.turn (q : Lane) (d : Bool) (n : Nat) : Lane := { q with pc := n, turns := q.turns ++ [(q.pc, d)], reads := 0 }
@@ -333,6 +341,8 @@ def Instr.act (l : Launch) (t : Nat) (q : Lane) : Instr → Option Act
   | .mma a b _ => some (.mma (operandOff l (a.eval l t q)) (l.span q.pc).1 (operandOff l (b.eval l t q)) (l.span q.pc).2)
   | .commit w => some (.commit (w.off l t q))
   | .fence k => some (.fence k)
+  | .group => some .group
+  | .drain n => some (.drain n)
   | .tmemLoad _ => some .tmemLoad
   | .tmemStore => some .tmemStore
   | .load _ a n => some (.load (a.off l t q) n)
@@ -343,6 +353,11 @@ def Instr.act (l : Launch) (t : Nat) (q : Lane) : Instr → Option Act
 def Instr.loads : Instr → Bool
   | .tmemLoad _ | .tmemStore => true
   | _ => false
+
+/-- The groups after it ran at `now`. -/
+def Instr.groups (now : Nat) (gs : List Nat) : Instr → List Nat
+  | .group => now :: gs
+  | _ => gs
 
 def Instr.reads : Instr → Nat
   | .load .. => 1
@@ -381,6 +396,12 @@ def State.ready (s : State) (f : Flight) : Prop :=
   match f.act with
   | .copy .. | .bulkStore .. => True
   | _ => ∀ g ∈ s.flight, g.tid = f.tid → g.pos < f.pos → ∀ a na b nb, g.act ≠ .mma a na b nb
+
+/-- What lane `t` waits for before `a`: the bulk stores that it issued before it closed a group, once `n` newer groups
+are closed. Which are "all but N most recent bulk async-groups" (PTX ISA 9.5 §9.7.10.28.6.2). -/
+def State.drained (s : State) (t : Nat) (a : Act) : Prop :=
+  ∀ n p, a = .drain n → (s.lane t).groups[n]? = some p →
+    ∀ f ∈ s.flight, f.tid = t → (∃ x m, f.act = .bulkStore x m) → p ≤ f.pos
 
 /-- How many `bar.warp.sync` a lane with the turns `h` reached. -/
 def rallied (k : Program) (h : List Turn) : Nat := h.countP fun x => k.code[x.1]? == some .rally
@@ -425,9 +446,9 @@ inductive Step (k : Program) : State → Event → State → Prop where
         ((s.move t q).set (a.off s.launch t (s.lane t))
           ((s.word (a.off s.launch t (s.lane t))).expect (n.eval s.launch t (s.lane t))))
   | act {s t i a q} : t < k.threads → k.code[(s.lane t).pc]? = some i → i.act s.launch t (s.lane t) = some a →
-      Havoc i.defs (s.lane t) q → i.Steady s.launch t (s.lane t) q →
+      Havoc i.defs (s.lane t) q → i.Steady s.launch t (s.lane t) q → s.drained t a →
       Step k s (.step t a)
-        { s.move t { q with loaded := q.loaded || i.loads, reads := q.reads + i.reads } with
+        { s.move t { q with loaded := q.loaded || i.loads, reads := q.reads + i.reads, groups := i.groups s.now q.groups } with
           flight := if a.async then s.flight ++ [⟨s.now, t, a⟩] else s.flight }
   | land {s f} : f ∈ s.flight → s.ready f →
       Step k s (.land f.pos f.tid f.act (f.act.word.elim 0 fun w => (s.word w).phase))
@@ -449,6 +470,10 @@ def Event.effects : Event → List Effect
   | .land _ _ (.mma ..) _ => [⟨.smem, .umma, false⟩, ⟨.tmem, .umma, true⟩]
   | _ => []
 
+/-- How many groups lane `t` closed between the positions `i` and `j`. -/
+def groups (tr : List Event) (t i j : Nat) : Nat :=
+  (List.range j).countP fun m => i < m ∧ tr[m]? = some (.step t .group)
+
 /-- A point of the happens-before graph: a trace position, or the completion of a barrier's phase. -/
 inductive Node where
   | at (i : Nat)
@@ -463,6 +488,9 @@ inductive Edge (P : Policy) (tr : List Event) : Node → Node → Prop where
   /-- `bar.warp.sync` orders what a lane did before it reached one before what another does after it left that one. -/
   | warp {i j t u n n' : Nat} : P.electedLane = true → u / 32 = t / 32 → tr[i]? = some (.step u (.rally n)) →
       tr[j]? = some (.step t (.disperse n')) → n ≤ n' → Edge P tr (.at i) (.at j)
+  /-- `cp.async.bulk.wait_group` returns once the bulk stores of a group are done. -/
+  | drain {i j k t x m g n : Nat} : tr[i]? = some (.land k t (.bulkStore x m) g) → tr[j]? = some (.step t (.drain n)) →
+      n < groups tr t k j → Edge P tr (.at i) (.at j)
   | arrive {i t w g} : tr[i]? = some (.step t (.arrive w g)) → Edge P tr (.at i) (.phase w g)
   | expect {i t w g} : tr[i]? = some (.step t (.expect w g)) → Edge P tr (.at i) (.phase w g)
   | fill {i k t a n w g} : tr[i]? = some (.land k t (.copy a n w) g) → Edge P tr (.at i) (.phase w g)
@@ -625,7 +653,7 @@ def semantics (decode : String → Option Program) (F : Profile) : Verified.Sema
   Observation := Unit
   decode := decode
   init k l s := ∃ q : Nat → Lane, (∀ t, (q t).pc = 0 ∧ (q t).syncs = 0 ∧ (q t).casts = 0 ∧ (q t).waited = [] ∧
-    (q t).loaded = false ∧ (q t).turns = [] ∧ (q t).reads = 0) ∧ s = (k, { launch := l, lane := q })
+    (q t).loaded = false ∧ (q t).turns = [] ∧ (q t).reads = 0 ∧ (q t).groups = []) ∧ s = (k, { launch := l, lane := q })
   step s e s' := s'.1 = s.1 ∧ Step s.1 s.2 e s'.2
   reads e c := F.cover.has c ∧ e.reads c
   writes e c := F.cover.has c ∧ e.writes c

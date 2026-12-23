@@ -422,14 +422,14 @@ theorem Follows.local {t : Nat} {i : Instr} {q q' : Lane} (F : S.Follows k l t q
     simp [Lane.put, Sym.eval, H.val hx, H.val hy, H.val hz]
   | havoc h =>
     exact F.advance ok code (by simp) h.2.2.2.2.2.2.1 h.2.2.1 (by simp [h.1, Instr.successors]) fun H =>
-      H.kill h.2.2.2.1 h.2.2.2.2.2.2.1 h.2.2.2.2.2.2.2
+      H.kill h.2.2.2.1 h.2.2.2.2.2.2.1 h.2.2.2.2.2.2.2.1
   | fetch h r =>
     exact F.advance ok code (by simp) h.2.2.2.2.2.2.1 h.2.2.1 (by simp [h.1, Instr.successors]) fun H =>
       H.load hs h r (b := _)
   | @elect ds p _ _ h r =>
     refine F.advance ok code (by simp) h.2.2.2.2.2.2.1 h.2.2.1 (by simp [h.1, Instr.successors]) fun {f _} H => ?_
     show ((f.kill (p :: ds)).put p (some .lead)).Holds ..
-    refine (H.kill h.2.2.2.1 h.2.2.2.2.2.2.1 h.2.2.2.2.2.2.2).put (fun _ _ => rfl) rfl rfl fun e h => ?_
+    refine (H.kill h.2.2.2.1 h.2.2.2.2.2.2.1 h.2.2.2.2.2.2.2.1).put (fun _ _ => rfl) rfl rfl fun e h => ?_
     cases h; exact r
   | timeout =>
     exact F.advance ok code (by simp) rfl rfl (.head _) fun H =>
@@ -447,7 +447,7 @@ theorem follows (ok : S.ok k steady = true) (hs : steady = true → l.steady = t
   induction reach with
   | init h =>
     obtain ⟨q, h, rfl⟩ := h
-    exact ⟨rfl, rfl, fun t => start ok (h t).1 (h t).2.2.1 (h t).2.2.2.2.2.1 (h t).2.2.2.2.2.2⟩
+    exact ⟨rfl, rfl, fun t => start ok (h t).1 (h t).2.2.1 (h t).2.2.2.2.2.1 (h t).2.2.2.2.2.2.1⟩
   | @step s tr e s' _ st ih =>
     obtain ⟨k', s⟩ := s
     obtain ⟨k'', s'⟩ := s'
@@ -470,10 +470,10 @@ theorem follows (ok : S.ok k steady = true) (hs : steady = true → l.steady = t
         H.kill (fun r n => by simp at n; simp [Lane.put, n]) rfl rfl)⟩
     | arrive _ c h | expect _ c h =>
       exact ⟨rfl, move ((ih _).advance ok c (by simp) h.2.2.2.2.2.2.1 h.2.2.1 (by simp [h.1, Instr.successors])
-        fun H => H.kill h.2.2.2.1 h.2.2.2.2.2.2.1 h.2.2.2.2.2.2.2)⟩
+        fun H => H.kill h.2.2.2.1 h.2.2.2.2.2.2.1 h.2.2.2.2.2.2.2.1)⟩
     | @act t i a q _ c a h r =>
       refine ⟨rfl, move ?_⟩
-      obtain ⟨hp, -, hc, hr, -, -, ht, hn⟩ := id h
+      obtain ⟨hp, -, hc, hr, -, -, ht, hn, -⟩ := id h
       cases i <;> try cases a
       case load.refl ds a n =>
         exact (ih _).advance ok c (by simp) ht hc (by simp [hp, Instr.successors]) fun H =>

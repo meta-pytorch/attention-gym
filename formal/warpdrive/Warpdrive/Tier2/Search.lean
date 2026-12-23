@@ -458,11 +458,11 @@ def ours (S : Sites) (C : Plan) (pc : Nat) : Bool :=
 /-- What the channel's own barriers, parities and stage addresses are computed from. -/
 def precise (k : Program) (S : Sites) (C : Plan) : Array Regs :=
   let inside (x : Nat) := !C.apart x 1
-  let near : Regs := .ofList <| (S.data ++ S.copies).filterMap (fun (pc, x) => if inside x then some pc else none) ++
+  let near : Regs := .ofList <| (S.data ++ S.copies ++ S.stores).filterMap (fun (pc, x) => if inside x then some pc else none) ++
     S.mmas.filterMap fun (pc, x, y) => if inside x || inside y then some pc else none
   let own (pc : Nat) : Instr → Bool
     | .wait .. | .arrive .. | .expect .. | .init .. | .commit _ => ours S C pc
-    | .copy .. | .mma .. | .load .. | .store .. => near.contains pc
+    | .copy .. | .bulkStore .. | .mma .. | .load .. | .store .. => near.contains pc
     | _ => false
   live k.code (fun pc i => if own pc i then needs (fun _ => true) pc i else []) exact
 
@@ -541,6 +541,25 @@ where
 /-- Walk one lane. This also gives the plan the walk fills in and the registers with too many values. -/
 def one (k : Program) (G : Guide) (C : Plan) (t : Nat) (lead : Bool) : Except Stop (Plan × Table × List Nat) :=
   walk k G t (C.start t lead) C fun C pc a => let C := learn k C t pc a; (C, C.step k t lead pc a)
+
+/-- `owners` gives a byte one lane for all epochs. -/
+def layouts : String := "two of its lanes store the same bytes at different instructions, " ++
+  "where wdcheck gives every byte one lane for all epochs"
+
+/-- Two lanes that store the same bytes at one instruction overlap. If the owner stores them at others only, the epochs
+may differ, and the plan is what cannot say so. -/
+def disputed (k : Program) (G : Guide) (C : Plan) : Stop → Stop
+  | .refused pc t why => Id.run do
+    let some (w, u) := C.owners.find? fun (w, _) => (List.range 4).any fun i => why == Plan.taken (4 * w + i)
+      | return .refused pc t why
+    let here := walk k G u (C.start u true) false fun hit pc' a =>
+      (hit || pc' == pc && match k.code[pc]? with
+        | some (.store x n) => (C.offset u a x).toOption.any fun x => x / 4 ≤ w && w < (x + n + 3) / 4
+        | _ => true, C.step k u true pc' a)
+    return match here with
+      | .ok (false, _) => if u == t then .refused pc t why else .refused pc t layouts
+      | _ => .refused pc t why
+  | stop => stop
 
 /-- The instructions before an `mbarrier.init`. -/
 partial def early (code : Array Instr) (E : Array Bool := .replicate code.size false) : Array Bool :=
@@ -635,9 +654,9 @@ where
     let stores := if C.producer.elected then [] else (List.range C.producer.lanes).map (C.producer.first + ·)
     let firsts : List Nat := (C.producer.first :: C.consumer.first :: stores ++ warps).eraseDups
     for t in firsts do
-      let (C', _, lost) ← one k G C t true
+      let (C', _, lost) ← (one k G C t true).mapError (disputed k G C)
       C := C'
       if !lost.isEmpty then G := { G with keep := G.keep.map (·.filter (!lost.contains ·)) }
-    everyone k C G fresh
+    (everyone k C G fresh).mapError (disputed k G C)
 
 end Warpdrive.Tier2.Search

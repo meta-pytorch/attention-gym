@@ -29,6 +29,11 @@ structure Log (tr : List Event) (fl : List Flight) : Prop where
     ∀ {i a na b nb : Nat}, tr[i]? = some (.step t (.mma a na b nb)) →
     i < k → ∃ j' g' : Nat, tr[j']? = some (.land i t (.mma a na b nb) g')
 
+theorem groups_append {tr u : List Event} {t i j : Nat} (h : j ≤ tr.length) : groups (tr ++ u) t i j = groups tr t i j := by
+  refine List.countP_congr fun m hm => ?_
+  rw [List.mem_range] at hm
+  rw [List.getElem?_append_left (by omega)]
+
 theorem Log.nil : Log [] [] := by constructor <;> simp
 
 theorem Log.step {tr fl} (L : Log tr fl) (t : Nat) (a : Act) :
