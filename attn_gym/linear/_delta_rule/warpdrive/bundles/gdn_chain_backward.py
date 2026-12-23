@@ -63,7 +63,6 @@ from ..contract import (
     STATE_DTYPES,
     dtype_name,
     floating_tensor_dtype,
-    memoize_launch_check,
     offsets_dtype,
     validate_cuda_tensors,
     validate_gdn_bwd_bundle,
@@ -434,7 +433,6 @@ def _compile_chain_backward_tail(
     )
 
 
-@memoize_launch_check
 def _validate_launch(
     *,
     q,
@@ -579,7 +577,7 @@ def _validate_launch(
                 align=16 if name == "dstate0" else 4,
                 min_rows=num_seqs,
             )
-    io = (str(q.dtype).removeprefix("torch."),)
+    io = (dtype_name(q.dtype),)
     validate_tensor("summary_q", summary_q, (None, None, dim_k), io, tma=True)
     validate_tensor("summary_do", summary_do, (None, heads_out, dim_v), io, tma=True)
     validate_gdn_tinv(tinv, tinv_rows, tinv_row_count, tokens, piece_slots, heads_out, io[0])

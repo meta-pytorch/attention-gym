@@ -105,10 +105,11 @@ def validate_tma_tensor(name: str, tensor: torch.Tensor, *, alignment: int = TMA
     """Reject layouts that cannot satisfy the aligned TMA tensor contract."""
     if tensor.data_ptr() % alignment:
         raise ValueError(f"{name} data pointer must be {alignment}-byte aligned")
-    if tensor.stride(-1) != 1:
+    *outer_strides, inner_stride = tensor.stride()
+    if inner_stride != 1:
         raise ValueError(f"{name} innermost stride must be one")
     element_bytes = tensor.element_size()
-    for stride in tensor.stride()[:-1]:
+    for stride in outer_strides:
         if stride < 0:
             raise ValueError(f"{name} outer strides must be nonnegative")
         if stride * element_bytes % TMA_ALIGNMENT_BYTES:

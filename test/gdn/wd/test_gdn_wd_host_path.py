@@ -1,4 +1,4 @@
-"""Host-path contracts of the warpdrive GDN driver: what a warm call may skip.
+"""Host-path contracts of the warpdrive GDN driver: what a warm call skips and what it repeats.
 
 Counts calls instead of timing them, so the checks cannot flake on a loaded host.
 """
@@ -11,7 +11,6 @@ import torch
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_gdn
 from attn_gym.linear._delta_rule.warpdrive import contract
-from attn_gym.linear._delta_rule.warpdrive.bundles import gdn_warmup_backward
 from attn_gym.linear._delta_rule.warpdrive.drivers import gdn as gdn_driver
 from attn_gym.testing import make_gdn_test_inputs
 from attn_gym.warpdrive import WarpSpecialized
@@ -42,22 +41,20 @@ def _count(monkeypatch, calls, module, name):
     monkeypatch.setattr(module, name, counted)
 
 
-def test_warm_gdn_call_validates_once_and_skips_full_cache_key(monkeypatch):
+def test_warm_gdn_call_validates_and_skips_full_cache_key(monkeypatch):
     lengths = (97, 0, 161)
     _gdn_step(lengths)  # compile or load every launch
-    gdn_warmup_backward._validate_launch.cache_clear()
     calls = collections.Counter()
     _count(monkeypatch, calls, contract, "validate_gdn_bwd_operands")
     # jit_cache's full argument-key builds, the path a warm launch must skip.
     _count(monkeypatch, calls, WarpSpecialized, "__cute_runtime_key__")
     _count(monkeypatch, calls, cute_cache, "_make_runtime_key")
 
-    _gdn_step(lengths)
-    # A new metadata signature runs the backward bundle checks exactly once.
-    assert calls["validate_gdn_bwd_operands"] == 1
-    calls.clear()
-    _gdn_step(lengths)
-    assert calls == {}
+    for _ in range(2):
+        calls.clear()
+        _gdn_step(lengths)
+        # The operand checks run on every call: nothing about a tensor is remembered.
+        assert calls == {"validate_gdn_bwd_operands": 1}
 
 
 def test_gdn_chain_changing_shapes_matches_fused(monkeypatch):
