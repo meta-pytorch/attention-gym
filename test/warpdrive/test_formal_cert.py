@@ -1009,14 +1009,17 @@ def copy_part(shape, side, op, threads, values, dtype=cutlass.BFloat16, **atom):
     return use
 
 
-def tile_part(shape, stride, tile, tv_shape, tv_stride):
+def tile_part(shape, stride, tile, tv_shape, tv_stride, tile_stride=None):
     """Store the last element of a thread's part of a tensor with a ``stride``, by a copy with this layout of its threads and
-    values in its ``tile``."""
+    values in its ``tile``. ``tile_stride`` has the strides of each mode of the tile, or None for whole modes."""
 
     @cute.jit
     def use(n, x, z, h):
+        tiler = tile
+        if cutlass.const_expr(tile_stride is not None):
+            tiler = tuple(cute.make_layout(n, stride=d) for n, d in zip(tile, tile_stride, strict=True))
         copy = cute.make_tiled_copy(
-            cute.make_copy_atom(CopyUniversalOp(), cutlass.Int32), cute.make_layout(tv_shape, stride=tv_stride), tile
+            cute.make_copy_atom(CopyUniversalOp(), cutlass.Int32), cute.make_layout(tv_shape, stride=tv_stride), tiler
         ).get_slice(tid() % cute.size(tv_shape[0]))
         store_last(copy.partition_D(whole_stage(x, h, shape, stride)))
 
@@ -1027,7 +1030,8 @@ def tile_part(shape, stride, tile, tv_shape, tv_stride):
 # an MMA outside its tile. So may an atom with more threads or values than its copy was asked for: a 128-bit copy has 4
 # i32 values, and a matrix copy has 32 threads, with 2 values for each matrix. And the coordinates of a thread and of its
 # value may add up past one mode of the tile, or of a mode of the tensor, with an index in the tile that is still below
-# the tile's size.
+# the tile's size. Threads that go on past the tile into a last mode of size 1 move by its stride, but CuTe's layout of
+# threads and values in the tile says that they do not move.
 PARTS = (
     (4096, mma_part((256, 16), "A"), True),
     (4096, mma_part((256, 16), "A", M=((128, 2), (1, 256))), False),
@@ -1048,6 +1052,9 @@ PARTS = (
     (8, tile_part(((4, 2), 1), ((2, 1), 1), (8, 1), (2, 2), (3, 1)), False),
     (24, tile_part(((6, 4), 1), ((4, 1), 1), (4, 1), (4, 1), (1, 1)), False),
     (8, tile_part(((4, 2), 1), ((2, 1), 1), (8, 1), (4, 2), (1, 4)), True),
+    (8, tile_part((8, 1), (1, 8), (8, 1), (2, 1), (8, 0), tile_stride=(1, 1)), False),
+    (8, tile_part((8,), (1,), ((2, 1),), (2, 1), (2, 0), tile_stride=((4, 8),)), False),
+    (8, tile_part((8, 1), (1, 8), (8, 1), (2, 1), (8, 0), tile_stride=(1, 0)), True),
 )
 
 

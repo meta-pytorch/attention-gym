@@ -1204,6 +1204,8 @@ def _tile(op: Op) -> tuple[list[list[tuple]], tuple] | None:
         if any(len(mode) != 2 for mode in modes):
             return None
         tile = [list(_modes(_tree(shape), _tree(stride))) for shape, stride in modes]
+        if any(n == 1 and d != 0 for mode in tile for n, d in mode):
+            return None  # threads past the tile's end move by ``d``, and the layout below says they do not move
     # Not ``layout_copy_tv``, the layout asked for: an atom with more threads or values than that has a larger one.
     values = _layout(kernel_ir.tiled_layout(tiler, side) or "") if side else None
     return (tile, values) if tile and values else None
