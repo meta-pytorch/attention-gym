@@ -1,0 +1,147 @@
+# Tier 2: `wdcheck`, a compiled PTX translation validator
+
+`wdcheck kernel.ptx kernel.cert.json` decodes one PTX module and checks each channel of its
+[certificate](CertContract.md) against every lane of the decoded program. A `verified` channel has no
+undefined step (V1) and no unordered conflict on its storage (V2), for every launch in the domain below,
+every interleaving and every trip count. No kernel has Lean of its own.
+
+**Stop-rule verdict: go, for `Gemm()`.** Both managed channels of the shipped GEMM pass in 2.9 s with zero
+lines of GEMM-specific Lean, and nine broken copies of its PTX are refused with a line of the module. The result
+is conditional on four named assumptions, and it is not yet broad: no other shipped kernel in the survey
+[below](#beyond-the-three-kernels) is verified.
+
+```sh
+cd formal/warpdrive && lake build wdcheck   # the default `lake build` does not include it
+CUTE_DSL_ARCH=sm_100a CUDA_VISIBLE_DEVICES= pytest test/warpdrive/test_formal_tier2.py  # from the root
+```
+
+`tier2_export.run(ptx, op)` writes the certificate and runs the binary. Exit 0 means that no channel is
+refused; an `uncovered` channel is not verified, so read the count line. Exit 1 is a refusal and exit 2 an
+unreadable input.
+
+## The theorem
+
+[`wdcheck_sound`](Warpdrive/Tier2/Proof.lean):
+
+```lean
+theorem wdcheck_sound (read : Ptx.decode text = .ok k) (ok : C.check k keep T = true) :
+    ptx text = some k ∧ (∃ l, Domain C.size C.bytes C.spans l) ∧
+      Verified.Defined  k (contract ptx C.profile C.bytes C.spans) ∧
+      Verified.RaceFree k (contract ptx C.profile C.bytes C.spans)
+```
+
+`#print axioms`: `[propext, Classical.choice, Quot.sound]`. There is no `sorry` and no `native_decide`.
+[Main.lean](Warpdrive/Tier2/Main.lean) imports the proof, so the binary cannot be built without it, and
+prints `verified` only after it computed both premises.
+
+| Step | Where |
+| --- | --- |
+| `Plan.check` re-runs the Tier 1 checker `Cert.View.check` and checks a table of abstract lane states closed under `Plan.step`. The search that finds the table is untrusted. | [Check](Warpdrive/Tier2/Check.lean), [Search](Warpdrive/Tier2/Search.lean) |
+| Every reachable machine state has each lane in its table and a Tier 1 execution behind the whole CTA. | [Core](Warpdrive/Tier2/Core.lean), [Inv](Warpdrive/Tier2/Inv.lean), [Proof](Warpdrive/Tier2/Proof.lean) |
+| No accepted step is a fault (V1). | `step_safe` in [Lane](Warpdrive/Tier2/Lane.lean) |
+| Tier 1 order becomes PTX order; `certContract` orders the conflicts. | [Race](Warpdrive/Tier2/Race.lean) |
+| Cell-level conflicts give `Verified.RaceFree`. | `raceFree_of_cells` in [Bridge](Warpdrive/Tier2/Bridge.lean) |
+
+For a verified channel this also discharges the [grant premise](CertContract.md#grant) that Tier 1 leaves
+open: `Core.grant` derives it from the barrier words of the run.
+
+## What you trust
+
+1. **The semantics**, [Spec.lean](Warpdrive/Tier2/Spec.lean): the instruction effects, barrier accounting,
+   happens-before edges and faults. It is one reading of PTX ISA 9.5.
+2. **The decoder**, [Ptx.lean](Warpdrive/Tier2/Ptx.lean). An instruction it does not model is undefined to reach.
+3. **The Lean kernel** (4.19.0) and the three axioms.
+4. **The Lean compiler and runtime**, with the C compiler that builds the binary. `C.check k keep T = true` is
+   evaluated by compiled code, not by the kernel. No Lean proof object exists for one PTX file.
+5. **The premises each verdict prints:** the bytes a copy moves (its tensor map), a bound on each MMA's operand
+   extents, and the size of the SMEM window. They come from the kernel's Python objects.
+6. **The launch domain:** a 1 KiB-aligned SMEM window in the first 256 KiB, and an `elect.sync` that always picks
+   the same lane of a warp.
+7. **ptxas, the driver and the GPU** implement PTX.
+
+The certificate, the exporter and the search are not trusted. An error there can cause a refusal, or a
+verdict about different storage than intended: `Profile` takes the channel's offsets from the certificate.
+
+Verdicts name these assumptions when they use them:
+
+| Name | Meaning |
+| --- | --- |
+| `asyncRelay` | An engine's barrier signal carries what its issuer did before. PTX §8.9.1.1 does not give this for a transaction count. |
+| `mmaReuse` | An MMA's SMEM operand reads are done when its commit signals. |
+| `freshParity` | A parity-1 wait on a barrier with no completed phase is defined and passes. |
+| `uniformWait` | The guard of a `bra.uni` is uniform. |
+
+## Results
+
+PTX from CuTeDSL 4.8.1 for `sm_100a`, compiled offline. Median wall time of five runs on Neoverse-V2, with
+process start and decoding; GEMM's two channels run in parallel.
+
+| Module | Verdict | Assumes | Wall | CPU |
+| --- | --- | --- | --- | --- |
+| `reuse-second.ptx`, 97 instructions, 64 lanes | `tiles` verified | nothing beyond the fragment | 0.08 s | 0.08 s |
+| `reuse-first.ptx`, 111 instructions, 64 lanes | `ld` verified | nothing beyond the fragment | 0.10 s | 0.10 s |
+| `Gemm()`, 2,682 instructions, 256 lanes | `ab` verified | all four | 2.9 s for both | 5.1 s for both |
+| | `acc` verified, one lap | `freshParity`, `uniformWait` | | |
+
+**One lap.** GEMM's epilogue releases `acc` before its `tcgen05.wait::ld` (L2684 and L2687 of
+[the fixture](fixtures/gemm-default.ptx), which a fresh compile still matches byte for byte). That would race
+if the MMA warp took the stage again. It never does, and the checker proves that, so no return is awaited.
+
+From scratch, the default `lake build` takes 91 s and `wdcheck` 32 s more. Each takes 0.13 s with nothing to do.
+
+### Refused mutations
+
+Each row names what the diagnostic says; the tests check the PTX line it points at.
+
+| Change to `reuse-second` and `reuse-first` | Refused at | Reason |
+| --- | --- | --- |
+| Read after release (`reuse-after-release.ptx`; `second` only) | the late `ld.shared` | loads the stage without holding it |
+| No `fence.proxy.async.shared::cta` | the EMPTY arrive | a completion it owes is missing |
+| No first-lap guard | the producer's wait | parity 1 on a barrier with no completed phase |
+| No phase flip | the consumer's second-lap wait | its next stage needs parity 1 |
+| No EMPTY arrive | the consumer's next wait | waits again while it holds a stage |
+
+| Change to `Gemm()` | Channel | Reason |
+| --- | --- | --- |
+| No `tcgen05.fence::after_thread_sync` before the MMAs | `ab` | none since the channel's wait |
+| No `tcgen05.fence::before_thread_sync` before the EMPTY arrive | `acc` | none since a `tcgen05.ld` |
+| Last MMA moved past the commit | `ab` | touches the channel without holding a stage |
+| Last `tcgen05.ld` moved past the release | `acc` | loads TMEM without holding it |
+| No FULL wait | `ab` | touches the channel without holding a stage |
+| No EMPTY commit | `ab` | waits again while it holds a stage |
+| No phase flip | `ab` | its next stage needs parity 1 |
+| `expect_tx` of 32,768 bytes instead of 49,152 | `ab` | its copies bring 49152 |
+| No B copy | `ab` | the stage's phase never completes |
+
+## Not claimed
+
+- **Barrier publication.** `fence.mbarrier_init` has no effect here, and dropping it is accepted.
+- **Liveness.** Dropping the last signal of a channel hangs the kernel and is accepted.
+- **TMEM lifetime.** `tcgen05.alloc` and `dealloc` have no TMEM effect, so dropping the teardown `wait::ld` or
+  rendezvous is accepted. [TmemRetire.md](TmemRetire.md) covers it.
+- **Global memory, output values, tile coordinates** and the rest of V3–V5. A copy of the wrong source tile passes.
+- **Storage outside the channel.** V2 covers the channel's stages, or the TMEM allocation as one cell.
+- **MMA operands beyond their address field.** The upper descriptor bits are the extent premise.
+
+A missing `tcgen05` thread-sync fence is a fault here (V1), where PTX only leaves the pair unordered.
+
+## Beyond the three kernels
+
+Other GEMM configurations, with no change to Lean: `ab_stages=2` and `ab_stages=4, tile_n=64` verify in full.
+With `acc_stages=2`, `ab` verifies and `acc` is uncovered, because TMEM is one cell.
+
+Of the 19 kernels in `test_formal_cert.py`, only `gemm` is verified. What stops the others:
+
+| Kernels | Blocking pattern |
+| --- | --- |
+| 11 GDN and KDA kernels | Inline assembly on one line, such as `{ .reg .b16 l, h; mov.b32 {l, h}, %r280; ... }`: the decoder wants one statement per line. `mul.f32x2` and more `.shared` accesses wait behind it. |
+| `gdn_tinv` | Text after the first entry. |
+| `pgemm_clc_pair`, `sparse_mla` | Clusters. The semantics has one CTA. |
+| 4 FA4 kernels | Not run: `flash_attn` is not installed in this environment. |
+
+The single-CTA `PersistentGemm()`, which is not in that list, decodes but reaches `cp.async.bulk.wait_group.read`.
+
+These need more PTX in the trusted decoder and semantics, not proofs about a kernel. Two things here were shaped
+by GEMM and may not carry over. The value domain knows the arithmetic that CuTe uses for tcgen05 SMEM
+descriptors (`>> 4`, `& 0x3fc0`, `| c·2^14` and the 32-bit halves), so another encoding is refused. The one-lap
+rule exists because `acc` is used once per CTA.
