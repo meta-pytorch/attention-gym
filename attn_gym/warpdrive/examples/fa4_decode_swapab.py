@@ -430,7 +430,7 @@ class SwapABDecode(WarpSpecialized):
                     for dk in cutlass.range_constexpr(self.k_tiles):
                         cute.copy(params.tma_q, tQgQ[None, dk], tQsQ[None, dk], tma_bar_ptr=h.barrier)
             with epi.consume() as h:
-                sO = h.data
+                sO = h.view(read=True, by="tma")
                 for dm in cutlass.range_constexpr(self.d_tiles):
                     gO = cute.local_tile(params.mO, (TILE_M, n), (dm, 0, r.bh, r.split))
                     tma_store(params.tma_o, sO[None, None, dm], gO)
@@ -515,14 +515,13 @@ class SwapABDecode(WarpSpecialized):
 
         With ``probe``, acquire tokens are probed after the previous commit, except for
         the first acquire. Tokens cannot cross dynamic regions between groups.
-        Shared K/V copies carry alias annotations because their stages overlap.
+        K overlaps O, and in shared mode V also reuses those stages.
         """
-        access = {"write": True, "by": "tma"} if self.shared_kv else {}
         token, sources = None, iter(sources)
         src = next(sources, None)
         while src is not None:
             with end.produce(token=token) as h:
-                cute.copy(atom, src, h.view(name, **access), tma_bar_ptr=h.barrier)
+                cute.copy(atom, src, h.view(name, write=True, by="tma"), tma_bar_ptr=h.barrier)
             src = next(sources, None)
             token = end.try_acquire() if probe and src is not None else None
         return end
@@ -588,7 +587,7 @@ class SwapABDecode(WarpSpecialized):
                                     cute.gemm(
                                         atom,
                                         acc,
-                                        kh.view("K", None, None, i),
+                                        kh.view("K", None, None, i, read=True, by="umma"),
                                         tCrQ[None, None, i, dk],
                                         acc,
                                     )
@@ -633,7 +632,7 @@ class SwapABDecode(WarpSpecialized):
                                 cute.gemm(
                                     atom,
                                     acc,
-                                    vh.view("V", None, None, i),
+                                    vh.view("V", None, None, i, read=True, by="umma"),
                                     ph.view("P", None, None, dk * pv_k_blocks + i),
                                     acc,
                                 )
@@ -908,7 +907,7 @@ class SwapABDecode(WarpSpecialized):
             o_final = tail1 + acc_scale.load().reshape((vec_size, 1)) * tail0
             o_final *= tLrL.load().reshape((vec_size, 1))
             with epi.produce() as eh:
-                tOsO = thr_r2s_o.partition_D(eh.data)
+                tOsO = thr_r2s_o.partition_D(eh.view(write=True))
                 tOsO.store(o_final.to(Float32).reshape(tOsO.shape))
             work.advance()
         return o, row_max, row_sum, epi, work
