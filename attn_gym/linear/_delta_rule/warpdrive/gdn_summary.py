@@ -4,7 +4,8 @@
 # Derived from cudnn-frontend v1.30.0 (python/cudnn/linear_attention/frost/kernel/
 # gdn_summary_f16.py), rewritten by Attention Gym in 2026 on attn_gym.warpdrive roles and channels
 # with CuTeDSL 4.6.2 APIs: one TMA descriptor per tensor replaces the per-sequence descriptor
-# arrays, one CTA runs one work item, and the natural-log gate with zero-seeded H is the only form.
+# arrays, one CTA runs one work item, the zero-seeded H is the only form, and raw inputs (gate and K)
+# are transformed as NOTE [Raw GDN inputs] in gdn_raw describes.
 
 """GDN piece summaries for SM100: per (piece, head) work item, the state a piece produces from a
 zero seed (``H``) and its transition (``M``), the two recurrences the exact piece chain composes::
@@ -43,6 +44,9 @@ previous epoch (its TMEM operand for the next GEMM is written), issues one GEMM 
 chain group waits for that result, reads it, writes the next operand and releases. Per item it
 carries one seed epoch (no GEMM) and three per chunk: ``KS`` (no GEMM before ``X`` has a state),
 ``U`` and the state update, whose wait at the next chunk (or the item end) yields the state.
+
+With raw inputs (NOTE [Raw GDN inputs] in gdn_raw) chain_m also reads K, and publishes its inverse norms to
+both chains on ``k_norms``.
 """
 
 from dataclasses import dataclass
@@ -56,7 +60,9 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from attn_gym._backends.layout import layout_overlaps
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, IO_DTYPE_NAMES
+from attn_gym.linear.types import RawInputs
 from attn_gym.warpdrive import (
+    Barriers,
     Consumer,
     LastEntry,
     Local,
@@ -84,10 +90,12 @@ from attn_gym.warpdrive.primitives.ragged_tma import (
     tma_slot_rows,
 )
 from attn_gym.warpdrive.primitives.tma_tiles import stage_boxes, swizzled_box, tma_load_boxes
+from attn_gym.warpdrive.thread_sync import tcgen05_after_thread_sync
 
 from .common import COMPUTE_START, IO_CUTE_DTYPES, IO_NAMES, WORK_ITEM_FIELDS, WRITE_END, chunk_row
 from .common import GDN_B_T as B_T
 from .gate_scan import chunk_log2_cumsum
+from .gdn_raw import gate_params, inverse_norm, wait_epoch
 from .ptx import (
     fadd2,
     fmul2,
@@ -115,11 +123,13 @@ class SummaryParams:
     tma_tinv: cute.CopyAtom
     mTinv: cute.Tensor  # TMA view (i, j, head, row)
     gate: cute.Tensor  # (token, head) natural-log gate
+    raw_inputs: RawInputs | None  # k and gate are raw (NOTE [Raw GDN inputs] in gdn_raw)
     state_h: cute.Tensor  # (piece, head, d_v, d_k) fp32
     state_m: cute.Tensor  # (piece, head, d_k, d_k) fp32
     sK: cute.Tensor  # whole rings (iterator = stage 0)
     sV: cute.Tensor
     sTinv: cute.Tensor
+    sNorm: object  # raw: (64, STAGES) inverse norms of each K stage's rows
     box_layout: cute.ComposedLayout  # one 64 x 64 swizzled box: every TMA destination
     key_group: Int32  # heads per key head
     value_group: Int32  # heads per value head
@@ -129,10 +139,11 @@ class GdnSummary(WarpSpecialized):
     """Warpdrive GDN piece summaries for ``dtype_name`` fp16/bf16 operands, ``d_k``/``d_v`` 64 or
     128 and fp32 states."""
 
-    def __init__(self, dtype_name: str, d_k: int, d_v: int):
+    def __init__(self, dtype_name: str, d_k: int, d_v: int, *, raw_inputs: bool = False):
         if d_k not in HEAD_DIMS or d_v not in HEAD_DIMS:
             raise ValueError(f"the GDN summary serves d_k, d_v in {HEAD_DIMS}, got {d_k}, {d_v}")
         self.dtype_name, self.d_k, self.d_v = dtype_name, d_k, d_v
+        self.raw_inputs = raw_inputs
         self.io_dtype = IO_CUTE_DTYPES[dtype_name]
         self.bpe = bpe = self.io_dtype.width // 8
         self.smem_plan = SmemPlan()
@@ -143,6 +154,10 @@ class GdnSummary(WarpSpecialized):
         # The TMA check reports these rings unverified: it cannot follow copies through the
         # sequence-offset (domain_offset) views. Each stage takes d / 64 boxes of 64 x 64.
         self.k = Ring(STAGES, Tma(B_T * d_k * bpe), Umma, buffer=k_buf)
+        if raw_inputs:
+            self.smem_plan.buffer("Norm", Float32)
+            # chain_m -> chain_m, chain_h: the stage's inverse key norms are in sNorm.
+            self.k_norms = Barriers(STAGES, counts=128)
         self.tinv = Ring(STAGES, Tma(B_T * B_T * bpe), Umma, buffer=tinv_buf)
         self.v = Ring(STAGES, Tma(B_T * d_v * bpe), Threads, buffer=v_buf)
         self.gate = Ring(STAGES, Threads, Threads, buffer=gate_buf)
@@ -166,7 +181,7 @@ class GdnSummary(WarpSpecialized):
         return tma_slot_rows(2, B_T, heads)
 
     def get_name(self) -> str:
-        return f"wd_gdn_summary_{self.dtype_name}_dk{self.d_k}_dv{self.d_v}"
+        return f"wd_gdn_summary_{self.dtype_name}_dk{self.d_k}_dv{self.d_v}{'_raw' if self.raw_inputs else ''}"
 
     # ---- roles -------------------------------------------------------------------------
 
@@ -218,8 +233,9 @@ class GdnSummary(WarpSpecialized):
         lane = me.lane
         while work.valid:
             _piece, head, chunk_begin, chunk_end, start, end = work.item
+            raw_params = gate_params(params.raw_inputs, head)
             for chunk in cutlass.range(chunk_begin, chunk_end):
-                g = chunk_log2_cumsum(params.gate, head, start + chunk * B_T, end, lane)
+                g = chunk_log2_cumsum(params.gate, head, start + chunk * B_T, end, lane, raw_params)
                 with gate.produce() as gh:
                     for col in cutlass.range_constexpr(2):
                         gh.data[lane + 32 * col, 0] = g[col]
@@ -380,6 +396,7 @@ class GdnSummary(WarpSpecialized):
             num_chunks = (end - start + (B_T - 1)) // B_T
             n_local = chunk_end - chunk_begin
             seed = chunk_begin == 0
+            self.norm_k(params, 0, is_h, n_local, me)
             if n_local > 0:
                 if cutlass.const_expr(not is_h):  # noqa: SIM102 (static, then dynamic)
                     if seed:
@@ -425,6 +442,9 @@ class GdnSummary(WarpSpecialized):
 
                     # ---- per-row gate factors ---------------------------------------------
                     cumprod_vals = [gh.data[frag_tok[kv], 1] for kv in range(n_vals)]
+                    if cutlass.const_expr(self.raw_inputs):
+                        stage = wait_epoch(self.barrier_ptr("k_norms"), STAGES, local)
+                        cumprod_vals = [c * params.sNorm[t, stage] for c, t in zip(cumprod_vals, frag_tok)]
                     last_cumsumlog = gh.data[B_T - 1, 0]
                     cumsumlog_vals = [gh.data[frag_tok[kv], 0] for kv in range(n_vals)]
                     decay_vals = []
@@ -503,6 +523,8 @@ class GdnSummary(WarpSpecialized):
                                 )
                                 pack.append(fp32_to_fp16(u0, u1, dtype=io))
                             store_tmem(lane_half(y_in, half), pack)
+                    # The next chunk's norms, while the MMA warp updates the state.
+                    self.norm_k(params, local + 1, is_h, n_local, me)
 
                 # ---- final state: TMEM -> GMEM -----------------------------------------
                 with trip.consume():
@@ -530,6 +552,19 @@ class GdnSummary(WarpSpecialized):
             work.advance()
         return gate, trip, v, work
 
+    @cute.jit
+    def norm_k(self, params: SummaryParams, local, is_h: cutlass.Constexpr[bool], n_local, me):
+        """With raw inputs, chain M writes the key norms of the item's chunk ``local``, if it has one. The state
+        update that ends the K stage's life follows both chains' use of them."""
+        if cutlass.const_expr(self.raw_inputs and not is_h):  # noqa: SIM102 (static, then dynamic)
+            if local < n_local:
+                stage = wait_epoch(self.barrier_ptr("k"), STAGES, local)
+                tcgen05_after_thread_sync()
+                if me.tid < B_T:
+                    addr = params.sK.iterator.toint() + stage * (B_T * self.d_k * self.bpe)
+                    params.sNorm[me.tid, stage] = inverse_norm(addr, me.tid, B_T, self.d_k, self.io_dtype)
+                cute.arch.mbarrier_arrive(self.barrier_ptr("k_norms") + stage)
+
     # ---- kernel and entry point --------------------------------------------------------
 
     @cute.kernel
@@ -540,6 +575,7 @@ class GdnSummary(WarpSpecialized):
         tma_tinv,
         mTinv,
         gate,
+        raw_inputs,
         state_h,
         state_m,
         k_layout,
@@ -550,21 +586,23 @@ class GdnSummary(WarpSpecialized):
         value_group,
         bound,
     ):
-        self.begin_roles(
-            work=bound,
-            layouts={"Gate": cute.make_layout((B_T, 2, STAGES)), "K": k_layout, "V": v_layout, "Tinv": tinv_layout},
-        )
+        layouts = {"Gate": cute.make_layout((B_T, 2, STAGES)), "K": k_layout, "V": v_layout, "Tinv": tinv_layout}
+        if cutlass.const_expr(self.raw_inputs):
+            layouts["Norm"] = cute.make_layout((B_T, STAGES))
+        self.begin_roles(work=bound, layouts=layouts)
         params = SummaryParams(
             k_load=k_load,
             v_load=v_load,
             tma_tinv=tma_tinv,
             mTinv=mTinv,
             gate=gate,
+            raw_inputs=raw_inputs,
             state_h=state_h,
             state_m=state_m,
             sK=self.buffer("K"),
             sV=self.buffer("V"),
             sTinv=self.buffer("Tinv"),
+            sNorm=self.buffer("Norm") if self.raw_inputs else None,
             box_layout=box_layout,
             key_group=key_group,
             value_group=value_group,
@@ -602,6 +640,7 @@ class GdnSummary(WarpSpecialized):
         work_count: cute.Tensor,
         tma_slots: cute.Tensor,
         stream: cuda.CUstream,
+        raw_inputs: RawInputs | None = None,
     ):
         """Launch one CTA per work-table row (the first ``work_count[0]`` run); callable from
         another ``@cute.jit`` host, such as a fused launch bundle."""
@@ -627,6 +666,7 @@ class GdnSummary(WarpSpecialized):
             tma_tinv,
             mTinv_t,
             gate,
+            raw_inputs,
             state_h,
             state_m,
             k_layout,
@@ -639,14 +679,14 @@ class GdnSummary(WarpSpecialized):
         ).launch(**self.launch_config(bound), stream=stream)
 
 
-def bundle_hook(io_dtype, state_dtype, d_k: int, d_v: int) -> GdnSummary:
+def bundle_hook(io_dtype, state_dtype, d_k: int, d_v: int, raw_inputs: bool = False) -> GdnSummary:
     """The summary op for launch bundles that run it inside their own ``@cute.jit`` host:
     ``op.launch(k, v, gate, tinv, state_h, state_m, work_items, work_count, tma_slots,
     stream)``."""
     if state_dtype is not cutlass.Float32:
         raise TypeError(f"the GDN summary writes fp32 states, got {state_dtype}")
     name = IO_NAMES[io_dtype]
-    return GdnSummary(name, d_k, d_v)
+    return GdnSummary(name, d_k, d_v, raw_inputs=raw_inputs)
 
 
 @jit_cache

@@ -38,6 +38,7 @@ import cutlass
 from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
+from attn_gym.linear.types import RawInputs
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 
 from .. import gdn_prefill, work_tables
@@ -50,6 +51,7 @@ from .tvm_ffi import (
     make_counter_signature,
     make_dynamic_signature_tensor,
     make_packed_operand_signature,
+    make_raw_inputs_signature,
     paged_pool_signature,
     scratch_signature,
     token_rows,
@@ -95,6 +97,7 @@ def warmup_forward_host(
     scratch: cute.Tensor,
     item_rows: cutlass.Int64,
     checkpoints: CheckpointTensors | None,
+    raw_inputs: RawInputs | None,
     stream: cuda.CUstream,
 ) -> None:
     """``split`` is the split table's :class:`~work_tables.SplitStatic` (None: the uncut
@@ -164,6 +167,7 @@ def warmup_forward_host(
         cutlass.Int32(prefill_sms),
         stream,
         checkpoints=checkpoints,
+        raw_inputs=raw_inputs,
     )
 
 
@@ -188,6 +192,7 @@ def _compile_warmup_forward(
     checkpoint_dtype=None,
     work_table=True,
     commit_boundary=False,
+    raw_inputs=False,
 ):
     """Compile the warmup or uncut forward launch for one static configuration (dtypes, gate and
     state flags, split-table geometry, d_v split, device target); every extent is symbolic.
@@ -217,6 +222,7 @@ def _compile_warmup_forward(
         paged_state=paged_state,
         state_align=state_align,
         commit_boundary=commit_boundary,
+        raw_inputs=raw_inputs,
     )
     flags = (
         num_sms,
@@ -241,6 +247,8 @@ def _compile_warmup_forward(
         name += "_prefill_only"
     if commit_boundary:
         name += "_commit"
+    if raw_inputs:
+        name += "_raw"
     return compile_tvm_ffi(
         warmup_forward_host,
         split,
@@ -253,8 +261,7 @@ def _compile_warmup_forward(
         *(cutlass.Int32(0) for _ in range(3)),
         cutlass.Float32(0),
         *(operand(io_dtype, 4) for _ in range(3)),  # q, k, v
-        operand(gate_dtype, 3),
-        operand(beta_dtype, 3),
+        *(operand(dtype, 3, assumed_align=dtype.width // 8) for dtype in (gate_dtype, beta_dtype)),
         operand(io_dtype, 4),  # o
         make_counter_signature(extent()),  # cu_seqlens
         state() if use_initial_state else None,
@@ -264,6 +271,7 @@ def _compile_warmup_forward(
         scratch_signature(),
         cutlass.Int64(0),  # item_rows
         make_checkpoint_signature(checkpoint_dtype, use_int64_offsets),
+        make_raw_inputs_signature(1) if raw_inputs else None,
         name=name,
         opt_level=OPT_LEVEL,
     )
@@ -293,13 +301,15 @@ def build_warmup_forward(
     paged_state=False,
     work_table=True,
     commit_boundary=False,
+    raw_inputs=None,
 ):
     """Return ``(compiled, facts)`` for the warmup or uncut forward over the buffers of one plan:
     the launch is compiled (and persisted) once per static configuration, so every shape-dependent
     value is a launch argument. ``facts`` is the split table's
     :class:`~work_tables.SplitTableFacts`, None for the uncut table. Without ``work_table`` the
     launch runs the uncut prefill alone over a table built beforehand. ``int64_scratch`` marks scratch
-    past the int32 ABI."""
+    past the int32 ABI. The presence of ``raw_inputs`` selects the kernels that take them
+    (NOTE [Raw GDN inputs] in ``gdn_raw``)."""
     if b_t != B_T:
         raise ValueError(f"the GDN forward runs b_t={B_T} chunks, got {b_t}")
     facts = None
@@ -334,5 +344,6 @@ def build_warmup_forward(
         floating_tensor_dtype(pool),
         work_table,
         commit_boundary,
+        raw_inputs is not None,
     )
     return compiled, facts

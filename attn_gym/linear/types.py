@@ -55,19 +55,27 @@ class StateCheckpoints(NamedTuple):
 class RawInputs(NamedTuple):
     """Gate parameters that mark ``q``, ``k``, ``gate`` and ``beta`` of a paged chunk call as raw projections.
 
-    The warpdrive kernels apply these transforms themselves, and the call returns the bits of one on inputs
-    prepared by the operations named here::
+    The warpdrive kernels apply these transforms themselves::
 
-        gate = lower_bound * sigmoid(exp(A_log) * (gate + dt_bias))  # gate_transform(kind="bounded")
+        gate = lower_bound * sigmoid(exp(A_log) * (gate + dt_bias))  # paged_chunk_kda, gate_transform(kind="bounded")
+        gate = -exp(A_log) * softplus(gate + dt_bias)                # paged_chunk_gdn, gate_transform(kind="softplus")
         beta = sigmoid(beta)                                         # beta.float().sigmoid()
         q, k = x * rsqrt(sum(x**2) + 1e-6)                           # l2norm, over the last dimension
 
-    ``A_log`` is FP32 shaped ``[H]`` and ``dt_bias`` FP32 shaped like one token's gate. ``lower_bound`` is a finite,
-    nonpositive Python number. The gates it bounds have the range limit of prepared ones: FP32 decay needs each
-    aligned 16-token sum above ``-126 * ln(2)``, so at most about 5.45 per saturated token. Q, K, V, gate and beta
-    share one dtype, FP16 or BF16. They may be columns of a wider projection: Q, K, V and gate need 16-byte
-    aligned rows, beta only contiguous heads. Other layouts are copied. Raw calls need the warpdrive backend
+    ``A_log`` is FP32 shaped ``[H]`` and ``dt_bias`` FP32 shaped like one token's gate. Q, K, V, gate and beta share
+    one dtype. They may be columns of a wider projection: Q, K, V and KDA's gate need 16-byte aligned rows, the
+    per-head gate and beta only contiguous heads. Other layouts are copied. Raw calls need the warpdrive backend
     without ``replay_state``.
+
+    KDA takes FP16 or BF16 and returns the bits of a call on inputs prepared by the operations named above.
+    ``lower_bound`` is a finite, nonpositive Python number. The gates it bounds have the range limit of prepared
+    ones: FP32 decay needs each aligned 16-token sum above ``-126 * ln(2)``, so at most about 5.45 per saturated
+    token.
+
+    GDN takes BF16, and ``lower_bound`` stays None. It applies the norms of Q and K to FP32 intermediate results
+    instead of rounding normalized rows, so results differ from prepared ones by that rounding, about 0.5%
+    (relative). ``paged_chunk_gdn`` therefore raises unless the call passes ``exact_raw_inputs=False``. Squared key
+    norms must fit FP32.
     """
 
     A_log: torch.Tensor

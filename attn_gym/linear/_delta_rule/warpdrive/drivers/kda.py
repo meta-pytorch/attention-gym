@@ -243,7 +243,7 @@ def kda_forward(
             raw_inputs=raw_inputs,
         )
         run_chain = chain_launch(
-            partial(run_chain_forward, raw_inputs=raw_inputs),
+            run_chain_forward,
             launch,
             table,
             chain,
@@ -263,6 +263,7 @@ def kda_forward(
             state_indices=state_indices,
             has_initial_state=has_initial_state,
             commit_boundary=commit_boundary,
+            raw_inputs=raw_inputs,
         )
         if plan.chain:
             run_chain()

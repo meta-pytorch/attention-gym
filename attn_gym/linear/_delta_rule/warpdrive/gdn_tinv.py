@@ -3,8 +3,8 @@
 #
 # Derived from cudnn-frontend v1.30.0 (python/cudnn/linear_attention/frost/kernel/gdn_tinv_f16.py),
 # rewritten by Attention Gym in 2026 on attn_gym.warpdrive roles and channels with CuTeDSL 4.6.2
-# APIs: one TMA descriptor per tensor replaces the per-sequence descriptor arrays, and the
-# natural-log gate is the only gate form.
+# APIs: one TMA descriptor per tensor replaces the per-sequence descriptor arrays, and raw
+# inputs (gate, beta and K) are transformed as NOTE [Raw GDN inputs] in gdn_raw describes.
 
 """GDN chunk-factor pass (the T pass) for SM100: one beta-folded chunk-inverse tile per (chunk,
 head), the ``U`` GEMM operand of the GDN prefill, recompute, summary and backward kernels.
@@ -55,6 +55,7 @@ from cutlass import Float32, Int32, Int64, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, IO_DTYPE_NAMES, standalone_dtype
+from attn_gym.linear.types import RawInputs
 from attn_gym.warpdrive import (
     Consumer,
     Instance,
@@ -106,6 +107,7 @@ from .blockwise_inverse import (
 from .common import CUTE_DTYPES, IO_NAMES, TORCH_NAMES
 from .common import GDN_B_T as B_T
 from .gate_scan import log2_cumsum
+from .gdn_raw import diagonal_inverse_norms, gate_params, natural_log_gate, sigmoid
 from .ptx import (
     f16x2_to_f32,
     fmul2,
@@ -134,6 +136,7 @@ class TinvParams:
     mTinv: cute.Tensor  # TMA view (i, j, head, row)
     gate: cute.Tensor  # (token, head) fp32 natural-log gate
     beta: cute.Tensor  # (token, head)
+    raw_inputs: RawInputs | None  # k, gate and beta are raw (NOTE [Raw GDN inputs] in gdn_raw)
     rows: cute.Tensor  # (row, 4) row table
     row_count: cute.Tensor  # (1,) valid chunk rows
     sK: cute.Tensor  # whole K ring (iterator = stage 0)
@@ -190,6 +193,7 @@ class GdnTinv(WarpSpecialized):
         *,
         beta_dtype: str | None = None,
         limit_chunks: bool = False,
+        raw_inputs: bool = False,
     ):
         if d_k not in HEAD_DIMS:
             raise ValueError(f"the chunk-factor pass serves d_k in {HEAD_DIMS}, got {d_k}")
@@ -198,6 +202,7 @@ class GdnTinv(WarpSpecialized):
         self.beta_dtype = beta_dtype
         # Per-sequence chunk limits trim the row table (the summaries' selection).
         self.limit_chunks = limit_chunks
+        self.raw_inputs = raw_inputs
         self.io_dtype = CUTE_DTYPES[dtype_name]
         self.smem_plan = SmemPlan()
         gate_buf = self.smem_plan.buffer("Gate", Float32)
@@ -229,7 +234,7 @@ class GdnTinv(WarpSpecialized):
         return tma_slot_rows(1, B_T, heads)
 
     def get_name(self) -> str:
-        return f"wd_gdn_tinv_{self.dtype_name}_dk{self.d_k}"
+        return f"wd_gdn_tinv_{self.dtype_name}_dk{self.d_k}{'_raw' if self.raw_inputs else ''}"
 
     # ---- roles -------------------------------------------------------------------------
     # Every role walks its CTA's tile block (one OneShot item) pair by pair.
@@ -359,17 +364,18 @@ class GdnTinv(WarpSpecialized):
             valid = [t < seq_end for t in toks]
             raw_g = [params.gate[cutlass.min(t, seq_end - 1), head] for t in toks]
             raw_b = [params.beta[cutlass.min(t, seq_end - 1), head] for t in toks]
-            vals.append((valid, raw_g, raw_b))
+            vals.append((valid, raw_g, raw_b, gate_params(params.raw_inputs, head)))
         with gate.produce() as gh:
             for member in cutlass.range_constexpr(2):
-                valid, raw_g, raw_b = vals[member]
-                g = [raw_g[i].to(Float32) if valid[i] else zero for i in range(2)]
+                valid, raw_g, raw_b, raw_params = vals[member]
+                g = [natural_log_gate(raw_g[i], raw_params) if valid[i] else zero for i in range(2)]
                 g = log2_cumsum(g[0], g[1], lane)
                 live = cutlass.Boolean(True) if member == 0 else have_m1
                 if live:
                     for i in cutlass.range_constexpr(2):
                         gh.data[lane + 32 * i, member, 0] = g[i]
-                        gh.data[lane + 32 * i, member, 1] = raw_b[i].to(Float32) if valid[i] else zero
+                        weight = sigmoid(raw_b[i]) if self.raw_inputs else raw_b[i].to(Float32)
+                        gh.data[lane + 32 * i, member, 1] = weight if valid[i] else zero
         return gate
 
     @role(warps=[range(4), range(4, 8)], regs=200, shared_body=True)
@@ -458,6 +464,15 @@ class GdnTinv(WarpSpecialized):
         cute.arch.fence_view_async_tmem_load()
         ah.release()
         if do_kk:
+            if cutlass.const_expr(self.raw_inputs):
+                # NOTE [Raw GDN inputs]: beta nk^2 scales these rows, beta nk the inverse's columns.
+                nk, owner = diagonal_inverse_norms(kk_lo, kk_hi, half_row_base, lane)
+                kk_beta = [b * n for b, n in zip(kk_beta, nk)]
+                cute.arch.sync_warp()  # every lane has read the betas that the owners overwrite
+                if owner:
+                    for r, b in zip(rows_u, kk_beta):
+                        cs[r, kk_idx, 1] = b
+                kk_beta = [b * n for b, n in zip(kk_beta, nk)]
             for u in cutlass.range_constexpr(2):
                 kk = kk_hi if u == 1 else kk_lo
                 pack = []
@@ -559,6 +574,7 @@ class GdnTinv(WarpSpecialized):
         mTinv,
         gate,
         beta,
+        raw_inputs,
         rows,
         row_count,
         k_layout,
@@ -589,6 +605,7 @@ class GdnTinv(WarpSpecialized):
             mTinv=mTinv,
             gate=gate,
             beta=beta,
+            raw_inputs=raw_inputs,
             rows=rows,
             row_count=row_count,
             sK=sK,
@@ -639,6 +656,7 @@ class GdnTinv(WarpSpecialized):
         stream: cuda.CUstream,
         emit_row_table: cutlass.Constexpr[bool] = True,
         chunk_limits: cute.Tensor | None = None,
+        raw_inputs: RawInputs | None = None,
     ):
         """Launch the row-table kernel (unless the caller already built ``rows`` and
         ``row_count`` on this stream) and the T pass; callable from another ``@cute.jit``
@@ -686,6 +704,7 @@ class GdnTinv(WarpSpecialized):
             mTinv_t,
             gate,
             beta,
+            raw_inputs,
             rows,
             row_count,
             k_layout,
@@ -732,11 +751,11 @@ class EmitRows(WarpSpecialized):
         self.kernel(params).launch(**config, stream=stream)
 
 
-def bundle_hook(io_dtype, d_k: int, num_sm: int) -> tuple[GdnTinv, int]:
+def bundle_hook(io_dtype, d_k: int, num_sm: int, raw_inputs: bool = False) -> tuple[GdnTinv, int]:
     """``(op, num_sm)`` constexpr for launch bundles that run the T pass inside their own
     ``@cute.jit`` host: ``op.launch(..., Int32(num_sm), stream, emit_row_table=...)``."""
     name = IO_NAMES[io_dtype]
-    return GdnTinv(name, d_k), num_sm
+    return GdnTinv(name, d_k, raw_inputs=raw_inputs), num_sm
 
 
 @jit_cache

@@ -334,6 +334,11 @@ uses a fixed reduction tree per state row, even when the number of rows per CTA 
 This guarantee is within one backend and execution form: switching
 backends or replacing verification with separate one-token calls can change the bits.
 
+For prefill, `paged_chunk_gdn` applies the same transforms to separate BF16 projections with
+`raw_inputs=RawInputs(A_log, dt_bias)`. Its results differ from a call on separately prepared inputs by
+about 0.5% (relative), so it raises unless the call also passes `exact_raw_inputs=False`.
+`paged_chunk_kda` has no such option: its raw calls are always exact.
+
 ::: attn_gym.linear.chunk_gdn
 
 ::: attn_gym.linear.paged_chunk_gdn
@@ -459,9 +464,9 @@ architecture. The backward
 reduces the `A_log` and `dt_bias` gradients in FP32 from per-block partials, so they are
 deterministic. The Triton bounded backward evaluates `sigmoid'(x)` as `e / (1 + e)^2` with
 `e = exp(-|x|)`, so saturated logits keep gradients that `s * (1 - s)` would cancel to zero. The
-decode kernels (`recurrent_kda_decode`, `recurrent_gdn_decode`), and `paged_chunk_kda` with
-`raw_inputs`, evaluate the same transforms in-kernel from the raw projections and do not call
-this operation. Unbounded softplus gates
+decode kernels (`recurrent_kda_decode`, `recurrent_gdn_decode`), and `paged_chunk_kda` and
+`paged_chunk_gdn` with `raw_inputs`, evaluate the same transforms in-kernel from the raw
+projections and do not call this operation. Unbounded softplus gates
 exceed the finite range some fused chunk-KDA schedules assume; keep per-channel softplus
 gates for backends that document support for it.
 

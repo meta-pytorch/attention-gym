@@ -162,6 +162,7 @@ def test_padded_pack_past_a_span_step(family) -> None:
     [
         ("gdn", 128, torch.float32, "plain"),
         ("gdn", 64, torch.bfloat16, "plain"),
+        ("gdn", 128, torch.float32, "raw"),
         ("gdn", 128, torch.float32, "replay"),
         ("kda", 128, torch.bfloat16, "plain"),
         ("kda", 128, torch.float32, "raw"),
@@ -180,12 +181,13 @@ def test_paged_replays(family, dim, pool_dtype, mode) -> None:
     resumed = torch.arange(num_seqs, device="cuda") > 0
     if mode != "replay":
         routes[1] = -1
-    raw = {}
+    raw_inputs, accept = None, {}
     if mode == "raw":
         inputs = tuple(x.bfloat16() for x in inputs)
         # The bias decays slowly, so the entry states reach the outputs.
         A_log, dt_bias = torch.zeros(HEADS, device="cuda"), torch.full(inputs[3].shape[2:], -8.0, device="cuda")
-        raw = {"raw_inputs": RawInputs(A_log, dt_bias, -5.0)}
+        raw_inputs = RawInputs(A_log, dt_bias, -5.0 if family == "kda" else None)
+        accept = {} if family == "kda" else {"exact_raw_inputs": False}
 
     def call(options):
         pool = initial.clone()
@@ -202,7 +204,7 @@ def test_paged_replays(family, dim, pool_dtype, mode) -> None:
         out = torch.full((TOKENS + 8, HEADS, dim), float("nan"), device="cuda", dtype=torch.bfloat16)[8:][None]
         result = paged(
             *inputs, pool, routes, cu_seqlens=cu, has_initial_state=resumed, kernel_options=options,
-            state_checkpoints=checkpoints, out=out, **raw,
+            state_checkpoints=checkpoints, out=out, raw_inputs=raw_inputs, **accept,
         )  # fmt: skip
         assert result is out
         return out, pool, checkpoints.state_pool
