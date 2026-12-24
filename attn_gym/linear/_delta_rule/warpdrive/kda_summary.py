@@ -4,7 +4,8 @@
 # Derived from cudnn-frontend v1.30.0 (python/cudnn/linear_attention/frost/kernel/
 # kda_summary_f16.py), rewritten by Attention Gym in 2026 on attn_gym.warpdrive roles and
 # channels with CuTeDSL 4.6.2 APIs: one TMA descriptor per tensor replaces the per-piece
-# descriptor arrays, and the zero-seeded H with the natural-log gate is the only form.
+# descriptor arrays, the zero-seeded H is the only form, and raw inputs (gate, beta and K) are
+# transformed as NOTE [Raw inputs] in kda_common describes.
 
 """KDA piece summaries (BT = 16, per-key-channel decay) for SM100.
 
@@ -59,6 +60,7 @@ from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from attn_gym.linear._delta_rule.gate import RawInputs
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, standalone_dtype
 from attn_gym.warpdrive import (
     Consumer,
@@ -123,6 +125,7 @@ from .kda_common import (
     OperandDtypes,
     as_i32,
     beta_residual,
+    beta_weight,
     box128,
     check_operand_dtypes,
     decay_fragment_offsets,
@@ -130,7 +133,9 @@ from .kda_common import (
     decay_state_row,
     decay_tile,
     gate_fragment,
+    gate_params,
     invert_solve,
+    l2_normalize,
     ldg_l2_f32,
     lds_f32,
     lds_v4,
@@ -200,6 +205,7 @@ class KdaSummaryParams:
     box_io: cute.ComposedLayout  # one 16 x 64 16-bit swizzled box
     box_g: cute.ComposedLayout  # one 16 x 128-byte gate box
     beta: cute.Tensor  # (token, head)
+    raw_inputs: RawInputs | None
     state_h: cute.Tensor | None  # (piece, head, d_v, d_k) fp32; None when transition_only
     state_m: cute.Tensor  # (piece, head, d_k, d_k) fp32
     work_items: cute.Tensor  # (rows, WORK_ITEM_FIELDS)
@@ -404,7 +410,7 @@ class KdaSummary(WarpSpecialized):
 
     # ---- load (warp 14): beta one chunk ahead, K/Gate/V TMA, next item -------------------
 
-    @role(warps=14, regs=56)
+    @role(warps=14, regs=48)
     @cute.jit
     def load(
         self,
@@ -440,8 +446,8 @@ class KdaSummary(WarpSpecialized):
 
     @cute.jit
     def beta_row(self, params, start, seqlen, head, chunk, lane):
-        """Lane ``lane``'s beta of ``chunk`` as fp32 (zero past the piece end and on lanes past
-        the chunk), loaded through L2 only (``ldg_l2_f32``)."""
+        """Lane ``lane``'s beta of ``chunk`` before ``beta_weight``, as fp32 (zero past the piece end, where K and V
+        are zero too, and on lanes past the chunk), loaded through L2 only (``ldg_l2_f32``)."""
         value = Float32(0.0)
         token = chunk * B_T + lane
         if lane < B_T and token < seqlen:
@@ -462,10 +468,11 @@ class KdaSummary(WarpSpecialized):
         descs = segment_descriptors(loads, start + seqlen, head, write_end > compute_start)
         carry = self.beta_row(params, start, seqlen, head, compute_start, lane)
         for chunk in cutlass.range(compute_start, write_end, 1, unroll=1):
+            weight = beta_weight(carry, params.raw_inputs is not None)
             with beta.produce() as bh:
                 bh.access(write=True, by="threads")
                 if lane < B_T:
-                    sts_f32(params.s_beta + bh.index * (B_T * 4) + 4 * lane, carry)
+                    sts_f32(params.s_beta + bh.index * (B_T * 4) + 4 * lane, weight)
             carry = self.beta_row(params, start, seqlen, head, chunk + 1, lane)
             rows = (start + chunk * B_T, cutlass.min(seqlen - chunk * B_T, B_T))
             raw = self.load_chunk(params, raw, rows, head_k, head_v, head, descs)
@@ -498,7 +505,7 @@ class KdaSummary(WarpSpecialized):
 
     # ---- compute group 0 (warps 0-3): gate scan and decay operands -----------------------
 
-    @role(warps=range(4), regs=168)
+    @role(warps=range(4), regs=176)
     @cute.jit
     def cg0(
         self,
@@ -536,7 +543,8 @@ class KdaSummary(WarpSpecialized):
             total = params.work_count[0]
             tile = Int32(unit)
             while tile < total:
-                _p, _h, write_end, compute_start, _s, seqlen = self.item(params, tile)
+                _p, head, write_end, compute_start, _s, seqlen = self.item(params, tile)
+                gate = gate_params(params.raw_inputs, head, channel)
                 for chunk in cutlass.range(compute_start, write_end, unroll=1):
                     raw, exchange, kk, kr = self.cg0_chunk(
                         params,
@@ -554,6 +562,7 @@ class KdaSummary(WarpSpecialized):
                         seg_base,
                         segment,
                         col,
+                        gate,
                     )
                 sched, tile = next_tile(sched)
             work.advance()
@@ -577,6 +586,7 @@ class KdaSummary(WarpSpecialized):
         seg_base,
         segment,
         col,
+        gate,
     ):
         io = self.io_dtype
         d_k = self.d_k
@@ -587,7 +597,7 @@ class KdaSummary(WarpSpecialized):
         g_stage_bytes = d_k * B_T * (self.gate_dtype.width // 8)
         s_gate = params.s_g + rh.index * g_stage_bytes
         # ---- gate prefix scan (log2 domain), exp2 -------------------------------------------
-        g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath)
+        g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath, gate)
         ex = exchange.acquire()
         s_ex = ex.view(write=True, read=True).iterator.toint()
         store_gate_prefix(s_ex, g, lane, segment, seg_base, col, prefix_offsets, d_k)
@@ -610,6 +620,8 @@ class KdaSummary(WarpSpecialized):
         for i in cutlass.range_constexpr(dk_halves * 4):
             lo, hi = f16x2_to_f32(k_words[i], dtype=io)
             raw_k += [lo, hi]
+        if cutlass.const_expr(params.raw_inputs is not None):
+            raw_k = l2_normalize(raw_k, io)
         exp_g = []
         for half in cutlass.range_constexpr(dk_halves):
             exp_g += gate_fragment(s_ex, decay_row, half * 64 + lane_in_row * 8)
@@ -816,7 +828,7 @@ class KdaSummary(WarpSpecialized):
 
     # ---- register MMA (warps 12, 15): KK, L, T_inv ----------------------------------------
 
-    @role(warps=[range(12, 13), range(15, 16)], regs=56)
+    @role(warps=[range(12, 13), range(15, 16)], regs=48)
     @cute.jit
     def regmma(
         self,
@@ -883,7 +895,7 @@ class KdaSummary(WarpSpecialized):
 
     # ---- tcgen05 MMA (warp 13) ------------------------------------------------------------
 
-    @role(warps=13, regs=56)
+    @role(warps=13, regs=48)
     @cute.jit
     def mma(
         self,
@@ -1028,6 +1040,7 @@ class KdaSummary(WarpSpecialized):
         box_io,
         box_g,
         beta,
+        raw_inputs,
         state_h,
         state_m,
         work_items,
@@ -1048,6 +1061,7 @@ class KdaSummary(WarpSpecialized):
             box_io=box_io,
             box_g=box_g,
             beta=beta,
+            raw_inputs=raw_inputs,
             state_h=state_h,
             state_m=state_m,
             work_items=work_items,
@@ -1070,7 +1084,7 @@ class KdaSummary(WarpSpecialized):
         self,
         k: cute.Tensor,  # (tokens, k heads, d_k)
         v: cute.Tensor,  # (tokens, v heads, d_v)
-        gate: cute.Tensor,  # (tokens, heads, d_k) natural-log decay
+        gate: cute.Tensor,  # (tokens, heads, d_k) natural-log decay, or raw with ``raw_inputs``
         beta: cute.Tensor,  # (tokens, heads)
         state_h: cute.Tensor | None,  # (pieces, heads, d_v, d_k) fp32
         state_m: cute.Tensor,  # (pieces, heads, d_k, d_k) fp32
@@ -1080,6 +1094,7 @@ class KdaSummary(WarpSpecialized):
         tma_slots: cute.Tensor,  # (>= self.tma_slot_rows(heads), 16) int64
         stream: cuda.CUstream,
         trace_buffer: cute.Tensor | None = None,
+        raw_inputs: RawInputs | None = None,
     ):
         """Launch on ``num_ctas`` CTAs (PDL); callable from another ``@cute.jit`` host such as
         a launch bundle, after a kernel that wrote ``work_items``/``work_count`` and zeroed
@@ -1122,6 +1137,7 @@ class KdaSummary(WarpSpecialized):
             box_io,
             box_g,
             beta,
+            raw_inputs,
             state_h,
             state_m,
             work_items,
