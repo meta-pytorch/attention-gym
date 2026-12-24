@@ -346,6 +346,29 @@ def test_decode_padding_and_fresh_slots(batch_invariant: bool, decode_kwargs: di
     torch.testing.assert_close(inputs["state_cache"][preserved], original_pool[preserved], rtol=0, atol=0)
 
 
+def test_decode_accepts_out_beside_a_padded_state_pool_in_one_buffer():
+    """Only shared bytes alias: a pool with padded slots and the output may come from one allocation."""
+    inputs = make_decode_inputs()
+    del inputs["_storage"]
+    state = inputs["state_cache"]
+    slots, heads, value_dim, key_dim = state.shape
+    batch, stride = inputs["packed_qkv"].shape[0], heads * value_dim * key_dim + 16
+    expected_pool = state.clone()
+    expected = recurrent_gdn_decode(**{**inputs, "state_cache": expected_pool})
+
+    buffer = state.new_zeros(slots * stride + expected.numel())
+    pool = buffer.as_strided(state.shape, (stride, value_dim * key_dim, key_dim, 1)).copy_(state)
+    out = buffer[slots * stride :].view(1, batch, heads, value_dim)
+    recurrent_gdn_decode(**{**inputs, "state_cache": pool}, out=out)
+    assert torch.equal(out, expected)
+    assert torch.equal(pool, expected_pool)
+
+    last_state = slots * stride - 17  # The pool's last element: 16 elements of padding follow it.
+    crossing = buffer[last_state : last_state + out.numel()].view_as(out)
+    with pytest.raises(ValueError, match="out must not alias"):
+        recurrent_gdn_decode(**{**inputs, "state_cache": pool}, out=crossing)
+
+
 def test_decode_out_buffer_contract():
     inputs = make_decode_inputs()
     heads, value_dim = inputs["state_cache"].shape[1:3]
@@ -736,6 +759,24 @@ def test_spec_decode_custom_op_registration(state_dtype):
             0.25,
         ),
     )
+
+
+@pytest.mark.parametrize("shared", ["packed_qkv", "table", "cu_seqlens"])
+def test_spec_decode_rejects_a_state_cache_that_overlaps_an_input(shared):
+    inputs = make_decode_inputs(batch=2)
+    operands = {
+        "packed_qkv": inputs["packed_qkv"],
+        "table": torch.tensor([[3], [4]], device="cuda", dtype=torch.int32),
+        "cu_seqlens": torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32),
+    }
+    operand = operands[shared]
+    slot = inputs["state_cache"][5].flatten().view(operand.dtype)
+    operands[shared] = slot[: operand.numel()].view_as(operand).copy_(operand)
+    inputs["packed_qkv"] = operands.pop("packed_qkv")
+    before = inputs["state_cache"].clone()
+    with pytest.raises(ValueError, match="state_cache must not alias"):
+        run_spec_decode(inputs, inputs["state_indices"], **operands)
+    assert torch.equal(inputs["state_cache"], before)
 
 
 def test_spec_decode_validates_inputs():
