@@ -425,24 +425,19 @@ def build_warmup_backward(
         int(num_sm),
         k.shape[3],
         v.shape[3],
+        # The checkpoints bound the compact token and piece buffers the driver allocates.
         requires_int64_abi(
             buffers["q"],
             k,
             v,
             buffers["do"],
-            buffers["dq"],
-            buffers["dk"],
-            buffers["dv"],
             gate,
             beta,
             cu_seqlens,
-            buffers["tinv"],
-            buffers["checkpoints"],
             state_in,
-            buffers["dgate"],
-            buffers["dbeta"],
             buffers["dstate_in"],
             buffers["dstate0"],
+            buffers["checkpoints"],
         ),
     )
     return compiled, facts
