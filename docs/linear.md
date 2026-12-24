@@ -869,8 +869,8 @@ stream bit for bit when the inputs are equal and both calls run the same plan:
   matching configurations.
 - **Plans:** apart from those configurations the fused backend has a single plan. warpdrive's plan
   depends on the packed shape and SM count: it may share KDA prep or pick a piece-chain plan
-  ([Batch invariance](#batch-invariance)). Paged replay plans one pass over its pack. GDN's
-  training plans also depend on whether autograd records the call, so reentrant activation
+  ([Batch invariance](#batch-invariance)). Paged replay plans one pass over its pack. Training
+  plans also depend on whether autograd records the call, so reentrant activation
   checkpointing differs at rounding level between its passes
   ([Operand precision](#operand-precision)). Each choice rounds differently, so a replay step can
   differ at rounding level from a `chunk_kda` or `chunk_gdn` call with a different batch
@@ -916,8 +916,8 @@ Without replay, warpdrive `paged_chunk_kda` plans like `chunk_kda`, with or with
 checkpoints. Given the same pack, FP32 entry states, math options and preparation plan, the
 active routes' output rows match bit for bit, and each updated slot holds the unpaged FP32
 final state cast to the pool dtype. Null routes zero their rows; rows past `cu_seqlens[-1]`
-are unspecified. On uncut packs paged KDA uses the inference preparation plan, so setting
-`exact_recompute=True` on `chunk_kda` can break equality ([Operand precision](#operand-precision)).
+are unspecified. Paged KDA takes the inference plan, so setting `exact_recompute=True` on
+`chunk_kda` can break equality ([Operand precision](#operand-precision)).
 With replay the pool stores the last complete 64-token boundary, not necessarily the final state.
 Paged KDA does not support forgetting-horizon splits.
 
@@ -965,9 +965,10 @@ into shared records, while backward recomputes the per-tile formula and can roun
 - **Omitted (default):** inferred from grad mode (`True` when autograd records the call,
   `False` under `torch.no_grad`, `torch.inference_mode`, or when no input requires grad).
 - **`True`:** forces the per-tile path even without autograd, trading speed on small packs for
-  matching forward/backward numerics.
-- **`False`:** allows shared prep even under autograd, trading exact backward operand matching
-  for faster small-pack execution.
+  matching forward/backward numerics. With two SMs per head it also keeps the piece chain, which
+  only training gains from there.
+- **`False`:** allows shared prep and the inference plan even under autograd, trading exact
+  backward operand matching for a faster forward.
 
 The option exists only where it can act: Triton rejects it, and `paged_chunk_kda`, which has no
 backward, rejects it on every backend. Triton likewise rejects `intra_chunk_dtypes`. An approximate
@@ -984,12 +985,13 @@ the exact states forward produced (under `torch.compile`, that buffer is conserv
 symbolic shapes to avoid token-count guards).
 
 A GDN warpdrive forward that saves those states can chain where the same call without autograd
-runs uncut (two SMs per sequence and head, mean length of at least 2048 tokens), so GDN's
-warpdrive training plans depend on whether autograd records the call. Reentrant activation
+runs uncut (two SMs per sequence and head, mean length of at least 2048 tokens). So can packed KDA
+under `exact_recompute`, with two SMs per head and a mean length of at least 3072 tokens. Warpdrive
+training plans therefore depend on whether autograd records the call. Reentrant activation
 checkpointing (`checkpoint(use_reentrant=True)`) runs its first pass without grad: that pass takes
-the inference plan, while the recompute in backward takes the paired training plan. The two
-passes differ at rounding level, and on skewed packs the first pass loses the chained forward's
-speedup. Non-reentrant checkpointing records both passes and takes the training plan in both.
+the inference plan, while the recompute in backward takes the training plan. The two passes differ
+at rounding level, and on skewed GDN packs the first pass loses the chained forward's speedup.
+Non-reentrant checkpointing records both passes and takes the training plan in both.
 
 ² Triton uses 64-token chunks and its own factorization. It builds diagonal inverse blocks in
 FP32 and stores the assembled inverse and attention scores in the Q/K/V kernel dtype. Its

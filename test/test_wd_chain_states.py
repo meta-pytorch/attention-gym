@@ -39,9 +39,10 @@ POOLS = {
     "entries": [([512], heads) for heads in (8, 4, 2, 1)],
 }
 KIND = {"single": "chain", "ragged": "chain", "entries": "entries"}
-# A skewed pack with an empty sequence at four SMs per head: no exact chain fits, and the
-# length-aware chain (forced on) splits only the long sequence.
-LENGTH_AWARE = [6000, 900, 0, 231]
+# Packs with empty sequences, and the SMs per head to run them at: no exact chain fits, and the
+# length-aware chain (forced on) splits only the long sequence. A KDA forward that saves nothing
+# scans the second one whole.
+LENGTH_AWARE = {"length_aware": ([6000, 900, 0, 231], 4), "length_aware_two_sms": ([6144, 0, 0], 2)}
 # GDN at two SMs per sequence and head (NOTE [Chain plans] in the warpdrive plan): a
 # skewed pack with an empty sequence and a balanced one, both past the paired chain's mean length.
 DEAD_ZONE = {"dead_zone_skewed": [12000, 900, 0, 231], "dead_zone_balanced": [2048, 2048]}
@@ -60,11 +61,7 @@ def _pairing(op: str, lengths: list[int], heads: int):
 
     driver, entries, device = _driver(op), op == "kda", torch.device("cuda")
     tokens, num_seqs = sum(lengths), len(lengths)
-    # A KDA forward plans without its entries; a GDN forward that saves plans as such.
-    if entries:
-        forward = driver.ForwardPlan.build(tokens, num_seqs, heads, 128, device)
-    else:
-        forward = driver.ForwardPlan.build(tokens, num_seqs, heads, 128, device, with_entries=True)
+    forward = driver.ForwardPlan.build(tokens, num_seqs, heads, 128, device, with_entries=True)
     backward = driver.BackwardPlan.build(tokens, num_seqs, heads, 128, device, True)
     kind = plan.saved_states(forward, backward, entries=entries)
     return kind, backward.chain.slots if kind else 0, forward
@@ -82,12 +79,13 @@ def _equal_walks(heads: int) -> bool:
 
 def _shape(op: str, pack: str, monkeypatch=None) -> tuple[list[int], int, int]:
     """``(lengths, heads, slots)`` of the named pack on this GPU; skip when none pairs."""
-    if pack == "length_aware":
+    if pack in LENGTH_AWARE:
         monkeypatch.setattr(_driver(op), "LENGTH_AWARE_MIN_MEAN_TOKENS", 0)
-        heads = torch.cuda.get_device_properties("cuda").multi_processor_count // 4
-        kind, slots, forward = _pairing(op, LENGTH_AWARE, heads)
+        lengths, sms_per_head = LENGTH_AWARE[pack]
+        heads = torch.cuda.get_device_properties("cuda").multi_processor_count // sms_per_head
+        kind, slots, forward = _pairing(op, lengths, heads)
         assert kind == "chain" and forward.chain.span_budget
-        return LENGTH_AWARE, heads, slots
+        return lengths, heads, slots
     if pack in DEAD_ZONE:
         lengths = DEAD_ZONE[pack]
         heads = torch.cuda.get_device_properties("cuda").multi_processor_count // (2 * len(lengths))
@@ -154,6 +152,7 @@ def _assert_equal_gradients(actual, expected, context=()):
     ("op", "pack", "key_heads"),
     [
         *itertools.product(("kda", "gdn"), ("single", "ragged", "length_aware"), (None,)),
+        ("kda", "length_aware_two_sms", None),
         ("gdn", "ragged", "half"),
         ("gdn", "dead_zone_skewed", None),
         ("gdn", "dead_zone_balanced", None),
