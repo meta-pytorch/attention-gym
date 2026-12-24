@@ -21,9 +21,13 @@ from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as CHUNK_SI
 from attn_gym.linear._delta_rule.validation import resolve_scale
 
 
-def requires_packing(batch: int, tokens: int, batch_invariant: bool) -> bool:
-    """The dense Triton path requires one row of whole chunks and can round gradients differently."""
-    return batch_invariant or batch != 1 or tokens % CHUNK_SIZE != 0
+def requires_packing(batch: int, tokens: int, packed_only: bool) -> bool:
+    """Whether a dense Triton call must run packed: the dense path takes one row of whole chunks.
+
+    ``packed_only`` asks for the packed kernels anyway. The dense ones can round gradients
+    differently, which batch invariance forbids, and have no persistent grid.
+    """
+    return packed_only or batch != 1 or tokens % CHUNK_SIZE != 0
 
 
 def dense_cu_seqlens(batch: int, tokens: int, device: torch.device) -> torch.Tensor:
@@ -69,15 +73,15 @@ def prepare_span(
     *,
     cu_seqlens: torch.Tensor | None,
     scale: float | None,
-    batch_invariant: bool = False,
+    packed_only: bool = False,
 ) -> PreparedSpan:
     """Normalize the operands of a ``B=1`` span and build its chunk schedule.
 
-    Run partial chunks and invariant spans as packed sequences. This keeps a standalone
-    full chunk on the same lowering as a chunk with neighbors.
+    Partial chunks and ``packed_only`` spans run as packed sequences (``requires_packing``). For an
+    invariant span this keeps a standalone full chunk on the same lowering as a chunk with neighbors.
     """
     tokens = q.shape[1]
-    if cu_seqlens is None and requires_packing(1, tokens, batch_invariant):
+    if cu_seqlens is None and requires_packing(1, tokens, packed_only):
         cu_seqlens = dense_cu_seqlens(1, tokens, q.device)
     q, k, v, beta, scale = normalize_span(q, k, v, beta, scale=scale)
     metadata = None if cu_seqlens is None else prepare_ragged_chunk_metadata(cu_seqlens, tokens, CHUNK_SIZE)

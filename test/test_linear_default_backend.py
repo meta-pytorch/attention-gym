@@ -161,7 +161,6 @@ SERVED = {
     "chunk_kda with states": lambda: _run_kda(
         initial_state=torch.zeros(1, 2, 128, 128, device="cuda"), output_final_state=True
     ),
-    "chunk_kda schedule=persistent": lambda: _run_kda(kernel_options={"schedule": "persistent"}),
     "chunk_kda fastmath=False": lambda: _run_kda(fastmath=False),
     "chunk_gdn d128": lambda: _run_gdn(),
     "chunk_gdn d64": lambda: _run_gdn(dim=64),
@@ -186,6 +185,28 @@ def test_default_runs_warpdrive_on_sm100_family(monkeypatch, dispatched, capabil
     monkeypatch.setattr(validation, "_CUTEDSL_INSTALLED", True)
     SERVED[case]()
     assert dispatched == ["warpdrive"]
+
+
+@pytest.mark.parametrize("run", [_run_kda, _run_paged_kda], ids=["chunk", "paged"])
+@pytest.mark.parametrize(
+    ("capability", "backend", "honored", "ignored"),
+    [
+        *((capability, "warpdrive", "intra_chunk_dtypes", "schedule") for capability in BLACKWELL),
+        *((capability, "fused", "schedule", "intra_chunk_dtypes") for capability in OTHER_GPUS),
+    ],
+)
+def test_default_backend_honors_or_rejects_kda_options(
+    monkeypatch, dispatched, run, capability, backend, honored, ignored
+):
+    """An option never steers ``"auto"``: the GPU picks the backend, which then takes or rejects it."""
+    _simulate_capability(monkeypatch, capability)
+    monkeypatch.setattr(validation, "_CUTEDSL_INSTALLED", True)
+    values = {"schedule": "static", "intra_chunk_dtypes": "tf32"}
+    with pytest.raises(ValueError, match=rf"'{backend}' backend, which cannot honor kernel_options\['{ignored}'\]"):
+        run(kernel_options={ignored: values[ignored]})
+    assert not dispatched
+    run(kernel_options={honored: values[honored]})
+    assert dispatched == [backend]
 
 
 @pytest.mark.parametrize("capability", OTHER_GPUS)

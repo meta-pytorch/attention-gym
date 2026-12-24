@@ -3,7 +3,7 @@
 Fixed-capacity training and serving capture one graph per token capacity, then replay it with new
 packed offsets whose terminal offset is far below that capacity. A replay must equal an eager call
 on the same buffers: outputs and token gradients up to the terminal offset, and every final state
-and state gradient. KDA passes ``schedule="persistent"``, which warpdrive accepts and ignores.
+and state gradient.
 """
 
 from __future__ import annotations
@@ -49,8 +49,6 @@ def _step(family: str, stateful: bool, inputs, cu_seqlens, cotangents):
     """One forward and backward; returns outputs then gradients."""
     chunk = chunk_kda if family == "kda" else chunk_gdn
     options = {"backend": "warpdrive"}
-    if family == "kda":
-        options["schedule"] = "persistent"
     operands = inputs if stateful else inputs[:5]
     output, final_state = chunk(*operands, cu_seqlens=cu_seqlens, output_final_state=stateful, kernel_options=options)
     results = (output,) if final_state is None else (output, final_state)

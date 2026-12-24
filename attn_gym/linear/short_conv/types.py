@@ -42,7 +42,8 @@ class ShortConvDecodeKernelOptions(ShortConvPagedKernelOptions, total=False):
 
     forward_config: ShortConvConfig
     """CuTeDSL forward schedule specialization; requires ``backend="warpdrive"``. Defaults to a
-    measured schedule for the inputs and device."""
+    measured schedule for the inputs and device. Decode handles one token per sequence and
+    ignores ``times_per_block``."""
 
 
 class ShortConvKernelOptions(ShortConvDecodeKernelOptions, TuningOptions, total=False):
@@ -59,14 +60,15 @@ class ShortConvKernelOptions(ShortConvDecodeKernelOptions, TuningOptions, total=
     """
 
     input_grad_config: ShortConvConfig
-    """Input-gradient schedule specialization."""
+    """Input-gradient schedule specialization. A custom tile can select a different gradient
+    kernel, which changes rounding."""
 
     weight_grad_config: ShortConvConfig
-    """Weight-gradient schedule specialization."""
+    """Weight-gradient schedule specialization. Rounding can change as for ``input_grad_config``."""
 
     persistent_tma_input_gradient: bool
     """Use an explicit machine-bounded persistent worker grid for packed TMA input gradients.
-    Defaults to ``False`` because it favors overcaptured replays and can regress full-capacity
+    Changes speed only. Defaults to ``False`` because it favors overcaptured replays and can regress full-capacity
     backward. Requires ``x``'s base and outer strides to be 16-byte aligned; backward raises
     otherwise."""
 

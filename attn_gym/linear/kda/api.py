@@ -46,6 +46,7 @@ from attn_gym.linear.kda.ops import recurrent_decode_forward as _fused_recurrent
 from attn_gym.linear.kda.ops import recurrent_forward as _fused_recurrent_forward
 from attn_gym.linear.kda.validation import (
     kernel_dtype,
+    reject_unsupported_options,
     resolve_intra_chunk_dtypes,
     resolve_kernel_options,
     validate_kda_inputs,
@@ -158,6 +159,10 @@ def chunk_kda(
             piece splitting, without changing the backend.
             ``"exact_recompute"`` (omit to infer it from grad mode) keeps a warpdrive forward
             off the shared prep that the backward's recompute does not reproduce.
+            ``"schedule"`` picks Triton's launch grids. An option that the selected backend
+            cannot honor raises: ``"schedule"`` other than ``"auto"`` on warpdrive, and
+            ``"intra_chunk_dtypes"`` or ``"exact_recompute"`` on Triton. With ``"auto"`` the
+            GPU decides which applies, so name the backend when you set one of them.
             ``"device_plan": True`` lets CUDA-graph replays choose the warpdrive forward plan
             from their lengths. Eager calls and exact recomputation keep the host plan.
 
@@ -243,7 +248,9 @@ def _chunk_kda_cuda(
     kernel_options: KernelOptions | Mapping[str, object] | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     options = resolve_kernel_options(kernel_options)
-    warpdrive = resolve_chunk_backend(options.backend, q) == "warpdrive"
+    backend = resolve_chunk_backend(options.backend, q)
+    reject_unsupported_options(options, backend, op_name="chunk_kda")
+    warpdrive = backend == "warpdrive"
     validate_kda_inputs(
         q,
         k,
@@ -338,6 +345,7 @@ def paged_chunk_kda(
             False entries ignore the selected cache contents and start from zero before
             advancing that slot. This is useful when a slot has just been assigned.
         kernel_options: Backend, schedule, precision, batch invariance and ``device_plan`` follow ``chunk_kda``.
+            Paged KDA has no backward, so it rejects ``"exact_recompute"``.
             Replay casts Q/K/V to BF16 before choosing operand precision. Paged execution does
             not support split schedules. ``"autotune"`` only tunes Triton kernels. Static Triton
             schedules launch one program per 64-token chunk slot and raise ``ValueError`` past
@@ -381,6 +389,12 @@ def paged_chunk_kda(
     if options.split_backward or options.split_forward:
         raise ValueError("split schedules are not supported by paged_chunk_kda")
     backend = resolve_chunk_backend(options.backend, q)
+    if options.exact_recompute is not None:
+        raise ValueError(
+            f"paged_chunk_kda has no backward on any backend (this call runs on {backend!r}), so it cannot honor "
+            f"kernel_options['exact_recompute']={options.exact_recompute!r}. Omit it"
+        )
+    reject_unsupported_options(options, backend, op_name="paged_chunk_kda")
     warpdrive_operator = backend == "warpdrive" and replay_state is None
     validate_kda_inputs(
         q,

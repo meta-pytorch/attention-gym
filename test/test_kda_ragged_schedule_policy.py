@@ -61,8 +61,6 @@ def test_heavy_ragged_kernels_stay_static_under_auto(monkeypatch, shape):
         ({"schedule": "static"}, ScheduleRequest.STATIC),
         ({"backend": "fused", "schedule": "persistent"}, ScheduleRequest.PERSISTENT),
         ({"backend": "warpdrive", "schedule": "auto"}, ScheduleRequest.AUTO),
-        # warpdrive accepts and ignores explicit schedules; its grids stride over active work.
-        ({"backend": "warpdrive", "schedule": "static"}, ScheduleRequest.STATIC),
     ],
 )
 def test_kernel_options_resolve_schedule(kernel_options, expected_schedule):
@@ -121,11 +119,13 @@ def test_staged_backward_inherits_the_schedule(persistent_launches):
 
 
 @requires_persistent_kernels
-def test_public_chunk_kda_schedule_option_selects_kernels(persistent_launches):
-    """``kernel_options['schedule']`` reaches both heavy kernels in forward and backward."""
+@pytest.mark.parametrize("packed", [True, False], ids=["packed", "dense"])
+def test_public_chunk_kda_schedule_option_selects_kernels(persistent_launches, packed):
+    """``kernel_options['schedule']`` reaches both heavy kernels in forward and backward, and changes
+    no bit. A dense row of whole chunks has no persistent kernel, so it runs packed to honor it."""
     launches = persistent_launches
     q, k, v, gate, beta = make_kda_test_inputs(2048, heads=2, normalize_qk=True, requires_grad=True)
-    cu_seqlens = cumulative_sequence_offsets([700, 1348])
+    cu_seqlens = cumulative_sequence_offsets([700, 1348]) if packed else None
     results = {}
     for schedule in ("auto", "static", "persistent"):
         launches.clear()
