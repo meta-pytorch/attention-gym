@@ -115,6 +115,41 @@ def validate_candidate_config(candidate_topk_blocks: int | None, index_block_siz
         _check_int_option("candidate_topk_blocks", candidate_topk_blocks, 0)
 
 
+def _check_operands(
+    q: Tensor,
+    k: Tensor,
+    weights: Tensor,
+    topk: int,
+    *,
+    q_scale: Tensor | None = None,
+    k_scale: Tensor | None = None,
+    batch_invariant: bool = False,
+) -> tuple[int, int]:
+    """Check dense q/k/weights metadata shared by both indexer validation entries."""
+    if q.ndim != 4:
+        raise ValueError(f"q must have shape [B, T, H, D], got {list(q.shape)}.")
+    if k.ndim != 3:
+        raise ValueError(f"k must have shape [B, S, D], got {list(k.shape)}.")
+    if weights.ndim != 3:
+        raise ValueError(f"weights must have shape [B, T, H], got {list(weights.shape)}.")
+    batch, queries, heads, head_dim = q.shape
+    if min(batch, queries, heads, head_dim) <= 0:
+        raise ValueError("All q dimensions must be positive.")
+    if k.shape[0] != batch or k.shape[2] != head_dim:
+        raise ValueError(f"k must have shape [B={batch}, S, D={head_dim}], got {list(k.shape)}.")
+    if weights.shape != (batch, queries, heads):
+        raise ValueError(f"weights must have shape {[batch, queries, heads]}, got {list(weights.shape)}.")
+    validate_precision(q, k, weights, q_scale, k_scale, batch_invariant=batch_invariant)
+    device = q.device
+    if k.device != device:
+        raise ValueError(f"k must be on the same device as q, but got {k.device} and {device}.")
+    if weights.device != device:
+        raise ValueError(f"weights must be on the same device as q, but got {weights.device} and {device}.")
+    if topk < 0:
+        raise ValueError(f"topk must be non-negative, got {topk}.")
+    return batch, queries
+
+
 def check_indexer(
     q: Tensor,
     k: Tensor,
@@ -140,27 +175,10 @@ def check_indexer(
         raise ValueError(f"compress_ratio must be positive, got {compress_ratio}.")
     if compress_ratio != 1 and not causal:
         raise ValueError("compress_ratio != 1 requires causal selection; pass causal=True.")
-    if q.ndim != 4:
-        raise ValueError(f"q must have shape [B, T, H, D], got {list(q.shape)}.")
-    if k.ndim != 3:
-        raise ValueError(f"k must have shape [B, S, D], got {list(k.shape)}.")
-    if weights.ndim != 3:
-        raise ValueError(f"weights must have shape [B, T, H], got {list(weights.shape)}.")
-    batch, queries, heads, head_dim = q.shape
-    if min(batch, queries, heads, head_dim) <= 0:
-        raise ValueError("All q dimensions must be positive.")
-    if k.shape[0] != batch or k.shape[2] != head_dim:
-        raise ValueError(f"k must have shape [B={batch}, S, D={head_dim}], got {list(k.shape)}.")
-    if weights.shape != (batch, queries, heads):
-        raise ValueError(f"weights must have shape {[batch, queries, heads]}, got {list(weights.shape)}.")
-    validate_precision(q, k, weights, q_scale, k_scale, batch_invariant=batch_invariant)
+    batch, queries = _check_operands(
+        q, k, weights, topk, q_scale=q_scale, k_scale=k_scale, batch_invariant=batch_invariant
+    )
     device = q.device
-    if k.device != device:
-        raise ValueError(f"k must be on the same device as q, but got {k.device} and {device}.")
-    if weights.device != device:
-        raise ValueError(f"weights must be on the same device as q, but got {weights.device} and {device}.")
-    if topk < 0:
-        raise ValueError(f"topk must be non-negative, got {topk}.")
     # Fused kernels take no packed E4M3FN inputs; the reference takes them unscaled.
     packed = cu_seqlens is not None or cu_seqlens_k is not None
     if packed and (q_scale is not None or fused and q.dtype == torch.float8_e4m3fn):
@@ -217,3 +235,36 @@ def check_paged_indexer(
             raise ValueError("query_positions must be contiguous.")
         if query_positions.device != device:
             raise ValueError("query_positions must be on query.device.")
+
+
+def validate_candidate_indices(candidate_indices: Tensor, q: Tensor) -> None:
+    if not isinstance(candidate_indices, Tensor):
+        raise TypeError(f"candidate_indices must be a torch.Tensor, got {type(candidate_indices).__name__}.")
+    if candidate_indices.ndim != 3 or candidate_indices.shape[:2] != q.shape[:2]:
+        raise ValueError(
+            f"candidate_indices must have shape [B={q.shape[0]}, T={q.shape[1]}, C], got {list(candidate_indices.shape)}."
+        )
+    if candidate_indices.dtype not in (torch.int32, torch.int64):
+        raise TypeError(f"candidate_indices must be an int32 or int64 tensor, got {candidate_indices.dtype}.")
+    if candidate_indices.device != q.device:
+        raise ValueError(f"candidate_indices must be on {q.device}, got {candidate_indices.device}.")
+
+
+def check_candidate_indexer(
+    q: Tensor,
+    k: Tensor,
+    weights: Tensor,
+    candidate_indices: Tensor,
+    topk: int,
+    cu_seqlens: Tensor | None = None,
+    cu_seqlens_k: Tensor | None = None,
+) -> None:
+    """Check the candidate-restricted consumer's metadata without reading values."""
+    for name, tensor in {"q": q, "k": k, "weights": weights}.items():
+        if not isinstance(tensor, Tensor):
+            raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}.")
+    if not isinstance(topk, int) or isinstance(topk, bool):
+        raise TypeError(f"topk must be a Python int, got {type(topk).__name__}.")
+    batch, _ = _check_operands(q, k, weights, topk)
+    validate_cu_seqlens_pair(cu_seqlens, cu_seqlens_k, batch=batch, device=q.device)
+    validate_candidate_indices(candidate_indices, q)

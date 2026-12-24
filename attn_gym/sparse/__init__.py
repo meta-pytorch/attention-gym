@@ -14,6 +14,7 @@ from .indexer import (
     PagedIndexerKernelOptions,
     lightning_indexer,
     paged_lightning_indexer,
+    sparse_lightning_indexer,
 )
 from .paged_decode import (
     PagedKV,
@@ -38,4 +39,5 @@ __all__ = [
     "lightning_indexer",
     "paged_lightning_indexer",
     "paged_sparse_decode",
+    "sparse_lightning_indexer",
 ]
