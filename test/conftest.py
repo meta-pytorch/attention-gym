@@ -138,6 +138,7 @@ def audited_tma_channels() -> dict[str, set[str]]:
         f"{_DELTA}.kda_bprop_summary.KdaBpropSummary": {"raw", "dout"},  # Q/K/gate share raw; dO has its own stage
         f"{_DELTA}.kda_prefill.KdaPrefill": {"input_tiles"},
         f"{_DELTA}.kda_prefill.KdaLoadPairPrefill": {"input_tiles"},
+        f"{_DELTA}.kda_prep.KdaPrep": {"raw"},  # Q, K and gate share one stage
         f"{_DELTA}.kda_prep_prefill.KdaPrepPrefill": {"raw", "rec"},
         f"{_DELTA}.kda_recompute.KdaRecompute": {"raw"},
         f"{_DELTA}.kda_summary.KdaSummary": {"raw"},  # K, gate, and optional V share one stage

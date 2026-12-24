@@ -29,15 +29,14 @@ standalone); items ``r * heads + head`` split into contiguous blocks, one per CT
 upstream block formula. Q / K / gate rows past a sequence end load as zeros
 (``ragged_tma.RaggedTma``), as from upstream's per-sequence descriptors.
 
-Roles: one four-warp ``compute`` role (three CTAs per SM with TF32 decay, four otherwise), with
-all warps sharing phase 1 (the gate scan and the decay operands of the whole chunk), then phase 2:
-warp 0 KK / L / inverse / inverse_beta and the raw loads, warp 2 the a record, warps 1 and 3 the
-two key halves of t (warp 1 also stores the records). The four warps step through each item on
-the ``item_sync`` named barrier (four syncs per item, as upstream); the two-stage ``raw`` ring of
-Q / K / gate TMA loads is managed on its consumer side, and warp 0 drives its producer side raw
-(a TMA side binds a single-warp role, and a role cannot hold both ends of a channel)::
+Roles (three CTAs per SM with TF32 decay, four otherwise): ``load`` (warp 4) issues the Q / K /
+gate TMA loads into the two-stage ``raw`` ring. ``compute`` (warps 0-3) shares phase 1 (the gate
+scan and the decay operands of the whole chunk), then phase 2: warp 0 KK / L / inverse /
+inverse_beta, warp 2 the a record, warps 1 and 3 the two key halves of t (warp 1 also stores the
+records). The four compute warps step through each item on the ``item_sync`` named barrier (four
+syncs per item, as upstream)::
 
-    compute warp 0 (raw producer) --raw: 2 x Q,K,Gate (TMA)--> compute (all four warps)
+    load --raw: 2 x Q,K,Gate (TMA)--> compute (all four warps)
 """
 
 import itertools
@@ -56,8 +55,10 @@ from attn_gym.warpdrive import (
     NamedBarrier,
     OneShot,
     PdlWait,
+    Producer,
     Ring,
     SmemPlan,
+    Tma,
     Warps,
     WarpSpecialized,
     WorkCursor,
@@ -106,7 +107,6 @@ from .kda_common import (
     operand_dtypes,
     precision_suffix,
     solve_type,
-    spin_wait,
     store_gate_prefix,
     sts_f32,
     sts_tf32x8,
@@ -234,19 +234,8 @@ class KdaPrep(WarpSpecialized):
                 buf[name] = plan.buffer(name, f32, align=1024)
         self.buf = buf
         self.raw_bytes = B_T * d_k * (2 * (io_t.width // 8) + self.gate_dtype.width // 8)
-        # Warp 0 of the consumer role drives the producer side raw (see ``load_item``). The TMA
-        # check cannot attribute those copies to a producer handle. With an external producer the
-        # layer cannot derive the TMA ring's release fence, so it is declared: the consumers read
-        # (and, for an fp32 gate, rewrite) the stage with generic accesses before its TMA refill.
-        self.raw = Ring(
-            RAW_STAGES,
-            consumer=Warps,
-            external="producer",
-            override={"full_counts": 1},
-            release_fence="smem_async",
-            buffer={k: buf[k] for k in ("Q", "K", "Gate")},
-        )
-        # Orders every other buffer: the four warps sync on it four times per item (upstream
+        self.raw = Ring(RAW_STAGES, Tma(self.raw_bytes), Warps, buffer={k: buf[k] for k in ("Q", "K", "Gate")})
+        # Orders every other buffer: the four compute warps sync on it four times per item (upstream
         # barrier 1); the comments at each sync name the lifetimes it closes.
         self.item_sync = NamedBarrier(threads=128)
         self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait())
@@ -285,43 +274,46 @@ class KdaPrep(WarpSpecialized):
         start = params.rows[r, 2]
         return r, head, params.rows[r, 0] * B_T, start, params.rows[r, 3] - start
 
-    # ---- the raw producer side (warp 0) --------------------------------------------------
+    # ---- loads (warp 4) --------------------------------------------------------------------
 
     @cute.jit
-    def load_item(self, params: KdaPrepParams, raw, epoch, item):
-        """TMA item ``item``'s Q / K / gate boxes into ``raw`` stage ``epoch % 2`` as the ring's
-        producer: wait for the four warps' releases of epoch ``epoch - 2`` (already ordered by
-        ``item_sync``, so the wait passes at once), arm the stage's bytes, issue the copies."""
-        _r, head, chunk_start, start, seqlen = self.item(params, item)
-        stage = epoch & (RAW_STAGES - 1)
-        spin_wait(raw.empty_barrier(stage), ((epoch >> 1) & 1) ^ 1)
-        full = raw.full_barrier(stage)
-        with cute.arch.elect_one():
-            cute.arch.mbarrier_arrive_and_expect_tx(full, self.raw_bytes)
-        rows = (start + chunk_start, cutlass.min(seqlen - chunk_start, B_T))
-        loads = (params.q_load, params.k_load, params.g_load)
-        descs = segment_descriptors(loads, start + seqlen, head)
-        self._load_raw(params, stage, full, rows, head, descs)
-
-    @cute.jit
-    def _load_raw(self, params: KdaPrepParams, stage, full, rows, head, descs):
-        """Issue the Q / K / gate copies of one item's chunk ``rows`` into ``raw`` stage
-        ``stage`` through ``descs``, completing on ``full``."""
+    def _load_raw(self, params: KdaPrepParams, h, rows, head, descs):
+        """Issue the Q / K / gate copies of one item's chunk ``rows`` into the ``raw`` stage
+        ``h`` through ``descs``."""
+        for name in ("Q", "K", "Gate"):
+            h.access(name, write=True, by="tma")
         q_desc, k_desc, g_desc = descs
         io, io_b = self.io_dtype, self.io_dtype.width // 8
         g_b = self.gate_dtype.width // 8
-        qk_stage = stage * (self.d_k * B_T * io_b)
+        qk_stage = h.index * (self.d_k * B_T * io_b)
         for kb in cutlass.range_constexpr(self.d_k // 64):
             off = qk_stage + kb * (B_T * 128)
             head_q, head_k = head // params.q_ratio, head // params.k_ratio
             q_box = smem_box(io, params.s_q + off, params.box_io)
-            ragged_load(params.q_load, q_box, rows, (kb, head_q), full, q_desc)
+            ragged_load(params.q_load, q_box, rows, (kb, head_q), h.barrier, q_desc)
             k_box = smem_box(io, params.s_k + off, params.box_io)
-            ragged_load(params.k_load, k_box, rows, (kb, head_k), full, k_desc)
+            ragged_load(params.k_load, k_box, rows, (kb, head_k), h.barrier, k_desc)
         g_cols = 128 // g_b
-        g_stage = stage * (self.d_k * B_T * g_b)
+        g_stage = h.index * (self.d_k * B_T * g_b)
         g_boxes = boxes_at(self.gate_dtype, params.s_g + g_stage, params.box_g, self.d_k // g_cols)
-        ragged_load_boxes(params.g_load, g_boxes, rows, (head,), full, g_desc)
+        ragged_load_boxes(params.g_load, g_boxes, rows, (head,), h.barrier, g_desc)
+
+    @role(warps=4)
+    @cute.jit
+    def load(self, params: KdaPrepParams, *, raw: Producer, work: WorkCursor):
+        """TMA each item's Q / K / gate boxes into one ``raw`` stage."""
+        while work.valid:
+            unit, _, _ = work.item
+            begin, n_items = self.item_block(params, unit)
+            for j in cutlass.range(n_items, unroll=1):
+                _r, head, chunk_start, start, seqlen = self.item(params, begin + j)
+                rows = (start + chunk_start, cutlass.min(seqlen - chunk_start, B_T))
+                loads = (params.q_load, params.k_load, params.g_load)
+                descs = segment_descriptors(loads, start + seqlen, head)
+                with raw.produce() as h:
+                    self._load_raw(params, h, rows, head, descs)
+            work.advance()
+        return raw, work
 
     @cute.jit
     def store_records(self, params: KdaPrepParams, head, tile_row):
@@ -385,16 +377,11 @@ class KdaPrep(WarpSpecialized):
                 for n in range(d_k // 16)
             ],
         )
-        n_done = Int32(0)  # items (raw epochs) this CTA has consumed
         while work.valid:
             unit, _, _ = work.item
             begin, n_items = self.item_block(params, unit)
-            if warp == 0:
-                for s0 in cutlass.range(cutlass.min(Int32(RAW_STAGES), n_items), unroll=1):
-                    self.load_item(params, raw, n_done + s0, begin + s0)
             for j in cutlass.range(n_items, unroll=1):
-                raw = self.item_body(params, raw, begin, j, n_items, n_done + j, geo)
-            n_done += n_items
+                raw = self.item_body(params, raw, begin, j, geo)
             work.advance()
         if warp == 1:
             bulk_wait_group(0, read=True)
@@ -402,7 +389,7 @@ class KdaPrep(WarpSpecialized):
         return raw, work
 
     @cute.jit
-    def item_body(self, params: KdaPrepParams, raw, begin, j, n_items, epoch, geo):
+    def item_body(self, params: KdaPrepParams, raw, begin, j, geo):
         """One item's records; returns the ``raw`` end."""
         (
             lane,
@@ -521,11 +508,8 @@ class KdaPrep(WarpSpecialized):
         if warp == 0 and lane < B_T:
             sts_f32(params.s_beta + 4 * lane, beta_value)
         rh.release()
-        # Publishes K_inv, K_restore, the record operands and beta; every warp has released the
-        # raw stage, so warp 0 may refill it.
+        # Publishes K_inv, K_restore, the record operands and beta.
         self.item_sync.sync()
-        if warp == 0 and j + RAW_STAGES < n_items:
-            self.load_item(params, raw, epoch + RAW_STAGES, begin + j + RAW_STAGES)
 
         # ---- phase 2, warp 0: KK = K decay @ K inv^T, L, (I + L)^-1, inverse_beta ----------
         if warp == 0:
