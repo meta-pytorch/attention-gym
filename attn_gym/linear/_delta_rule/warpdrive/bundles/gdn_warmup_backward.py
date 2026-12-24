@@ -61,7 +61,12 @@ from ..contract import (
     validate_tensor,
     validate_work_table,
 )
-from .tvm_ffi import make_dynamic_signature_tensor, work_items_signature
+from .tvm_ffi import (
+    make_dynamic_signature_tensor,
+    make_packed_operand_signature,
+    token_rows,
+    work_items_signature,
+)
 
 
 @cute.jit
@@ -111,7 +116,11 @@ def warmup_backward_host(
     """``split`` is the split table's :class:`~work_tables.SplitStatic` (None: the uncut
     table); the eight scalars after the configs are its runtime values (zeros when uncut).
     ``scheduler_all`` holds every consumer's claim counters (zeroed by the prologue),
-    ``scheduler_recompute`` and ``scheduler_bwd`` the recompute's and the bprop's."""
+    ``scheduler_recompute`` and ``scheduler_bwd`` the recompute's and the bprop's. The token operands and
+    gradients arrive as ``[1, T, ...]``."""
+    q, k, v, do, dq, dk, dv, gate, beta, dgate, dbeta = (
+        token_rows(operand) for operand in (q, k, v, do, dq, dk, dv, gate, beta, dgate, dbeta)
+    )
     tinv_op, tinv_sms = tinv_cfg
     tinv_op.launch(
         k,
@@ -222,6 +231,7 @@ def _compile_warmup_backward(
     split_name = "none" if split is None else "_".join(str(v) for v in split)
     extent = cute.sym_int64 if use_int64_offsets else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
+    operand = partial(make_packed_operand_signature, use_int64_offsets=use_int64_offsets)
     counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
     return compile_tvm_ffi(
         warmup_backward_host,
@@ -233,9 +243,9 @@ def _compile_warmup_backward(
         cutlass.Float32(0.0),
         *(cutlass.Int32(0) for _ in range(3)),
         cutlass.Float32(1.0),  # scale
-        *(tensor(io_dtype, 3) for _ in range(7)),  # q, k, v, do, dq, dk, dv
-        tensor(gate_dtype, 2),
-        tensor(beta_dtype, 2),
+        *(operand(io_dtype, 4) for _ in range(7)),  # q, k, v, do, dq, dk, dv
+        operand(gate_dtype, 3),
+        operand(beta_dtype, 3),
         tensor(cu_seqlens_dtype, 1, assumed_align=cu_seqlens_dtype.width // 8),
         tensor(io_dtype, 4, assumed_align=128),  # tinv
         tensor(cutlass.Int32, 2),  # tinv_rows
@@ -250,8 +260,8 @@ def _compile_warmup_backward(
         counter(),  # scheduler_recompute
         counter(),  # scheduler_bwd
         make_fake_tma_slots(extent()),
-        tensor(cutlass.Float32, 2),  # dgate
-        tensor(cutlass.Float32, 2),  # dbeta
+        operand(cutlass.Float32, 3),  # dgate
+        operand(cutlass.Float32, 3),  # dbeta
         tensor(dstate_in_dtype, 4),
         tensor(dstate0_dtype, 4),
         name=f"gdn_wd_warmup_backward_{flags}_split_{split_name}_i64{int(use_int64_offsets)}".lower(),
@@ -336,7 +346,7 @@ def _validate_launch(
         raise ValueError("num_sm must be positive and n_tiles must equal the number of sequences times output heads")
     if b_t != B_T:
         raise ValueError(f"the warpdrive recompute serves {B_T}-token chunks")
-    dim_v, dim_k = v.shape[2], q.shape[2]
+    dim_v, dim_k = v.shape[3], q.shape[3]
     if state_in is not None:
         validate_tensor(
             "state_in",
@@ -350,7 +360,7 @@ def _validate_launch(
             validate_state_series(name, state, num_seqs, heads_out, dim_v, dim_k, STATE_DTYPES)
     table_rows = n_tiles
     if split:
-        scan_tokens = gate.shape[0]
+        scan_tokens = gate.shape[1]
         if ideal_chunks:
             table_rows = work_tables.max_work_items(scan_tokens, num_seqs, heads_out, ideal_chunks, b_t, num_sm)
         validate_tensor(
@@ -401,7 +411,7 @@ def build_warmup_backward(
     facts = None
     if split:
         facts = work_tables.split_table_facts(
-            gate, cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=b_t
+            gate.select(0, 0), cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=b_t
         )
     compiled = _compile_warmup_backward.by_args(
         None if facts is None else facts.static,
@@ -413,8 +423,8 @@ def build_warmup_backward(
         floating_tensor_dtype(buffers["dstate_in"]),
         floating_tensor_dtype(buffers["dstate0"]),
         int(num_sm),
-        k.shape[2],
-        v.shape[2],
+        k.shape[3],
+        v.shape[3],
         requires_int64_abi(
             buffers["q"],
             k,

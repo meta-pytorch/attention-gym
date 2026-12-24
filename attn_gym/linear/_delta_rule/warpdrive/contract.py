@@ -239,32 +239,32 @@ def validate_gdn_bwd_operands(
         dbeta=dbeta,
     )
     num_seqs = validate_seqlens(cu_seqlens)
-    if q.ndim != 3 or v.ndim != 3 or gate.ndim != 2:
-        raise ValueError("q, k, v, do must be packed [T, H, D] and gate, beta [T, HO]")
-    tokens, dim_k, dim_v, heads_out = q.shape[0], q.shape[2], v.shape[2], gate.shape[1]
+    if q.ndim != 4 or v.ndim != 4 or gate.ndim != 3:
+        raise ValueError("q, k, v, do must be packed [1, T, H, D] and gate, beta [1, T, HO]")
+    tokens, dim_k, dim_v, heads_out = q.shape[1], q.shape[3], v.shape[3], gate.shape[2]
     io = (dtype_name(q.dtype),)
     if io[0] not in IO_DTYPES:
         raise ValueError(f"q must have dtype in {IO_DTYPES}, got {q.dtype}")
     for name, tensor, shape in (
-        ("q", q, (tokens, None, dim_k)),
-        ("k", k, (tokens, None, dim_k)),
-        ("v", v, (tokens, None, dim_v)),
-        ("do", do, (tokens, heads_out, dim_v)),
-        ("dq", dq, (tokens, heads_out, dim_k)),
-        ("dk", dk, (tokens, heads_out, dim_k)),
-        ("dv", dv, (tokens, heads_out, dim_v)),
+        ("q", q, (1, tokens, None, dim_k)),
+        ("k", k, (1, tokens, None, dim_k)),
+        ("v", v, (1, tokens, None, dim_v)),
+        ("do", do, (1, tokens, heads_out, dim_v)),
+        ("dq", dq, (1, tokens, heads_out, dim_k)),
+        ("dk", dk, (1, tokens, heads_out, dim_k)),
+        ("dv", dv, (1, tokens, heads_out, dim_v)),
     ):
         if tensor is not None or name in ("q", "k", "v"):
             validate_tensor(name, tensor, shape, io, tma=True)
-    for name, heads in (("q", q.shape[1]), ("k", k.shape[1]), ("v", v.shape[1])):
+    for name, heads in (("q", q.shape[2]), ("k", k.shape[2]), ("v", v.shape[2])):
         if heads <= 0 or heads_out % heads:
             raise ValueError(f"{name} heads ({heads}) must divide the output heads ({heads_out})")
-    validate_tensor("gate", gate, (tokens, heads_out), SCALAR_DTYPES)
-    validate_tensor("beta", beta, (tokens, heads_out), ("float32", *io))
+    validate_tensor("gate", gate, (1, tokens, heads_out), SCALAR_DTYPES)
+    validate_tensor("beta", beta, (1, tokens, heads_out), ("float32", *io))
     if dgate is not None:
-        validate_tensor("dgate", dgate, (tokens, heads_out), ("float32",))
+        validate_tensor("dgate", dgate, (1, tokens, heads_out), ("float32",))
     if dbeta is not None:
-        validate_tensor("dbeta", dbeta, (tokens, heads_out), (dtype_name(beta.dtype),))
+        validate_tensor("dbeta", dbeta, (1, tokens, heads_out), (dtype_name(beta.dtype),))
     return tokens, heads_out, num_seqs
 
 
@@ -314,8 +314,8 @@ def validate_gdn_bwd_bundle(
         checkpoints,
         chunk_series_rows(tokens, num_pieces, b_t),
         heads_out,
-        v.shape[2],
-        q.shape[2],
+        v.shape[3],
+        q.shape[3],
         (io,),
     )
     return tokens, heads_out, num_seqs

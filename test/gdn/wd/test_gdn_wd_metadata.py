@@ -80,8 +80,8 @@ def test_raw_backward_rejects_malformed_offsets(with_state, boundaries, dtype, r
 
 def test_backward_driver_rejects_strided_offsets_before_aligning_them():
     """The driver's alignment copy compacts operands; offsets must be checked as given."""
-    q = torch.zeros(8, 1, 128, dtype=torch.bfloat16, device="cuda")
-    gate = torch.zeros(8, 1, device="cuda")
+    q = torch.zeros(1, 8, 1, 128, dtype=torch.bfloat16, device="cuda")
+    gate = torch.zeros(1, 8, 1, device="cuda")
     offsets = torch.tensor([-1, 0, -1, 8], dtype=torch.int32, device="cuda")[1::2]
     with pytest.raises(ValueError, match="cu_seqlens must be contiguous int32"):
         gdn_driver.gdn_backward(q, q, q, gate, gate, q, offsets, scale=128**-0.5)
