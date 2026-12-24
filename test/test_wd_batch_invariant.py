@@ -277,7 +277,7 @@ def _op_args(family: str, name: str, dtype) -> tuple:
         }[name]
     dtypes = "tf32+fp16" if dtype == torch.float16 else "tf32+bf16"
     return {
-        "fwd_paged_v2": (*operands, pool, slots, None, cu, scale, out, dtypes),
+        "fwd_paged_v3": (*operands, pool, slots, None, cu, scale, out, dtypes),
         "local_bwd": (*operands, do, cu, False, scale, True, dtypes),
         "bwd_with_state": (*operands, do, cu, state, d_state, scale, True, dtypes),
         "bwd_with_exit_cotangent": (*operands, do, cu, d_state, scale, True, dtypes),
@@ -287,7 +287,7 @@ def _op_args(family: str, name: str, dtype) -> tuple:
 # The one non-paged forward op of each family takes batch_invariant explicitly (no pre-option
 # form).
 OPS = [
-    ("kda", "fwd_paged_v2"),
+    ("kda", "fwd_paged_v3"),
     *(("kda", name) for name in ("local_bwd", "bwd_with_state", "bwd_with_exit_cotangent")),
     ("gdn", "fwd_paged_v2"),
     *(("gdn", name) for name in ("bwd", "bwd_with_state")),
@@ -301,7 +301,7 @@ def test_pre_option_op_calls_bind_as_before(family: str, name: str) -> None:
 
     def results(*extra):
         args = _op_args(family, name, torch.bfloat16)
-        if name == "fwd_paged_v2":  # writes its output rows and the pool
+        if name.startswith("fwd_paged"):  # writes its output rows and the pool
             op(*args, *extra)
             return args[10], args[5]
         out = op(*args, *extra)

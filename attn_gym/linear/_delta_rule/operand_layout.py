@@ -20,6 +20,7 @@ from attn_gym._backends.cute import normalize_compact_tensor, tensor_supports_co
 from attn_gym._cu_seqlens import validate_packed_offsets
 from attn_gym.linear._delta_rule.validation import resolve_scale
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, IO_DTYPE_NAMES
+from attn_gym.linear.types import RawInputs
 
 
 def normalize_scalar_rows(tensor: Tensor) -> Tensor:
@@ -27,6 +28,14 @@ def normalize_scalar_rows(tensor: Tensor) -> Tensor:
     if tensor_supports_contiguous_dim(tensor, alignment_bytes=tensor.element_size()):
         return tensor
     return tensor.clone(memory_format=torch.contiguous_format)
+
+
+def normalize_raw_inputs(raw_inputs: RawInputs | None) -> RawInputs | None:
+    """Copy gate parameters that are not compact."""
+    if raw_inputs is None:
+        return None
+    A_log, dt_bias = (normalize_compact_tensor(tensor, alignment_bytes=4) for tensor in raw_inputs[:2])
+    return raw_inputs._replace(A_log=A_log, dt_bias=dt_bias)
 
 
 def normalize_cu_seqlens(cu_seqlens: Tensor) -> Tensor:
@@ -59,13 +68,15 @@ def check_packed_forward(
     batch_invariant: bool,
     output_final_state: bool,
     device_plan: bool = False,
+    raw_inputs: RawInputs | None = None,
 ) -> None:
     """Check a packed ``[1, T, H, D]`` forward operator call, in the operators' argument order, before
     any operand is normalized.
     GDN takes ``HEAD_DIMS``, a ``[1, T, H]`` gate and value heads that are a multiple of the query
     heads; KDA takes ``D = 128``, a gate like ``q`` and equal heads. Layouts are not checked: the
-    operators copy operands the kernels cannot address. Reads only metadata, so the fakes run it
-    too; the operators check the device afterwards (``validate_available``)."""
+    operators copy operands the kernels cannot address. ``raw_inputs`` takes gate and beta in q's
+    dtype. Reads only metadata, so the fakes run it too; the operators check the device afterwards
+    (``validate_available``)."""
     if split and (initial_state is not None or output_final_state):
         raise ValueError("the split forward schedule requires a no-state call")
     if split and batch_invariant:
@@ -96,8 +107,9 @@ def check_packed_forward(
     dtype, device = q.dtype, q.device
     if dtype not in IO_DTYPE_NAMES or k.dtype != dtype or value.dtype != dtype:
         raise TypeError("q, k, and value must share dtype float16 or bfloat16")
-    if gate.dtype != torch.float32 or beta.dtype != torch.float32:
-        raise TypeError("gate and beta must be float32")
+    gate_dtype = torch.float32 if raw_inputs is None else dtype
+    if gate.dtype != gate_dtype or beta.dtype != gate_dtype:
+        raise TypeError("gate and beta must be float32, or have q's dtype with raw_inputs")
     if k.device != device or value.device != device or gate.device != device or beta.device != device:
         raise ValueError("all inputs must be on q.device")
     validate_packed_offsets(cu_seqlens, device)
@@ -112,4 +124,10 @@ def check_packed_forward(
     resolve_scale(scale, key_dim)
 
 
-__all__ = ["check_packed_forward", "normalize_cu_seqlens", "normalize_saved_states", "normalize_scalar_rows"]
+__all__ = [
+    "check_packed_forward",
+    "normalize_cu_seqlens",
+    "normalize_raw_inputs",
+    "normalize_saved_states",
+    "normalize_scalar_rows",
+]

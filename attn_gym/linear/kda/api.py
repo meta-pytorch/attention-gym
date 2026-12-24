@@ -55,6 +55,7 @@ from attn_gym.linear.types import (
     RECURRENT_OPTION_SPEC,
     Impl,
     KernelOptions,
+    RawInputs,
     RecurrentKernelOptions,
     ReplayState,
     StateCheckpoints,
@@ -318,6 +319,7 @@ def paged_chunk_kda(
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
+    raw_inputs: RawInputs | None = None,
 ) -> torch.Tensor:
     """Apply inference-only chunk KDA while advancing a paged state cache in place.
 
@@ -381,6 +383,9 @@ def paged_chunk_kda(
             before any state moves. Rows past ``cu_seqlens[-1]`` are unspecified; null routes zero
             their rows. Replay (either backend) stores into ``out`` directly, as warpdrive without
             replay does when Q/K/V are FP16 or BF16; other paths copy their result into it.
+        raw_inputs: Optional gate parameters. With them, ``q``, ``k``, ``gate`` and ``beta`` are all a layer's raw
+            projections, which the warpdrive kernels normalize and activate themselves;
+            ``lower_bound`` is required. See :class:`attn_gym.linear.RawInputs`.
 
     Returns:
         The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
@@ -422,6 +427,7 @@ def paged_chunk_kda(
         replay_state=replay_state,
         out=out,
         warpdrive_operator=warpdrive_operator,
+        raw_inputs=raw_inputs,
     )
     # Replay runs Q/K/V in BF16, so FP16 replay calls resolve the option as their BF16 cast.
     compute_dtype = kernel_dtype(q, k, v) if replay_state is None else torch.bfloat16
@@ -446,6 +452,7 @@ def paged_chunk_kda(
             batch_invariant=options.batch_invariant,
             device_plan=options.device_plan,
             out=out,
+            raw_inputs=raw_inputs,
         )
     return _fused_paged_chunk_forward(
         q,

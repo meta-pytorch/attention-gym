@@ -184,7 +184,7 @@ def validate_kda_forward_operands(q, k, v, gate, beta, o, cu_seqlens):
         if heads <= 0 or heads_out % heads:
             raise ValueError(f"{name} heads ({heads}) must divide the output heads ({heads_out})")
     validate_tensor("gate", gate, (tokens, heads_out, dim_k), ("float32", *io), tma=True)
-    validate_tensor("beta", beta, (tokens, heads_out), ("float32", *io))
+    validate_tensor("beta", beta, (tokens, heads_out), ("float32", *io), align=beta.element_size())
 
 
 def paged_state_align(pool: torch.Tensor) -> int:

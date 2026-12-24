@@ -10,7 +10,7 @@ import torch
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
-from attn_gym.linear import StateCheckpoints
+from attn_gym.linear import RawInputs, StateCheckpoints
 from attn_gym.linear._delta_rule.warpdrive import work_tables
 from attn_gym.linear._delta_rule.warpdrive.bundles import (
     gdn_chain_forward,
@@ -158,17 +158,18 @@ def test_padded_pack_past_a_span_step(family) -> None:
 
 
 @pytest.mark.parametrize(
-    ("family", "dim", "pool_dtype", "with_replay_state"),
+    ("family", "dim", "pool_dtype", "mode"),
     [
-        ("gdn", 128, torch.float32, False),
-        ("gdn", 64, torch.bfloat16, False),
-        ("gdn", 128, torch.float32, True),
-        ("kda", 128, torch.bfloat16, False),
-        ("kda", 128, torch.float32, True),
+        ("gdn", 128, torch.float32, "plain"),
+        ("gdn", 64, torch.bfloat16, "plain"),
+        ("gdn", 128, torch.float32, "replay"),
+        ("kda", 128, torch.bfloat16, "plain"),
+        ("kda", 128, torch.float32, "raw"),
+        ("kda", 128, torch.float32, "replay"),
     ],
 )
 @torch.no_grad()
-def test_paged_replays(family, dim, pool_dtype, with_replay_state) -> None:
+def test_paged_replays(family, dim, pool_dtype, mode) -> None:
     """Without ``replay_state``: a fresh slot, a null route, a checkpoint per sequence and a
     caller-owned output slice. With it the device plans the combined pack and the
     implementation allocates the output."""
@@ -177,12 +178,18 @@ def test_paged_replays(family, dim, pool_dtype, with_replay_state) -> None:
     initial = (torch.randn(num_seqs + 2, HEADS, dim, dim, device="cuda") * 0.05).to(pool_dtype)
     routes = torch.arange(1, num_seqs + 1, dtype=torch.int32, device="cuda")
     resumed = torch.arange(num_seqs, device="cuda") > 0
-    if not with_replay_state:
+    if mode != "replay":
         routes[1] = -1
+    raw = {}
+    if mode == "raw":
+        inputs = tuple(x.bfloat16() for x in inputs)
+        # The bias decays slowly, so the entry states reach the outputs.
+        A_log, dt_bias = torch.zeros(HEADS, device="cuda"), torch.full(inputs[3].shape[2:], -8.0, device="cuda")
+        raw = {"raw_inputs": RawInputs(A_log, dt_bias, -5.0)}
 
     def call(options):
         pool = initial.clone()
-        if with_replay_state:
+        if mode == "replay":
             key_heads = inputs[0].shape[2]
             replay_state = zero_replay_state(family, num_seqs + 2, HEADS, key_heads=key_heads)
             out = paged(*inputs, pool, routes, cu_seqlens=cu, kernel_options=options, replay_state=replay_state)
@@ -195,7 +202,7 @@ def test_paged_replays(family, dim, pool_dtype, with_replay_state) -> None:
         out = torch.full((TOKENS + 8, HEADS, dim), float("nan"), device="cuda", dtype=torch.bfloat16)[8:][None]
         result = paged(
             *inputs, pool, routes, cu_seqlens=cu, has_initial_state=resumed, kernel_options=options,
-            state_checkpoints=checkpoints, out=out,
+            state_checkpoints=checkpoints, out=out, **raw,
         )  # fmt: skip
         assert result is out
         return out, pool, checkpoints.state_pool

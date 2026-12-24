@@ -24,7 +24,7 @@ import torch.nn.functional as F
 
 from attn_gym._backends.autograd import apply_function
 from attn_gym._backends.device import on_tensor_device
-from attn_gym.linear.types import GateTransform, Impl, resolve_gate_transform, resolve_impl
+from attn_gym.linear.types import GateTransform, Impl, RawInputs, resolve_gate_transform, resolve_impl
 from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
 
 _SUPPORTED_FUSED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -156,7 +156,23 @@ def _validate_gate_inputs(raw_gate: torch.Tensor, A_log: torch.Tensor, dt_bias: 
             f"dt_bias must be float32 with shape {bias_shape}, got {tuple(dt_bias.shape)} and {dt_bias.dtype}"
         )
     if not all(tensor.device == raw_gate.device for tensor in (A_log, dt_bias)):
-        raise ValueError("gate_transform inputs must be on the same device")
+        raise ValueError("raw_gate, A_log and dt_bias must be on the same device")
+
+
+def check_raw_inputs(
+    kind: GateTransform,
+    gate: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    lower_bound: float | None,
+) -> RawInputs | None:
+    """Check a forward operator's gate parameters from their metadata; None when it has none."""
+    if A_log is None and dt_bias is None and lower_bound is None:
+        return None
+    if A_log is None or dt_bias is None:
+        raise ValueError("raw inputs need both A_log and dt_bias")
+    _validate_gate_inputs(gate, A_log, dt_bias)
+    return RawInputs(A_log, dt_bias, _validate_lower_bound(kind, lower_bound))
 
 
 def _gate_transform_reference(

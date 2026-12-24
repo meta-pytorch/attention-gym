@@ -52,6 +52,29 @@ class StateCheckpoints(NamedTuple):
     checkpoint_slots: torch.Tensor
 
 
+class RawInputs(NamedTuple):
+    """Gate parameters that mark ``q``, ``k``, ``gate`` and ``beta`` of a paged chunk call as raw projections.
+
+    The warpdrive kernels apply these transforms themselves, and the call returns the bits of one on inputs
+    prepared by the operations named here::
+
+        gate = lower_bound * sigmoid(exp(A_log) * (gate + dt_bias))  # gate_transform(kind="bounded")
+        beta = sigmoid(beta)                                         # beta.float().sigmoid()
+        q, k = x * rsqrt(sum(x**2) + 1e-6)                           # l2norm, over the last dimension
+
+    ``A_log`` is FP32 shaped ``[H]`` and ``dt_bias`` FP32 shaped like one token's gate. ``lower_bound`` is a finite,
+    nonpositive Python number. The gates it bounds have the range limit of prepared ones: FP32 decay needs each
+    aligned 16-token sum above ``-126 * ln(2)``, so at most about 5.45 per saturated token. Q, K, V, gate and beta
+    share one dtype, FP16 or BF16. They may be columns of a wider projection: Q, K, V and gate need 16-byte
+    aligned rows, beta only contiguous heads. Other layouts are copied. Raw calls need the warpdrive backend
+    without ``replay_state``.
+    """
+
+    A_log: torch.Tensor
+    dt_bias: torch.Tensor
+    lower_bound: float | None = None
+
+
 class SpecDecodeCheckpoints(NamedTuple):
     """Select speculative decode in ``recurrent_gdn_decode`` or ``causal_conv1d_decode`` and
     name its checkpoint slots.
@@ -358,6 +381,7 @@ __all__ = [
     "KDAStagedOptions",
     "KernelOptions",
     "L2NormKernelOptions",
+    "RawInputs",
     "RecurrentKernelOptions",
     "ReplayState",
     "SpecDecodeCheckpoints",

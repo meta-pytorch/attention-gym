@@ -26,7 +26,7 @@ from attn_gym.linear._delta_rule.paged_state import (
 )
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoints_from_op_args, validate_state_checkpoints
 from attn_gym.linear._delta_rule.validation import validate_paged_state
-from attn_gym.linear.types import ReplayState, StateCheckpoints
+from attn_gym.linear.types import RawInputs, ReplayState, StateCheckpoints
 
 torch.library.define("attn_gym::validate_paged_output", "(Tensor out, Tensor?[] operands) -> ()")
 torch.library.impl("attn_gym::validate_paged_output", ("CPU", "CUDA"), validate_paged_output_storage)
@@ -92,12 +92,24 @@ def validate_paged_chunk_call(
     replay_state: ReplayState | None,
     out: torch.Tensor | None,
     warpdrive_operator: bool = False,
+    raw_inputs: RawInputs | None = None,
 ) -> ReplayState | None:
     """Validate the state, checkpoints, replay state and caller-owned ``out`` of a paged chunk call
     (operands already validated) and return the replay state as a ``ReplayState``.
     The replay pack checks the replay buffers and routes before the plan kernel reads them.
     Without replay, the registered warpdrive operator checks the state and checkpoints itself.
     Check the caller's output here, before any forward can change the pool."""
+    # The operator receives the raw inputs flattened and converted, so their container is checked here.
+    if raw_inputs is not None:
+        if not (
+            isinstance(raw_inputs, RawInputs)
+            and isinstance(raw_inputs.A_log, torch.Tensor)
+            and isinstance(raw_inputs.dt_bias, torch.Tensor)
+            and not isinstance(raw_inputs.lower_bound, (bool, torch.Tensor))
+        ):
+            raise TypeError("raw_inputs must be a RawInputs of two tensors and a Python lower_bound")
+        if not warpdrive_operator:
+            raise ValueError("raw_inputs need the warpdrive backend without replay_state; prepare the inputs instead")
     if warpdrive_operator:
         # The operator receives the checkpoints flattened, so their container is checked here.
         if state_checkpoints is not None and (
@@ -120,7 +132,8 @@ def validate_paged_chunk_call(
         )
     if out is not None:
         rows = paged_output_rows(out, v, q.dtype)
-        operands = [q, k, v, gate, beta, cu_seqlens, *paged_state.operands, *(replay_state or ())]
+        extra = (*(raw_inputs or ())[:2], *(replay_state or ()))
+        operands = [q, k, v, gate, beta, cu_seqlens, *paged_state.operands, *extra]
         _validate_paged_output_op(rows, operands)
     return replay_state
 
@@ -174,6 +187,7 @@ def validate_paged_operator_call(
     checkpoint_slots: torch.Tensor | None,
     *,
     commit_boundary: bool = False,
+    raw_inputs: RawInputs | None = None,
 ) -> tuple[PagedState, torch.Tensor]:
     """Validate a raw paged forward operator's real operands before any is normalized into a copy:
     ``check_paged_operator_call``, then the alignment of ``out`` and the pool's aliasing, which read
@@ -193,7 +207,8 @@ def validate_paged_operator_call(
         commit_boundary=commit_boundary,
     )
     validate_paged_output_alignment(rows)
-    if overlaps_any(state_cache, (q, k, value, gate, beta, cu_seqlens, *paged_state.routing)):
+    read_only = (q, k, value, gate, beta, cu_seqlens, *(raw_inputs or ())[:2], *paged_state.routing)
+    if overlaps_any(state_cache, read_only):
         raise ValueError("the paged state pool must not alias read-only inputs")
     return paged_state, rows
 

@@ -18,7 +18,7 @@ import torch
 from attn_gym._backends.cuda_graph_if import is_capturing
 from attn_gym._backends.cute.utils import align_tensor_base, untracked
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
-from attn_gym.linear.types import StateCheckpoints
+from attn_gym.linear.types import RawInputs, StateCheckpoints
 
 from ..bundles.kda_chain_backward import build_chain_backward, run_chain_backward
 from ..bundles.kda_chain_forward import build_chain_forward, run_chain_forward
@@ -114,6 +114,7 @@ def kda_forward(
     device_plan: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    raw_inputs: RawInputs | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Packed [1,T,H,D] KDA; gate is a natural-log channel decay, state is [N,H,V,K].
     ``fastmath=False`` selects the non-flushing gate exponentials. ``intra_chunk_dtypes`` is
@@ -130,6 +131,8 @@ def kda_forward(
     returned. Paged calls use the uncut or value-dimension split plan when not running a piece
     chain (NOTE [Paged piece chain]). ``out`` holds an optional validated
     ``[1, T, H, V]`` output (``paged_output_rows``) written in place of a fresh allocation.
+    ``raw_inputs``, only for paged calls, marks q, k, gate and beta as raw (NOTE [Raw inputs] in
+    ``kda_common``).
 
     NOTE [Piece entry states]: a forward differentiated by a chain backward hands it the FP32
     state entering each backward piece, so the backward recomputes every piece from the
@@ -148,7 +151,8 @@ def kda_forward(
     ``kda_backward`` pairs the same plans to read them; otherwise the buffer is left untouched.
     """
     paged = state_indices is not None
-    q, k, v, gate, beta, cu_seqlens = kernel_operands(q, k, v, gate, beta, cu_seqlens)
+    q, k, v, gate, cu_seqlens = kernel_operands(q, k, v, gate, cu_seqlens)
+    beta = untracked(beta)  # read by element, so any base works
     if paged:
         if initial_state is None or output_final_state or split:
             raise ValueError("paged KDA needs a state pool and no final state or split schedule")
@@ -236,9 +240,10 @@ def kda_forward(
             commit_boundary=commit_boundary,
             # Only a final-state cotangent makes the backward read the last piece's transition.
             save_transitions="state_m" in saved and output_final_state,
+            raw_inputs=raw_inputs,
         )
         run_chain = chain_launch(
-            run_chain_forward,
+            partial(run_chain_forward, raw_inputs=raw_inputs),
             launch,
             table,
             chain,
@@ -307,6 +312,7 @@ def kda_forward(
         fastmath=fastmath,
         work_table=plan.device_chain is None,
         commit_boundary=commit_boundary,
+        raw_inputs=raw_inputs,
     )
     prefill = (
         compiled,
@@ -328,6 +334,7 @@ def kda_forward(
         pieces,
         entry_states,
         state_checkpoints,
+        raw_inputs,
     )
     if plan.device_chain is None:
         run_warmup_forward(*prefill)
