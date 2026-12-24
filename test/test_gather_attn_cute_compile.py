@@ -504,3 +504,95 @@ def test_compiled_deterministic_fixed_length_occurrence_int64_indices(cute_launc
             assert torch.equal(g1, gr)
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=old_warn)
+
+
+def test_compiled_training_with_auto_ds_chunking(monkeypatch, cute_launches):
+    """Fullgraph dynamic torch.compile training matches eager when dS auto-chunking splits backward."""
+    import importlib
+
+    bwd_mod = importlib.import_module("attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd")
+    monkeypatch.setattr(bwd_mod, "DEFAULT_DS_BUDGET_BYTES", 8 * 64 * 128 * 2)
+    seen_ds: list[tuple[int, ...]] = []
+    orig_compile_main = bwd_mod.compile_main_bwd
+
+    def _spy(op):
+        fn = orig_compile_main(op)
+
+        def _w(*args, **kwargs):
+            seen_ds.append(tuple(args[5].shape))
+            return fn(*args, **kwargs)
+
+        return _w
+
+    monkeypatch.setattr(bwd_mod, "compile_main_bwd", _spy)
+
+    def run(fn, tensors):
+        out = fn(
+            **tensors.kwargs(),
+            sliding_window_size=0,
+            scale=0.0625,
+            kernel_options={"backend": "cute", "bwd_recompute_p": True},
+        )
+        grad_out = torch.randn_like(out)
+        out.backward(grad_out)
+        leaves = [
+            tensors.query.latent,
+            tensors.query.rope,
+            tensors.sparse_kv.latent,
+            tensors.sparse_kv.rope,
+            tensors.attention_sink,
+        ]
+        return out, [t.grad for t in leaves]
+
+    enabled = torch.are_deterministic_algorithms_enabled()
+    old_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    # Deterministic mode eliminates non-deterministic FP32 atomicAdd rounding flips across
+    # BF16 midpoints (1 BF16 ULP at |x| ~ 9.5 is 0.0625), testing exact compile/eager parity.
+    torch.use_deterministic_algorithms(True)
+    try:
+        torch.manual_seed(123)
+        eager_data = make_inputs(batch=2, seq_len=24, heads=64, rope_dim=64, topk=128, with_docs=False, local=False)
+        eager_out, eager_grads = run(gather_attn, eager_data)
+
+        seen_ds.clear()
+        torch.manual_seed(123)
+        compiled_data = make_inputs(batch=2, seq_len=24, heads=64, rope_dim=64, topk=128, with_docs=False, local=False)
+        compiled = torch.compile(gather_attn, fullgraph=True, dynamic=True)
+        comp_out, comp_grads = run(compiled, compiled_data)
+
+        assert seen_ds == [(1, 8, 64, 128)] * 6
+        assert cute_launches["sparse_mla_fwd"] >= 2
+        assert cute_launches["sparse_mla_bwd"] >= 2
+        assert torch.equal(comp_out, eager_out)
+        for cg, eg in zip(comp_grads, eager_grads, strict=True):
+            assert torch.equal(cg, eg)
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=old_warn)
+
+    # Also verify default (non-deterministic) compiled chunked training: forward, dQ, and dSink
+    # are bitwise identical, while BF16 atomicAdd gradients (dKV latent/RoPE) can differ by 1 BF16
+    # ULP (up to 2^-7 = 7.8125e-3 relative at binary decade boundaries; observed rel RMS ~7e-5).
+    torch.use_deterministic_algorithms(False)
+    try:
+        torch.manual_seed(123)
+        eager_nd = make_inputs(batch=2, seq_len=24, heads=64, rope_dim=64, topk=128, with_docs=False, local=False)
+        eager_nd_out, eager_nd_grads = run(gather_attn, eager_nd)
+
+        seen_ds.clear()
+        torch.manual_seed(123)
+        comp_nd = make_inputs(batch=2, seq_len=24, heads=64, rope_dim=64, topk=128, with_docs=False, local=False)
+        compiled_nd = torch.compile(gather_attn, fullgraph=True, dynamic=True)
+        comp_nd_out, comp_nd_grads = run(compiled_nd, comp_nd)
+
+        assert seen_ds == [(1, 8, 64, 128)] * 6
+        assert torch.equal(comp_nd_out, eager_nd_out)
+        for idx, (cg, eg) in enumerate(zip(comp_nd_grads, eager_nd_grads, strict=True)):
+            if idx in (0, 1, 4):  # q_latent, q_rope, attention_sink
+                assert torch.equal(cg, eg)
+            else:  # sparse_kv latent/rope (BF16 casts of FP32 atomicAdd sums)
+                torch.testing.assert_close(cg.float(), eg.float(), atol=1e-4, rtol=1e-2)
+                diff = cg.float() - eg.float()
+                rel_rms = diff.pow(2).mean().sqrt().item() / max(eg.float().pow(2).mean().sqrt().item(), 1e-12)
+                assert rel_rms <= 1e-3, f"non-det dKV rel_rms={rel_rms:.3e} > 1e-3"
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=old_warn)
