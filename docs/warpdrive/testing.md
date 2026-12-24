@@ -15,7 +15,7 @@ commands for another CuTeDSL version are under [Tests](index.md#tests).
 - **Production PTX.** Capture fresh production PTX for each distinct memory or synchronization
   protocol. Run the applicable [PTX checks](dropping-down.md) and `cutracer lint` from the
   `drisspg/CUTracer` fork. For TMEM, pass `teardown_barrier=TMEM_TEARDOWN_BARRIER_ID` to
-  `check_tcgen05_sync`. Inspect findings and coverage gaps: a clean lint is not a runtime
+  `check_tcgen05_sync`, and run `check_tmem_handoffs`. Inspect findings and coverage gaps: a clean lint is not a runtime
   verdict.
 - **Race tracing.** For new or changed async handoffs or TMEM lifetimes, trace those boundary
   cases with `cutracer races-run`, using a matching fork CLI and native library. Then inspect

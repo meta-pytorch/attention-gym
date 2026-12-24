@@ -1549,6 +1549,7 @@ class GdnBprop(WarpSpecialized):
                         + sdk[v_term_off + 192 + tid]
                     )
                     s_beta[tid, bs] = ysum
+            cute.arch.fence_view_async_tmem_load()  # _row_parts' y / gks loads, before both signals
             bh.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
             SIG.arrive(sig, "dbeta_cg1")
             self.cg1_sync.sync(aligned=True, skip_fence="both", reason=BOTH_FENCES_COVERED)

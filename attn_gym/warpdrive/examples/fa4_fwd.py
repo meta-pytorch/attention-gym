@@ -42,7 +42,9 @@ for both CTAs, S commits multicast, and S releases from both CTAs join on the le
 stats, epi and the turnstile stay CTA-local.
 """
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from types import SimpleNamespace
 
 import cutlass
@@ -82,6 +84,7 @@ from attn_gym.warpdrive import (
     bulk_commit_group,
     bulk_wait_group,
     role,
+    unchecked,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.compat import Arch, LayoutEnum
@@ -92,6 +95,12 @@ M_BLOCK = 128  # Q rows per CTA MMA tile: one softmax thread per row
 Q_STAGE = 2  # Q tiles per work item, one softmax warpgroup each
 TILE_NS = (64, 128)  # keys per K/V tile; TMEM holds Q_STAGE x (tile_n + head_dim) columns
 HEAD_DIMS = (64, 128)
+
+# The assumption is the open question in docs/warpdrive/dropping-down.md.
+S_LOADS_COMPLETE_AT_S_RELEASE = (
+    "stats and the MUFU turn free no S: the MMA overwrites S_j only after this thread's s release, whose "
+    "wait::st follows its P store; assumes that wait also completes the S_j load pipelined before the store"
+)
 
 
 @dataclass(frozen=True)
@@ -470,6 +479,7 @@ class FlashAttentionForward(WarpSpecialized):
         sh = s.wait(stage)
         rS = cute.make_rmem_tensor(t.rS_shape, Float32)
         t.tmem.access("S", stage, read=True)
+        waive = partial(unchecked, "tmem-drain", reason=S_LOADS_COMPLETE_AT_S_RELEASE)
         if cutlass.const_expr(self.use_ldred_rowmax):
             # The unmasked x32 loads each return a row max alongside their scores.
             rMax = cute.make_rmem_tensor(((1, 1), *rS.shape[1:]), Float32)
@@ -477,15 +487,18 @@ class FlashAttentionForward(WarpSpecialized):
             # The software updater preserves fast exp2/FTZ rescaling on these four maxima;
             # FA4's precomputed-max updater uses non-fast exp2.
             row_max, acc_scale = sm.update_row_max(rMax.load(), is_first)
+            # PTX pipelines no store after an ld.red, so the P store's wait cannot cover it.
+            cute.arch.fence_view_async_tmem_load()
+            waive = nullcontext
         else:
             cute.copy(t.thr_ld, t.tStS, rS)
             row_max, acc_scale = sm.update_row_max(rS.load(), is_first)
-        with stats.produce(stage) as st:
+        with waive(), stats.produce(stage) as st:
             st.data[t.tidx, 0] = Float32(1.0) if is_first else acc_scale
         sm.scale_subtract_rowmax(rS, row_max)
         rP32 = cute.make_rmem_tensor(t.rP_shape, Float32)
         rP = cute.make_tensor(cute.recast_ptr(rP32.iterator, dtype=cutlass.BFloat16), rS.layout)
-        with mufu.turn():
+        with waive() if self.mufu.enabled else nullcontext(), mufu.turn():
             sm.apply_exp2_convert(rS, rP)
         n_st = cute.size(t.tStP.shape[2])
         split = self.split_p_stores if self.split_p else n_st
@@ -539,6 +552,9 @@ class FlashAttentionForward(WarpSpecialized):
                 # Final S_j commit: O_j holds the last PV. The epi handle is sO's stage j.
                 with s.consume(j), epi.produce(j) as eo:
                     self.store_o_smem(params.mma_pv, thr_pv, tO[j], tidx, inv_sum, eo.view(write=True))
+                    # No later signal of this item completes the O_j loads, and the next item's first PV
+                    # overwrites O_j: wait here.
+                    cute.arch.fence_view_async_tmem_load()
                 # FA4 work_q_block: Q tile j of the item, this CTA's 128 rows of it.
                 row = ((m_blk * Q_STAGE + j) * self.cluster.size + rank) * M_BLOCK + tidx
                 if row < params.seqlen_q:

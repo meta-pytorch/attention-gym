@@ -306,6 +306,7 @@ def store_tmem_state(
     align: cutlass.Constexpr[int],
 ):
     """Store a key slice of this lane's row of the FP32 TMEM ``state`` tile as the destination dtype.
+    The loads stay uncompleted: a caller whose next signal lets a GEMM rewrite the state waits for them.
 
     The load is warp-wide even for a 64-row value tile, where only half the lanes own rows.
     """

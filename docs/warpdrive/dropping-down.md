@@ -161,8 +161,65 @@ cute.arch.mbarrier_arrive(empty)
 `attn_gym.warpdrive.ptx_check.check_tcgen05_sync(ptx)` reports every intraprocedural path of a
 compiled kernel's PTX where one is missing, counting a guarded fence, commit or wait as possibly
 skipped and rejecting calls other than `__assertfail` (traps) and `cudaGraphSetConditional`
-(returns without changing the checked state). `capture_ptx(dir)` dumps the PTX of an uncached compile. It does
-not check that an in-loop handoff completed its TMEM loads and stores before the signal.
+(returns without changing the checked state). `capture_ptx(dir)` dumps the PTX of an uncached compile. The next
+section covers TMEM loads and stores that a signal hands over.
+
+### TMEM loads and stores before a handoff
+
+A thread must complete its `tcgen05.ld` or `tcgen05.st` before a signal that lets another thread's
+`tcgen05` operation reach the same columns ([ISA 9.7.18.6.4.4](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-memory-consistency-model)).
+Using the loaded registers does not complete the load. Call `cute.arch.fence_view_async_tmem_load()` or
+`fence_view_async_tmem_store()`, or set `release_fence="tmem_load"` or `commit_fence="tmem_store"` on the
+channel. Put the wait outside a branch that guards the access, where it would split the block.
+
+`ptx_check.check_tmem_handoffs(ptx)` reports two rules:
+
+- `tmem-drain`: an `mbarrier.arrive` that a thread can reach with one of its own `tcgen05.ld` or
+  `tcgen05.st` uncompleted. PTX does not say who waits, so every thread arrive counts. A finding is
+  therefore a missing proof, **not always a bug**: most sites it first reported in shipped kernels
+  handed over no TMEM or completed the access later, some only by the
+  [open question](#open-question-does-a-stores-wait-complete-an-earlier-load) below.
+- `tmem-waiver`: a waiver whose arrives no path reaches with such an access. Remove it.
+
+It raises on PTX it cannot read. It does not check named barriers, `tcgen05.commit`, TMA completions, or
+which columns the waiter uses.
+
+To waive an arrive, name the later signal that completes the access:
+
+```python
+with unchecked("tmem-drain", reason="dscale frees only SMEM; the trip release waits for the stores"):
+    dh.release()
+```
+
+The block emits the same instruction with a state register named `%warpdrive_tmem_drain_<n>`, which is
+what the check reads. `describe()` lists the site and reason, and marks a block with no arrive as stale.
+
+#### Open question: does a store's wait complete an earlier load?
+
+The check accepts this sequence, and most delta-rule kernels rely on it:
+
+```
+tcgen05.ld.sync.aligned.32x32b.x16.b32 {...}, [A];
+tcgen05.st.sync.aligned.32x32b.x16.b32 [B], {...};
+tcgen05.wait::st.sync.aligned;
+tcgen05.fence::before_thread_sync;
+mbarrier.arrive.shared::cta.b64 _, [M];   // another thread waits on M, then its tcgen05.mma writes A
+```
+
+PTX ISA 9.5 does not settle it:
+
+- [9.7.18.6.2](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-memory-consistency-model-pipelined-instructions) lists
+  `tcgen05.ld.sync.aligned -> tcgen05.st.sync.aligned` among the pairs that "access certain operands in
+  tensor memory in the same order as the instructions that issued them".
+- The [`tcgen05.wait`](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-instructions-tcgen05-wait) section says `wait::st` blocks "until all
+  prior tcgen05.st operations issued by the executing thread have completed", and gives loads their own
+  `wait::ld`. 9.7.18.6.2.1.2 pairs `tcgen05.ld` only with `tcgen05.wait::ld`.
+
+So the ISA orders the two accesses, but does not say that the load is complete once `wait::st` returns,
+or whether that depends on `A` and `B` overlapping. If NVIDIA says it is not, those kernels need a
+`wait::ld` as well. The check gives `tcgen05.ld.red` no such credit, because the list does not name it.
+It gives a store before a load none either: the list names that pair, but `wait::ld` is documented only
+for loads.
 
 ### TMEM copy completion at teardown
 

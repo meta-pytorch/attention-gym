@@ -25,6 +25,29 @@ def test_paged_score_dtype_names():
         PagedWarpdriveScore("not-a-dtype", 128, 64, False, False)
 
 
+def test_paged_score_handoffs(requires_blackwell, tmp_path):
+    pytest.importorskip("cutlass.cute")
+    from attn_gym.sparse.indexer.impl.paged_score_warpdrive import PagedWarpdriveScore, compile_paged_score
+    from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
+    from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
+    from attn_gym.warpdrive.ptx_check import (
+        capture_ptx,
+        check_bulk_copies,
+        check_tcgen05_sync,
+        check_tmem_handoffs,
+        read_ptx,
+    )
+
+    op = PagedWarpdriveScore("bfloat16", 128, 64, False, False)
+    with compile_target_scope(detect_compile_target()), capture_ptx(tmp_path) as out:
+        compile_paged_score.__wrapped__(op)
+    (path,) = out.glob("*.ptx")
+    ptx = read_ptx(path)
+    findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
+    findings += check_bulk_copies(ptx) + check_tmem_handoffs(ptx)
+    assert not findings, "\n".join(f.describe() for f in findings)
+
+
 @pytest.fixture
 def score_cache(requires_blackwell, native_paged_indexer_target):
     pytest.importorskip("cutlass.cute")

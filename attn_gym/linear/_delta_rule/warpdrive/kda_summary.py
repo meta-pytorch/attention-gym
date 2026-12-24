@@ -82,6 +82,7 @@ from attn_gym.warpdrive import (
     WorkCursor,
     WorkStream,
     role,
+    unchecked,
 )
 from attn_gym.warpdrive.cache import (
     compile_tvm_ffi,
@@ -170,6 +171,11 @@ from .ptx import (
 from .ragged import make_ragged_tmas
 from .tmem_tiles import lane_half, load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
+
+EXCHANGE_HANDS_NO_TMEM = (
+    "exchange frees only CG0's SMEM gate prefix; the state stores complete in publish_y (wait::st) before "
+    "YIN, and the MMA warp next touches the state after UIN, which follows it"
+)
 
 RAW_STAGES = 8
 EXCHANGE_STAGES = 2
@@ -680,7 +686,8 @@ class KdaSummary(WarpSpecialized):
                             self.stage_state(tiles, tstate + chain, s_ex, row)
                     else:
                         have_state = local > 0
-                    eh.release()
+                    with unchecked("tmem-drain", reason=EXCHANGE_HANDS_NO_TMEM):
+                        eh.release()
                     bh.access(read=True, by="threads")
                     betas = self.load_betas(params, bh.index, lane)
                     if cutlass.const_expr(chain == H):
@@ -706,6 +713,9 @@ class KdaSummary(WarpSpecialized):
                     with self.trace_region("sacc.wait"):
                         spin_wait(tstate + chain + SACC, (cum - 1) & 1)
                 self.store_state(out, tiles["state"], row, valid, piece, head, write_end, seqlen, chain)
+                # The next item's GEMMs rewrite H and M after the ticket release: complete the
+                # state loads (here, not in store_state's guarded branch, which it would split).
+                cute.arch.fence_view_async_tmem_load()
                 sched, tile = next_tile(sched)
             work.advance()
         return raw, beta, exchange, sched, work

@@ -26,7 +26,7 @@ from attn_gym.testing.indexer import (
 )
 from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
 from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
-from attn_gym.warpdrive.ptx_check import capture_ptx, check_tcgen05_sync, read_ptx
+from attn_gym.warpdrive.ptx_check import capture_ptx, check_tcgen05_sync, check_tmem_handoffs, read_ptx
 
 
 @pytest.fixture(autouse=True)
@@ -107,8 +107,9 @@ def test_mxfp8_score_handoffs(heads, tmp_path):
     op = IndexerMXFP8ScoreKernel(heads, 128, causal=True, compress_ratio=4)
     with capture_ptx(tmp_path) as out:
         _compile_mxfp8_kernel.__wrapped__(op)
-    (ptx,) = out.glob("*.ptx")
-    findings = check_tcgen05_sync(read_ptx(ptx), teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
+    (path,) = out.glob("*.ptx")
+    ptx = read_ptx(path)
+    findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID) + check_tmem_handoffs(ptx)
     assert not findings, "\n".join(f.describe() for f in findings)
     checks = op.checks()
     assert checks.channels["q"].tma == checks.channels["k"].tma == "verified", op.describe()

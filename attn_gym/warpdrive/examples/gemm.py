@@ -92,7 +92,9 @@ class Gemm(WarpSpecialized):
         b = self.smem_plan.buffer("B", self.dtype, align=1024)
         stage_bytes = (TILE_M + tile_n) * TILE_K * 2
         self.ab = Ring(ab_stages, Tma(stage_bytes), Umma, buffer={"A": a, "B": b})
-        self.acc = Ring(acc_stages, Umma, Threads)
+        # Complete the epilogue's tcgen05.ld before the release that lets the MMA overwrite the
+        # stage for a later tile: none with OneShot, but a persistent schedule reuses it.
+        self.acc = Ring(acc_stages, Umma, Threads, release_fence="tmem_load")
         self.tmem_plan = TmemPlan().region("acc", tile_n, acc_stages)
         self.work = WorkStream(schedule=OneShot())  # one tile per CTA, m fastest
         self.trace_protocol = trace

@@ -1018,6 +1018,9 @@ class KdaRecompute(WarpSpecialized):
                                 params.s_ckpt + self._ckpt_offset(ch.index, value_dim, dk),
                                 packed[j * 8 + wg * 4 : j * 8 + wg * 4 + 4],
                             )
+                # Complete the state stores above before the commit (Y's staging waits for them
+                # anyway).
+                cute.arch.fence_view_async_tmem_store()
         # ---- Y = beta (V - K_decay S), U -------------------------------------------------------
         v_lo, v_hi = load_v(params.s_v, stage, ov_lo, ov_hi, lane, chunk_start, seqlen, self.d_v)
         with self.trace_region("ks.wait"):

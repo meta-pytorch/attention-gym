@@ -30,7 +30,7 @@ and indirect branches raise ``ValueError``.
 So does a module it cannot split into kernels: an unparsed function header, unbalanced braces,
 or no ``.entry`` with a body. Kernels are found independent of line layout.
 Acquire loads (flag spins) are not waits here, and only the teardown's completion of TMEM loads
-and stores is checked, not an in-loop handoff's (the alias and fence diagnostics own those).
+and stores is checked, not an in-loop handoff's (``check_tmem_handoffs`` does that).
 ``bar.warp.sync`` (a warp's lanes converge) and ``griddepcontrol.wait`` (an earlier grid
 finished) are neither signals nor waits here.
 
@@ -60,6 +60,9 @@ mixed restricted handoff (including local arrivals), ``cluster-fence`` for a rel
 restricted fence, and ``cluster-store`` for a remote arrival reachable from this lane's
 unfenced SMEM store, even if both sides use CTA scope.
 
+``check_tmem_handoffs`` reports ``tmem-drain``, an mbarrier arrive reachable from the same thread's
+``tcgen05.ld``/``st`` without its completing wait, and ``tmem-waiver``, a waived arrive with nothing to waive.
+
 ``capture_ptx`` dumps the PTX of the CuTeDSL compiles inside a block.
 """
 
@@ -73,9 +76,21 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
-from attn_gym.warpdrive._copy_drain import UNCHECKED_COPY_DRAIN_FILE
+from attn_gym.warpdrive._copy_drain import TMEM_DRAIN_TAG, UNCHECKED_COPY_DRAIN_FILE
 
-RULES = ("after", "before", "drain", "copy-drain", "proxy", "exit", "cluster-arrive", "cluster-fence", "cluster-store")
+RULES = (
+    "after",
+    "before",
+    "drain",
+    "copy-drain",
+    "proxy",
+    "exit",
+    "cluster-arrive",
+    "cluster-fence",
+    "cluster-store",
+    "tmem-drain",
+    "tmem-waiver",
+)
 
 _SYNCHRONOUS = tuple(
     f"tcgen05.{name}"
@@ -142,6 +157,8 @@ class Finding:
             "drain": "TMEM teardown rendezvous with an uncompleted tcgen05.ld/st",
             "copy-drain": "TMEM teardown or exit reachable from tcgen05.cp without a recognized "
             "completion handoff; check the copy's commit and who waits before deallocation",
+            "tmem-drain": "mbarrier arrive before this thread's tcgen05.ld/st completed (tcgen05.wait::ld/st)",
+            "tmem-waiver": "unchecked('tmem-drain') on an mbarrier arrive with no uncompleted tcgen05.ld/st; remove it",
             "cluster-arrive": "arrival and wait have incompatible memory scopes or ordering",
             "cluster-store": "remote arrival after this lane's shared store without a lane fence or cluster release",
             "cluster-fence": "relaxed cluster arrival or wait missing its restricted fence",
@@ -149,7 +166,7 @@ class Finding:
             "exit": "return while a bulk copy may still read shared memory (no commit_group and wait_group 0)",
         }[self.rule]
         here = f" ({self.source})" if self.source else ""
-        if self.rule == "cluster-fence":
+        if self.rule in ("cluster-fence", "tmem-waiver"):
             return f"{self.kernel}: {what}: line {self.line}{here} `{self.text[:80]}`"
         there = f" ({self.origin_source})" if self.origin_source else ""
         relation = "wait at" if self.rule == "cluster-arrive" else "reached from"
@@ -209,6 +226,8 @@ def _statements(lines: list[str], first: int):
                 text = ""
             else:
                 text += ch
+    if text.strip():
+        raise ValueError(f"PTX line {line}: unfinished statement {text.strip()[:80]!r}")
 
 
 _FUNCTION = re.compile(r"(?<![\w$.])\.(?:entry|func)\b")
@@ -247,9 +266,13 @@ def _kernels(ptx: str) -> Iterator[tuple[str, int, list[str], str]]:
                 yield head.group(2), _line(text, opened), body, text[head.end() : opened]
                 start = at + 1
         elif char == ";":
+            if ".entry" in text[start:at]:  # e.g. a .pragma before the body: do not skip the kernel
+                raise ValueError(f"PTX line {_line(text, at)}: an .entry header ends before its body")
             start = at + 1
         elif char == "{":
             depth, opened, head = 1, at, _header(text, start, at)
+            if not text[start:at].strip():
+                raise ValueError(f"PTX line {_line(text, at)}: a body without a header")
         else:
             raise ValueError(f"PTX line {_line(text, at)}: unbalanced closing brace")
     if depth:
@@ -315,8 +338,32 @@ def _operands(text: str) -> tuple[str, ...]:
     return (*out, current.strip()) if current.strip() else tuple(out)
 
 
+# An opcode, then its operands: a second label or an instruction that a label or brace hides fails this.
+_OPCODE = re.compile(r"[a-z]\w*(?:\.[\w:]+)*(?=\s+[^\s:]|$)")
+_REG = re.compile(r"\.reg (?:\.\w+ )+(.+)")
+_DECLARED = re.compile(r"([%A-Za-z_$][\w$]*)(?:<(\d+)>)?")
+_DIRECTIVE = re.compile(r'\.pragma ""|\.(?:local|shared|param) (?:\.align \d+ |\.\w+ )*[%\w$]+(?:\[\d*\])*')
+_PADDED = re.compile(r"%[A-Za-z_]+0\d+\b")  # ptxas reads %p01 as %p1
+
+
+def _hidden_registers(number: int, text: str, scopes: tuple[int, ...]) -> list[str]:
+    """The registers a declaration hides from the thread evaluator, which knows registers by name
+    alone: those of an inner scope, and one named like a special register. Raises for a directive
+    it cannot read."""
+    if declared := _REG.fullmatch(text):
+        names = [_DECLARED.fullmatch(name.strip()) for name in declared[1].split(",")]
+        if all(names):
+            expanded = [f"{n[1]}{i}" for n in names if n[2] for i in range(int(n[2]))]
+            expanded += [n[1] for n in names if not n[2]]
+            return [n for n in expanded if len(scopes) > 1 or n in ("%tid", "%laneid")]
+    elif _DIRECTIVE.fullmatch(text):
+        return []
+    raise ValueError(f"PTX line {number}: unsupported directive {text[:80]!r}")
+
+
 def _parse(body: list[str], first: int, files: dict[str, str]):
-    """The instructions and labels of a kernel body. Raises for unknown calls or indirect branches."""
+    """The instructions and labels of a kernel body. Raises for unknown calls, indirect branches, and
+    statements it cannot read. A declaration that hides a register is an instruction that writes it."""
     instrs, labels, source = [], {}, ""
     unchecked_copy_drain = False
     for number, kind, text, scopes in _statements(body, first):
@@ -330,12 +377,16 @@ def _parse(body: list[str], first: int, files: dict[str, str]):
             unchecked_copy_drain = path == UNCHECKED_COPY_DRAIN_FILE and line != "0" and column == "1"
             continue
         if text.startswith("."):  # a declaration (.reg, .shared, .pragma, ...)
+            for name in _hidden_registers(number, text, scopes):
+                instrs.append(_Instr(number, f".reg {name}", ".reg", (name,), None, scopes, source))
             continue
         guard = None
         if text.startswith("@"):
             negated, predicate, text = _GUARD.match(text + " ").groups()
             guard, text = (predicate, not negated), text.strip()
-        opcode = text.split(None, 1)[0] if text else ""
+        if not _OPCODE.match(text) or ";" in text or _PADDED.search(text):
+            raise ValueError(f"PTX line {number}: unparsed statement {text[:80]!r}")
+        opcode = text.split(None, 1)[0]
         instrs.append(_Instr(number, text, opcode, _operands(text), guard, scopes, source, unchecked_copy_drain))
         # A waiver needs its own .loc on the copy; ordinary source attribution can carry on.
         unchecked_copy_drain = False
@@ -507,7 +558,7 @@ def check_tcgen05_sync(ptx: str, *, teardown_barrier: int | None = None) -> list
 # role's warp range) is a constant of each thread, so a branch or guard on it is decided.
 
 _LANES = range(32)
-_BLOCK = re.compile(r"\.reqntid\s+([^\n]*)")
+_BLOCK = re.compile(r"\.reqntid\s+([^.;{]*)")
 _TYPE = re.compile(r"\.(?:([bus])(8|16|32|64)|pred)$")
 _REGISTER = re.compile(r"(?<![\w$.%])[%A-Za-z_$][\w$.]*")
 _COMPARE = {
@@ -550,9 +601,12 @@ def _evaluate(ins: _Instr, values: dict, special: dict) -> tuple[int, ...] | Non
     typed = _TYPE.search(ins.opcode)
 
     def operand(o: str) -> tuple[int, ...] | None:
-        literal = _integer(o)  # a vector component (a dotted name) is never a known value
-        known = None if "." in o else values.get(o)
-        return special.get(o) or (known if literal is None else (literal,) * 32)
+        literal = _integer(o)
+        if literal is not None:  # any nonzero predicate constant is true
+            return (int(literal != 0) if typed and typed.group(1) is None else literal,) * 32
+        if o.partition(".")[0] in values:  # written, or declared with a special register's name
+            return values.get(o)  # a vector component (a dotted name) is never a known value
+        return special.get(o)
 
     args = [operand(o) for o in ins.operands[1:]]
     if ins.opcode in ("or.pred", "and.pred"):
@@ -570,7 +624,8 @@ def _evaluate(ins: _Instr, values: dict, special: dict) -> tuple[int, ...] | Non
         return v - (1 << bits) if signed and v >> (bits - 1) else v
 
     def lanes(fn) -> tuple[int, ...]:
-        return tuple(int(fn(*(number(a[lane]) for a in args))) & mask for lane in _LANES)
+        # Keep the sign: a signed result is sign-extended into a wider register.
+        return tuple(number(int(fn(*(number(a[lane]) for a in args)))) for lane in _LANES)
 
     name = ins.opcode[: typed.start()]
     match name.split(".", 1)[0], len(args):
@@ -581,11 +636,11 @@ def _evaluate(ins: _Instr, values: dict, special: dict) -> tuple[int, ...] | Non
         case "shl" | "shr", 2:  # the count is unsigned 32-bit whatever the type, and clamped
             counts = [min(bits, b & 0xFFFFFFFF) for b in args[1]]
             shift = int.__lshift__ if name == "shl" else int.__rshift__  # arithmetic if signed
-            return tuple(shift(number(a), b) & mask for a, b in zip(args[0], counts, strict=True))
+            return tuple(number(shift(number(a), b)) for a, b in zip(args[0], counts, strict=True))
         case "setp", 2 if name[5:] in _COMPARE:
             return lanes(_COMPARE[name[5:]])
         case "selp", 3:
-            return tuple((a if p else b) & mask for a, b, p in zip(*args, strict=True))
+            return tuple(number(a if p else b) for a, b, p in zip(*args, strict=True))
         case "shfl", 4 if name == "shfl.sync.idx":
             source, index, clamp, members = args
             if len(set(index)) == 1 and 0 <= index[0] < 32 and set(clamp) == {31}:
@@ -1096,15 +1151,113 @@ def _bulk_transfer(ins: _Instr, index: int, state: tuple) -> tuple[tuple, list]:
 def check_bulk_copies(ptx: str) -> list[Finding]:
     """``proxy`` and ``exit`` findings of every kernel in the PTX module ``ptx`` (see the module
     docstring), on the paths each of its threads can take. Raises like ``check_tcgen05_sync``."""
+    return _thread_findings(ptx, _bulk_transfer, 3)
+
+
+def _thread_findings(ptx: str, transfer, flags: int) -> list[Finding]:
+    """The findings of ``transfer`` on the paths each thread of each kernel can take (``_threads``)."""
     files, findings = _files(ptx), []
     for name, first, body, directives in _kernels(ptx):
         instrs, labels = _parse(body, first, files)
         found: dict = {}
         for decided in _threads(instrs, labels, directives) if instrs else ():
-            for key, origin in _may_analysis(instrs, labels, decided, _bulk_transfer, 3).items():
+            for key, origin in _may_analysis(instrs, labels, decided, transfer, flags).items():
                 found[key] = min(origin, found.get(key, origin))
         findings += _findings(name, instrs, found)
     return findings
+
+
+# ---- TMEM handoffs at thread signals ----
+
+_TMEM_SHAPES = frozenset(("16x64b", "16x128b", "16x256b", "32x32b", "16x32bx2"))
+_TMEM_NUMS = frozenset(f"x{2**k}" for k in range(8))
+_TMEM_PACK = {"ld": "pack::16b", "st": "unpack::16b"}
+
+
+def _tmem_access(ins: _Instr) -> str | None:
+    """``"ld"`` or ``"st"`` for the ``tcgen05.ld``/``st.sync.aligned.<shape>.<num>[.pack::16b |
+    .unpack::16b].b32`` forms (9.7.18.8-9), which PTX ISA 9.7.18.6.2 pipelines with each other, in
+    any qualifier order; ``"other-ld"`` for a ``ld.red`` or ``spcompress`` load, which completes only
+    with its own wait::ld; None for an instruction that is neither. Another ``tcgen05.ld``/``st``
+    spelling raises: what completes it is unknown."""
+    base, _, rest = ins.opcode.partition(".")
+    kind, _, rest = rest.partition(".")
+    if base != "tcgen05" or kind not in ("ld", "st"):
+        return None
+    qualifiers = rest.split(".")
+    if kind == "ld" and {"red", "spcompress"} & set(qualifiers):
+        return "other-ld"
+    plain = set(qualifiers) - {_TMEM_PACK[kind]}
+    if (
+        len(set(qualifiers)) == len(qualifiers)
+        and len(plain & _TMEM_SHAPES) == len(plain & _TMEM_NUMS) == 1
+        and plain - _TMEM_SHAPES - _TMEM_NUMS == {"sync", "aligned", "b32"}
+    ):
+        return kind
+    raise ValueError(f"PTX line {ins.line}: unrecognized TMEM {'load' if kind == 'ld' else 'store'} {ins.opcode!r}")
+
+
+_COMPLETION_FLAGS = 4
+
+
+def _tmem_completion(ins: _Instr, index: int, state: tuple) -> tuple:
+    """The TMEM accesses of this thread not yet completed after ``ins`` (instruction ``index``), as
+    flags: the earliest uncompleted pipelined load (``_tmem_access``), other load and store, and
+    the earliest load that either wait completes: one a later store pipelines
+    (``tcgen05.ld.sync.aligned`` -> ``tcgen05.st.sync.aligned``, PTX ISA 9.7.18.6.2), so the
+    store's ``wait::st`` completes it too. A store followed by a pipelined load still needs its own
+    ``wait::st``: ``wait::ld`` waits for prior loads (9.7.18.8.5), and the same-thread example of
+    9.7.18.6.4.2 waits for the store before the load. That order is reported though it may be
+    complete, a known false alarm."""
+    loaded, other_load, stored, pipelined = state
+    op = ins.opcode
+    if op == "tcgen05.wait::ld.sync.aligned":
+        loaded = other_load = pipelined = None
+    elif op == "tcgen05.wait::st.sync.aligned":
+        stored = pipelined = None
+    match _tmem_access(ins):
+        case "ld":
+            loaded = index if loaded is None else loaded
+        case "other-ld":
+            other_load = index if other_load is None else other_load
+        case "st":
+            stored = index if stored is None else stored
+            pipelined, loaded = _earliest(pipelined, loaded), None
+    return loaded, other_load, stored, pipelined
+
+
+def _handoff_transfer(ins: _Instr, index: int, state: tuple) -> tuple[tuple, list]:
+    """A thread arrive reached with an uncompleted TMEM access (``_tmem_completion``) breaks
+    ``tmem-drain``. One that ``unchecked("tmem-drain")`` tagged is recorded as ``tmem-waived`` instead,
+    and as ``tmem-waiver`` on a path with nothing to waive."""
+    broken = []
+    if re.match(r"mbarrier\.arrive(?:_drop)?\b", ins.opcode):
+        tagged, origin = ins.operands[0].startswith(TMEM_DRAIN_TAG), _earliest(*state)
+        if origin is not None:
+            broken.append(("tmem-waived" if tagged else "tmem-drain", origin))
+        elif tagged:
+            broken.append(("tmem-waiver", index))
+    return _tmem_completion(ins, index, state), broken
+
+
+def _earliest(*flags: int | None) -> int | None:
+    return min((i for i in flags if i is not None), default=None)
+
+
+def check_tmem_handoffs(ptx: str) -> list[Finding]:
+    """``tmem-drain`` findings of every kernel in ``ptx``: a thread mbarrier arrive reachable from the
+    thread's own ``tcgen05.ld``/``st`` without its completing wait. The PTX does not say who waits, so every
+    thread arrive counts except those ``unchecked("tmem-drain")`` tagged. Named barriers, commits and
+    copy completions are not checked. A waiver none of whose arrives a path
+    reaches with such an access is a ``tmem-waiver`` finding. Paths and errors as for ``check_bulk_copies``."""
+    found = _thread_findings(ptx, _handoff_transfer, _COMPLETION_FLAGS)
+
+    def waiver(f: Finding) -> tuple[str, str]:  # the compiler may copy a waived arrive: judge them together
+        return f.kernel, f.text.split()[1]
+
+    used = {waiver(f) for f in found if f.rule == "tmem-waived"}
+    stale = [f for f in found if f.rule == "tmem-waiver" and waiver(f) not in used]
+    return [f for f in found if f.rule == "tmem-drain"] + stale
 
 
 @contextmanager
