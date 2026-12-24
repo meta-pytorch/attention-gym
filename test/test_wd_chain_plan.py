@@ -152,7 +152,9 @@ def test_length_aware_chain_keeps_every_other_plan(family, monkeypatch):
 
     def plans(shape, length_aware_tokens):
         monkeypatch.setattr(driver, "LENGTH_AWARE_MIN_MEAN_TOKENS", length_aware_tokens)
-        return driver.ForwardPlan.build(*shape, 128, "cuda"), driver.BackwardPlan.build(*shape, 128, "cuda")
+        # KDA's forward pairs with the backward only when it saves its states.
+        forward = driver.ForwardPlan.build(*shape, 128, "cuda", family == "kda")
+        return forward, driver.BackwardPlan.build(*shape, 128, "cuda")
 
     grid = itertools.product((1, 2, 3, 4, 5, 8, 16, 64), (2, 4, 8, 16, 32, 64, 76, 96))
     for (num_seqs, heads), mean in itertools.product(grid, (256, 2048, 3072, 16384)):
@@ -166,6 +168,22 @@ def test_length_aware_chain_keeps_every_other_plan(family, monkeypatch):
                 continue
             budget = NUM_SM // heads
             assert after.chain == plan.PieceTable(num_seqs + budget, budget), shape
+
+
+@pytest.mark.parametrize(("heads", "chains"), [(32, True), (50, True), (51, False), (64, False), (76, False)])
+def test_kda_forward_alone_needs_three_slots_per_head(heads, chains):
+    """Two SMs per head cut only a sequence that fills the pack, which takes as long as scanning it
+    whole. A forward that saves its states still chains there, because its backward gains from the
+    pieces, and the saved rows hold them."""
+    shape = (4 * 4096, 4, heads, 128, "cuda")
+    alone, saving = kda.ForwardPlan.build(*shape), kda.ForwardPlan.build(*shape, True)
+    assert alone == (saving if chains else kda.ForwardPlan.uncut(4, heads, 128, NUM_SM))
+    assert (
+        saving.chain
+        == kda.BackwardPlan.build(*shape, True).chain
+        == plan.PieceTable(4 + NUM_SM // heads, NUM_SM // heads)
+    )
+    assert kda.saved_state_rows(*shape) == 2 * saving.chain.slots
 
 
 @pytest.mark.parametrize("num_sm", [120, 148, 152])
