@@ -196,3 +196,54 @@ def test_gdn_chain_backward_rejects_invalid_plan_buffers(monkeypatch, invalid):
     monkeypatch.setattr(gdn, "build_chain_backward", corrupt)
     with pytest.raises(RuntimeError if invalid is None else ValueError):
         run_gdn_backward(16384)
+
+
+@needs_cuda
+@pytest.mark.parametrize("dim", [64, 128])
+@pytest.mark.parametrize(
+    "lengths, chained",
+    [([1], False), ([1] * 200, False), ([63, 0, 65], False), ([16384], False), ([16384], True), ([8192] * 2, True)],
+)
+def test_backward_int64_decision_covers_every_buffer(monkeypatch, lengths, chained, dim):
+    """The decision reads each floating-point buffer, or one that is compact and no larger than the
+    checkpoints it does read."""
+    monkeypatch.setitem(gdn.CHAIN_COST_BWD, dim, gdn.CHAIN_COST_BWD[dim]._replace(overhead_tokens=0))
+    if not chained:
+        build_plan = gdn.BackwardPlan.build
+        monkeypatch.setattr(gdn.BackwardPlan, "build", lambda *a, **kw: replace(build_plan(*a, **kw), chain=None))
+    bundle = gdn_chain_backward if chained else gdn_warmup_backward
+    builder = "build_chain_backward" if chained else "build_warmup_backward"
+    build = getattr(gdn, builder)
+    buffers, read = {}, []
+
+    def record_buffers(**kwargs):
+        buffers.update(kwargs)
+        return build(**kwargs)
+
+    def record_read(*tensors):
+        read.extend(tensors)
+        raise RuntimeError("recorded")
+
+    monkeypatch.setattr(gdn, builder, record_buffers)
+    monkeypatch.setattr(bundle, "requires_int64_abi", record_read)
+    tokens, sequences = sum(lengths), len(lengths)
+    q, k, v, do = (packed(1, tokens, HEADS, dim) for _ in range(4))
+    gate = packed(1, tokens, HEADS, dtype=torch.float32)
+    # The backward accepts spare state rows, so its state gradient can outsize the checkpoints.
+    state = packed(1, HEADS, dim, dim, dtype=torch.float32).expand(sequences + 1000, -1, -1, -1)
+    cu = torch.tensor([0, *lengths], device="cuda").cumsum(0, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="recorded"):
+        gdn.gdn_backward(q, k, v, gate, gate, do, cu, scale=1.0, initial_state=state)
+
+    checkpoints = buffers["checkpoints"]
+    seen = {id(tensor) for tensor in read}
+    assert id(checkpoints) in seen
+    # Int32 tables and descriptor slots index in int64 or are bounded by construction.
+    skipped = {
+        name: tensor
+        for name, tensor in buffers.items()
+        if isinstance(tensor, torch.Tensor) and tensor.is_floating_point() and id(tensor) not in seen
+    }
+    assert {"dq", "dk", "dv", "dgate", "dbeta", "tinv"} <= skipped.keys()
+    for name, tensor in skipped.items():
+        assert tensor.is_contiguous() and tensor.numel() <= checkpoints.numel(), name
