@@ -85,8 +85,9 @@ candidates, each summarizing `compress_ratio` consecutive tokens (a trailing par
 window forms no candidate). For packed documents, pass paired `cu_seqlens` and
 `cu_seqlens_k`:
 compression and causal positions restart per document, and output indices are document-local.
-With causal selection, query `t` considers only candidates `s < (t + 1) // compress_ratio`, those
-whose tokens all lie at positions `<= t` (candidates `0..t` with the default ratio of 1);
+Without `seqused_k`, causal selection lets query `t` consider only candidates
+`s < (t + 1) // compress_ratio`, those whose tokens all lie at positions `<= t`
+(candidates `0..t` with the default ratio of 1);
 rows with fewer than `topk` candidates contain `-1` padding. `compress_ratio != 1` requires
 `causal=True`. Mask padding before gathering: a raw PyTorch index of `-1` selects the last
 position rather than an invalid position. `topk=0` returns an empty last dimension.
@@ -623,6 +624,8 @@ python benchmarks/sparse/paged_sparse_decode_benchmark.py \
 `sparse_lightning_indexer` rescores an explicit candidate set with its own queries, keys, and weights:
 
 ```python
+from attn_gym.sparse import sparse_lightning_indexer
+
 indices = sparse_lightning_indexer(
     q, k, weights,
     candidate_indices, 512,
@@ -635,8 +638,8 @@ indices = sparse_lightning_indexer(
 `candidate_indices` are candidate positions (document-local when packed) that are
 already visibility-filtered by their producer. They are treated as a set: duplicates
 collapse and negative or out-of-range entries are ignored. With `cu_seqlens` and
-`cu_seqlens_k`, pass the same packed offsets as the producer; rows beyond the packed
-endpoint return only `-1`.
+`cu_seqlens_k`, pass the producer's packed query and candidate-pool offsets; rows beyond
+the packed endpoint return only `-1`.
 
 Only `impl="reference"` is implemented; selection is nondifferentiable and returns
 valid indices ascending with `-1` padding.
