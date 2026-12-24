@@ -5,8 +5,32 @@ import torch
 
 pytest.importorskip("triton")
 
-from attn_gym.linear._delta_rule.decode import DecodeLaunch, _decode_launch_config
+from attn_gym.linear._delta_rule.decode import DecodeLaunch, _decode_launch_config, _spec_decode_launch_config
 from attn_gym.linear._delta_rule.recurrent import GateKind
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize("num_sms", [132, 148, 152, 160, 212])
+def test_pipelined_verify_grid_fill(capability, num_sms):
+    # A BV8 program covers eight of the 128 rows. Switch once it supplies six warps per SM.
+    threshold = (6 * num_sms + 15) // 16
+    for work, rows in ((threshold - 1, 4), (threshold, 8)):
+        assert _spec_decode_launch_config(work, 1, 128, 128, torch.bfloat16, capability, num_sms) == (rows, 1, 3)
+
+
+@pytest.mark.parametrize(
+    ("key_dim", "value_dim", "sequence_heads", "dtype", "capability", "expected"),
+    [
+        (128, 128, 8, torch.bfloat16, (9, 0), (16, 2, 1)),
+        (128, 128, 1024, torch.bfloat16, (12, 0), (16, 1, 1)),
+        (128, 128, 1024, torch.bfloat16, (10, 1), (16, 1, 1)),
+        (128, 128, 16, torch.float16, (10, 0), (16, 1, 1)),
+        (96, 192, 16, torch.bfloat16, (10, 3), (16, 1, 1)),
+        (24, 24, 8, torch.bfloat16, (10, 7), (8, 4, 1)),
+    ],
+)
+def test_generic_verify_launch(key_dim, value_dim, sequence_heads, dtype, capability, expected):
+    assert _spec_decode_launch_config(sequence_heads, 1, key_dim, value_dim, dtype, capability, 152) == expected
 
 
 @pytest.mark.parametrize(

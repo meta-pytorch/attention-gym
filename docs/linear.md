@@ -18,7 +18,7 @@ This page is the API and implementation reference. Start with the operation you 
 including paged, staged and context-parallel calls, choose the kernels with
 `kernel_options["backend"]`:
 
-- `"auto"` (default) uses warpdrive when CuTeDSL is installed and supports the GPU: SM100, SM103,
+- `"auto"` (default) uses warpdrive with CuTeDSL and TVM-FFI installed on SM100, SM103,
   or SM107 with CuTeDSL 4.8 or newer. Otherwise it uses Triton.
 - `"fused"` selects the Triton kernels (CUDA capability 8.0 or newer). They do not need CuTeDSL.
 - `"warpdrive"` selects the CuTeDSL kernels. Install the `[linear]` extra; unsupported calls raise
@@ -304,19 +304,35 @@ implementation choices fail rather than falling back to the reference.
 - `initial_state` may be positional, and `output_final_state` controls the optional state output.
 - Both operations return `(output, final_state)`, matching the KDA operations.
 
-`recurrent_gdn_decode` is the serving-specific one-token path, mirroring
-`recurrent_kda_decode`: it consumes the packed post-convolution QKV buffer plus raw gate and
-beta projections, computes the gate transform (`-exp(A_log) * softplus(raw + dt_bias)`), the
-beta sigmoid, and the query/key L2 normalization in-kernel, supports grouped q/k heads, and
-advances the paged FP32 or BF16 state pool in place through `state_indices`, so no separate
-elementwise kernels run per decode step.
+### Paged GDN decode and speculative verification
+
+Like `recurrent_kda_decode`, `recurrent_gdn_decode` consumes the packed post-convolution
+QKV buffer plus raw gate and beta projections. One kernel computes the gate transform
+(`-exp(A_log) * softplus(raw + dt_bias)`), the beta sigmoid and the query/key L2 normalization,
+supports grouped q/k heads, and advances the paged FP32 or BF16 state pool in place through
+`state_indices`. The indices may be strided, for example a column of a serving engine's
+slot table. Non-positive read slots
+produce zero output and leave the pool untouched.
 
 For MTP/EAGLE verification, pass `spec_decode=SpecDecodeCheckpoints(cu_seqlens,
 checkpoint_slots)`: `packed_qkv` then holds ragged rows of a token and its drafts, row `i`
 starts from `state_indices[i]`, and the state after its token `t` lands in
 `checkpoint_slots[i, t]`, all in one launch. A caller holding vLLM's
 `(state_table, num_accepted_tokens)` buffers gathers the read slots once per step, before the
-layer loop.
+layer loop. Within one call, verification carries FP32 state across tokens and rounds only
+when saving a checkpoint. A BF16 checkpoint does not feed that rounded state back into the
+next token of the same call.
+
+For both forms, `kernel_options={"backend": "auto"}` (the default) uses warpdrive with
+CuTeDSL and TVM-FFI installed (`attn-gym[linear]`) on SM100, SM103 or SM107 (CuTeDSL 4.8+
+for SM107) when `K = V = 128`. Other shapes and supported GPUs, including ROCm, use Triton.
+Explicit `"warpdrive"` and `"fused"` (Triton) requests never switch backends.
+
+`kernel_options={"batch_invariant": True}` keeps output and checkpoint bits independent of
+batch size and neighboring sequences. Triton fixes the reduction order. Warpdrive already
+uses a fixed reduction tree per state row, even when the number of rows per CTA changes.
+This guarantee is within one backend and execution form: switching
+backends or replacing verification with separate one-token calls can change the bits.
 
 ::: attn_gym.linear.chunk_gdn
 
@@ -325,6 +341,8 @@ layer loop.
 ::: attn_gym.linear.recurrent_gdn
 
 ::: attn_gym.linear.recurrent_gdn_decode
+
+::: attn_gym.linear.GDNDecodeKernelOptions
 
 ::: attn_gym.linear.SpecDecodeCheckpoints
 
