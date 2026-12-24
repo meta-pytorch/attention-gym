@@ -136,6 +136,36 @@ For a barrier that publishes no SMEM (e.g. releasing a TMEM accumulator), use
 matches that literal offset on **any** base register and indexing mode, including a whole
 indexed ring. It skips only the store check and does not clear stores for later signals.
 
+### Cross-GPU handoffs with `SysRing`
+
+Use `link = SysRing(depth=2, slot_bytes=128, payload="bulk")` to send tiles to a peer.
+Use a dedicated, unsplit PyTorch symmetric-memory allocation per directed stream.
+On each rank, `slots, local, remote = link.bind(handle, peer, sender=is_sender, reset_pad=True)`
+zeros that rank's signals and cursor. Quiesce prior users first, then synchronize both
+ranks out of band after the resets. Keep the allocation and handle alive; don't use
+PyTorch barriers on this pad or reset it on graph replay. Binding requires the default
+`aliased=True` because peer addresses can differ.
+
+Pass the three tensors to the kernel. In one stable lane per end, use a contiguous,
+unswizzled SMEM stage held by a local `Ring`:
+
+```python
+# Sender: commit completes the put before publishing READY.
+link.producer(slots, local, remote).acquire().commit(src.data.iterator)
+# Receiver: release completes the get before returning FREE.
+link.consumer(slots, local, remote, barrier=done).wait().release(dst.data.iterator)
+```
+
+Bulk copies need 16-byte alignment, an exclusive `Barriers(1, counts=1)` pointer
+`done` and `"smem_async"` fences on local source commit and destination release.
+The default `payload="generic"` uses 4-byte words and needs no completion barrier.
+You own peer access, system-atomic signals and concurrent progress; managed liveness
+checks don't cover this protocol. Polling traps after `timeout_ns` (default 10 min from
+`ATTN_GYM_SYMM_TIMEOUT_MS`, `0` disables), which poisons the CUDA context; the resolved
+deadline is part of the compile key. Run `ptx_check.check_sys_comm(ptx, aliased=link.aliased)`
+on fresh PTX for signal ordering, proxy fences and bulk completion, alongside
+`check_bulk_copies` for local SMEM. Neither proves peer mapping or progress.
+
 ### tcgen05 thread-sync fences on raw synchronization
 
 Besides the standard memory-consistency mechanisms, PTX orders one thread's `tcgen05` operation

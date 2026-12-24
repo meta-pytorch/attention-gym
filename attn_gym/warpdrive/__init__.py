@@ -158,6 +158,7 @@ _EXPORTS = {
         "WorkStream",
     ),
     "attn_gym.warpdrive.storage": ("SmemPlan", "StageView"),
+    "attn_gym.warpdrive.sys_comm": ("SysRing",),
     "attn_gym.warpdrive.thread_sync": (
         "AFTER_FENCE_COVERED",
         "BEFORE_FENCE_COVERED",
@@ -206,6 +207,7 @@ __all__ = [
     "Span",
     "StageView",
     "StaticPersistent",
+    "SysRing",
     "Threads",
     "TilePersistent",
     "Tma",
