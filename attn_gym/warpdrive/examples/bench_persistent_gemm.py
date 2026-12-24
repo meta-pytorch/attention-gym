@@ -7,7 +7,7 @@ round median. Shared-GPU interference can still affect it.
 
 A variant label is ``mm`` (cuBLAS through ``torch.mm``) or ``single``/``pair`` (one CTA or a
 CTA pair) followed by options: ``_static``/``_clc``/``_atomic`` (schedule, default static;
-``_clc3`` sets the broadcast ring depth), ``_n<tile_n>`` (default ``default_tile_n``),
+``_clc3`` sets the broadcast ring depth), ``_n<tile_n>`` (default ``balanced_tile_n``),
 ``_acc<stages>`` (default 2) and ``_late`` (release the accumulator after the last subtile's
 TMA store is issued, rather than after its last TMEM load).
 """
@@ -23,13 +23,16 @@ from attn_gym.warpdrive import (
     AtomicPersistent,
     ClusterLaunchControl,
     CtaPair,
+    SingleCta,
     StaticPersistent,
 )
 from attn_gym.warpdrive.examples.bench_support import capture, time_graphs
 from attn_gym.warpdrive.examples.persistent_gemm import (
     PersistentGemm,
+    balanced_tile_n,
     compile_persistent_gemm,
 )
+from attn_gym.warpdrive.scheduling import resident_ctas
 
 CALLS_PER_GRAPH = 20
 # (M, N, K): three short-K shapes whose epilogue is comparable to the mainloop, two long-K.
@@ -47,11 +50,11 @@ SCHEDULES = {
 }
 
 
-def parse_variant(label: str) -> PersistentGemm:
-    cluster, *options = label.split("_")
-    if cluster not in ("single", "pair"):
+def parse_variant(label: str, m: int, n: int) -> PersistentGemm:
+    ctas, *options = label.split("_")
+    if ctas not in ("single", "pair"):
         raise ValueError(f"variant {label!r} must start with mm, single or pair")
-    config = {"cluster": CtaPair() if cluster == "pair" else None}
+    config = {"cluster": CtaPair() if ctas == "pair" else None}
     for option in options:
         name = option.rstrip("0123456789")
         if name in SCHEDULES:
@@ -65,6 +68,9 @@ def parse_variant(label: str) -> PersistentGemm:
             config["early_release"] = False
         else:
             raise ValueError(f"variant {label!r}: unknown option {option!r}")
+    if "tile_n" not in config:
+        cluster = config["cluster"] or SingleCta()
+        config["tile_n"] = balanced_tile_n(m, n, cluster, resident_ctas(torch.cuda.current_device(), cluster.size))
     return PersistentGemm(**config)
 
 
@@ -75,7 +81,7 @@ def variants_for(a, b, labels: list[str]) -> dict:
             bt = b.T
             calls[label] = lambda bt=bt: torch.mm(a, bt)
             continue
-        op = parse_variant(label)
+        op = parse_variant(label, a.shape[0], b.shape[0])
         fn = compile_persistent_gemm(op)
         out = torch.empty(a.shape[0], b.shape[0], device=a.device, dtype=a.dtype)
         workspace, sms = op.work.launch_args(a.device)
@@ -105,11 +111,14 @@ def run_shape(m, n, k, labels, samples, rounds) -> dict:
     flops = 2 * m * n * k
     best = {label: min(v) for label, v in medians.items()}
     tflops = {label: flops / us / 1e6 for label, us in best.items()}
+    widths = {label: parse_variant(label, m, n).tile_n for label in labels if label != "mm"}
     print(f"M={m} N={n} K={k}", flush=True)
     for label, us in best.items():
-        print(f"  {label:<32} {us:7.1f} us  {tflops[label]:5.0f} TFLOP/s", flush=True)
+        width = f"  tile_n={widths[label]}" if label in widths else ""
+        print(f"  {label:<32} {us:7.1f} us  {tflops[label]:5.0f} TFLOP/s{width}", flush=True)
     return {
         "shape": [m, n, k],
+        "tile_n": widths,
         "medians_us": medians,
         "min_median_us": best,
         "tflops": tflops,

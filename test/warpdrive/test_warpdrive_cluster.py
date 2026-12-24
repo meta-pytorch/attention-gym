@@ -3,6 +3,7 @@
 GEMM and FA4 run on CTA pairs and larger clusters under every schedule.
 """
 
+import math
 import re
 from types import SimpleNamespace
 
@@ -45,7 +46,12 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.cluster import check_atoms, rank_in, rank_value
-from attn_gym.warpdrive.examples.persistent_gemm import PersistentGemm, compile_persistent_gemm
+from attn_gym.warpdrive.examples.persistent_gemm import (
+    PersistentGemm,
+    balanced_tile_n,
+    compile_persistent_gemm,
+    persistent_gemm,
+)
 
 PAIR = CtaPair()
 PAIRS_2X2 = Cluster(2, 2, pair=True)
@@ -122,14 +128,26 @@ def test_fa4_rejects_clusters_beyond_a_pair():
         FlashAttentionForward(cluster=PAIRS_2X2)
 
 
-def test_default_tile_n():
-    """Default tile widths: 224 for a pair, 256 for one CTA or a larger cluster."""
-    assert PersistentGemm().tile_n == 256
-    assert PersistentGemm(cluster=PAIR).tile_n == 224
-    assert PersistentGemm(cluster=Cluster(2, 1, pair=True)).tile_n == 224
-    assert PersistentGemm(cluster=Cluster(1, 2)).tile_n == 256
-    assert PersistentGemm(cluster=PAIRS_2X2).tile_n == 256
-    assert PersistentGemm(cluster=SingleCta(), tile_n=224).tile_n == 224
+@pytest.mark.parametrize("cluster", [SingleCta(), PAIR, PAIRS_2X2, Cluster(1, 2)], ids=lambda c: c.get_key())
+@pytest.mark.parametrize("m, n", [(2048, 4480), (4096, 4096), (2076, 4040), (1000, 520), (14352, 13360)])
+@pytest.mark.parametrize("max_ctas", [152, 40])
+def test_balanced_tile_n_evens_out_the_schedule(cluster, m, n, max_ctas):
+    """In the schedule's own assignment, no other width gives the busiest CTA clearly less work."""
+
+    def busiest_columns(tile_n):
+        op = PersistentGemm(cluster=cluster, tile_n=tile_n)
+        space = (math.ceil(m / (128 * cluster.m)), math.ceil(n / (tile_n * cluster.n)), 1)
+        return max(map(len, op.work.assignment(space, max_ctas))) * tile_n
+
+    chosen = busiest_columns(balanced_tile_n(m, n, cluster, max_ctas))
+    assert chosen <= 1.05 * min(busiest_columns(w) for w in range(128, 257, 32))
+
+
+def test_balanced_tile_n_fits_the_epilogue_box():
+    """The width stays a multiple of the epilogue's TMA box, which the constructor requires."""
+    assert balanced_tile_n(2048, 4480, PAIR, 152) == 160
+    tile_n = balanced_tile_n(2048, 4480, PAIR, 152, epi_tile_n=64)
+    assert PersistentGemm(cluster=PAIR, tile_n=tile_n, epi_tile_n=64).tile_n == tile_n
 
 
 def test_device_rank_helpers_on_host_ranks():
@@ -721,7 +739,7 @@ def test_pair_stream_with_leader_only_users(requires_blackwell, schedule):
 PAIR_GEMM_SHAPES = [
     (1, 8, 8),  # the peer CTA's half and most of the tile are out of bounds
     (300, 520, 136),  # ragged M, N, K
-    (256, 224, 64),  # exactly one 2-CTA tile at the default tile_n
+    (256, 224, 64),  # exactly one 2-CTA tile
     (256, 256, 64),  # a second, 32-wide ragged tile along N
     (1000, 1000, 1000),  # 4 x 4 tiles: far fewer clusters than SMs
     (4097, 2056, 520),  # 17 x 9 tiles, ragged, more than one wave
@@ -739,16 +757,39 @@ BUILTIN = ["oneshot", "static", "atomic", "clc"]
 @pytest.mark.parametrize("m,n,k", PAIR_GEMM_SHAPES)
 @pytest.mark.parametrize("schedule", BUILTIN)
 def test_pair_gemm(requires_blackwell, schedule, m, n, k):
-    """The pair's default tile_n (224)."""
-    check_gemm(SCHEDULES[schedule], m, n, k, cluster=PAIR)
+    check_gemm(SCHEDULES[schedule], m, n, k, cluster=PAIR, tile_n=224)
 
 
 @pytest.mark.parametrize("tile_n", [256, 192, 128])
 @pytest.mark.parametrize("schedule", ["static", "clc"])
 def test_pair_gemm_tile_n(requires_blackwell, schedule, tile_n):
-    """Other widths than the default 224: each CTA loads tile_n / 2 rows of B; ragged M and N
+    """Other widths than 224: each CTA loads tile_n / 2 rows of B; ragged M and N
     edges."""
     check_gemm(SCHEDULES[schedule], 3000, 1000, 520, cluster=PAIR, tile_n=tile_n)
+
+
+@pytest.mark.parametrize("cluster", [SingleCta(), PAIR, PAIRS_2X2], ids=["single", "pair", "2x2_pairs"])
+def test_gemm_default_tile_n_keeps_the_result(requires_blackwell, cluster):
+    """The default width follows the shape and grid without changing the output bits,
+    and compiles once per width."""
+    compile_persistent_gemm.cache_clear()
+    torch.manual_seed(0)
+    widths = set()
+    for m, n, max_ctas in [(2560, 1280, 152), (1100, 2064, 16), (3000, 5000, 152), (300, 520, 152)]:
+        a = torch.randn(m, 136, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(n, 136, device="cuda", dtype=torch.bfloat16)
+        widths.add(balanced_tile_n(m, n, cluster, max_ctas))
+        out = persistent_gemm(a, b, cluster=cluster, max_ctas=max_ctas)
+        assert torch.equal(out, persistent_gemm(a, b, cluster=cluster, max_ctas=max_ctas, tile_n=256))
+    assert len(widths) > 1 and compile_persistent_gemm.cache_info().currsize == len(widths | {256})
+
+
+def test_gemm_default_tile_n_fits_the_epilogue_box(requires_blackwell):
+    """The wrapper passes epi_tile_n on: this shape would otherwise get 160, not a multiple of 64."""
+    a = torch.randn(2048, 64, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(4480, 64, device="cuda", dtype=torch.bfloat16)
+    out = persistent_gemm(a, b, cluster=PAIR, max_ctas=152, epi_tile_n=64)
+    assert torch.equal(out, persistent_gemm(a, b, cluster=PAIR, max_ctas=152, tile_n=256))
 
 
 @pytest.mark.parametrize("m,n,k", GEMM_2X2_SHAPES)

@@ -1,6 +1,7 @@
 """Test kernel compile keys, shape reuse, source invalidation, and compiler-process pickling."""
 
 import dataclasses
+import functools
 import importlib
 import pickle
 import sys
@@ -147,13 +148,13 @@ def test_pickled_kernel_keeps_its_key():
 def test_kernel_is_fixed_once_constructed():
     """Every attribute, setting and work-stream field is fixed once construction returns, so
     the constructor call stays the compile key; with_settings builds a changed kernel."""
-    op = PersistentGemm(schedule=AtomicPersistent(stages=3), cluster=CtaPair(), trace_protocol=True)
+    op = PersistentGemm(schedule=AtomicPersistent(stages=3), cluster=CtaPair(), tile_n=224, trace_protocol=True)
     for name, value in (
         ("cluster", SingleCta()),
         ("work", PersistentGemm().work),
         ("trace_protocol", False),
         ("alias_check", "off"),
-        ("tile_n", 224),
+        ("tile_n", 256),
     ):
         with pytest.raises(ProtocolError, match=f"{name} cannot change after construction"):
             setattr(op, name, value)
@@ -431,7 +432,7 @@ SHAPES = [(1, 8, 8), (16, 256, 64), (129, 264, 136), (128, 520, 24), (4097, 2056
 
 @pytest.mark.parametrize(
     "entry, compile_fn",
-    [(gemm, compile_gemm), (persistent_gemm, compile_pgemm)],
+    [(gemm, compile_gemm), (functools.partial(persistent_gemm, tile_n=256), compile_pgemm)],
     ids=["gemm", "persistent_gemm"],
 )
 def test_entry_points_reuse_one_kernel_across_shapes(requires_blackwell, entry, compile_fn):

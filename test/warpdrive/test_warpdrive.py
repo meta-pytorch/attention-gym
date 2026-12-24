@@ -879,7 +879,7 @@ def test_persistent_gemm_configs(requires_blackwell, config):
 
     Role placements are covered in test_warpdrive_role_config.py.
     """
-    check_gemm(persistent_gemm, 1000, 1000, 264, **config)
+    check_gemm(persistent_gemm, 1000, 1000, 264, **{"tile_n": 256, **config})
 
 
 def test_persistent_gemm_wrapper_keys_roles_by_content(requires_blackwell):

@@ -41,7 +41,7 @@ Persistence adds work scheduling and an SMEM-staged TMA-store epilogue.
 
 | Constructor choice | Range / purpose |
 |---|---|
-| `tile_n` (224 for a pair, 256 otherwise) | Positive width ≤256, divisible by `epi_tile_n`; per-MMA-CTA width must be divisible by 8 |
+| `tile_n` (256) | `persistent_gemm()` picks it [per shape](examples.md#choose-the-tile-width). Positive width ≤256, divisible by `epi_tile_n`; per-MMA-CTA width must be divisible by 8 |
 | `ab_stages` (fills ~192 KB), `acc_stages` (2) | A/B buffering and overlapping accumulator lifetimes |
 | `c_stages` (2) | 1–8 epilogue staging buffers |
 | `epi_tile_n` (32) | 16, 32 or 64 columns, dividing `tile_n`: 32–128-byte BF16 rows for the TMA-store box |

@@ -23,14 +23,14 @@ from attn_gym.warpdrive.examples.persistent_gemm import (
     compile_persistent_gemm,
 )
 
-op = PersistentGemm(schedule=ClusterLaunchControl(), cluster=CtaPair())
+op = PersistentGemm(schedule=ClusterLaunchControl(), cluster=CtaPair(), tile_n=224)
 print(op.describe())
 compile_persistent_gemm(op)
 print(op.describe())
 ```
 
 The first print checks declarations. The second adds compile results, including reports
-restored by `jit_cache`. This excerpt is for pair GEMM with CLC and default `tile_n=224`;
+restored by `jit_cache`. This excerpt is for pair GEMM with CLC and `tile_n=224`;
 print your build for current placement, stages and source lines:
 
 ```text

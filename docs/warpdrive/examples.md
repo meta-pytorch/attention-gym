@@ -59,15 +59,51 @@ Both wrappers require:
 `PersistentGemm` defaults to two accumulator stages: the next mainloop can use one while
 the epilogue drains the other. All stage choices must fit SMEM and TMEM.
 
+### Choose the tile width
+
+**Do not copy a fixed `tile_n` into your kernel.** The launch ends with its busiest cluster, which
+runs `ceil(tiles / clusters)` tiles. Just past a multiple of the cluster count, a whole extra round
+runs for a few tiles. For M=2048, N=4480 on 76 CTA pairs:
+
+| `tile_n` | Tiles | Rounds | Columns on the busiest pair |
+|---|---|---|---|
+| 224 | 8 x 20 = 160 | 3 (the third runs 8 tiles) | 672 |
+| 160 | 8 x 28 = 224 | 3 (the third runs 72 tiles) | 480 |
+
+`persistent_gemm()` calls `balanced_tile_n()`, which picks the width from 128 to 256 that minimizes
+`rounds * (tile_n + 16)`; the 16 columns stand for the fixed cost of a tile. An explicit `tile_n`
+overrides it. Dynamic schedules need it too: they move tiles between CTAs but cannot split one.
+
+CTA pair on a GB200, µs per call: median [lowest, highest] of the interleaved rounds.
+
+| M x N x K | `tile_n=224` | Chosen width | Its time | Speedup |
+|---|---|---|---|---|
+| 2101 x 1960 x 4096 | 39.2 [37.4, 41.9] | 256 | 26.1 [23.9, 28.8] | 1.50x |
+| 2048 x 4480 x 2048 | 38.2 [35.8, 43.2] | 160 | 29.0 [27.0, 31.0] | 1.32x |
+| 4179 x 2984 x 2048 | 46.4 [45.0, 48.1] | 256 | 41.3 [39.7, 42.5] | 1.13x |
+| 11002 x 15976 x 1024 | 290.2 [288.8, 297.8] | 256 | 292.3 [276.1, 301.6] | 0.99x |
+| 4096 x 4096 x 4096 | 108.8 [107.4, 110.3] | 224 | same kernel | 1.00x |
+
+These include the best and the worst of the 24 shapes timed; the geometric mean over all 24 is
+1.11x. Two copies of the same kernel differed by up to 9%, so ignore small differences.
+
+If you adapt this kernel:
+
+- Count tiles and clusters the way your kernel launches them, including `max_ctas`.
+- The 16 is not delicate: values from 12 to 48 did about equally well here. Time every width on a
+  few shapes if your epilogue is much heavier.
+- Each width is a separate compile, so keep the list short, and warm up the widths you need before
+  capturing a CUDA graph.
+- Setting the width at run time, so that tiles differ by at most 32 columns, was no faster on average
+  in a prototype. It also needs raw MMA instructions.
+
 <details markdown="1">
 <summary>Tile choices, benchmarks and buffer reuse</summary>
 
 For two pairs sharing A along N, pass `cluster=Cluster(2, 2, pair=True)`; see
 [clusters](clusters.md#larger-clusters).
 
-`tile_n` defaults to 224 for `CtaPair()` and 256 otherwise. Tile width trades work per tile
-against how evenly tiles fill resident CTAs. There is no shape-based selector; benchmark the
-shapes you run.
+To compare configurations, benchmark them:
 
 ```bash
 python -m attn_gym.warpdrive.examples.bench_persistent_gemm \
@@ -75,7 +111,8 @@ python -m attn_gym.warpdrive.examples.bench_persistent_gemm \
 ```
 
 Variants are `mm` (`torch.mm`), `single`/`pair` with optional `_late` (`early_release=False`),
-`_clc`/`_atomic` schedules, `_acc1` (`acc_stages=1`) and `_n<tile_n>`.
+`_clc`/`_atomic` schedules, `_acc1` (`acc_stages=1`) and `_n<tile_n>` (default: chosen for the
+shape).
 
 ### Tile boundaries
 
