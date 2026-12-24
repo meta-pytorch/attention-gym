@@ -585,3 +585,28 @@ python benchmarks/sparse/paged_sparse_decode_benchmark.py \
 ```
 
 ::: attn_gym.sparse.paged_decode.paged_sparse_decode
+
+## Candidate-restricted indexer
+
+`sparse_lightning_indexer` rescores an explicit candidate set with its own queries, keys, and weights:
+
+```python
+indices = sparse_lightning_indexer(
+    q, k, weights,
+    candidate_indices, 512,
+)
+# q: [B, T, H, D], k: [B, S, D], weights: [B, T, H]
+# candidate_indices: [B, T, C] int32/int64 candidate positions, -1 padded
+# indices: [B, T, 512] int32, selected candidate positions
+```
+
+`candidate_indices` are candidate positions (document-local when packed) that are
+already visibility-filtered by their producer. They are treated as a set: duplicates
+collapse and negative or out-of-range entries are ignored. With `cu_seqlens` and
+`cu_seqlens_k`, pass the same packed offsets as the producer; rows beyond the packed
+endpoint return only `-1`.
+
+Only `impl="reference"` is implemented; selection is nondifferentiable and returns
+valid indices ascending with `-1` padding.
+
+::: attn_gym.sparse.indexer.sparse_lightning_indexer
