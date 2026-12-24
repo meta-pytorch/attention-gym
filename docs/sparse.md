@@ -81,8 +81,9 @@ indices = lightning_indexer(q, k_compressed, weights, topk=128, causal=True, com
 The score for a query/candidate pair is
 `sum_h(weights[h] * relu(dot(q[h], k))) / sqrt(H * D)`.
 Weights may be negative. Without packed offsets, `k` holds `S = T // compress_ratio`
-candidates, each summarizing `compress_ratio` consecutive tokens (a trailing partial window
-forms no candidate). For packed documents, pass paired `cu_seqlens` and `cu_seqlens_k`:
+candidates, each summarizing `compress_ratio` consecutive tokens (a trailing partial
+window forms no candidate). For packed documents, pass paired `cu_seqlens` and
+`cu_seqlens_k`:
 compression and causal positions restart per document, and output indices are document-local.
 With causal selection, query `t` considers only candidates `s < (t + 1) // compress_ratio`, those
 whose tokens all lie at positions `<= t` (candidates `0..t` with the default ratio of 1);
@@ -190,6 +191,37 @@ Selection with NaN/Inf scores is unspecified and may differ across backends.
 
 ::: attn_gym.sparse.indexer.lightning_indexer
 
+
+## Candidate indices and `seqused_k`
+
+`lightning_indexer` can also return visible candidate positions for a later restricted indexer:
+
+```python
+indices, candidate_indices = lightning_indexer(
+    q, k, weights, 512,
+    candidate_topk_blocks=2048, index_block_size=8,
+    causal=True, cu_seqlens=cu_seqlens, cu_seqlens_k=cu_seqlens_k,
+    seqused_k=seqused_k,  # optional; packed sequences only
+    impl="reference",
+)
+```
+
+`indices` remains the unrestricted position Top-K over all visible candidates. With
+`candidate_topk_blocks`, positions are grouped into blocks of `index_block_size` in
+candidate-position space (not raw-token offsets or page IDs). A block's score is the
+maximum score of its visible positions. The newest visible block is pinned when
+`causal=True`; blocks with no visible positions are never selected, and the best blocks
+are expanded to their visible positions in `candidate_indices`. Valid entries are unique
+and ascending, with `-1` padding, and `causal=False` pins no block.
+
+`seqused_k` scores packed query chunks against cached history: shape `[N]`, contiguous
+`int32` on `q.device`, with `cu_seqlens` / `cu_seqlens_k`. It holds each sequence's raw
+token count including current queries. The last `n` rows are at absolute positions
+`seqused_k - n + row`; visibility is capped at `seqused_k // compress_ratio` and the
+candidate-pool capacity. This lets each context-parallel rank index its query chunk
+against an all-gathered KV pool. Values and offsets are caller invariants.
+
+Both options are reference-only (`impl="fused"` raises `NotImplementedError`).
 
 ## Indexer selection during paged decode
 

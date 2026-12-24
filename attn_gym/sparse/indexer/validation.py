@@ -88,6 +88,33 @@ def _check_backend(backend: str) -> None:
         raise ValueError(f"unknown indexer backend {backend!r}")
 
 
+def validate_seqused_k(seqused_k: Tensor | None, cu_seqlens: Tensor | None, device: torch.device) -> None:
+    if seqused_k is None:
+        return
+    if cu_seqlens is None:
+        raise ValueError("seqused_k requires packed cu_seqlens and cu_seqlens_k.")
+    expected = cu_seqlens.shape[0] - 1
+    if seqused_k.ndim != 1 or seqused_k.shape[0] != expected:
+        raise ValueError(f"seqused_k must have shape [{expected}], got {list(seqused_k.shape)}.")
+    if seqused_k.dtype != torch.int32:
+        raise TypeError(f"seqused_k must have dtype int32, got {seqused_k.dtype}.")
+    if not seqused_k.is_contiguous() or seqused_k.device != device:
+        raise ValueError("seqused_k must be contiguous and on q.device.")
+
+
+def _check_int_option(name: str, value: object, minimum: int) -> None:
+    if type(value) is not int:
+        raise TypeError(f"{name} must be a Python int, got {type(value).__name__}.")
+    if value < minimum:
+        raise ValueError(f"{name} must be {'positive' if minimum else 'non-negative'}, got {value}.")
+
+
+def validate_candidate_config(candidate_topk_blocks: int | None, index_block_size: int) -> None:
+    _check_int_option("index_block_size", index_block_size, 1)
+    if candidate_topk_blocks is not None:
+        _check_int_option("candidate_topk_blocks", candidate_topk_blocks, 0)
+
+
 def check_indexer(
     q: Tensor,
     k: Tensor,

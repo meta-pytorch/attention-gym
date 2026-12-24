@@ -8,7 +8,7 @@ from torch import Tensor
 from attn_gym.types import Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
 
 from .ops import _indexer_op
-from .validation import check_indexer, unpack_block_scales
+from .validation import check_indexer, unpack_block_scales, validate_candidate_config, validate_seqused_k
 
 
 class BlockScales(NamedTuple):
@@ -43,9 +43,10 @@ def _check_argument_types(
     compress_ratio: int,
     cu_seqlens: Tensor | None,
     cu_seqlens_k: Tensor | None,
+    seqused_k: Tensor | None = None,
 ) -> None:
     """Check the Python types the operator schema would otherwise coerce or reject opaquely."""
-    optional = {"cu_seqlens": cu_seqlens, "cu_seqlens_k": cu_seqlens_k}
+    optional = {"cu_seqlens": cu_seqlens, "cu_seqlens_k": cu_seqlens_k, "seqused_k": seqused_k}
     for name, tensor in {"q": q, "k": k, "weights": weights, **optional}.items():
         if not isinstance(tensor, torch.Tensor) and (tensor is not None or name not in optional):
             raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}.")
@@ -67,10 +68,13 @@ def lightning_indexer(
     compress_ratio: int = 1,
     cu_seqlens: Tensor | None = None,
     cu_seqlens_k: Tensor | None = None,
+    seqused_k: Tensor | None = None,
+    candidate_topk_blocks: int | None = None,
+    index_block_size: int = 8,
     scales: tuple[Tensor, Tensor] | None = None,
     impl: Impl | str = Impl.FUSED,
     kernel_options: IndexerKernelOptions | None = None,
-) -> Tensor:
+) -> Tensor | tuple[Tensor, Tensor]:
     """Return the Top-K candidate indices for every (batch, query) row.
 
     Computes a multi-head weighted ReLU score for each query-candidate pair
@@ -80,6 +84,15 @@ def lightning_indexer(
         score[b, t, s]   = sum_h(w[b, t, h] * relu(dots[b, t, h, s]))
                            / sqrt(H * D)
         output[b, t, :]  = topk(score[b, t, :]).indices
+
+    ``seqused_k`` gives packed sequences' raw token counts including current queries
+    (``[N]`` with ``cu_seqlens`` / ``cu_seqlens_k``); the last ``n`` rows are at
+    positions ``seqused_k - n + row``. In context-parallel varlen calls, this lets
+    each rank index its query chunk against an all-gathered candidate pool.
+
+    With ``candidate_topk_blocks``, a plain ``(indices, candidate_indices)`` tuple
+    is returned: blocks are scored by max visible score (newest visible block pinned
+    when ``causal``) and expanded to visible positions; ``indices`` remains position Top-K.
 
     Args:
         q: Query tensor, [B, T, H, D].
@@ -97,6 +110,7 @@ def lightning_indexer(
         causal: If True, query t can only select candidates
             ``s < (t + 1) // compress_ratio``, i.e. those whose covered tokens all
             lie at positions <= t (candidates ``0..t`` when ``compress_ratio=1``).
+            With ``seqused_k``, ``t`` is the absolute sequence position.
 
         compress_ratio: Number of consecutive tokens summarized by each
             candidate, as in DeepSeek compressed sparse attention. A trailing
@@ -108,17 +122,29 @@ def lightning_indexer(
         cu_seqlens: Packed offsets shaped ``[N + 1]`` for batch-one inputs, as
             contiguous ``int32`` on ``q.device``; they start at zero, never
             decrease, may repeat for empty sequences, and may end before ``T``.
-            Query rows beyond the endpoint return only -1. This API processes whole
-            documents, not query chunks with cached history; use
-            :func:`paged_lightning_indexer` for cached candidate pools. Must be supplied
-            together with cu_seqlens_k. Offset values are caller invariants, not host-validated.
+            Query rows beyond the endpoint return only -1. With ``seqused_k``,
+            a document's final query rows may be a chunk appended to cached
+            history. Must be supplied together with cu_seqlens_k. Offset values are caller
+            invariants, not host-validated.
 
         cu_seqlens_k: Packed candidate offsets shaped ``[N + 1]``, contiguous
             ``int32`` on ``q.device``. They start at zero, never decrease, and end
-            at or before S. Each document's span must equal its query length divided
-            by compress_ratio, rounded down. Returned indices are zero-based within
-            that document's candidate pool, suitable for gather_attn with these offsets.
-            Without packed offsets, indices are positions in the batch element's pool.
+            at or before S. Without ``seqused_k``, each document's span must equal
+            its query length divided by compress_ratio, rounded down; with
+            ``seqused_k`` it is the candidate-pool capacity. Returned indices are
+            zero-based within that document's candidate pool; without packed offsets
+            they index the batch element's pool.
+
+        seqused_k: Optional contiguous ``int32`` on ``q.device``, shape ``[N]``;
+            requires packed ``cu_seqlens`` and ``cu_seqlens_k``. Raw token counts
+            including current queries; values are caller invariants. Reference only.
+
+        candidate_topk_blocks: Optional non-negative candidate-block capacity.
+            When set, returns ``(indices, candidate_indices)`` with visible
+            positions of selected blocks and -1 padding. Reference only.
+
+        index_block_size: Positive number of candidate positions per block,
+            default 8; candidate output width is ``candidate_topk_blocks * index_block_size``.
 
         scales: Optional ``(q_scale, k_scale)`` tuple or :class:`BlockScales` for MXFP8.
             Both tensors are E8M0 (``torch.float8_e8m0fnu``), shaped [B, T, H, D // 32]
@@ -153,6 +179,14 @@ def lightning_indexer(
         indices; topk=0 returns an empty last dimension. Packed selection excludes other
         documents before top-k, not by filtering its result.
 
+        With ``candidate_topk_blocks``, returns a plain tuple
+        ``(indices, candidate_indices)``; candidate indices are contiguous
+        [B, T, candidate_topk_blocks * index_block_size] INT32 visibility-filtered
+        selected positions with -1 padding.
+
+    ``seqused_k`` and candidate outputs are reference-only; ``impl="fused"`` raises
+    ``NotImplementedError``.
+
     Fused backends support ``torch.compile(fullgraph=True)`` and CUDA Graph replay.
     Both support FP16/BF16 with T <= 2**20. Only the warpdrive CuTe scorer supports
     fused MXFP8 (E4M3FN Q/K with E8M0 scales): H in {32, 64}, D=128.
@@ -182,29 +216,26 @@ def lightning_indexer(
 
     selected_impl = resolve_impl(impl)
     q_scale, k_scale = unpack_block_scales(scales)
-    _check_argument_types(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k)
+    _check_argument_types(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, seqused_k)
+    validate_candidate_config(candidate_topk_blocks, index_block_size)
     options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="lightning_indexer")
     # The reference honors the math, not the kernel options.
     batch_invariant = options["batch_invariant"] and selected_impl == Impl.FUSED
-    args = (
-        q,
-        k,
-        weights,
-        topk,
-        causal,
-        compress_ratio,
-        options["backend"] or "auto",
-        cu_seqlens,
-        cu_seqlens_k,
-        q_scale,
-        k_scale,
-    )
+    base = (q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, q_scale, k_scale)
+    args = (*base[:6], options["backend"] or "auto", *base[6:])
     if selected_impl == Impl.REFERENCE:
+        if seqused_k is not None and cu_seqlens is None:
+            raise ValueError("seqused_k requires packed cu_seqlens and cu_seqlens_k.")
         # The fused operator runs this check itself.
         check_indexer(*args, fused=False, batch_invariant=False)
+        validate_seqused_k(seqused_k, cu_seqlens, q.device)
         from .impl import reference
 
-        return reference.launch(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, q_scale, k_scale)
+        return reference.launch(*base, seqused_k, candidate_topk_blocks, index_block_size)
+    if seqused_k is not None or candidate_topk_blocks is not None:
+        raise NotImplementedError(
+            "seqused_k and candidate outputs are currently implemented only with impl='reference'."
+        )
     if not q.is_cuda:
         raise ValueError("the fused lightning_indexer requires CUDA tensors")
     return _indexer_op(*args, batch_invariant=batch_invariant)

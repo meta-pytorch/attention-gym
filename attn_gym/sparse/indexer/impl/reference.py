@@ -81,7 +81,10 @@ def launch(
     cu_seqlens_k: Tensor | None = None,
     q_scale: Tensor | None = None,
     k_scale: Tensor | None = None,
-) -> Tensor:
+    seqused_k: Tensor | None = None,
+    candidate_topk_blocks: int | None = None,
+    candidate_block_size: int = 8,
+) -> Tensor | tuple[Tensor, Tensor]:
     """Multi-head weighted ReLU Top-K, reference implementation.
 
     Computes:
@@ -105,6 +108,10 @@ def launch(
     Returns:
         [B, T, topk] INT32 tensor of selected candidate indices.
     """
+    if seqused_k is not None or candidate_topk_blocks is not None:
+        raise NotImplementedError(
+            "reference seqused_k and candidate outputs are implemented in the next commit"
+        )
     batch, queries = q.shape[:2]
     candidates = k.shape[1]
     if topk == 0 or candidates == 0:
