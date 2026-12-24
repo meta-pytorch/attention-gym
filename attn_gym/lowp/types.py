@@ -218,3 +218,20 @@ LOWP_FP8_ATTN_KERNEL_OPTION_SPEC: KernelOptionSpec = {
     "backend": (("auto", "flash_attn"), "auto"),
     "num_splits": (int, 0),
 }
+
+
+class LowPDecodeKernelOptions(TypedDict, total=False):
+    """Kernel-level options for :func:`attn_gym.lowp.mxfp8_decode`."""
+
+    backend: Literal["auto", "warpdrive"]
+    """Select the optimized decode backend (``"auto"`` resolves to ``"warpdrive"``). Changes speed
+    only; ``"auto"`` and ``"warpdrive"`` select the same kernel and are bit-identical."""
+    num_splits: int
+    """Split-KV partition count (``0`` = SM/wave heuristic, ``>= 1`` = explicit splits). Changes
+    speed and floating-point rounding via partial-reduction order."""
+
+
+LOWP_DECODE_KERNEL_OPTION_SPEC: KernelOptionSpec = {
+    "backend": (("auto", "warpdrive"), "auto"),
+    "num_splits": (int, 0),
+}
