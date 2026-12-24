@@ -28,7 +28,7 @@ from ..common import KDA_B_T as B_T
 from ..common import TORCH_NAMES
 from ..kda_common import a_record_words, operand_dtypes
 from ..kda_recompute import checkpoint_rows
-from ..piece_chain import chain_rows_per_cta
+from ..piece_chain import CHAIN_MIN_PIECES, chain_rows_per_cta
 from ..scratch import carve
 from .forward import capture_device_plan, chain_launch, run_warmup_forward, warmup_scratch
 from .plan import BackwardPlan as _BackwardPlan
@@ -75,9 +75,19 @@ PREP_TILE_FRACTION = 0.475
 class ForwardPlan(_ForwardPlan):
     @classmethod
     def build(
-        cls, tokens: int, num_seqs: int, heads_out: int, dim_v: int, device, device_plan: bool = False
+        cls,
+        tokens: int,
+        num_seqs: int,
+        heads_out: int,
+        dim_v: int,
+        device,
+        with_entries: bool = False,
+        device_plan: bool = False,
     ) -> ForwardPlan:
-        return cls.for_shape(
+        """``with_entries``: the backward recomputes this forward's pieces, so both keep one plan. Any
+        other forward runs uncut where the length-aware chain has too few SMs per head to pay (NOTE
+        [Chain plans] in plan.py)."""
+        plan = cls.for_shape(
             tokens,
             num_seqs,
             heads_out,
@@ -88,6 +98,9 @@ class ForwardPlan(_ForwardPlan):
             device_plan=device_plan,
             length_aware_tokens=LENGTH_AWARE_MIN_MEAN_TOKENS,
         )
+        if not with_entries and plan.chain and 0 < plan.chain.span_budget < CHAIN_MIN_PIECES:
+            return cls.uncut(num_seqs, heads_out, dim_v, plan.num_sm)
+        return plan
 
 
 def kda_forward(
@@ -168,7 +181,7 @@ def kda_forward(
     else:
         # Exact recomputation needs the host forward's piece boundaries and saved entry layout.
         decide = device_plan and not exact_recompute and is_capturing(device)
-        plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, decide)
+        plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, exact_recompute, decide)
     if split:
         plan = replace(plan, chain=None, tiles_per_head=1)
     # A fresh output keeps the layout of v's rows, which the operator's fake implementation reports.
@@ -374,9 +387,9 @@ class BackwardPlan(_BackwardPlan):
 
 def saved_state_rows(tokens: int, num_seqs: int, heads_out: int, dim_v: int, device) -> int:
     """Rows of the piece states a forward of this shape hands its backward (NOTE [Piece entry
-    states]; ``plan.saved_rows``), 0 when the plans do not pair. Builds the backward plan
+    states]; ``plan.saved_rows``), 0 when the plans do not pair. Builds both plans
     ``with_entries``, as ``kda_backward`` does when handed the buffer."""
-    forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+    forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, True)
     backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, True)
     return saved_rows(forward, backward, entries=True)
 
@@ -434,7 +447,7 @@ def kda_backward(
     num_pieces = plan.chain.slots if plan.chain else num_seqs
     saved = {}
     if entry_states is not None and plan.chain:
-        forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device)
+        forward = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, True)
         saved = saved_state_views(entry_states, forward, plan, heads_out, dim_v, dim_k, device, entries=True)
 
     # Per output head; grouped inputs are summed into their own head count at the end.

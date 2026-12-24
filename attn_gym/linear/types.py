@@ -259,7 +259,8 @@ class KDAStagedOptions(SplitOptions, total=False):
     With ``True`` the warpdrive KDA forward runs the per-tile kernels its backward recomputes,
     and an uncut forward hands a chain backward its FP32 states at the backward's piece starts,
     so the recomputed states match the forward's bit for bit. ``split_backward`` is the exception: it
-    rebuilds states approximately from a warmup window.
+    rebuilds states approximately from a warmup window. With two SMs per head ``True`` also keeps the
+    piece chain, which only training gains from there.
     With ``False`` a small pack may share one prep pass between its two value tiles even under
     autograd: faster, but that forward rounds its chunk states apart from the recompute, so its
     gradients are not exactly those of its output. ``split_forward`` never shares prep, and its
