@@ -17,6 +17,7 @@ from typing import Literal, NamedTuple
 
 import torch
 
+from attn_gym._backends.arch import get_device_properties
 from attn_gym.linear._delta_rule.chunk_schedule import ScheduleRequest
 from attn_gym.linear._delta_rule.validation import (
     resolve_chunk_kernel_options,
@@ -164,6 +165,19 @@ def validate_output_chunk_grid(chunks: int, schedule: ScheduleRequest) -> None:
         validate_chunk_grid_y(chunks, "chunk_kda")
 
 
+def validate_persistent_schedule(device: torch.device, schedule: ScheduleRequest) -> None:
+    """Reject a persistent Triton schedule on a GPU without TMA, which its output kernel needs.
+
+    That kernel runs after the recurrence, so a paged call checks here, before the recurrence
+    advances the caller's pool.
+    """
+    if schedule is ScheduleRequest.PERSISTENT and get_device_properties(device).major < 9:
+        raise ValueError(
+            "kernel_options['schedule']='persistent' on the 'fused' backend requires CUDA capability 9.0 or "
+            "newer; use 'static' or 'auto'"
+        )
+
+
 __all__ = [
     "DEFAULT_INTRA_CHUNK_DTYPES",
     "FP16_INTRA_CHUNK_DTYPES",
@@ -174,4 +188,5 @@ __all__ = [
     "resolve_kernel_options",
     "validate_kda_inputs",
     "validate_output_chunk_grid",
+    "validate_persistent_schedule",
 ]

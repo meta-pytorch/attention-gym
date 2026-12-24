@@ -8,12 +8,15 @@ round exactly like one unsplit chunk call. Family-specific replay cases live in
 from __future__ import annotations
 
 from collections.abc import Callable
+from types import SimpleNamespace
 
 import pytest
 import torch
 from torch._dynamo.testing import CompileCounterWithBackend
 
-from attn_gym.linear import ReplayState, copy_replay_tails
+from attn_gym._backends.triton import utils as triton_utils
+from attn_gym.linear import ReplayState, StateCheckpoints, copy_replay_tails
+from attn_gym.linear.kda import validation as kda_validation
 from attn_gym.testing import (
     assert_bitwise,
     clone_replay_state,
@@ -376,6 +379,49 @@ def test_replay_rejects_routes_aliasing_the_state_pool(family) -> None:
     with pytest.raises(ValueError, match="state_cache must not alias state_indices"):
         paged(*inputs, pool, routes, replay_state=replay)
     assert_bitwise((pool, *replay), before, "state")
+
+
+@pytest.fixture
+def ampere_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report SM80 to the KDA checks and the TMA gate; Triton still compiles for the real GPU."""
+    for module in (triton_utils, kda_validation):
+        monkeypatch.setattr(module, "get_device_properties", lambda device: SimpleNamespace(major=8, minor=0))
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize("with_replay", [False, True], ids=["plain", "replay"])
+@torch.no_grad()
+def test_unsupported_persistent_schedule_leaves_paged_state_unchanged(
+    ampere_device, fresh_compile_cache, with_replay, compiled
+) -> None:
+    """SM80 has no persistent output kernel. The call must say so before its recurrence advances
+    the pool and the checkpoint slots, or a retry would start from the wrong state."""
+    paged, _ = paged_operations("kda")
+    inputs = _inputs("kda", 200)
+    pool = torch.randn(5, HEADS, 128, 128, device="cuda")
+    replay = _replay("kda", 5) if with_replay else None
+
+    def run(schedule):
+        return paged(
+            *inputs,
+            pool,
+            int32_tensor([1, 2]),
+            cu_seqlens=cumulative_sequence_offsets([70, 130]),
+            replay_state=replay,
+            state_checkpoints=StateCheckpoints(pool, int32_tensor([64, 64]), int32_tensor([3, 4])),
+            kernel_options={"backend": "fused", "autotune": False, "schedule": schedule},
+        )
+
+    if compiled:
+        run = torch.compile(run, fullgraph=True)
+    state = (pool, *(replay or ()))
+    before = [tensor.clone() for tensor in state]
+    with pytest.raises(Exception, match="persistent") as error:
+        run("persistent")
+    assert_bitwise(state, before, "state")
+    assert "'fused' backend requires CUDA capability 9.0" in str(error.value)
+    run("static")
+    assert all(not torch.equal(slot, old) for slot, old in zip(pool[1:], before[0][1:], strict=True))
 
 
 @pytest.mark.parametrize("family", FAMILIES)
