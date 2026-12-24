@@ -19,6 +19,7 @@ from attn_gym.linear._delta_rule.triton.chunk_scheduler import (
     ScheduleRequest,
     chunk_capacity,
 )
+from attn_gym.linear.kda.stages import chunk_kda_prepare, chunk_kda_prepare_backward
 from attn_gym.linear.kda.validation import resolve_kernel_options
 from attn_gym.testing.kda import cumulative_sequence_offsets, make_kda_test_inputs
 
@@ -73,12 +74,19 @@ def test_kernel_options_reject_invalid_schedule():
         resolve_kernel_options({"schedule": "eager"})
 
 
-@pytest.mark.skipif(
+requires_persistent_kernels = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
     reason="the persistent ragged kernels require the TMA path",
 )
-def test_public_chunk_kda_schedule_option_selects_kernels(monkeypatch):
-    """``kernel_options['schedule']`` reaches both heavy kernels in forward and backward."""
+PERSISTENT_KERNELS = {
+    output_module: "chunk_gla_fwd_kernel_o_ragged_tma_persistent",
+    recompute_module: "_w_u_persistent",
+}
+
+
+@pytest.fixture
+def persistent_launches(monkeypatch) -> list[str]:
+    """Names of the persistent kernels launched so far, in order."""
     launches: list[str] = []
 
     class RecordingKernel:
@@ -94,13 +102,28 @@ def test_public_chunk_kda_schedule_option_selects_kernels(monkeypatch):
 
             return record
 
-    persistent_kernels = {
-        output_module: "chunk_gla_fwd_kernel_o_ragged_tma_persistent",
-        recompute_module: "_w_u_persistent",
-    }
-    for module, name in persistent_kernels.items():
+    for module, name in PERSISTENT_KERNELS.items():
         monkeypatch.setattr(module, name, RecordingKernel(name, getattr(module, name)))
+    return launches
 
+
+@requires_persistent_kernels
+def test_staged_backward_inherits_the_schedule(persistent_launches):
+    inputs = make_kda_test_inputs(2048, heads=2, normalize_qk=True)
+    prepared = chunk_kda_prepare(
+        *inputs,
+        cu_seqlens=cumulative_sequence_offsets([700, 1348]),
+        kernel_options={"backend": "fused", "schedule": "persistent"},
+    )
+    persistent_launches.clear()
+    chunk_kda_prepare_backward(prepared.saved, None, None, scale=prepared.scale)
+    assert persistent_launches == ["_w_u_persistent"]
+
+
+@requires_persistent_kernels
+def test_public_chunk_kda_schedule_option_selects_kernels(persistent_launches):
+    """``kernel_options['schedule']`` reaches both heavy kernels in forward and backward."""
+    launches = persistent_launches
     q, k, v, gate, beta = make_kda_test_inputs(2048, heads=2, normalize_qk=True, requires_grad=True)
     cu_seqlens = cumulative_sequence_offsets([700, 1348])
     results = {}
@@ -112,7 +135,7 @@ def test_public_chunk_kda_schedule_option_selects_kernels(monkeypatch):
         backward_launches = launches[len(forward_launches) :]
         results[schedule] = (output, *grads)
         if schedule == "persistent":
-            assert set(forward_launches) == set(persistent_kernels.values())
+            assert set(forward_launches) == set(PERSISTENT_KERNELS.values())
             assert "_w_u_persistent" in backward_launches
         else:
             assert not launches

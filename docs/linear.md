@@ -70,8 +70,9 @@ and the sequence's offset in the pack may change. This covers:
 This option does not change which backend runs. On Triton it disables chunk autotuning,
 uses packed kernels even for a single sequence of whole chunks, and scans each summary range
 without splitting it. This avoids changing reduction order when a neighbor changes the span
-length. On either backend, a staged backward inherits the forward's setting even if backward
-omits the flag or passes `False`; passing `True` after an unpinned forward raises.
+length. A staged backward inherits the forward's setting like every other option
+([Local computation](#local-computation-prepare-summarize-run)): omitting the flag or passing
+`False` keeps it, and passing `True` after an unpinned forward raises.
 
 By default, warpdrive chooses its execution plan from the packed shape and SM count: it may
 split long sequences into parallel pieces whose state transitions are composed, or share a KDA
@@ -1132,7 +1133,15 @@ Read `prepared.saved` after the `run` that the backward differentiates. Under
 entry states for backward (see [Operand precision](#operand-precision)). An earlier tape keeps an
 earlier run's states, and `chunk_kda_prepare_backward` rejects a tape read before any `run` when
 piece entry states are required. To keep `prepared.saved` across an autograd boundary, save its
-type along with its tensors rather than unpacking a fixed field list.
+type along with its tensors rather than unpacking a fixed field list, and rebuild it with
+`saved_type._make(tensors)`.
+
+The type of `prepared.saved` carries the forward's `fastmath` and `kernel_options`, so the backward
+inherits them when you omit them, whatever happened to the options dict since. Repeating an option is
+allowed, but one that contradicts the forward raises. `"backend": "auto"`, `"schedule": "auto"`,
+`"autotune": True` and `"batch_invariant": False` pin nothing, so they inherit too. Deterministic
+mode is not saved: each launch checks it, so turning it on after the forward still pins the
+backward's Triton configurations.
 
 Each `bounds` row names one local `cu_seqlens` segment (or a whole-chunk run inside one), and
 one call returns every row's map; the context-parallel routing supplies the rows. Both backends

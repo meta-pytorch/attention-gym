@@ -1,6 +1,7 @@
 """Behavioral regressions for KDA's fastmath policy."""
 
 import importlib
+import math
 
 import pytest
 import torch
@@ -141,6 +142,23 @@ def test_backward_factor_recomputation_preserves_fastmath(packed):
     recomputed = backward(prepared.saved._replace(aqk=None, akk=None))
     for actual, expected in zip(recomputed, saved, strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@requires_cuda
+def test_staged_backward_inherits_fastmath():
+    """The reverse map's subnormal decay survives only without fast math, so an omitted backward
+    ``fastmath`` must take the forward's value rather than the default."""
+    stages = importlib.import_module("attn_gym.linear.kda.stages")
+    zeros = torch.zeros(1, 64, 1, 128, dtype=torch.bfloat16, device="cuda")
+    gate = torch.zeros_like(zeros, dtype=torch.float32)
+    gate[..., 0] = -130.0 / 64 * math.log(2)
+    beta = torch.zeros(1, 64, 1, device="cuda")
+    bounds = torch.tensor([[0, 64]], dtype=torch.int32, device="cuda")
+    for fastmath in (False, True):
+        prepared = stages.chunk_kda_prepare(zeros, zeros, zeros, gate, beta, fastmath=fastmath)
+        backward = stages.chunk_kda_prepare_backward(prepared.saved, None, None, scale=prepared.scale)
+        decay = backward.state_grad_summaries(bounds)[0, 0, 128, 0].item()
+        assert decay == (0.0 if fastmath else pytest.approx(2.0**-130, rel=1e-4, abs=0))
 
 
 @requires_cuda

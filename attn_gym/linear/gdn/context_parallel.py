@@ -43,7 +43,7 @@ def context_parallel_gdn(
     """
     stages = StagedOp(
         partial(chunk_gdn_prepare, scale=scale, kernel_options=kernel_options),
-        partial(chunk_gdn_prepare_backward, kernel_options=kernel_options),
+        chunk_gdn_prepare_backward,  # inherits the forward's options from its tape
     )
     return context_parallel_chunk(stages, q, k, v, gate, beta, routing=routing, group=group)
 

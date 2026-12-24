@@ -55,9 +55,9 @@ def resolve_kernel_options(
     spec: KernelOptionSpec = KERNEL_OPTION_SPEC,
     *,
     op_name: str = "chunk_kda",
-    tape: tuple[str, bool] | None = None,
+    saved: Mapping[str, object] | None = None,
 ) -> ResolvedKernelOptions:
-    """Validate chunk options, using the saved forward backend for a staged backward. The staged
+    """Validate chunk options, using the options its forward ``saved`` for a staged backward. The staged
     operations pass ``KDA_STAGED_OPTION_SPEC``, which has no ``device_plan``."""
     if kernel_options is not None and (kernel_options.get("intra_chunk_dtypes") == FP16_INTRA_CHUNK_DTYPES):
         raise ValueError(
@@ -65,7 +65,7 @@ def resolve_kernel_options(
             "longer an option value: FP16 q/k/v have one fixed kernel set, so omit the option; "
             "BF16 (or FP32 or mixed) q/k/v take 'tf32+bf16' (default), 'tf32' or 'bf16'"
         )
-    options = resolve_chunk_kernel_options(kernel_options, spec, op_name=op_name, tape=tape)
+    options = resolve_chunk_kernel_options(kernel_options, spec, op_name=op_name, saved=saved)
     # warpdrive accepts every schedule and ignores it: its grids already stride over active work.
     options["schedule"] = ScheduleRequest(options["schedule"])
     return ResolvedKernelOptions(**options)
