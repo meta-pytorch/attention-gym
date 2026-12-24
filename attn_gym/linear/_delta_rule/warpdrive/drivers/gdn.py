@@ -411,7 +411,7 @@ def gdn_backward(
     batch_invariant: bool = False,
     entry_states: torch.Tensor | None = None,
 ):
-    """Packed scalar-GDN backward: recompute the checkpoint series, then bprop.
+    """Packed scalar-GDN backward over ``[1, T, ...]`` operands: recompute the checkpoint series, then bprop.
     ``batch_invariant`` pins the plan as in ``gdn_forward``. Pass the forward's
     ``entry_states``; the chain plan reads the piece states the forward saved there.
 
@@ -423,9 +423,9 @@ def gdn_backward(
     q, k, v, gate, beta, d_output, cu_seqlens = kernel_operands(q, k, v, gate, beta, d_output, cu_seqlens)
     initial_state = untracked(initial_state)
     d_final_state = untracked(d_final_state)
-    tokens, key_heads, dim_k = q.shape
+    _, tokens, key_heads, dim_k = q.shape
     dim_v = v.shape[-1]
-    heads_out = gate.shape[1]
+    heads_out = gate.shape[2]
     num_seqs = cu_seqlens.shape[0] - 1
     device = q.device
     if batch_invariant:
@@ -439,11 +439,11 @@ def gdn_backward(
     def empty(*shape, dtype):
         return torch.empty(shape, dtype=dtype, device=device)
 
-    dq_ho = empty(tokens, heads_out, dim_k, dtype=q.dtype)
-    dk_ho = empty(tokens, heads_out, dim_k, dtype=q.dtype)
+    dq_ho = empty(*q.shape[:2], heads_out, dim_k, dtype=q.dtype)
+    dk_ho = empty(*q.shape[:2], heads_out, dim_k, dtype=q.dtype)
     dv = empty(*v.shape, dtype=v.dtype)
-    dgate = torch.empty(tokens, heads_out, dtype=torch.float32, device=device)
-    dbeta = torch.empty(tokens, heads_out, dtype=torch.float32, device=device)
+    dgate = empty(*gate.shape, dtype=torch.float32)
+    dbeta = empty(*gate.shape, dtype=torch.float32)
     d_initial_state = None
     if initial_state is not None:
         # Empty sequences emit no work item; their state cotangent passes through unchanged.

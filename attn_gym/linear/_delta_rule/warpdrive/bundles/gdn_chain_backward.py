@@ -70,7 +70,12 @@ from ..contract import (
     validate_seqlens,
     validate_tensor,
 )
-from .tvm_ffi import make_dynamic_signature_tensor, work_items_signature
+from .tvm_ffi import (
+    make_dynamic_signature_tensor,
+    make_packed_operand_signature,
+    token_rows,
+    work_items_signature,
+)
 
 
 @cute.jit
@@ -114,6 +119,7 @@ def chain_backward_head_host(
     dgate: cute.Tensor,
     stream: cuda.CUstream,
 ) -> None:
+    k, v, gate, beta, dgate = (token_rows(operand) for operand in (k, v, gate, beta, dgate))
     series_op, series_sms = series_cfg
     piece_chain.launch_chain_tables(
         B_T,
@@ -235,6 +241,9 @@ def chain_backward_tail_host(
     tma_slots: cute.Tensor,
     stream: cuda.CUstream,
 ) -> None:
+    q, k, v, do, summary_q, summary_do, dq, dk, dv, gate, beta, dgate, dbeta = (
+        token_rows(operand) for operand in (q, k, v, do, summary_q, summary_do, dq, dk, dv, gate, beta, dgate, dbeta)
+    )
     summary_cfg.launch(
         summary_q,
         k,
@@ -316,6 +325,7 @@ def _compile_chain_backward_head(
     no summary or state chain, so ``chain_rows`` goes unread."""
     forward_states = h_dtype is None
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
+    operand = partial(make_packed_operand_signature, use_int64_offsets=use_int64_offsets)
     counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
     extent = cute.sym_int64 if use_int64_offsets else cute.sym_int
 
@@ -337,10 +347,10 @@ def _compile_chain_backward_head(
         d_k,
         chain_rows,
         *(cutlass.Int32(0) for _ in range(4)),
-        tensor(io_dtype, 3),  # k
-        tensor(io_dtype, 3),  # v
-        tensor(gate_dtype, 2),
-        tensor(beta_dtype, 2),
+        operand(io_dtype, 4),  # k
+        operand(io_dtype, 4),  # v
+        operand(gate_dtype, 3),
+        operand(beta_dtype, 3),
         tensor(cu_seqlens_dtype, 1, assumed_align=cu_seqlens_dtype.width // 8),
         counter(),  # cu_pieces
         tensor(cutlass.Int32, 1),  # main_rows
@@ -362,7 +372,7 @@ def _compile_chain_backward_head(
         tensor(seed_dtype, 4, assumed_align=4),
         series_state(x_dtype),
         make_fake_tma_slots(extent()),
-        tensor(cutlass.Float32, 2),  # dgate
+        operand(cutlass.Float32, 3),  # dgate
         name=_name(
             "head",
             d_v,
@@ -393,6 +403,7 @@ def _compile_chain_backward_tail(
 ):
     """Compile the chain-backward tail over the upstream dynamic-layout tensor ABI."""
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
+    operand = partial(make_packed_operand_signature, use_int64_offsets=use_int64_offsets)
     counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
     extent = cute.sym_int64 if use_int64_offsets else cute.sym_int
     return compile_tvm_ffi(
@@ -404,21 +415,21 @@ def _compile_chain_backward_tail(
         chain_rows,
         *(cutlass.Int32(0) for _ in range(2)),
         cutlass.Float32(1.0),
-        tensor(io_dtype, 3),  # summary_q
-        tensor(io_dtype, 3),  # k
-        tensor(gate_dtype, 2),
-        tensor(io_dtype, 3),  # summary_do
+        operand(io_dtype, 4),  # summary_q
+        operand(io_dtype, 4),  # k
+        operand(gate_dtype, 3),
+        operand(io_dtype, 4),  # summary_do
         tensor(cutlass.Int32, 1),  # main_rows
         tensor(g_dtype, 4),
         tensor(cutlass.Float32, 4),  # M state-chain view
         tensor(dx_dtype, 4),
         tensor(dseed_dtype, 4, assumed_align=4),
-        tensor(io_dtype, 3),  # q
-        tensor(io_dtype, 3),  # v
-        tensor(beta_dtype, 2),
-        *(tensor(io_dtype, 3) for _ in range(4)),  # do, dq, dk, dv
-        tensor(cutlass.Float32, 2),  # dgate
-        tensor(beta_dtype, 2),  # dbeta
+        operand(io_dtype, 4),  # q
+        operand(io_dtype, 4),  # v
+        operand(beta_dtype, 3),
+        *(operand(io_dtype, 4) for _ in range(4)),  # do, dq, dk, dv
+        operand(cutlass.Float32, 3),  # dgate
+        operand(beta_dtype, 3),  # dbeta
         tensor(dstate0_dtype, 4),
         tensor(io_dtype, 4, assumed_align=128),  # tinv
         work_items_signature(extent()),  # work_items_summary
@@ -482,7 +493,7 @@ def _validate_launch(
 ):
     """Check the chain backward buffers of one plan: ``piece_slots`` piece series and piece
     tables."""
-    if validate_seqlens(cu_seqlens) != num_seqs or gate.ndim != 2 or gate.shape[1] != heads_out:
+    if validate_seqlens(cu_seqlens) != num_seqs or gate.ndim != 3 or gate.shape[2] != heads_out:
         raise ValueError("num_seqs and heads_out must match cu_seqlens and gate")
     if piece_slots < piece_chain.min_piece_slots(num_seqs, span_budget) or num_sm < 1:
         raise ValueError("piece_slots must hold the piece table and num_sm must be positive")
@@ -533,7 +544,7 @@ def _validate_launch(
         "summary_do": summary_do,
     }
     validate_cuda_tensors(q, **tables, **states, **operands, seed=seed, dseed=dseed, dstate0=dstate0)
-    dim_v, dim_k = v.shape[2], q.shape[2]
+    dim_v, dim_k = v.shape[3], q.shape[3]
     warps = piece_chain.CHAIN_WARPS
     if chain_rows < warps or dim_v % chain_rows or chain_rows % warps:
         raise ValueError("chain_rows must divide d_v and contain whole chain warp groups")
@@ -578,8 +589,8 @@ def _validate_launch(
                 min_rows=num_seqs,
             )
     io = (dtype_name(q.dtype),)
-    validate_tensor("summary_q", summary_q, (None, None, dim_k), io, tma=True)
-    validate_tensor("summary_do", summary_do, (None, heads_out, dim_v), io, tma=True)
+    validate_tensor("summary_q", summary_q, (1, None, None, dim_k), io, tma=True)
+    validate_tensor("summary_do", summary_do, (1, None, heads_out, dim_v), io, tma=True)
     validate_gdn_tinv(tinv, tinv_rows, tinv_row_count, tokens, piece_slots, heads_out, io[0])
 
 
@@ -630,7 +641,7 @@ def build_chain_backward(*, piece_slots, span_budget, heads_out, num_seqs, b_t, 
         buffers["dseed"],
         buffers["dstate0"],
     )
-    dims = (int(num_sm), q.shape[2], v.shape[2])
+    dims = (int(num_sm), q.shape[3], v.shape[3])
     # Only the forward state chain reads the head's chain_rows; reading the forward's X and M
     # (no H) skips it, so those heads share one compile across chain_rows.
     head_rows = 0 if buffers["state_h"] is None else int(chain_rows)

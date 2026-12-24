@@ -124,9 +124,9 @@ def misaligned(tensor):
 
 
 def run_gdn_backward(tokens, beta_dtype=torch.float32):
-    q, k, v, do = (packed(tokens, HEADS, DIM) for _ in range(4))
-    gate = packed(tokens, HEADS, dtype=torch.float32)
-    beta = packed(tokens, HEADS, dtype=beta_dtype)
+    q, k, v, do = (packed(1, tokens, HEADS, DIM) for _ in range(4))
+    gate = packed(1, tokens, HEADS, dtype=torch.float32)
+    beta = packed(1, tokens, HEADS, dtype=beta_dtype)
     cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
     gdn.gdn_backward(q, k, v, gate, beta, do, cu, scale=DIM**-0.5)
 

@@ -55,13 +55,13 @@ def chunk_gdn_bwd_warpdrive_packed(
         key_heads, heads = q.shape[2], value.shape[2]
         if k.shape != q.shape or heads % key_heads:
             raise ValueError("k must match q and value heads must be divisible by query heads")
-        *gradients, d_initial_state = gdn_backward(
-            q.select(0, 0),
-            k.select(0, 0),
-            value.select(0, 0),
-            gate.select(0, 0),
-            beta.select(0, 0),
-            d_output.select(0, 0),
+        return gdn_backward(
+            q,
+            k,
+            value,
+            gate,
+            beta,
+            d_output,
             cu_seqlens,
             scale=scale,
             initial_state=initial_state,
@@ -70,7 +70,6 @@ def chunk_gdn_bwd_warpdrive_packed(
             batch_invariant=batch_invariant,
             entry_states=entry_states,
         )
-        return (*(gradient.unsqueeze(0) for gradient in gradients), d_initial_state)
 
 
 __all__ = ["chunk_gdn_bwd_warpdrive_packed"]
