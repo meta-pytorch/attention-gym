@@ -12,6 +12,7 @@ from typing import NamedTuple
 import torch
 
 from attn_gym._backends.cuda_graph_if import GraphIf
+from attn_gym.linear._delta_rule.gate import RawInputs
 from attn_gym.linear._delta_rule.triton.paged_state import gather_paged_states, scatter_paged_states
 from attn_gym.linear.types import StateCheckpoints
 
@@ -199,9 +200,6 @@ def capture_device_plan(
             run_chain()
 
 
-_UNSET = object()
-
-
 def chain_launch(
     compiled: Callable,
     table: PieceTable,
@@ -224,7 +222,7 @@ def chain_launch(
     state_indices: torch.Tensor | None,
     has_initial_state: torch.Tensor | None,
     commit_boundary: bool,
-    raw_inputs: object = _UNSET,
+    raw_inputs: RawInputs | None,
 ) -> Callable[[], None]:
     """Bind the allocation-free launch of a bundle's ``build_chain_forward``, including the paged gather
     and scatter. ``state_m`` and ``state_x`` are the piece states a caller keeps (``saved_state_views``).
@@ -255,7 +253,7 @@ def chain_launch(
             final_state,
             checkpoints,
             state_indices if checkpoints is not None else None,
-            *([] if raw_inputs is _UNSET else [raw_inputs]),
+            raw_inputs,
         )
         if pool is not None:
             rows = o.select(0, 0)

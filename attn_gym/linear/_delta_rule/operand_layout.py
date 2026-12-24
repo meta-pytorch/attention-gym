@@ -110,6 +110,8 @@ def check_packed_forward(
     gate_dtype = torch.float32 if raw_inputs is None else dtype
     if gate.dtype != gate_dtype or beta.dtype != gate_dtype:
         raise TypeError("gate and beta must be float32, or have q's dtype with raw_inputs")
+    if raw_inputs is not None and family == "GDN" and dtype != torch.bfloat16:
+        raise TypeError("raw GDN inputs must be bfloat16")  # NOTE [Raw GDN inputs] in warpdrive/gdn_raw.py
     if k.device != device or value.device != device or gate.device != device or beta.device != device:
         raise ValueError("all inputs must be on q.device")
     validate_packed_offsets(cu_seqlens, device)

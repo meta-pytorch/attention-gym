@@ -8,7 +8,11 @@ import torch
 
 from attn_gym._backends.autotune import should_autotune
 from attn_gym.backends import dispatch_fused, get_device_backend
-from attn_gym.linear._delta_rule.paged_call import validate_paged_chunk_call
+from attn_gym.linear._delta_rule.paged_call import (
+    prepare_raw_prefill_inputs,
+    validate_paged_chunk_call,
+    validate_raw_prefill_params,
+)
 from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.replay import copy_replay_tails
@@ -271,7 +275,6 @@ def paged_chunk_gdn(
             before any state moves. Rows past ``cu_seqlens[-1]`` are unspecified; null routes zero
             their rows. Warpdrive and replay (either backend) store into ``out`` directly; the
             fused backend without replay copies its result into it.
-
     Returns:
         The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
     """
@@ -279,6 +282,44 @@ def paged_chunk_gdn(
     if options["split_backward"] or options["split_forward"]:
         raise ValueError("split schedules are not supported by paged_chunk_gdn")
     backend = resolve_chunk_backend(options["backend"], q)
+    return _dispatch_paged_chunk_gdn(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        state_cache,
+        state_indices,
+        cu_seqlens=cu_seqlens,
+        has_initial_state=has_initial_state,
+        scale=scale,
+        options=options,
+        backend=backend,
+        replay_state=replay_state,
+        state_checkpoints=state_checkpoints,
+        out=out,
+    )
+
+
+def _dispatch_paged_chunk_gdn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None,
+    has_initial_state: torch.Tensor | None,
+    scale: float | None,
+    options: dict,
+    backend: str,
+    replay_state: ReplayState | None,
+    state_checkpoints: StateCheckpoints | None,
+    out: torch.Tensor | None,
+    raw_inputs=None,
+) -> torch.Tensor:
     warpdrive_operator = backend == "warpdrive" and replay_state is None
     validate_gdn_inputs(q, k, v, gate, beta, None, cu_seqlens, warpdrive_operator=warpdrive_operator)
     replay_state = validate_paged_chunk_call(
@@ -295,9 +336,11 @@ def paged_chunk_gdn(
         replay_state=replay_state,
         out=out,
         warpdrive_operator=warpdrive_operator,
+        raw_inputs=raw_inputs,
     )
-    scale = resolve_scale(scale, q.shape[-1])
-    gate, beta, _ = cast_to_kernel_dtypes(gate, beta, None)
+    resolved_scale = resolve_scale(scale, q.shape[-1])
+    if raw_inputs is None:
+        gate, beta, _ = cast_to_kernel_dtypes(gate, beta, None)
     if backend == "warpdrive":
         return warpdrive_paged_chunk_forward(
             q,
@@ -309,12 +352,13 @@ def paged_chunk_gdn(
             state_indices,
             cu_seqlens=cu_seqlens,
             has_initial_state=has_initial_state,
-            scale=scale,
+            scale=resolved_scale,
             batch_invariant=options["batch_invariant"],
             device_plan=options["device_plan"],
             replay_state=replay_state,
             state_checkpoints=state_checkpoints,
             out=out,
+            raw_inputs=raw_inputs,
         )
     return fused_paged_chunk_forward(
         q,
@@ -326,8 +370,140 @@ def paged_chunk_gdn(
         state_indices,
         cu_seqlens=cu_seqlens,
         has_initial_state=has_initial_state,
-        scale=scale,
+        scale=resolved_scale,
         autotune=should_autotune(options["autotune"]),
+        replay_state=replay_state,
+        state_checkpoints=state_checkpoints,
+        out=out,
+    )
+
+
+def paged_gdn_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_gate: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    scale: float | None = None,
+    kernel_options: KernelOptions | None = None,
+    replay_state: ReplayState | None = None,
+    state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run inference-only paged GDN prefill from raw projections, advancing ``state_cache`` in place.
+
+    Prefill counterpart to :func:`recurrent_gdn_decode`: accepts unnormalized ``q`` and ``k`` and
+    unactivated ``raw_gate`` and ``raw_beta`` with ``A_log`` and ``dt_bias``, applying::
+
+        gate = -exp(A_log) * softplus(raw_gate + dt_bias)
+        beta = sigmoid(raw_beta)
+        q, k = x * rsqrt(sum(x**2) + 1e-6)
+
+    On SM100-family GPUs with ``backend`` resolving to ``"warpdrive"``, no ``replay_state``,
+    BF16 projections, FP32 gate parameters, and ``K in (64, 128)``, the warpdrive kernels fuse
+    these transforms directly in FP32 without rounding normalized ``q`` and ``k`` back to BF16
+    (matching the FP32 reference recurrence; differing by about 0.5% relative from separately
+    BF16-rounded :func:`l2norm` + :func:`paged_chunk_gdn`). All other configurations prepare the
+    inputs and delegate to :func:`paged_chunk_gdn`, preserving backend selection, ``replay_state``,
+    ``state_checkpoints``, and ``out``.
+
+    Args:
+        q: Raw queries shaped ``[B, T, HK, K]``. ``HK`` may divide the value-head count.
+        k: Raw keys shaped like ``q``.
+        v: Values shaped ``[B, T, H, V]``.
+        raw_gate: Unactivated per-head gate shaped ``[B, T, H]``.
+        raw_beta: Unactivated write gate shaped ``[B, T, H]``.
+        A_log: FP32 per-head log decay scale shaped ``[H]``.
+        dt_bias: FP32 per-head gate bias shaped ``[H]``.
+        state_cache: Mutable FP32 or BF16 state pool shaped ``[num_slots, H, V, K]``.
+        state_indices: Contiguous ``int32`` slot indices, one per logical sequence.
+        cu_seqlens: Optional packed offsets shaped ``[N + 1]`` for batch-one inputs.
+        has_initial_state: Optional contiguous boolean mask, one per logical sequence.
+        scale: Query scale. Defaults to ``1 / sqrt(K)``.
+        kernel_options: Same options as :func:`paged_chunk_gdn`.
+        replay_state: Optional :class:`ReplayState` persistent cache.
+        state_checkpoints: Optional :class:`StateCheckpoints` per-sequence checkpoints.
+        out: Optional caller-owned output shaped like ``v`` in ``q.dtype``.
+
+    Returns:
+        The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
+    """
+    from attn_gym.linear._delta_rule.validation import require_inference_only
+    from attn_gym.linear.types import GateTransform
+
+    options = resolve_chunk_kernel_options(kernel_options, GDN_KERNEL_OPTION_SPEC, op_name="paged_gdn_prefill")
+    if options["split_backward"] or options["split_forward"]:
+        raise ValueError("split schedules are not supported by paged_gdn_prefill")
+    backend = resolve_chunk_backend(options["backend"], q)
+    raw_inputs = validate_raw_prefill_params(A_log, dt_bias, kind=GateTransform.SOFTPLUS, lower_bound=None)
+    require_inference_only(
+        (q, k, v, raw_gate, raw_beta, A_log, dt_bias, state_cache, *(replay_state or ())),
+        "paged_gdn_prefill is inference-only; call under torch.no_grad() or torch.inference_mode()",
+    )
+    warpdrive_operator = backend == "warpdrive" and replay_state is None
+    fused_raw = (
+        warpdrive_operator
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and v.dtype == torch.bfloat16
+        and raw_gate.dtype == torch.bfloat16
+        and raw_beta.dtype == torch.bfloat16
+        and A_log.dtype == torch.float32
+        and dt_bias.dtype == torch.float32
+        and q.ndim == 4
+        and q.shape[-1] in (64, 128)
+    )
+    if fused_raw:
+        return _dispatch_paged_chunk_gdn(
+            q,
+            k,
+            v,
+            raw_gate,
+            raw_beta,
+            state_cache,
+            state_indices,
+            cu_seqlens=cu_seqlens,
+            has_initial_state=has_initial_state,
+            scale=scale,
+            options=options,
+            backend=backend,
+            replay_state=None,
+            state_checkpoints=state_checkpoints,
+            out=out,
+            raw_inputs=raw_inputs,
+        )
+    q_norm, k_norm, gate, beta = prepare_raw_prefill_inputs(
+        q,
+        k,
+        v,
+        raw_gate,
+        raw_beta,
+        raw_inputs,
+        state_cache,
+        out,
+        kind=GateTransform.SOFTPLUS,
+        batch_invariant=options["batch_invariant"],
+    )
+    return _dispatch_paged_chunk_gdn(
+        q_norm,
+        k_norm,
+        v,
+        gate,
+        beta,
+        state_cache,
+        state_indices,
+        cu_seqlens=cu_seqlens,
+        has_initial_state=has_initial_state,
+        scale=scale,
+        options=options,
+        backend=backend,
         replay_state=replay_state,
         state_checkpoints=state_checkpoints,
         out=out,
@@ -555,6 +731,7 @@ __all__ = [
     "chunk_gdn",
     "copy_replay_tails",
     "paged_chunk_gdn",
+    "paged_gdn_prefill",
     "recurrent_gdn",
     "recurrent_gdn_decode",
 ]

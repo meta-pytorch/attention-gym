@@ -40,6 +40,7 @@ EXPORTS = {
             "GateTransform",
             "chunk_gdn",
             "paged_chunk_gdn",
+            "paged_gdn_prefill",
             "paged_kda_prefill",
             "recurrent_gdn",
             "causal_conv1d_decode",

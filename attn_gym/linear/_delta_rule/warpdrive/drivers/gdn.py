@@ -17,6 +17,7 @@ import torch
 from attn_gym._backends.cuda_graph_if import is_capturing
 from attn_gym._backends.cute.utils import untracked
 from attn_gym._cu_seqlens import validate_packed_offsets
+from attn_gym.linear._delta_rule.gate import RawInputs
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.linear.types import StateCheckpoints
 from attn_gym.utils import cdiv
@@ -143,6 +144,7 @@ def gdn_forward(
     device_plan: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    raw_inputs: RawInputs | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Packed ``[1, T, H, D]`` scalar-GDN forward. ``gate`` is the natural-log decay ``[1, T, HO]``.
     ``batch_invariant`` pins the plan (``ForwardPlan``) so a sequence's bits do not depend on
@@ -165,10 +167,12 @@ def gdn_forward(
     unpaged piece chain between a state gather and scatter (NOTE [Paged piece chain]).
 
     ``out`` holds an optional validated ``[1, T, HO, V]`` output in q's dtype (``paged_output_rows``),
-    written in place of a fresh allocation and returned.
+    written in place of a fresh allocation and returned. ``raw_inputs``, only for paged calls, marks
+    q, k, gate and beta as raw (NOTE [Raw GDN inputs] in ``gdn_raw``).
     """
     # The kernels never differentiate.
-    q, k, v, gate, beta, cu_seqlens = kernel_operands(q, k, v, gate, beta, cu_seqlens)
+    q, k, v, cu_seqlens = kernel_operands(q, k, v, cu_seqlens)
+    gate, beta = untracked(gate), untracked(beta)  # read by element, so any base works
     initial_state = untracked(initial_state)
     paged = state_indices is not None
     if paged:
@@ -251,6 +255,7 @@ def gdn_forward(
             checkpoints=state_checkpoints,
             saved_states=bool(saved),
             commit_boundary=commit_boundary,
+            raw_inputs=raw_inputs,
         )
         run_chain = chain_launch(
             launch,
@@ -271,6 +276,7 @@ def gdn_forward(
             state_indices=state_indices,
             has_initial_state=has_initial_state,
             commit_boundary=commit_boundary,
+            raw_inputs=raw_inputs,
             **saved,
         )
         if plan.chain:
@@ -302,6 +308,7 @@ def gdn_forward(
         paged_state=paged,
         work_table=plan.device_chain is None,
         commit_boundary=commit_boundary,
+        raw_inputs=raw_inputs,
     )
     prefill = (
         compiled,
@@ -321,6 +328,7 @@ def gdn_forward(
         scratch,
         warmup.item_rows,
         state_checkpoints,
+        raw_inputs,
     )
     if plan.device_chain is None:
         run_warmup_forward(*prefill)

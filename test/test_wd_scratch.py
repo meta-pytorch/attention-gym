@@ -4,6 +4,7 @@ places the same views."""
 
 from __future__ import annotations
 
+import inspect
 from itertools import product
 from types import SimpleNamespace
 
@@ -130,6 +131,7 @@ def test_chain_scratch_past_int32_selects_the_int64_launch(tokens, int64, monkey
     """GDN's inverse tiles hold a chunk per piece more than Q, so they can pass int32 first."""
     monkeypatch.setattr(plan, "_num_sm", lambda device: 152)
     keys = []
+    sig = inspect.signature(gdn_chain_forward._compile_chain_forward)
     monkeypatch.setattr(
         gdn_chain_forward, "_compile_chain_forward", SimpleNamespace(by_args=lambda *key: keys.append(key))
     )
@@ -139,8 +141,8 @@ def test_chain_scratch_past_int32_selects_the_int64_launch(tokens, int64, monkey
     cu = torch.empty(2, dtype=torch.int32, device="meta")
     assert not requires_int64_abi(q, k, v, gate, beta, o)
     gdn.gdn_forward(q, k, v, gate, beta, cu, scale=0.125, out=o)
-    ((*_, use_int64_offsets, _, _, _),) = keys
-    assert use_int64_offsets is int64
+    (key,) = keys
+    assert sig.bind(*key).arguments["use_int64_offsets"] is int64
 
 
 @pytest.mark.parametrize("options", [{}, {"with_entries": True}, {"device_plan": True}], ids=str)
