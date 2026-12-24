@@ -3,17 +3,12 @@
 import inspect
 import math
 import re
-import shutil
-import subprocess
-import sys
-from pathlib import Path
 
 import pytest
 import torch
 
 cutlass = pytest.importorskip("cutlass")
 
-from attn_gym._backends.arch import cutedsl_targets_rubin
 from attn_gym.sparse.gather_attn.impl import warpdrive_mla_fwd_1cta
 from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd import (
     SparseMlaFwdKernel,
@@ -36,6 +31,7 @@ from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd_gather4 import (
 )
 from attn_gym.testing.compile_cache import forbid_canonical_keys
 from attn_gym.testing.kda import assert_relative_rms_within, cumulative_sequence_offsets
+from attn_gym.testing.warpdrive import SM100_PTX_ARCHS, compile_and_check_ptx
 from attn_gym.warpdrive.cache.target import detect_cuda_compile_target
 
 pytestmark = pytest.mark.usefixtures("requires_blackwell")
@@ -1238,25 +1234,7 @@ def test_1cta_constructor_validation():
         SparseMlaFwd1CtaKernel(64, False, False, False, False, False, None, index_dtype=cutlass.Float32)
 
 
-def _ptxas_blackwell() -> Path:
-    try:
-        import triton
-    except ModuleNotFoundError:
-        pass
-    else:
-        bundled = Path(triton.__file__).resolve().parent / "backends/nvidia/bin/ptxas-blackwell"
-        if bundled.is_file():
-            return bundled
-    for binary in Path(sys.prefix).glob("lib/python*/site-packages/triton/backends/nvidia/bin/ptxas-blackwell"):
-        if binary.is_file():
-            return binary
-    binary = shutil.which("ptxas-blackwell")
-    if binary is None:
-        pytest.fail("ptxas-blackwell not found in Triton, sys.prefix or PATH; cannot verify stack and spills")
-    return Path(binary)
-
-
-@pytest.mark.parametrize("arch", ["sm_100a", "sm_103a", "sm_107a"])
+@pytest.mark.parametrize("arch", SM100_PTX_ARCHS)
 @pytest.mark.parametrize(
     "args,options",
     [
@@ -1285,38 +1263,16 @@ def _ptxas_blackwell() -> Path:
     ],
 )
 def test_ptx_sync_bulk_and_zero_spills(tmp_path, arch, args, options):
-    from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
-    from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
-    from attn_gym.warpdrive.ptx_check import capture_ptx, check_all, read_ptx
-
-    if arch == "sm_107a" and not cutedsl_targets_rubin():
-        pytest.skip("sm_107a requires CuTeDSL 4.8+")
     gather4 = args[0] > 64
     if gather4 and not GATHER4_AVAILABLE:
         pytest.skip("gather4 requires CuTeDSL 4.8+")
     kernel = SparseMlaFwdGather4Kernel if gather4 else SparseMlaFwd1CtaKernel
     compile_fn = compile_sparse_mla_fwd_gather4 if gather4 else compile_sparse_mla_fwd_1cta
     op = kernel.get_or_build(*args, **options)
-    with compile_target_scope(CompileTarget("cuda", configured_arch=arch)), capture_ptx(tmp_path) as out:
-        compile_fn.__wrapped__(op)
-    ptx_file = next(out.glob("*.ptx"))
-    ptx = read_ptx(ptx_file)
-    assert f".target {arch}" in ptx
+    count_only = {op.barrier_offset("s", "empty"), op.barrier_offset("o", "empty")} if gather4 else ()
+    ptx = compile_and_check_ptx(compile_fn, op, arch=arch, out_dir=tmp_path, count_only_offsets=count_only)
     if gather4:
         assert ptx.count(".tile::gather4.") == 2 * (20 if op.has_rope else 16)
         assert "tcgen05.cp.cta_group::2.128x256b" in ptx
         assert ("cp.async.bulk.tensor.4d.global.shared::cta" in ptx) == op.store_p
         assert ("cp.async.bulk.tensor.5d.global.shared::cta" in ptx) == op.tma_output
-    count_only = {op.barrier_offset("s", "empty"), op.barrier_offset("o", "empty")} if gather4 else ()
-    assert check_all(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID, count_only_offsets=count_only) == []
-    ptxas = _ptxas_blackwell()
-    res = subprocess.run(
-        [ptxas, "-O3", f"-arch={arch}", "-v", ptx_file, "-o", tmp_path / "out.cubin"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode and f"Value '{arch}' is not defined for option 'gpu-name'" in res.stderr:
-        pytest.skip(f"{ptxas} does not support {arch}")
-    assert res.returncode == 0, res.stderr
-    assert "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" in res.stderr, res.stderr

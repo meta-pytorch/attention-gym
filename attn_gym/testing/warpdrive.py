@@ -1,12 +1,21 @@
 """Shared helpers for warpdrive tests."""
 
 import inspect
-from collections.abc import Callable
+import re
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable, Collection
+from pathlib import Path
 
 import pytest
 import torch
 
+from attn_gym._backends.arch import cutedsl_targets_rubin
 from attn_gym.warpdrive import ProtocolError, WarpSpecialized
+
+SM100_PTX_ARCHS = ("sm_100a", "sm_103a", "sm_107a")
+_ZERO_SPILLS_RE = re.compile(r"(?:^|\s)0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\b")
 
 # Match a rejected CUDA launch, such as an oversized grid, in pytest.raises.
 # CuTeDSL may report the name or, on a fresh process's first launch, code 1
@@ -82,3 +91,86 @@ def status(op: WarpSpecialized, pair: str) -> str:
     names = tuple(pair.split(" ~ "))
     assert names in aliases, alias_section(op)
     return aliases[names]
+
+
+def ptxas_blackwell() -> Path:
+    """Locate ``ptxas-blackwell`` from Triton, ``sys.prefix``, or ``PATH``; fail if missing."""
+    try:
+        import triton
+    except ModuleNotFoundError:
+        pass
+    else:
+        bundled = Path(triton.__file__).resolve().parent / "backends/nvidia/bin/ptxas-blackwell"
+        if bundled.is_file():
+            return bundled
+    prefix_bin = Path(sys.prefix) / "bin" / "ptxas-blackwell"
+    if prefix_bin.is_file():
+        return prefix_bin
+    for binary in Path(sys.prefix).glob("lib/python*/site-packages/triton/backends/nvidia/bin/ptxas-blackwell"):
+        if binary.is_file():
+            return binary
+    binary = shutil.which("ptxas-blackwell")
+    if binary is None:
+        pytest.fail("ptxas-blackwell not found in Triton, sys.prefix or PATH; cannot verify stack and spills")
+    return Path(binary)
+
+
+def assert_ptx_zero_spills(
+    ptx_file: Path,
+    arch: str,
+    *,
+    out_dir: Path | None = None,
+    label: str = "",
+) -> str:
+    """Assemble ``ptx_file`` with ``ptxas-blackwell -O3 -v`` and assert 0 B stack and spills."""
+    ptxas = ptxas_blackwell()
+    cubin = (out_dir or ptx_file.parent) / "out.cubin"
+    res = subprocess.run(
+        [ptxas, "-O3", f"-arch={arch}", "-v", ptx_file, "-o", cubin],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode and f"Value '{arch}' is not defined for option 'gpu-name'" in res.stderr:
+        pytest.skip(f"{ptxas} does not support {arch}")
+    prefix = f"{label}: " if label else ""
+    assert res.returncode == 0, f"{prefix}{res.stderr}"
+    assert _ZERO_SPILLS_RE.search(res.stderr), f"{prefix}{res.stderr}"
+    return res.stderr
+
+
+def compile_and_check_ptx(
+    compile_fn: Callable,
+    op,
+    *,
+    arch: str,
+    out_dir: Path,
+    count_only_offsets: Collection[int] = (),
+    in_flight_offsets: Collection[int] = (),
+    zero_spills: bool = True,
+    label: str = "",
+) -> str:
+    """Compile ``compile_fn.__wrapped__(op)`` for ``arch``, run PTX checks, and assert 0 B spills."""
+    from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
+    from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
+    from attn_gym.warpdrive.ptx_check import capture_ptx, check_all, read_ptx
+
+    if arch == "sm_107a" and not cutedsl_targets_rubin():
+        pytest.skip("sm_107a requires CuTeDSL 4.8+")
+    with compile_target_scope(CompileTarget("cuda", configured_arch=arch)), capture_ptx(out_dir) as out:
+        compile_fn.__wrapped__(op)
+    ptx_file = next(out.glob("*.ptx"))
+    ptx = read_ptx(ptx_file)
+    assert f".target {arch}" in ptx
+    assert (
+        check_all(
+            ptx,
+            teardown_barrier=TMEM_TEARDOWN_BARRIER_ID,
+            count_only_offsets=count_only_offsets,
+            in_flight_offsets=in_flight_offsets,
+        )
+        == []
+    )
+    if zero_spills:
+        assert_ptx_zero_spills(ptx_file, arch, out_dir=out_dir, label=label)
+    return ptx
