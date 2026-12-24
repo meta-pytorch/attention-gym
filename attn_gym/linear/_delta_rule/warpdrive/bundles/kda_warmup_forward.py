@@ -20,11 +20,11 @@
 # prefill, and prep-prefill Ops and compiles through a @jit_cache function over fake TVM-FFI
 # signatures (+int64 variants), launching live tensors on the current Torch stream (unused
 # device/stream arguments dropped); optional
-# paged-state routes through the prologue compaction and the prefill; upstream-only constexpr knobs
-# pruned (safe_gate, A_log/dt_bias, beta sigmoid, allow_neg_eigval, Q/K L2 norm, expand_num, the
-# log2_threshold override); Ruff formatting. The split table, the work-table prologue (with the
-# prep's row table), the prep and the prefills run as CuTeDSL 4.6.2 kernels, so
-# no descriptor workspace is built.
+# paged-state routes through the prologue compaction and the prefill; upstream's constexpr knobs
+# pruned (allow_neg_eigval, expand_num, the log2_threshold override) or merged into the raw inputs
+# (safe_gate, A_log/dt_bias, beta sigmoid, Q/K L2 norm); Ruff formatting. The split table, the
+# work-table prologue (with the prep's row table), the prep and the prefills run as CuTeDSL 4.6.2
+# kernels, so no descriptor workspace is built.
 
 """One compiled launch for the KDA warmup and uncut forwards: the split-K table (plan, scan and
 walk, warmup only), the work-table prologue (with the prep's chunk row table), the shared prep and
@@ -44,6 +44,7 @@ import torch
 from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
+from attn_gym.linear.types import RawInputs
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
 
 from .. import kda_prefill, kda_prep, kda_prep_prefill, work_tables
@@ -68,6 +69,7 @@ from .tvm_ffi import (
     make_dynamic_signature_tensor,
     make_packed_operand_signature,
     make_paged_route_signatures,
+    make_raw_inputs_signature,
     paged_pool_signature,
     scratch_signature,
     token_rows,
@@ -140,6 +142,7 @@ def warmup_forward_host(
     pieces: cutlass.Int32,
     entry_states: cute.Tensor | None,
     checkpoints: CheckpointTensors | None,
+    raw_inputs: RawInputs | None,
     stream: cuda.CUstream,
 ) -> None:
     """``split`` is the split table's :class:`~work_tables.SplitStatic` (None: the uncut
@@ -211,6 +214,7 @@ def warmup_forward_host(
             views["prep_row_count"],
             views["tma_slots"],
             stream,
+            raw_inputs=raw_inputs,
         )
         prefill_op.launch(
             v,
@@ -254,6 +258,7 @@ def warmup_forward_host(
             cu_seqlens=cu_seqlens,
             pieces=pieces,
             checkpoints=checkpoints,
+            raw_inputs=raw_inputs,
         )
 
 
@@ -280,6 +285,7 @@ def _compile_warmup_forward(
     checkpoint_dtype=None,
     work_table=True,
     commit_boundary: bool = False,
+    raw_inputs: bool = False,
 ):
     """Compile the warmup / uncut forward host for one static config over fake tensors that repeat
     the standalone builds' placeholders; absent tensors have a None dtype. ``paged_state`` is 0
@@ -380,6 +386,8 @@ def _compile_warmup_forward(
         name += "_prefill_only"
     if commit_boundary:
         name += "_commit"
+    if raw_inputs:
+        name += "_raw"
     return compile_tvm_ffi(
         warmup_forward_host,
         split,
@@ -396,7 +404,7 @@ def _compile_warmup_forward(
         cutlass.Float32(0),  # scale
         *(operand(io_dtype, 4) for _ in range(3)),  # q, k, v
         operand(gate_dtype, 4),
-        operand(beta_dtype, 3, assumed_align=4),
+        operand(beta_dtype, 3, assumed_align=beta_dtype.width // 8),
         operand(io_dtype, 4),  # o
         tensor(cu_seqlens_dtype, 1, assumed_align=cu_seqlens_dtype.width // 8),
         state_signature(state_in_dtype),
@@ -408,6 +416,7 @@ def _compile_warmup_forward(
         cutlass.Int32(0),  # pieces
         tensor(cutlass.Float32, 5) if entry_states else None,
         make_checkpoint_signature(checkpoint_dtype, i64),
+        make_raw_inputs_signature(2) if raw_inputs else None,
         name=name,
         opt_level=2,
     )
@@ -440,6 +449,7 @@ def build_warmup_forward(
     entry_states=None,
     work_table=True,
     commit_boundary=False,
+    raw_inputs=None,
 ):
     """Compile (persisted per static config: dtypes, dims, the split-K
     geometry, the d_v split, state presence, the int64 ABI) the warmup or uncut forward launch over
@@ -450,7 +460,9 @@ def build_warmup_forward(
     routed per sequence (null, fresh and resumed slots). ``checkpoints`` optionally publishes
     the state at one selected prefix per sequence. ``fastmath=False`` selects the non-flushing
     gate exponentials. The requested operand precision selects the kernel variant.
-    ``entry_states`` stores the state entering each piece of a chain backward. ``int64_scratch`` marks scratch past the int32 ABI."""
+    ``entry_states`` stores the state entering each piece of a chain backward. ``int64_scratch`` marks scratch past the
+    int32 ABI. The presence of ``raw_inputs`` selects the kernels that transform them (NOTE [Raw inputs] in
+    ``kda_common``)."""
     facts = None
     if split:
         facts = work_tables.split_table_facts(
@@ -495,5 +507,6 @@ def build_warmup_forward(
         floating_tensor_dtype(pool),
         work_table,
         commit_boundary,
+        raw_inputs is not None,
     )
     return compiled, facts

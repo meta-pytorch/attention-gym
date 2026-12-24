@@ -19,9 +19,9 @@
 # (python/cudnn/linear_attention/frost/kernel/kda_chain_forward_f16.py); the host nests the chain
 # prologue and the summary/prefill Ops and compiles through a @jit_cache function over fake TVM-FFI
 # signatures (+int64 variants), launching live tensors on the current Torch stream (unused
-# device/stream arguments dropped); launch-contract validation of the plan buffers; upstream-only
-# constexpr knobs pruned (safe_gate, A_log/dt_bias, beta sigmoid, allow_neg_eigval, Q/K L2 norm);
-# Ruff formatting. Every launch is a warpdrive (CuTeDSL 4.6.2) kernel and the chain
+# device/stream arguments dropped); launch-contract validation of the plan buffers; upstream's
+# constexpr knobs pruned (allow_neg_eigval) or merged into the raw inputs (safe_gate, A_log/dt_bias,
+# beta sigmoid, Q/K L2 norm); Ruff formatting. Every launch is a warpdrive (CuTeDSL 4.6.2) kernel and the chain
 # prologue builds only tables (no per-piece descriptor arrays); the batch-invariant length rule and
 # piece cadence are gone.
 
@@ -41,6 +41,7 @@ from cutlass import cute
 from torch import Tensor
 
 from attn_gym._backends.cute.utils import requires_int64_abi
+from attn_gym.linear.types import RawInputs
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
 from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
@@ -60,7 +61,12 @@ from ..contract import (
 )
 from ..kda_common import OperandDtypes, operand_dtypes
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
-from .tvm_ffi import make_counter_signature, make_dynamic_signature_tensor, work_items_signature
+from .tvm_ffi import (
+    make_counter_signature,
+    make_dynamic_signature_tensor,
+    make_raw_inputs_signature,
+    work_items_signature,
+)
 
 
 @cute.jit
@@ -103,6 +109,7 @@ def chain_forward_host(
     tma_slots: cute.Tensor,
     checkpoints: CheckpointTensors | None,
     checkpoint_routes: cute.Tensor | None,
+    raw_inputs: RawInputs | None,
     stream: cuda.CUstream,
 ) -> None:
     piece_chain.launch_chain_tables(
@@ -137,6 +144,7 @@ def chain_forward_host(
         scheduler_summary,
         tma_slots,
         stream,
+        raw_inputs=raw_inputs,
     )
     piece_chain.launch_state_chain(
         dim_v,
@@ -172,6 +180,7 @@ def chain_forward_host(
         stream,
         checkpoints=checkpoints,
         cu_seqlens=cu_seqlens,
+        raw_inputs=raw_inputs,
     )
 
 
@@ -194,6 +203,7 @@ def _compile_chain_forward(
     checkpoint_dtype=None,
     save_transitions: bool = False,
     commit_boundary: bool = False,
+    raw_inputs: bool = False,
 ):
     """Compile the chain forward host for one static config over fake tensors that repeat the
     standalone builds' placeholders.  Absent tensors have a None dtype. ``precision`` holds the
@@ -256,6 +266,8 @@ def _compile_chain_forward(
         name += "_save_m"
     if commit_boundary:
         name += "_commit"
+    if raw_inputs:
+        name += "_raw"
 
     extent = cute.sym_int64 if i64 else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=i64)
@@ -271,7 +283,7 @@ def _compile_chain_forward(
         cutlass.Float32(0),  # scale
         *(tensor(io_dtype, 3) for _ in range(3)),  # q, k, v
         tensor(gate_dtype, 3),
-        tensor(beta_dtype, 2, assumed_align=4),
+        tensor(beta_dtype, 2, assumed_align=beta_dtype.width // 8),
         tensor(io_dtype, 3),  # o
         tensor(cu_seqlens_dtype, 1, assumed_align=cu_seqlens_dtype.width // 8),
         counter(),  # cu_pieces
@@ -289,6 +301,7 @@ def _compile_chain_forward(
         make_fake_tma_slots(extent()),
         make_checkpoint_signature(checkpoint_dtype, i64),
         make_counter_signature(cute.sym_int()) if checkpoint_dtype is not None else None,
+        make_raw_inputs_signature(2) if raw_inputs else None,
         name=name,
         opt_level=2,
     )
@@ -418,11 +431,13 @@ def build_chain_forward(
     checkpoints=None,
     save_transitions=False,
     commit_boundary=False,
+    raw_inputs=None,
 ):
     """Validate the buffers and return the compiled bundle used by ``run_chain_forward``.
     Dtypes, feature dimensions, state options, chain rows, SM count, offset width, operand
-    precision, fastmath, the checkpoint pool's dtype, ``commit_boundary`` and ``save_transitions``
-    (``state_m`` is saved for a backward that may read the last piece's transition) select the build.
+    precision, fastmath, the checkpoint pool's dtype, ``commit_boundary``, ``save_transitions``
+    (``state_m`` is saved for a backward that may read the last piece's transition) and the presence of
+    ``raw_inputs`` (NOTE [Raw inputs] in ``kda_common``) select the build.
     Slot, head and sequence counts and the piece rule (``span_budget``, NOTE [Length-aware pieces] in
     ``piece_chain``) are runtime values. With validated ``checkpoints``, the piece that reaches an
     active route's selected prefix publishes it."""
@@ -496,6 +511,7 @@ def build_chain_forward(
         floating_tensor_dtype(pool),
         bool(save_transitions),
         bool(commit_boundary),
+        raw_inputs is not None,
     )
 
 
@@ -520,6 +536,7 @@ def run_chain_forward(
     scale: float,
     checkpoints=None,
     checkpoint_routes=None,
+    raw_inputs=None,
 ) -> None:
     """Replay the four launches on the current Torch stream, using the build's buffers."""
     compiled(
@@ -556,4 +573,5 @@ def run_chain_forward(
         tma_slots,
         checkpoints,
         checkpoint_routes,
+        raw_inputs,
     )

@@ -11,13 +11,16 @@ from collections.abc import Callable
 import torch
 
 from attn_gym._backends.cute import normalize_tma_tensor
+from attn_gym.linear._delta_rule.gate import check_raw_inputs
 from attn_gym.linear._delta_rule.operand_layout import (
     check_packed_forward,
     normalize_cu_seqlens,
+    normalize_raw_inputs,
     normalize_saved_states,
     normalize_scalar_rows,
 )
 from attn_gym.linear._delta_rule.paged_call import check_paged_operator_call, validate_paged_operator_call
+from attn_gym.linear.types import GateTransform
 
 # The non-paged forward. An absent ``initial_state`` is zero; without ``output_final_state`` the
 # final state is empty. ``entry_rows`` sizes the piece entry states a chain backward reads (NOTE
@@ -36,12 +39,13 @@ torch.library.define(
 # The paged forward checks that it can store into ``out``, not that ``out`` aliases nothing, and
 # leaves its autograd version alone: its caller owns both (``paged_call.py``).
 torch.library.define(
-    "attn_gym::kda_chunk_warpdrive_packed_fwd_paged_v2",
+    "attn_gym::kda_chunk_warpdrive_packed_fwd_paged_v3",
     "(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) state_cache, "
     "Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, float scale, Tensor(c!) out, "
     'str intra_chunk_dtypes="bf16", bool batch_invariant=False, Tensor(b!)? checkpoint_states=None, '
     "Tensor? checkpoint_positions=None, Tensor? checkpoint_slots=None, "
-    "bool device_plan=False, bool commit_boundary=False) -> ()",
+    "bool device_plan=False, bool commit_boundary=False, Tensor? A_log=None, Tensor? dt_bias=None, "
+    "float? lower_bound=None) -> ()",
 )
 torch.library.define(
     "attn_gym::kda_chunk_warpdrive_packed_local_bwd",
@@ -226,11 +230,15 @@ def _packed_fwd_paged_cuda(
     checkpoint_slots=None,
     device_plan: bool = False,
     commit_boundary=False,
+    A_log=None,
+    dt_bias=None,
+    lower_bound=None,
 ):
     """Advance selected pool slots in place and store into ``out``; neither is ever copied. The
     caller's operands are validated before any is normalized into a copy."""
+    raw_inputs = check_raw_inputs(GateTransform.BOUNDED, gate, A_log, dt_bias, lower_bound)
     check_packed_forward(
-        "KDA", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False, device_plan
+        "KDA", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False, device_plan, raw_inputs
     )
     paged_state, out = validate_paged_operator_call(
         q,
@@ -247,6 +255,7 @@ def _packed_fwd_paged_cuda(
         checkpoint_positions,
         checkpoint_slots,
         commit_boundary=commit_boundary,
+        raw_inputs=raw_inputs,
     )
     q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
     _backend(q).run_forward(
@@ -263,6 +272,7 @@ def _packed_fwd_paged_cuda(
         batch_invariant=batch_invariant,
         out=out,
         device_plan=device_plan,
+        raw_inputs=normalize_raw_inputs(raw_inputs),
     )
 
 
@@ -415,7 +425,7 @@ def _packed_bwd_with_exit_cotangent_cuda(
 
 
 torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_fwd", "CUDA", _packed_fwd_cuda)
-torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_fwd_paged_v2", "CUDA", _packed_fwd_paged_cuda)
+torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_fwd_paged_v3", "CUDA", _packed_fwd_paged_cuda)
 torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_local_bwd", "CUDA", _packed_local_bwd_cuda)
 torch.library.impl("attn_gym::kda_chunk_warpdrive_packed_bwd_with_state", "CUDA", _packed_bwd_with_state_cuda)
 torch.library.impl(
@@ -473,7 +483,7 @@ def _packed_fwd_fake(
     return _empty_like_token_operand(value), final_state, entry_states
 
 
-@torch.library.register_fake("attn_gym::kda_chunk_warpdrive_packed_fwd_paged_v2")
+@torch.library.register_fake("attn_gym::kda_chunk_warpdrive_packed_fwd_paged_v3")
 def _packed_fwd_paged_fake(
     q,
     k,
@@ -493,10 +503,14 @@ def _packed_fwd_paged_fake(
     checkpoint_slots=None,
     device_plan: bool = False,
     commit_boundary=False,
+    A_log=None,
+    dt_bias=None,
+    lower_bound=None,
 ):
     """The pool, checkpoint and output mutations are declared in the schema."""
+    raw_inputs = check_raw_inputs(GateTransform.BOUNDED, gate, A_log, dt_bias, lower_bound)
     check_packed_forward(
-        "KDA", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False, device_plan
+        "KDA", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False, device_plan, raw_inputs
     )
     check_paged_operator_call(
         q,
@@ -580,7 +594,7 @@ def _packed_bwd_with_exit_cotangent_fake(
 
 
 chunk_warpdrive_packed_fwd_op = torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd.default
-chunk_warpdrive_packed_fwd_paged_op = torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_paged_v2.default
+chunk_warpdrive_packed_fwd_paged_op = torch.ops.attn_gym.kda_chunk_warpdrive_packed_fwd_paged_v3.default
 chunk_warpdrive_packed_local_bwd_op = torch.ops.attn_gym.kda_chunk_warpdrive_packed_local_bwd.default
 chunk_warpdrive_packed_bwd_with_state_op = torch.ops.attn_gym.kda_chunk_warpdrive_packed_bwd_with_state.default
 chunk_warpdrive_packed_bwd_with_exit_cotangent_op = (

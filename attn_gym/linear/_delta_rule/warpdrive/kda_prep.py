@@ -4,7 +4,8 @@
 # Derived from cudnn-frontend v1.30.0 (python/cudnn/linear_attention/frost/kernel/
 # kda_prep_f16.py), rewritten by Attention Gym in 2026 on attn_gym.warpdrive roles and channels
 # with CuTeDSL 4.6.2 APIs: one TMA descriptor per tensor replaces the per-sequence descriptor
-# arrays, and the natural-log gate is the only gate form.
+# arrays, and raw inputs (gate, beta and Q/K) are transformed as NOTE [Raw inputs] in kda_common
+# describes.
 
 """KDA prep (BT = 16, per-key-channel decay) for SM100: the per-(chunk, head) records the
 prep-fed prefill (``kda_prep_prefill``) TMA-loads instead of computing them.
@@ -50,6 +51,7 @@ from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, standalone_dtype
+from attn_gym.linear.types import RawInputs
 from attn_gym.warpdrive import (
     Consumer,
     Local,
@@ -92,12 +94,15 @@ from .kda_common import (
     OperandDtypes,
     a_record_words,
     as_i32,
+    beta_weight,
     box128,
     check_operand_dtypes,
     decay_fragment_offsets,
     decay_operands,
     gate_fragment,
+    gate_params,
     invert_solve,
+    l2_normalize,
     lds_f32,
     lds_v4,
     load_gate_prefix,
@@ -148,6 +153,7 @@ class KdaPrepParams:
     box_io: cute.ComposedLayout  # one 16 x 64 16-bit swizzled box
     box_g: cute.ComposedLayout  # one 16 x 128-byte gate box
     beta: cute.Tensor  # (token, head)
+    raw_inputs: RawInputs | None
     a: cute.Tensor  # (row, head, a_record_words) int32
     diag: cute.Tensor  # (row, head, d_k) fp32
     rows: cute.Tensor  # (row, 4) row table
@@ -432,9 +438,11 @@ class KdaPrep(WarpSpecialized):
         tile_row = start // B_T + params.rows[r, 1] + chunk_start // B_T
 
         # ---- the chunk's beta row: gathered by warp 0, stored after the operands ----------
-        beta_value = Float32(0.0)
+        # Past the sequence end K and V are zero, so a raw zero's weight of 1/2 does no harm.
+        beta_value = params.beta.element_type(0.0)
         if warp == 0 and lane < B_T and chunk_start + lane < seqlen:
-            beta_value = params.beta[start + chunk_start + lane, head].to(Float32)
+            beta_value = params.beta[start + chunk_start + lane, head]
+        gate = gate_params(params.raw_inputs, head, channel)
 
         rh = raw.wait()
         rh.access("Q", read=True, by="threads")
@@ -445,7 +453,7 @@ class KdaPrep(WarpSpecialized):
         s_gate = params.s_g + rh.index * g_stage_bytes
 
         # ---- gate prefix scan (log2 domain), exp2 ------------------------------------------
-        g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath)
+        g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath, gate)
         s_ex = s_gate if cutlass.const_expr(self.gate == "fp32") else params.s_ex
         store_gate_prefix(s_ex, g, lane, segment, seg_base, col, prefix_offsets, d_k)
         if warp == 1:  # the previous item's record stores have read the record tiles
@@ -479,6 +487,8 @@ class KdaPrep(WarpSpecialized):
             raw_q += [lo, hi]
             lo, hi = f16x2_to_f32(k_words[i], dtype=io)
             raw_k += [lo, hi]
+        if cutlass.const_expr(params.raw_inputs is not None):
+            raw_q, raw_k = l2_normalize(raw_q, io), l2_normalize(raw_k, io)
         exp_g = []
         for half in cutlass.range_constexpr(dk_halves):
             exp_g += gate_fragment(s_ex, decay_row, half * 64 + lane_in_row * 8)
@@ -519,7 +529,7 @@ class KdaPrep(WarpSpecialized):
 
         # ---- the chunk's beta; the raw stage is consumed ----------------------------------
         if warp == 0 and lane < B_T:
-            sts_f32(params.s_beta + 4 * lane, beta_value)
+            sts_f32(params.s_beta + 4 * lane, beta_weight(beta_value, params.raw_inputs is not None))
         rh.release()
         # Publishes K_inv, K_restore, the record operands and beta; every warp has released the
         # raw stage, so warp 0 may refill it.
@@ -672,6 +682,7 @@ class KdaPrep(WarpSpecialized):
         box_io,
         box_g,
         beta,
+        raw_inputs,
         a,
         diag,
         rows,
@@ -698,6 +709,7 @@ class KdaPrep(WarpSpecialized):
             box_io=box_io,
             box_g=box_g,
             beta=beta,
+            raw_inputs=raw_inputs,
             a=a,
             diag=diag,
             rows=rows,
@@ -728,7 +740,7 @@ class KdaPrep(WarpSpecialized):
         self,
         q: cute.Tensor,  # (tokens, q heads, d_k)
         k: cute.Tensor,  # (tokens, k heads, d_k)
-        gate: cute.Tensor,  # (tokens, heads, d_k) natural-log decay
+        gate: cute.Tensor,  # (tokens, heads, d_k) natural-log decay, or raw with ``raw_inputs``
         beta: cute.Tensor,  # (tokens, heads)
         k_decay: cute.Tensor,  # (rows, heads, 16, d_k)
         q_decay: cute.Tensor,
@@ -739,6 +751,7 @@ class KdaPrep(WarpSpecialized):
         row_count: cute.Tensor,  # (1,) int32 valid rows
         tma_slots: cute.Tensor,  # (>= self.tma_slot_rows(heads), 16) int64
         stream: cuda.CUstream,
+        raw_inputs: RawInputs | None = None,
     ):
         """Launch (PDL) on up to ``num_sm * 4`` CTAs; callable from another ``@cute.jit`` host
         such as a launch bundle, after a kernel that wrote ``rows``/``row_count``."""
@@ -795,6 +808,7 @@ class KdaPrep(WarpSpecialized):
             box_io,
             box_g,
             beta,
+            raw_inputs,
             a,
             diag,
             rows,

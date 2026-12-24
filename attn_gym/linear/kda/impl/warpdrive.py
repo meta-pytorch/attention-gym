@@ -26,7 +26,7 @@ from attn_gym.linear.kda.impl.warpdrive_ops import (
     validate_warpdrive_available,
 )
 from attn_gym.linear.kda.validation import cast_to_kernel_dtypes
-from attn_gym.linear.types import ReplayState, StateCheckpoints
+from attn_gym.linear.types import RawInputs, ReplayState, StateCheckpoints
 
 
 def normalize_output_grad(d_output: torch.Tensor | None, value: torch.Tensor) -> torch.Tensor:
@@ -280,6 +280,7 @@ def paged_chunk_forward(
     batch_invariant: bool,
     device_plan: bool,
     out: torch.Tensor | None = None,
+    raw_inputs: RawInputs | None = None,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the warpdrive KDA kernels, optionally through
     the replay-backed packed pass; ``batch_invariant`` pins its plan. A validated
@@ -287,7 +288,7 @@ def paged_chunk_forward(
     kernels run in its dtype, replay's unpack stores into it and other paths copy into it. The plain
     paged forward operator checks its operands; replay checks the backend before it moves state."""
     require_inference_only(
-        (q, k, value, gate, beta, state_cache, *(replay_state or ())),
+        (q, k, value, gate, beta, state_cache, *(replay_state or ()), *(raw_inputs or ())[:2]),
         "paged_chunk_kda is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
     if replay_state is not None:
@@ -314,6 +315,7 @@ def paged_chunk_forward(
             batch_invariant=batch_invariant,
             # Only caller-packed lengths can vary by more than a replay suffix (<64 tokens).
             device_plan=device_plan and cu_seqlens is not None,
+            raw_inputs=raw_inputs,
         ),
         state_checkpoints=state_checkpoints,
         out=out,
@@ -338,11 +340,13 @@ def _paged_chunk_state_forward(
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
     commit_boundary: bool = False,
+    raw_inputs: RawInputs | None = None,
 ) -> torch.Tensor:
     """Advance selected state-cache slots with the paged warpdrive KDA forward, storing into
     ``out`` when the kernels run in its dtype, else into a fresh compact output in the kernels'
-    dtype (FP32 Q/K/V compute in BF16)."""
-    q, k, value, gate, beta = cast_to_kernel_dtypes(q, k, value, gate, beta)
+    dtype (FP32 Q/K/V compute in BF16). Raw inputs are never cast."""
+    if raw_inputs is None:
+        q, k, value, gate, beta = cast_to_kernel_dtypes(q, k, value, gate, beta)
     output = out if out is not None and out.dtype == value.dtype else value.new_empty(value.shape)
     rows = output
     if cu_seqlens is None:
@@ -366,6 +370,7 @@ def _paged_chunk_state_forward(
         *state_checkpoint_op_args(state_checkpoints),
         device_plan,
         commit_boundary,
+        *(raw_inputs or ()),
     )
     return output
 

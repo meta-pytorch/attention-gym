@@ -459,8 +459,9 @@ architecture. The backward
 reduces the `A_log` and `dt_bias` gradients in FP32 from per-block partials, so they are
 deterministic. The Triton bounded backward evaluates `sigmoid'(x)` as `e / (1 + e)^2` with
 `e = exp(-|x|)`, so saturated logits keep gradients that `s * (1 - s)` would cancel to zero. The
-decode kernels (`recurrent_kda_decode`, `recurrent_gdn_decode`) evaluate the same transforms
-in-kernel from the raw projections and do not call this operation. Unbounded softplus gates
+decode kernels (`recurrent_kda_decode`, `recurrent_gdn_decode`), and `paged_chunk_kda` with
+`raw_inputs`, evaluate the same transforms in-kernel from the raw projections and do not call
+this operation. Unbounded softplus gates
 exceed the finite range some fused chunk-KDA schedules assume; keep per-channel softplus
 gates for backends that document support for it.
 
@@ -830,7 +831,8 @@ channel-major post-convolution QKV (`[Q for all heads | K for all heads | V for 
 heads]`), raw gate and beta projections, and a paged state cache. Q/K normalization,
 gate activation, beta sigmoid, recurrence, output, and state-cache update run in one
 Triton kernel. Callers may provide a stable output buffer for allocation-free CUDA
-Graph replay.
+Graph replay. For prefill, `paged_chunk_kda` applies the same transforms to separate projections with
+`raw_inputs=RawInputs(A_log, dt_bias, lower_bound)`, bit-identical to preparing them first.
 
 ### Replay-backed chunk decode
 
@@ -1080,6 +1082,8 @@ Paged chunk and replay execution use `True`.
 ::: attn_gym.linear.chunk_kda
 
 ::: attn_gym.linear.paged_chunk_kda
+
+::: attn_gym.linear.RawInputs
 
 ::: attn_gym.linear.recurrent_kda
 

@@ -8,6 +8,7 @@ from typing import Any
 import cutlass
 from cutlass import cute
 
+from attn_gym.linear.types import RawInputs
 from attn_gym.warpdrive.cache import make_fake_compact_tensor, make_fake_strided_tensor
 
 from ..common import WORK_ITEM_FIELDS
@@ -49,6 +50,15 @@ def make_packed_operand_signature(dtype: Any, rank: int, *, assumed_align: int =
 def token_rows(operand: cute.Tensor) -> cute.Tensor:
     """The ``[T, ...]`` rows of a ``[1, T, ...]`` operand, inside a ``@cute.jit`` host."""
     return operand[(0,) + (None,) * (cute.rank(operand) - 1)]
+
+
+def make_raw_inputs_signature(bias_rank: int) -> RawInputs:
+    """Gate parameters with ``dt_bias`` shaped ``[H]`` (rank 1, GDN) or ``[H, D]`` (rank 2, KDA)."""
+    bias_shape = tuple(cute.sym_int() for _ in range(bias_rank))
+    A_log, dt_bias = (
+        make_fake_compact_tensor(cutlass.Float32, shape, assumed_align=4) for shape in (bias_shape[:1], bias_shape)
+    )
+    return RawInputs(A_log, dt_bias, cutlass.Float32(0))
 
 
 def work_items_signature(rows: Any):

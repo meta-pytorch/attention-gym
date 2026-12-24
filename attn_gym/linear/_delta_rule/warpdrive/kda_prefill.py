@@ -4,8 +4,8 @@
 # Derived from cudnn-frontend v1.30.0 (python/cudnn/linear_attention/frost/kernel/
 # kda_prefill_f16.py), rewritten by Attention Gym in 2026 on attn_gym.warpdrive roles and
 # channels with CuTeDSL 4.6.2 APIs: one TMA descriptor per tensor replaces the per-sequence
-# descriptor arrays, the natural-log gate is the only gate form, and the upstream periodic
-# checkpoints are omitted.
+# descriptor arrays, raw inputs (gate, beta and Q/K) are transformed as NOTE [Raw inputs] in
+# kda_common describes, and the upstream periodic checkpoints are omitted.
 
 """KDA chunked prefill forward (BT = 16, per-key-channel decay) for SM100.
 
@@ -61,6 +61,7 @@ from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from attn_gym.linear._delta_rule.wd_support import HEAD_DIMS, standalone_dtype
+from attn_gym.linear.types import RawInputs
 from attn_gym.warpdrive import (
     AFTER_FENCE_COVERED,
     BEFORE_FENCE_COVERED,
@@ -130,6 +131,7 @@ from .contract import tma_divisibility
 from .kda_common import (
     OperandDtypes,
     beta_residual,
+    beta_weight,
     box128,
     check_operand_dtypes,
     decay_fragment_offsets,
@@ -138,8 +140,10 @@ from .kda_common import (
     decay_tile,
     gate_fragment,
     gate_offset,
+    gate_params,
     gate_tile,
     invert_solve,
+    l2_normalize,
     lds_f32,
     lds_v4,
     load_gate_prefix,
@@ -268,6 +272,7 @@ class KdaPrefillParams:
     box_io: cute.ComposedLayout  # one 16 x 64 16-bit swizzled box
     box_g: cute.ComposedLayout  # one 16 x 128-byte gate box
     beta: cute.Tensor  # (token, head)
+    raw_inputs: RawInputs | None
     state_in: cute.Tensor | None  # (row, head, d_v, d_k)
     state_out: cute.Tensor | None
     checkpoints: CheckpointTensors | None
@@ -729,22 +734,26 @@ class KdaPrefill(WarpSpecialized):
         loads = (params.q_load, params.k_load, params.g_load, params.v_load)
         moves_rows = write_end > compute_start
         descs = segment_descriptors(loads, start + seqlen, head, moves_rows)
-        carry = Float32(0.0)
+        raw = params.raw_inputs is not None
+        # Past the sequence end K and V are zero, so a raw zero's weight of 1/2 does no harm.
+        zero = params.beta.element_type(0.0)
+        carry = zero
         token = compute_start * B_T + lane
         if lane < B_T and token < seqlen:
-            carry = params.beta[start + token, head_o].to(Float32)
+            carry = params.beta[start + token, head_o]
         # Load two epochs ahead of the odd inverse, then drain it before broadcasting a new row.
         lag = self.inverse_load_ahead
         for chunk in cutlass.range(compute_start, write_end + lag, 1, unroll=1):
             if cutlass.const_expr(not self.inverse_load_ahead) or chunk < write_end:
+                weight = beta_weight(carry, raw)
                 with beta_weights.produce() as bh:
                     bh.access(write=True, by="threads")
                     if lane < B_T:
-                        sts_f32(params.s_beta + bh.index * (B_T * 4) + 4 * lane, carry)
-                carry = Float32(0.0)
+                        sts_f32(params.s_beta + bh.index * (B_T * 4) + 4 * lane, weight)
+                carry = zero
                 token = (chunk + 1) * B_T + lane
                 if lane < B_T and token < seqlen:
-                    carry = params.beta[start + token, head_o].to(Float32)
+                    carry = params.beta[start + token, head_o]
                 rows = (start + chunk * B_T, cutlass.min(seqlen - chunk * B_T, B_T))
                 input_tiles = self.load_chunk(
                     params, input_tiles, rows, head_q, head_k, head_v, head_o, v_offset, descs
@@ -839,6 +848,7 @@ class KdaPrefill(WarpSpecialized):
             while tile < total:
                 batch, head_o, v_offset, _ws, write_end, compute_start, start, seqlen, _t = self.item(params, tile)
                 entry = self.item_entry(params, batch, head_o, v_offset, entry_row)
+                gate = gate_params(params.raw_inputs, head_o, channel)
                 row = (warp % 4) * (self.d_v // 4) + lane % (self.d_v // 4)
                 checkpoint = self.item_checkpoint(params, batch, start, seqlen, head_o, row + v_offset)
                 commit = self.item_commit(params, batch, start, seqlen, head_o, row + v_offset)
@@ -877,6 +887,7 @@ class KdaPrefill(WarpSpecialized):
                         (entry, starts, piece),
                         checkpoint,
                         commit,
+                        gate,
                     )
                 cum_base += n_local
                 next_work_item, tile = next_tile(next_work_item, skip_fence="before")
@@ -913,9 +924,10 @@ class KdaPrefill(WarpSpecialized):
         entry,
         checkpoint,
         commit,
+        gate,
     ):
         """One chunk; ``entry = (item entry, starts, piece)`` stores the left key half of the
-        state entering the chunk when piece ``piece`` starts there."""
+        state entering the chunk when piece ``piece`` starts there. ``gate`` comes from ``gate_params``."""
         io = self.io_dtype
         d_k = self.d_k
         dk_halves = d_k // 64
@@ -926,7 +938,7 @@ class KdaPrefill(WarpSpecialized):
         g_stage_bytes = d_k * B_T * (self.gate_dtype.width // 8)
         s_gate = params.s_g + rh.index * g_stage_bytes
         # ---- gate prefix scan (log2 domain), exp2 -------------------------------------------
-        g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath)
+        g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath, gate)
         if cutlass.const_expr(self.gate == "fp32"):
             s_ex = s_gate  # in place over this raw gate stage
         else:
@@ -957,6 +969,8 @@ class KdaPrefill(WarpSpecialized):
             raw_q += [lo, hi]
             lo, hi = f16x2_to_f32(k_words[i], dtype=io)
             raw_k += [lo, hi]
+        if cutlass.const_expr(params.raw_inputs is not None):
+            raw_q, raw_k = l2_normalize(raw_q, io), l2_normalize(raw_k, io)
         layout = gate_tile(d_k)
         exp_g = []
         for half in cutlass.range_constexpr(dk_halves):
@@ -1856,6 +1870,7 @@ class KdaPrefill(WarpSpecialized):
         box_io,
         box_g,
         beta,
+        raw_inputs,
         state_in,
         state_out,
         state_indices,
@@ -1886,6 +1901,7 @@ class KdaPrefill(WarpSpecialized):
             box_io=box_io,
             box_g=box_g,
             beta=beta,
+            raw_inputs=raw_inputs,
             state_in=state_in,
             state_out=state_out,
             checkpoints=checkpoints,
@@ -1922,7 +1938,7 @@ class KdaPrefill(WarpSpecialized):
         q: cute.Tensor,  # (tokens, q heads, d_k)
         k: cute.Tensor,  # (tokens, k heads, d_k)
         v: cute.Tensor,  # (tokens, v heads, d_v x tiles_per_head)
-        gate: cute.Tensor,  # (tokens, heads, d_k) natural-log decay
+        gate: cute.Tensor,  # (tokens, heads, d_k) natural-log decay, or raw with ``raw_inputs``
         beta: cute.Tensor,  # (tokens, heads)
         state_in: cute.Tensor | None,  # (rows, heads, d_v x tiles_per_head, d_k)
         o: cute.Tensor,  # (tokens, heads, d_v x tiles_per_head)
@@ -1940,6 +1956,7 @@ class KdaPrefill(WarpSpecialized):
         cu_seqlens: cute.Tensor | None = None,
         pieces: Int32 = 0,
         checkpoints: CheckpointTensors | None = None,
+        raw_inputs: RawInputs | None = None,
     ):
         """Launch on ``num_ctas`` CTAs (PDL); callable from another ``@cute.jit`` host such as
         a launch bundle, after a kernel that wrote ``work_items``/``work_count`` and zeroed
@@ -1994,6 +2011,7 @@ class KdaPrefill(WarpSpecialized):
             box_io,
             box_g,
             beta,
+            raw_inputs,
             state_in,
             state_out,
             state_indices,
