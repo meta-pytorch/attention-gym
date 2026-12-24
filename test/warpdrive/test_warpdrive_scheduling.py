@@ -1017,9 +1017,14 @@ GEMM_SHAPES = [
 def check_gemm(schedule, m, n, k, *, max_ctas=None, mapping=None, cluster=None, tile_n=None,
                reps=2):  # fmt: skip
     """``persistent_gemm`` against an fp32 reference; later launches reuse the self-resetting
-    atomic counter and must reproduce the first bitwise."""
+    atomic counter and must reproduce the first bitwise.
+
+    ``tile_n=None`` pins 224 (an odd subtile count) for one CTA pair and 256 otherwise, so the tile
+    counts here do not follow the GPU's SM count as the wrapper's default does."""
     from attn_gym.warpdrive.examples.persistent_gemm import persistent_gemm
 
+    if tile_n is None:
+        tile_n = 224 if cluster is not None and cluster.size == cluster.pair_size == 2 else 256
     torch.manual_seed(0)
     a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)

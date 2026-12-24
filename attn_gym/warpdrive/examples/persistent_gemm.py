@@ -9,7 +9,7 @@ Choose the schedule, mapping and cluster at construction::
     PersistentGemm(schedule=StaticPersistent())  # or OneShot(), AtomicPersistent()
     PersistentGemm(schedule=ClusterLaunchControl())  # or your own IndexSchedule
     PersistentGemm(mapping=Raster(swizzle=8))  # or your own WorkMap
-    PersistentGemm(cluster=CtaPair())  # 2-CTA: 256x224 MMA tiles, CtaGroup.TWO
+    PersistentGemm(cluster=CtaPair())  # 2-CTA: 256x256 MMA tiles, CtaGroup.TWO
     PersistentGemm(cluster=Cluster(2, 2, pair=True), tile_n=224)  # two pairs share A tiles
 
 With ``CtaPair``, the MMA tile is 256 x tile_n x 64. Each CTA loads 128 rows of A and
@@ -17,8 +17,9 @@ With ``CtaPair``, the MMA tile is 256 x tile_n x 64. Each CTA loads 128 rows of 
 its 128 x tile_n output from its own TMEM. ``cta="leader"`` is a no-op for one CTA.
 The cluster declaration and tile shapes determine the cross-CTA barriers.
 
-``default_tile_n`` is 224 for a CTA pair and 256 otherwise; see docs/warpdrive/examples.md
-for the benchmarks. Override it for the workload: tile width changes the number of work waves.
+No fixed ``tile_n`` suits every shape: it sets how evenly the tiles divide among the CTAs.
+``persistent_gemm`` picks it per call with ``balanced_tile_n``. Keep a choice like it when adapting
+this kernel; see docs/warpdrive/examples.md#choose-the-tile-width.
 
 Larger clusters run one MMA tile per pair (per CTA without pairs). Pairs along N share A:
 each CTA loads part of the shared tile and multicasts it with ``Tma(..., multicast="n")``.
@@ -72,18 +73,32 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 from attn_gym.warpdrive.compat import LayoutEnum
 from attn_gym.warpdrive.examples.gemm import check_gemm_args
 from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles, wrap_tma
+from attn_gym.warpdrive.scheduling import resident_ctas
 
 CTA_TILE_M, TILE_K = 128, 64  # per-CTA output rows and K step; tile N is a constructor argument
 EPI_TILE_NS = (16, 32, 64)  # TMA store box widths: 32 B to 128 B bf16 rows, up to the SW128 atom
+TILE_NS = (256, 224, 192, 160, 128)  # widths balanced_tile_n picks from: at most one compile each
+TILE_OVERHEAD_N = 16  # a tile's fixed cost in output columns, fitted to this kernel on a GB200
 MAX_C_STAGES = 8  # bounds the cp.async.bulk.wait_group immediate and epilogue SMEM
 PAST_EDGE = (
     "a ragged last cluster tile's extra MMA tiles fall past the edge, where TMA loads zeros and clips the stores"
 )
 
 
-def default_tile_n(cluster) -> int:
-    """Return the default tile width: 224 for one CTA pair, 256 otherwise."""
-    return 224 if cluster.size == cluster.pair_size == 2 else 256
+def balanced_tile_n(m: int, n: int, cluster, max_ctas: int, epi_tile_n: int = 32) -> int:
+    """Return the tile width that gives the busiest cluster the least work.
+
+    A persistent launch ends with its busiest cluster, which runs ``ceil(tiles / clusters)`` tiles.
+    Ties go to the widest tile.
+    """
+    clusters = max(1, max_ctas // cluster.size)
+    m_tiles = -(-m // (CTA_TILE_M * cluster.m))
+
+    def busiest(tile_n):
+        tiles = m_tiles * -(-n // (tile_n * cluster.n))
+        return -(-tiles // clusters) * (tile_n + TILE_OVERHEAD_N)
+
+    return min((w for w in TILE_NS if w % epi_tile_n == 0), key=busiest, default=TILE_NS[0])
 
 
 @cute.jit
@@ -241,7 +256,7 @@ class PersistentGemm(WarpSpecialized):
         acc_stages: int = 2,
         trace: bool = False,
         cluster=None,
-        tile_n: int | None = None,
+        tile_n: int = 256,
         c_stages: int = 2,
         epi_tile_n: int = 32,
         roles: dict[str, RoleConfig] | None = None,
@@ -251,9 +266,9 @@ class PersistentGemm(WarpSpecialized):
 
         ``ab_stages`` defaults to the depth that fills about 192 KB of SMEM.
         Two ``acc_stages`` overlap a tile's epilogue with the next mainloop.
-        ``tile_n`` defaults to ``default_tile_n(cluster)``. The epilogue uses ``c_stages``
-        SMEM buffers of ``128 x epi_tile_n``. ``roles`` overrides placement and register
-        budgets by role name (defaults: 40/40/160).
+        ``tile_n`` defaults to the widest tile; ``balanced_tile_n`` picks one for a shape. The
+        epilogue uses ``c_stages`` SMEM buffers of ``128 x epi_tile_n``. ``roles`` overrides
+        placement and register budgets by role name (defaults: 40/40/160).
 
         ``early_release`` returns the accumulator after the last subtile reaches registers,
         before its SMEM staging and TMA store. If false, release follows the last store issue.
@@ -262,8 +277,6 @@ class PersistentGemm(WarpSpecialized):
             raise ValueError(f"early_release must be a bool, got {early_release!r}")
         self.cluster = cluster or SingleCta()
         cs = self.cluster.pair_size  # CTAs per MMA
-        if tile_n is None:
-            tile_n = default_tile_n(self.cluster)
         if epi_tile_n not in EPI_TILE_NS:
             raise ValueError(f"epi_tile_n must be one of {EPI_TILE_NS}, got {epi_tile_n}")
         if tile_n % epi_tile_n or not 0 < tile_n <= 256:
@@ -559,7 +572,8 @@ def persistent_gemm(
     ``schedule`` defaults to ``StaticPersistent()``. ``max_ctas`` caps the grid in CTAs;
     by default it is the resident cluster capacity (the SM count for one CTA or a pair).
     ``CtaPair()`` runs 256 x ``tile_n`` MMA tiles; ``Cluster(2, 2, pair=True)`` runs two
-    pairs sharing A. ``tile_n`` defaults to 224 for one pair, 256 otherwise.
+    pairs sharing A. ``tile_n`` defaults to ``balanced_tile_n`` for the shape and grid; each width
+    compiles once. Pass it with a large ``ab_stages``, whose SMEM grows with the width.
     ``config`` accepts the other ``PersistentGemm`` options: ``ab_stages``, ``acc_stages``,
     ``c_stages``, ``epi_tile_n``, ``roles`` and ``early_release``.
     """
@@ -569,7 +583,9 @@ def persistent_gemm(
     if a.shape[1] == 0:  # no K tiles: the MMA would publish an unwritten accumulator
         return out.zero_()
     if tile_n is None:
-        tile_n = default_tile_n(cluster or SingleCta())
+        grid = cluster or SingleCta()
+        ctas = max_ctas or resident_ctas(a.device.index, grid.size)
+        tile_n = balanced_tile_n(*out.shape, grid, ctas, config.get("epi_tile_n", 32))
     op = PersistentGemm.get_or_build(schedule=schedule, mapping=mapping, cluster=cluster, tile_n=tile_n, **config)
     fn = compile_persistent_gemm(op)
     workspace, sms = op.work.launch_args(a.device)
