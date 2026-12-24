@@ -1,6 +1,8 @@
-"""``raw_inputs`` of the paged chunk calls (NOTE [Raw inputs] in ``kda_common``)."""
+"""``raw_inputs`` of the paged chunk calls (NOTE [Raw inputs] in ``kda_common``, NOTE [Raw GDN inputs] in ``gdn_raw``)."""
 
 from __future__ import annotations
+
+from functools import partial
 
 import pytest
 import torch
@@ -10,21 +12,26 @@ pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeD
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import RawInputs, StateCheckpoints, gate_transform, l2norm
-from attn_gym.linear._delta_rule.warpdrive.drivers import kda
+from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
 from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
+from attn_gym.linear.gdn.impl.warpdrive_ops import chunk_gdn_warpdrive_packed_fwd_paged_op
 from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_fwd_paged_op
 from attn_gym.testing import (
     assert_bitwise,
     cumulative_sequence_offsets,
     int32_tensor,
+    paged_chunk_reference,
     paged_operations,
     zero_replay_state,
 )
+from attn_gym.testing.kda import assert_matches_low_precision_reference, assert_relative_rms_within
 
 pytestmark = pytest.mark.skipif(not cuda_runs_sm100_kernels(), reason="warpdrive requires an SM100-family GPU")
 
-OPERATORS = {"kda": chunk_warpdrive_packed_fwd_paged_op}
-HEADS, KEY_HEADS = 4, {"kda": 4}
+OPERATORS = {"kda": chunk_warpdrive_packed_fwd_paged_op, "gdn": chunk_gdn_warpdrive_packed_fwd_paged_op}
+HEADS, KEY_HEADS = 4, {"kda": 4, "gdn": 2}
+# KDA is always exact and has no such option.
+ACCEPT_DIFFERENCE = {"kda": {}, "gdn": {"exact_raw_inputs": False}}
 # Null routes 0 and -1, fresh slots 2 and 1, an empty and a one-token sequence.
 LENGTHS = (17, 0, 64, 33, 100, 1, 330)
 ROUTES = (3, 2, 0, 5, -1, 1, 6)
@@ -64,7 +71,7 @@ def _pool(dim: int = 128) -> torch.Tensor:
 def _call(family, inputs, raw_inputs, pool, **kwargs) -> torch.Tensor:
     """The paged call; slot 7 receives the last sequence's state after 128 tokens."""
     paged, _ = paged_operations(family)
-    kwargs = {"kernel_options": {"backend": "warpdrive"}, **kwargs}
+    kwargs = {"kernel_options": {"backend": "warpdrive"}, **ACCEPT_DIFFERENCE[family], **kwargs}
     return paged(
         *inputs,
         pool,
@@ -103,6 +110,46 @@ def test_kda_equals_separately_prepared_inputs(monkeypatch, plan, dtype) -> None
     assert_bitwise((actual, pools[1]), (expected, pools[0]), "output and pool")
 
 
+# The two prefills, the chunk-factor pass and the piece summary, with keys as wide as values and wider.
+@pytest.mark.parametrize(("plan", "dim"), [("uncut", 64), ("split", 128), ("chain", 128)])
+@torch.no_grad()
+def test_gdn_matches_reference_on_prepared_inputs(monkeypatch, plan, dim) -> None:
+    """GDN never rounds normalized Q and K, so its bits differ from the separate call's."""
+    inputs, raw_inputs = _raw_layer("gdn", dim=dim)
+    q, k, v, gate, beta = (x.float() for x in inputs)
+    gate = gate_transform(gate, *raw_inputs[:2], kind="softplus", impl="reference")
+    prepared = (l2norm(q), l2norm(k), v, gate, beta.sigmoid())
+    # The reference runs the checkpointed prefix as one more sequence, from the same seed.
+    pool = _pool(dim)
+    pool[7] = pool[6]
+    states = pool.clone()
+    prefix = slice(TOKENS - LENGTHS[-1], TOKENS - LENGTHS[-1] + 128)
+    expected, _ = paged_chunk_reference(
+        partial(paged_operations("gdn")[1], impl="reference"),
+        tuple(torch.cat((x, x[:, prefix]), dim=1) for x in prepared),
+        cumulative_sequence_offsets((*LENGTHS, 128)),
+        states,
+        int32_tensor((*ROUTES, 7)),
+        torch.tensor((*RESUMED, True), device="cuda"),
+        {},
+    )
+    _force_plan(monkeypatch, gdn, plan)
+    _forbid_copies(monkeypatch)
+    output = _call("gdn", inputs, raw_inputs, pool)
+    for name, actual, want in (("output", output, expected[:, :TOKENS]), ("pool", pool, states)):
+        assert_matches_low_precision_reference(actual, want, want, name)
+        assert_relative_rms_within(actual, want, name, max_eps=0.7)
+
+
+@pytest.mark.parametrize("option", [{}, {"exact_raw_inputs": True}, {"exact_raw_inputs": None}], ids=str)
+def test_gdn_raises_unless_the_difference_is_accepted(option) -> None:
+    inputs, raw_inputs = _raw_layer("gdn")
+    pool, cu = _pool(), cumulative_sequence_offsets(LENGTHS)
+    with pytest.raises(ValueError, match=r"about 0\.5%.*Pass exact_raw_inputs=False"):
+        paged_operations("gdn")[0](*inputs, pool, int32_tensor(ROUTES), cu_seqlens=cu, raw_inputs=raw_inputs, **option)
+    assert_bitwise(pool, _pool(), "pool")
+
+
 @pytest.mark.parametrize("family", OPERATORS)
 @torch.no_grad()
 def test_compiled_call_with_strided_gate_parameters_matches_eager(family) -> None:
@@ -133,9 +180,12 @@ def test_operator_registration(family) -> None:
 # Requirements the operator owns: the public call, the raw operator and its fake share one check.
 MALFORMED = [
     ("kda", "have q's dtype", lambda x, raw: ((*x[:3], x[3].float(), x[4]), raw)),
-    ("kda", "have q's dtype", lambda x, raw: ((*x[:4], x[4].float()), raw)),
+    ("gdn", "have q's dtype", lambda x, raw: ((*x[:4], x[4].float()), raw)),
+    ("gdn", "must be bfloat16", lambda x, raw: (tuple(t.half() for t in x), raw)),
     ("kda", "dt_bias must be", lambda x, raw: (x, raw._replace(dt_bias=raw.dt_bias[:, 0]))),
+    ("gdn", "dt_bias must be", lambda x, raw: (x, raw._replace(dt_bias=raw.dt_bias[:, None]))),
     ("kda", "requires a real lower_bound", lambda x, raw: (x, raw._replace(lower_bound=None))),
+    ("gdn", "only to kind='bounded'", lambda x, raw: (x, raw._replace(lower_bound=-5.0))),
 ]
 
 

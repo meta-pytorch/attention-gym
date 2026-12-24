@@ -34,6 +34,7 @@ from attn_gym.linear.types import (
     RECURRENT_OPTION_SPEC,
     GDNDecodeKernelOptions,
     Impl,
+    RawInputs,
     RecurrentKernelOptions,
     ReplayState,
     SpecDecodeCheckpoints,
@@ -223,6 +224,8 @@ def paged_chunk_gdn(
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
+    raw_inputs: RawInputs | None = None,
+    exact_raw_inputs: bool = True,
 ) -> torch.Tensor:
     """Apply inference-only chunk GDN while advancing a paged state cache in place.
 
@@ -271,6 +274,12 @@ def paged_chunk_gdn(
             before any state moves. Rows past ``cu_seqlens[-1]`` are unspecified; null routes zero
             their rows. Warpdrive and replay (either backend) store into ``out`` directly; the
             fused backend without replay copies its result into it.
+        raw_inputs: Optional gate parameters. With them, ``q``, ``k``, ``gate`` and ``beta`` are all a layer's raw
+            BF16 projections, which the warpdrive kernels normalize and activate themselves;
+            ``lower_bound`` stays None. See :class:`attn_gym.linear.RawInputs`.
+        exact_raw_inputs: Whether ``raw_inputs`` must give the bits of a call on separately prepared inputs. GDN
+            has no kernel that does, so raw calls raise unless this is False, which accepts a relative difference
+            of about 0.5%. Ignored without ``raw_inputs``.
 
     Returns:
         The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
@@ -278,6 +287,12 @@ def paged_chunk_gdn(
     options = resolve_chunk_kernel_options(kernel_options, GDN_KERNEL_OPTION_SPEC, op_name="paged_chunk_gdn")
     if options["split_backward"] or options["split_forward"]:
         raise ValueError("split schedules are not supported by paged_chunk_gdn")
+    if raw_inputs is not None and exact_raw_inputs is not False:
+        raise ValueError(
+            "paged_chunk_gdn cannot match separately prepared inputs exactly with raw_inputs: outputs and states "
+            "differ by about 0.5% (relative). Pass exact_raw_inputs=False to accept that, or prepare the inputs "
+            "and leave raw_inputs out"
+        )
     backend = resolve_chunk_backend(options["backend"], q)
     warpdrive_operator = backend == "warpdrive" and replay_state is None
     validate_gdn_inputs(q, k, v, gate, beta, None, cu_seqlens, warpdrive_operator=warpdrive_operator)
@@ -295,9 +310,11 @@ def paged_chunk_gdn(
         replay_state=replay_state,
         out=out,
         warpdrive_operator=warpdrive_operator,
+        raw_inputs=raw_inputs,
     )
     scale = resolve_scale(scale, q.shape[-1])
-    gate, beta, _ = cast_to_kernel_dtypes(gate, beta, None)
+    if raw_inputs is None:
+        gate, beta, _ = cast_to_kernel_dtypes(gate, beta, None)
     if backend == "warpdrive":
         return warpdrive_paged_chunk_forward(
             q,
@@ -315,6 +332,7 @@ def paged_chunk_gdn(
             replay_state=replay_state,
             state_checkpoints=state_checkpoints,
             out=out,
+            raw_inputs=raw_inputs,
         )
     return fused_paged_chunk_forward(
         q,

@@ -18,6 +18,7 @@ classes; paged prefills and chain checkpoints need their bundles to exercise the
 from __future__ import annotations
 
 import importlib
+import itertools
 import re
 import warnings
 
@@ -525,10 +526,10 @@ GATE_MODULES = {"kda_prefill", "kda_prep", "kda_summary", "kda_recompute", "kda_
 BF16, FP32, I32 = cutlass.BFloat16, cutlass.Float32, cutlass.Int32
 
 
-def _gdn_paged(has_initial_state: bool, tiles_per_head: int, state_dtype=FP32, io_dtype=BF16) -> tuple:
-    """Paged GDN warmup-forward arguments: seed indices, natural-log gates, d 128."""
+def _gdn_paged(has_initial_state: bool, tiles_per_head: int, state_dtype=FP32, io_dtype=BF16, gate_dtype=FP32) -> tuple:
+    """Paged GDN warmup-forward arguments: seed indices, natural-log or raw gates, d 128."""
     states = (True, True, True, True, has_initial_state)
-    return (io_dtype, state_dtype, FP32, FP32, None, 152, *states, 128, 128, tiles_per_head, False)
+    return (io_dtype, state_dtype, gate_dtype, gate_dtype, None, 152, *states, 128, 128, tiles_per_head, False)
 
 
 def _kda_paged(paged_state: int, tiles_per_head: int, state_dtype=FP32) -> tuple:
@@ -580,6 +581,8 @@ BUNDLES = [
     ("kda_warmup_forward", _kda_paged(2, 1, BF16), {"state_align": 2}),
     ("kda_warmup_forward", _kda_paged(2, 2), {"state_align": 4}),
     ("kda_warmup_forward", _kda_paged(1, 2, BF16), {"state_align": 2}),
+    # Raw GDN projections, whose inverse norms add two channels. Raw KDA projections add none.
+    ("gdn_warmup_forward", _gdn_paged(True, 1, gate_dtype=BF16), {"raw_inputs": True}),
 ]
 
 
@@ -837,18 +840,40 @@ def test_dropped_audited_fence_fails(requires_blackwell, tmp_path):
         assert f"tmem_load: cg2 read {operand}" in failure
 
 
+@pytest.mark.parametrize("raw_inputs", [False, True])
 @pytest.mark.parametrize("cls", ["GdnPrefillCompute", "GdnPrefillGmem"])
-def test_gdn_prefill_v_requires_proxy_fence(requires_blackwell, cls):
+def test_gdn_prefill_v_requires_proxy_fence(requires_blackwell, cls, raw_inputs):
     """compute1 reads V with ldmatrix and the next TMA fill overwrites the stage: the ring derives
     the proxy fence, and the strict check rejects opting out of it."""
     from attn_gym.linear._delta_rule.warpdrive import gdn_prefill
     from attn_gym.warpdrive.protocol import ProtocolError
 
-    op = getattr(gdn_prefill, cls)("bf16", "fp32", 128, 128, 1, True, True, False, alias_check="strict")
+    args = ("bf16", "fp32", 128, 128, 1, True, True, False)
+    op = getattr(gdn_prefill, cls)(*args, raw_inputs=raw_inputs, alias_check="strict")
     assert op.v.release_fence == ("smem_async",)
     op.v.release_fence, op.v.release_fence_overridden = (), True
     with pytest.raises(ProtocolError, match="v release_fence none  missing fence"):
         gdn_prefill.compile_gdn_prefill.__wrapped__(op)
+
+
+@pytest.mark.parametrize(
+    "module,cls,args",
+    [
+        ("gdn_prefill", "GdnPrefillCompute", ("bf16", "fp32", 128, 128, 1, True, True, True)),
+        ("gdn_prefill", "GdnPrefillGmem", ("bf16", "fp32", 128, 128, 1, True, True, False)),
+        ("gdn_summary", "GdnSummary", ("bf16", 128, 128)),
+    ],
+)
+def test_raw_gdn_norm_reads_are_proxy_fenced(requires_blackwell, tmp_path, module, cls, args):
+    """Raw inputs read Q and K rows from stages that TMA refills. The strict check does not see these raw
+    reads, so check the PTX: a proxy fence follows each row's loads, before any barrier arrival."""
+    mod = importlib.import_module(f"{PACKAGE}.{module}")
+    ptx = _check(tmp_path, getattr(mod, COMPILE[module]), getattr(mod, cls)(*args, raw_inputs=True))
+    events = re.findall(r"ld\.shared\.v4\.b32|fence\.proxy\.async|mbarrier\.arrive", ptx)
+    runs = [(event, len(list(run))) for event, run in itertools.groupby(events)]
+    # One 128-column row is 16 loads; shorter runs are work items and gates.
+    following = [after for (event, count), (after, _) in itertools.pairwise(runs) if event[:2] == "ld" and count >= 16]
+    assert following and set(following) == {"fence.proxy.async"}
 
 
 def test_kda_bprop_dstate_requires_proxy_fence(requires_blackwell):
@@ -941,9 +966,10 @@ def test_chain_checkpoint_ptx_is_fenced(requires_blackwell, tmp_path, checkpoint
     _check(tmp_path, _compile_chain_forward, *args, checkpoint_dtype=checkpoint_dtype)
 
 
-@pytest.mark.parametrize("checkpoint_dtype", [None, FP32, BF16])
-def test_gdn_chain_checkpoint_ptx_is_fenced(requires_blackwell, tmp_path, checkpoint_dtype):
+@pytest.mark.parametrize("checkpoint_dtype,raw_inputs", [(None, False), (FP32, False), (BF16, False), (None, True)])
+def test_gdn_chain_checkpoint_ptx_is_fenced(requires_blackwell, tmp_path, checkpoint_dtype, raw_inputs):
     from attn_gym.linear._delta_rule.warpdrive.bundles.gdn_chain_forward import _compile_chain_forward
 
-    args = (BF16, FP32, FP32, FP32, FP32, FP32, 152, 128, 128, 16, False)
-    _check(tmp_path, _compile_chain_forward, *args, checkpoint_dtype=checkpoint_dtype)
+    gate = BF16 if raw_inputs else FP32
+    args = (BF16, FP32, FP32, gate, gate, FP32, 152, 128, 128, 16, False)
+    _check(tmp_path, _compile_chain_forward, *args, checkpoint_dtype=checkpoint_dtype, raw_inputs=raw_inputs)

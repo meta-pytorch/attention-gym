@@ -38,6 +38,7 @@ import cutlass
 from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
+from attn_gym.linear.types import RawInputs
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
@@ -45,7 +46,12 @@ from .. import gdn_prefill, gdn_summary, gdn_tinv, piece_chain
 from ..common import GDN_B_T as B_T
 from ..contract import floating_tensor_dtype, get_dtype
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
-from .tvm_ffi import make_counter_signature, make_dynamic_signature_tensor, work_items_signature
+from .tvm_ffi import (
+    make_counter_signature,
+    make_dynamic_signature_tensor,
+    make_raw_inputs_signature,
+    work_items_signature,
+)
 
 OPT_LEVEL = 2
 
@@ -93,6 +99,7 @@ def chain_forward_host(
     tma_slots: cute.Tensor,
     checkpoints: CheckpointTensors | None,
     checkpoint_routes: cute.Tensor | None,
+    raw_inputs: RawInputs | None,
     stream: cuda.CUstream,
 ) -> None:
     prefill_op, prefill_sms = prefill_cfg
@@ -132,6 +139,7 @@ def chain_forward_host(
         cutlass.Int32(tinv_sms),
         stream,
         emit_row_table=False,
+        raw_inputs=raw_inputs,
     )
     summary_cfg.launch(
         k,
@@ -144,6 +152,7 @@ def chain_forward_host(
         summary_count,
         tma_slots,
         stream,
+        raw_inputs=raw_inputs,
     )
     piece_chain.launch_state_chain(
         dim_v,
@@ -181,6 +190,7 @@ def chain_forward_host(
         stream,
         checkpoints=checkpoints,
         cu_seqlens=cu_seqlens,
+        raw_inputs=raw_inputs,
     )
 
 
@@ -199,6 +209,7 @@ def _compile_chain_forward(
     use_int64_offsets,
     checkpoint_dtype=None,
     commit_boundary: bool = False,
+    raw_inputs: bool = False,
 ):
     """Compile the chain forward launch for one static configuration (dtypes, heads-independent
     state presence, dims, chain rows, ``commit_boundary``, device target); every extent is symbolic.
@@ -215,8 +226,8 @@ def _compile_chain_forward(
         # The summary and prefill vector accesses need a compact, divisible inner mode.
         return make_fake_compact_tensor(state_dtype, (extent(), extent(), extent(), extent(divisibility=d_k)))
 
-    tinv_cfg = gdn_tinv.bundle_hook(io_dtype, d_k, num_sm)
-    summary_cfg = gdn_summary.bundle_hook(io_dtype, state_dtype, d_k, d_v)
+    tinv_cfg = gdn_tinv.bundle_hook(io_dtype, d_k, num_sm, raw_inputs)
+    summary_cfg = gdn_summary.bundle_hook(io_dtype, state_dtype, d_k, d_v, raw_inputs)
     prefill_cfg = gdn_prefill.bundle_hook(
         io_dtype,
         state_dtype,
@@ -228,6 +239,7 @@ def _compile_chain_forward(
         commit_boundary=commit_boundary,
         d_k=d_k,
         d_v=d_v,
+        raw_inputs=raw_inputs,
     )
     flags = (num_sm, d_k, d_v, chain_rows, use_int64_offsets)
     dtypes = (io_dtype, state_dtype, final_dtype, gate_dtype, beta_dtype, seed_dtype)
@@ -237,6 +249,8 @@ def _compile_chain_forward(
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
     if commit_boundary:
         name += "_commit"
+    if raw_inputs:
+        name += "_raw"
     return compile_tvm_ffi(
         chain_forward_host,
         tinv_cfg,
@@ -248,8 +262,7 @@ def _compile_chain_forward(
         *(cutlass.Int32(0) for _ in range(4)),
         cutlass.Float32(0),
         *(tensor(io_dtype, 3) for _ in range(3)),  # q, k, v
-        tensor(gate_dtype, 2),
-        tensor(beta_dtype, 2),
+        *(tensor(dtype, 2, assumed_align=dtype.width // 8) for dtype in (gate_dtype, beta_dtype)),
         tensor(io_dtype, 3),  # o
         int_vector(),  # cu_seqlens
         int_vector(),  # cu_pieces
@@ -273,6 +286,7 @@ def _compile_chain_forward(
         make_fake_tma_slots(extent()),
         make_checkpoint_signature(checkpoint_dtype, use_int64_offsets),
         make_counter_signature(cute.sym_int()) if checkpoint_dtype is not None else None,
+        make_raw_inputs_signature(1) if raw_inputs else None,
         name=name,
         opt_level=OPT_LEVEL,
     )
@@ -297,10 +311,12 @@ def build_chain_forward(
     num_sm,
     checkpoints=None,
     commit_boundary=False,
+    raw_inputs=None,
 ):
     """Return the compiled chain forward launch over the buffers of one plan: compiled (and
     persisted) once per static configuration (dtypes, dims, seed and final-state presence,
-    chain rows, device, the checkpoint pool's dtype and ``commit_boundary``). With validated
+    chain rows, device, the checkpoint pool's dtype, ``commit_boundary`` and the presence of
+    ``raw_inputs``, NOTE [Raw GDN inputs] in ``gdn_raw``). With validated
     ``checkpoints``, the piece that reaches an active route's selected prefix publishes it."""
     # The prefill fences its final TMEM state loads only when it stores the final state.
     if checkpoints is not None and final_state is None:
@@ -340,6 +356,7 @@ def build_chain_forward(
         use_int64_offsets,
         floating_tensor_dtype(pool),
         commit_boundary,
+        raw_inputs is not None,
     )
 
 
@@ -364,6 +381,7 @@ def run_chain_forward(
     scale: float,
     checkpoints=None,
     checkpoint_routes=None,
+    raw_inputs=None,
 ) -> None:
     """Replay the five chain-forward launches in one call on the current stream. Pass the
     build's ``checkpoints`` with the per-sequence ``checkpoint_routes`` (null routes never publish)."""
@@ -404,4 +422,5 @@ def run_chain_forward(
         tma_slots,
         checkpoints,
         checkpoint_routes,
+        raw_inputs,
     )

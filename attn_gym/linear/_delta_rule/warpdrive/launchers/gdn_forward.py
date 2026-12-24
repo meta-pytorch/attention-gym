@@ -13,6 +13,7 @@ from attn_gym._backends.arch import (
 from attn_gym._backends.device import on_tensor_device
 from attn_gym.linear._delta_rule.paged_state import PagedState
 from attn_gym.linear._delta_rule.warpdrive.drivers.gdn import gdn_forward
+from attn_gym.linear.types import RawInputs
 
 
 def validate_available(q: torch.Tensor) -> None:
@@ -39,6 +40,7 @@ def run_forward(
     device_plan: bool = False,
     entry_states: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    raw_inputs: RawInputs | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Launch one packed scalar-GDN forward of operands the registered operator checked
     (``check_packed_forward``) and normalized.
@@ -49,7 +51,8 @@ def run_forward(
     sequences; value tiles may split without changing a sequence's bits. ``device_plan`` lets a
     CUDA-graph capture choose the plan from the replayed lengths. ``entry_states``
     receives the piece states a chain backward reads (``gdn_forward``). ``out`` is an optional validated
-    ``[1, T, H, V]`` output (``paged_output_rows``), returned as given.
+    ``[1, T, H, V]`` output (``paged_output_rows``), returned as given. ``raw_inputs`` marks a paged
+    call's operands as raw.
     """
     paged_state = state if isinstance(state, PagedState) else None
     initial_state = paged_state.cache if paged_state is not None else state
@@ -73,6 +76,7 @@ def run_forward(
             device_plan=device_plan,
             entry_states=entry_states,
             out=out,
+            raw_inputs=raw_inputs,
         )
 
 
