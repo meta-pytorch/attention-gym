@@ -27,6 +27,7 @@ from attn_gym._backends.cute.utils import cute_dtype
 from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd import (
     _accumulate_row_sum,
     _launch_mla_fwd,
+    _load_clamped_index,
     _umma,
     _validate_and_allocate_mla_fwd,
     resolve_varlen_kv_span,
@@ -127,7 +128,12 @@ def _make_gather_atom(group, src, indices, layout):
     # only after checking a local index against its document/causal bound.
     shape = (src.shape[3], src.shape[0] * src.shape[1])
     data = cute.make_tensor(src.iterator, cute.make_layout(shape, stride=(1, src.stride[1])))
-    idx = cute.make_tensor(indices.iterator, cute.make_layout((src.shape[3], 64), stride=(0, 1)))
+    idx_ptr = (
+        cute.make_ptr(Int32, 0, cute.AddressSpace.gmem)
+        if const_expr(indices.element_type is Int64)
+        else indices.iterator
+    )
+    idx = cute.make_tensor(idx_ptr, cute.make_layout((src.shape[3], 64), stride=(0, 1)))
     cols = cute.size(layout, mode=[0, 1]) * cute.size(layout, mode=[2])
     dst = cute.composition(layout, cute.make_ordered_layout((cols, 64, 4), order=(1, 0, 2)))
     atom, _ = cpasync.make_tiled_tma_atom(
@@ -161,20 +167,28 @@ def _prefix_blocks(ids: cute.Tensor, probe: cutlass.Boolean) -> Int32:
     """Count descending 64-key epochs, retaining at least one complete 128-key group."""
     # One CLC warp scans up to eight groups per probe. Keep one group even
     # for an empty row: the first PV initializes O and the epilogue handles it.
-    groups = ids.shape[0] // 128
+    top_k = ids.shape[0]
+    groups = (top_k + 127) // 128
     scan = (groups > 1) & probe
     while scan:
         # Four lanes per group. Clamp lanes before the beginning of a short
-        # row to vector 0; duplicating low bits cannot change the last live lane.
-        vector = cutlass.max(groups * 4 - 32 + cute.arch.lane_idx(), 0)
-        keys = cute.make_rmem_tensor((32,), Int32)
-        cute.autovec_copy(cute.local_tile(ids, (32,), (vector,)), keys)
-        # The sign bit stays set iff every key is negative. A positive OOB
-        # index can only stop the scan early; the usual masks still apply.
-        sign = keys[0]
-        for j in cutlass.range_constexpr(1, 32):
-            sign &= keys[j]
-        live = cute.arch.vote_ballot_sync(sign >= 0)
+        # row to slot 0; duplicating low bits cannot change the last live lane.
+        base = cutlass.max(groups * 4 - 32 + cute.arch.lane_idx(), 0) * 32
+        # Any nonnegative key keeps the group live (slots >= top_k count as -1).
+        if const_expr(ids.element_type is Int64):
+            any_nonneg = cutlass.Boolean(False)
+            for j in cutlass.range_constexpr(32):
+                slot = base + j
+                if slot < top_k:
+                    any_nonneg = any_nonneg | (ids[slot] >= Int64(0))
+            live = cute.arch.vote_ballot_sync(any_nonneg)
+        else:
+            sign = Int32(-1)
+            for j in cutlass.range_constexpr(32):
+                slot = base + j
+                if slot < top_k:
+                    sign &= ids[slot]
+            live = cute.arch.vote_ballot_sync(sign >= 0)
         groups = cutlass.max(groups - Int32(cute.arch.clz(live)) // 4, 1)
         scan = (live == 0) & (groups > 1)
     return 2 * groups
@@ -228,18 +242,24 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         sink_dtype: type | None,
         store_bwd_stats: bool = False,
         delayed_rescale: bool = False,
+        aligned_indices: bool = True,
+        index_dtype: type = Int32,
     ):
         if delayed_rescale and (store_p or store_o_lo or store_bwd_stats):
             raise ValueError("delayed rescaling is inference-only")
         self.delayed_rescale = delayed_rescale
         if not 65 <= nheads <= 128:
             raise ValueError(f"expected 65 <= H <= 128, got {nheads}")
+        if index_dtype not in (Int32, Int64):
+            raise ValueError(f"expected Int32 or Int64 index_dtype, got {index_dtype}")
         self.nheads = nheads
         self.has_rope, self.causal, self.varlen = has_rope, causal, varlen
         self.store_p, self.store_o_lo = store_p, store_o_lo
         self.sink_dtype = None if sink_dtype is None else cute_dtype(sink_dtype).cute_type
         self.has_sink = self.sink_dtype is not None
         self.store_bwd_stats = bool(store_bwd_stats)
+        self.index_dtype = index_dtype
+        self.aligned_indices = bool(aligned_indices) and index_dtype is Int32
         # Saving a tape requires both halves to stay live through the paired TMA store.
         self.pstages = 2 if store_p else 1
         if store_p:
@@ -499,7 +519,22 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
 
     def _work_item(self, p, item):
         token, blocks, batch = item
-        return token, blocks if self.causal else p.indices.shape[2] // 64, batch
+        if const_expr(self.causal):
+            return token, blocks, batch
+        top_k = p.indices.shape[2]
+        count = 2 * ((top_k + 127) // 128) if const_expr(self.store_p) else (top_k + 63) // 64
+        return token, count, batch
+
+    @cute.jit
+    def _load_warp_indices(self, ids: cute.Tensor, tile16: Int32, limit: Int32):
+        idx = cute.make_rmem_tensor((16,), Int32)
+        if const_expr(self.aligned_indices):
+            cute.autovec_copy(cute.local_tile(ids, (16,), (tile16,)), idx)
+        else:
+            base = Int64(tile16) * Int64(16)
+            for i in cutlass.range_constexpr(16):
+                idx[i] = _load_clamped_index(ids, base + Int64(i), limit)
+        return idx
 
     @role(11, regs=112)
     @cute.jit
@@ -514,8 +549,13 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                 with bitmask.produce() as bm:
                     bits = bm.view(write=True)
                     for word in cutlass.range_constexpr(2):
-                        key = ids[block * 64 + word * 32 + me.lane]
-                        ballot = cute.arch.vote_ballot_sync((key >= 0) & (key < limit))
+                        if const_expr(self.aligned_indices):
+                            key = ids[block * 64 + word * 32 + me.lane]
+                            valid = (key >= Int32(0)) & (key < limit)
+                        else:
+                            slot = Int64(block * 64 + word * 32 + me.lane)
+                            valid = _load_clamped_index(ids, slot, limit) >= Int32(0)
+                        ballot = cute.arch.vote_ballot_sync(valid)
                         if me.lane == word:
                             bits[word] = ballot
             work.advance()
@@ -564,8 +604,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             ids = p.indices[Int64(batch), Int64(token), None]
             for step in cutlass.range(blocks, unroll=1):
                 block = blocks - 1 - step
-                idx = cute.make_rmem_tensor((16,), Int32)
-                cute.autovec_copy(cute.local_tile(ids, (16,), (4 * block,)), idx)
+                idx = self._load_warp_indices(ids, 4 * block, limit)
                 with (
                     unchecked(
                         "tma",
@@ -594,8 +633,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
             ids = p.indices[Int64(batch), Int64(token), None]
             for step in cutlass.range(blocks, unroll=1):
                 block = blocks - 1 - step
-                idx = cute.make_rmem_tensor((16,), Int32)
-                cute.autovec_copy(cute.local_tile(ids, (16,), (4 * block + me.warp + 1,)), idx)
+                idx = self._load_warp_indices(ids, 4 * block + me.warp + 1, limit)
                 stage = epoch & 3
                 cute.arch.mbarrier_wait(kv_bar + 4 + stage, (epoch >> 2) ^ 1)
                 self._issue_gather_boxes(
@@ -685,7 +723,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
                     for step in cutlass.range(blocks - 1, unroll=1):
                         s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
                         po, kv = self._values(p, po, kv, tmem, prob, vt, step != 0)
-                    po, kv = self._values(p, po, kv, tmem, prob, vt, True)
+                    po, kv = self._values(p, po, kv, tmem, prob, vt, blocks != 1)
             else:
                 for g in cutlass.range(blocks // 2, unroll=1):
                     s, cursor = self._score(p, s, kv, cursor, tmem, q, qr_frag, v, k)
@@ -941,7 +979,7 @@ class SparseMlaFwdGather4Kernel(WarpSpecialized):
         # Correction warps fill only the skipped suffix; TMA stores the disjoint prefix.
         zeros = cute.make_rmem_tensor((16,), BFloat16)
         zeros.fill(BFloat16(0.0))
-        for group in cutlass.range(groups, p.indices.shape[2] // 128, unroll=1):
+        for group in cutlass.range(groups, (p.indices.shape[2] + 127) // 128, unroll=1):
             for i in cutlass.range_constexpr(4):
                 head = self.cluster.rank() * 64 + i * 16 + tid // 8
                 if head < self.nheads:
@@ -1133,7 +1171,8 @@ def compile_sparse_mla_fwd_gather4(op: SparseMlaFwdGather4Kernel):
     """Compile once per protocol, not per batch, sequence length, or gather length."""
     target = get_compile_target()
     b, sq, sk = cute.sym_int(), cute.sym_int(), cute.sym_int()
-    top_k = cute.sym_int(divisibility=128)
+    top_k = cute.sym_int(divisibility=128) if op.aligned_indices else cute.sym_int()
+    p_width = top_k if op.aligned_indices else cute.sym_int(divisibility=128)
     h = op.nheads
 
     def aligned(shape):
@@ -1150,7 +1189,7 @@ def compile_sparse_mla_fwd_gather4(op: SparseMlaFwdGather4Kernel):
         op,
         aligned(qo),
         aligned(kv),
-        make_fake_strided_tensor(Int32, (b, sq, top_k), stride_divisibility=8),
+        make_fake_strided_tensor(op.index_dtype, (b, sq, top_k), stride_divisibility=8 if op.aligned_indices else 1),
         aligned((b, sq, h, 64)) if op.has_rope else None,
         aligned((b, sk, 1, 64)) if op.has_rope else None,
         cu,
@@ -1158,7 +1197,7 @@ def compile_sparse_mla_fwd_gather4(op: SparseMlaFwdGather4Kernel):
         make_fake_strided_tensor(op.sink_dtype, (h,), contiguous_dim=None) if op.has_sink else None,
         output(qo),
         make_fake_strided_tensor(Float32, (b, sq, h)),
-        output((b, sq, h, top_k)) if op.store_p else None,
+        output((b, sq, h, p_width)) if op.store_p else None,
         make_fake_strided_tensor(Float32, (b, sq, cute.sym_int(), h)) if op.store_p else None,
         output(qo) if op.store_o_lo else None,
         make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
@@ -1176,16 +1215,18 @@ def supports_gather4_mla_fwd(
 ) -> bool:
     """Check extra gather4 layout requirements without reading device data.
 
-    Index loads use 32-byte vectors. Both KV maps flatten batch and token into
-    a signed int32 row coordinate with a single row pitch. The common launcher
-    separately validates the BF16 operands and allocates contiguous P.
+    Aligned multiples-of-128 int32 index rows use 32-byte vector loads; other
+    unit-stride int32/int64 index layouts use bounded scalar loads. Both KV maps
+    flatten batch and token into a signed int32 row coordinate with a single row
+    pitch. The common launcher separately validates the BF16 operands and allocates
+    128-padded contiguous P.
     """
     if not GATHER4_AVAILABLE:
         return False
     rank = 3 if varlen else 4
-    if kv_indices.ndim != rank - 1 or kv_indices.dtype != torch.int32 or kv_indices.stride(-1) != 1:
+    if kv_indices.ndim != rank - 1 or kv_indices.dtype not in (torch.int32, torch.int64) or kv_indices.stride(-1) != 1:
         return False
-    if kv_indices.data_ptr() % 32 or any(s % 8 for s in kv_indices.stride()[:-1]):
+    if not 0 < kv_indices.shape[-1] <= 2**31 - 128:
         return False
     if kv_latent.ndim != rank or math.prod(kv_latent.shape[:-2]) > 2**31 - 1:
         return False
@@ -1240,7 +1281,6 @@ def sparse_mla_fwd_gather4(
         bwd_max=bwd_max,
         bwd_inv_sum=bwd_inv_sum,
         max_heads=128,
-        allow_int64_indices=False,
         fn_name="sparse_mla_fwd_gather4",
     )
     if h < 65:
@@ -1248,9 +1288,22 @@ def sparse_mla_fwd_gather4(
     if empty:
         return result
     if not supports_gather4_mla_fwd(kv_latent, k_rope, kv_indices, varlen=varlen):
-        raise ValueError("gather4 requires 32-byte aligned index rows and uniformly pitched int32-addressable KV rows")
+        raise ValueError(
+            "gather4 requires unit-stride int32/int64 index rows and uniformly pitched int32-addressable KV rows"
+        )
     target = detect_cuda_compile_target(q_latent.device.index)
     sink_type = None if attention_sink is None else cute_dtype(attention_sink.dtype).cute_type
+    aligned_indices = (
+        kv_indices.dtype == torch.int32
+        and kv_indices.shape[-1] % 128 == 0
+        and kv_indices.data_ptr() % 32 == 0
+        and all(s % 8 == 0 for s in kv_indices.stride()[:-1])
+    )
+    extra_kwargs = {}
+    if not aligned_indices:
+        extra_kwargs["aligned_indices"] = False
+    if kv_indices.dtype == torch.int64:
+        extra_kwargs["index_dtype"] = Int64
     op = SparseMlaFwdGather4Kernel.get_or_build(
         h,
         q_rope is not None,
@@ -1262,6 +1315,7 @@ def sparse_mla_fwd_gather4(
         store_bwd_stats=bwd_max is not None,
         delayed_rescale=not low and bwd_max is None and rescale_threshold > 0.0,
         checked=checked,
+        **extra_kwargs,
     )
     with compile_target_scope(target):
         kernel = compile_sparse_mla_fwd_gather4(op)

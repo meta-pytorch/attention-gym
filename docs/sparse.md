@@ -490,7 +490,7 @@ backends. Selection itself remains nondifferentiable.
 **CuTe inference rescaling.** `kernel_options={"rescale_threshold": 6.0}` is the default,
 matching FlashMLA. The threshold `T` is a finite, nonnegative float64-range number
 (`0.0 <= T <= sys.float_info.max`) in log₂ units. On eligible MLA inference calls (`1 <= H <= 64` on the 1-CTA kernel, and `65 <= H <= 128` on
-gather4 with CuTeDSL 4.8+, uniformly pitched KV, and aligned index rows), two numerical
+gather4 with CuTeDSL 4.8+, uniformly pitched KV, and unit-stride index rows), two numerical
 changes apply relative to the sequential two-CTA inference schedule:
 
 1. **Dual-partial QK reduction:** the single-gather schedule sums two 256-wide partial dot
@@ -521,8 +521,7 @@ stable per-occurrence reduction (building an on-device inverse index and collaps
 1024-occurrence runs of the same key before final summation) for eligible fixed-length sparse
 inputs within the 16 GiB gradient-scratch cap, and per-worker private-slice reduction
 otherwise — and automatically chunks the transient BF16 `dS` workspace to `<= 4 GiB` (with a
-one-token floor) across query tokens and batches on long sequences (leaving occurrence-eligible
-inputs single-chunk, and capping coexisting token-chunked `dV`+`dK` deterministic partials so
+one-token floor) across query tokens and batches on long sequences (falling back to private-slice reduction when auto-chunking activates, and capping coexisting token-chunked `dV`+`dK` deterministic partials so
 peak `dS`+gradient scratch never exceeds the unchunked path), while Triton switches to pinned configurations and output-owned sparse reduction.
 The Triton kernels autotune by default, and their candidates differ in floating-point order,
 so the winner picked by timing decides the output bits. Deterministic algorithms, or

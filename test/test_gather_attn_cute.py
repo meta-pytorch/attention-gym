@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
-from attn_gym.sparse.gather_attn import AuxRequest, Impl, gather_attn
+from attn_gym.sparse.gather_attn import AuxRequest, Impl, RopePair, gather_attn
 from attn_gym.testing.gather_attn import (
     as_fp64,
     assert_matches_low_precision_eager,
@@ -559,3 +559,342 @@ def test_cute_extreme_tied_sink_matches_fp64(heads, bwd_recompute_p):
     dkv64, dsink64 = torch.autograd.grad(out64, (kv64, sink64), torch.ones_like(out64))
     torch.testing.assert_close(dkv.double(), dkv64, atol=0.0, rtol=2e-2)
     torch.testing.assert_close(dsink.double(), dsink64, atol=0.0, rtol=2e-2)
+
+
+@pytest.mark.parametrize("topk", [1, 32, 64, 65, 128])
+@pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64], ids=["int32", "int64"])
+@pytest.mark.parametrize("packed", [False, True], ids=["unpacked", "packed"])
+def test_cute_raw_indices_no_window_matches_reference(topk, idx_dtype, packed):
+    """No-window CuTe reads raw kv_indices across top-k widths, dtypes, duplicates, -1 and OOB."""
+    _skip_no_sm100()
+    torch.manual_seed(topk * 17 + (1 if idx_dtype == torch.int64 else 0) + (3 if packed else 0))
+    device = torch.device("cuda")
+    heads = 65 if topk in (32, 65) else 16
+    batch = 1 if packed else 2
+    sq, sk = (9, 13) if packed else (5, 11)
+    cu_q = torch.tensor([0, 4, 9], device=device, dtype=torch.int32) if packed else None
+    cu_k = torch.tensor([0, 6, 13], device=device, dtype=torch.int32) if packed else None
+    q = torch.randn((batch, heads, sq, 512), device=device, dtype=torch.bfloat16) * 0.25
+    qr = torch.randn((batch, heads, sq, 64), device=device, dtype=torch.bfloat16) * 0.25
+    kv = torch.randn((batch, 1, sk, 512), device=device, dtype=torch.bfloat16) * 0.25
+    kr = torch.randn((batch, 1, sk, 64), device=device, dtype=torch.bfloat16) * 0.25
+    sink = torch.randn((heads,), device=device, dtype=torch.float32) * 0.5
+    # Populate valid keys, duplicates, -1, positive OOB (past doc KV len), and int64-only OOB.
+    ids = torch.randint(-2, sk + 4, (batch, sq, topk), device=device, dtype=idx_dtype)
+    if topk >= 2:
+        ids[..., 0] = 1
+        ids[..., 1] = 1  # duplicate
+    if topk >= 4:
+        ids[..., 2] = -1
+        ids[..., 3] = (1 << 32) + 1 if idx_dtype == torch.int64 else sk + 7
+    if topk >= 5 and idx_dtype == torch.int64:
+        ids[..., 4] = -(1 << 33)
+    ids[:, -1, :] = -1  # all-invalid row
+    scale = (512 + 64) ** -0.5
+
+    q64, qr64, kv64, kr64, s64 = [t.double().requires_grad_(True) for t in (q, qr, kv, kr, sink)]
+    ref_out, ref_aux = gather_attn(
+        RopePair(q64, qr64),
+        None,
+        RopePair(kv64, kr64),
+        ids,
+        s64,
+        sliding_window_size=0,
+        cu_seqlens=cu_q,
+        cu_seqlens_k=cu_k,
+        scale=scale,
+        impl=Impl.REFERENCE,
+        return_aux=AuxRequest(lse=True),
+    )
+    grad = torch.randn_like(q)
+    ref_grads = torch.autograd.grad(ref_out, (q64, qr64, kv64, kr64, s64), grad.double())
+
+    for recompute in (True, False):
+        q_t, qr_t, kv_t, kr_t, s_t = [t.clone().requires_grad_(True) for t in (q, qr, kv, kr, sink)]
+        out, aux = gather_attn(
+            RopePair(q_t, qr_t),
+            None,
+            RopePair(kv_t, kr_t),
+            ids,
+            s_t,
+            sliding_window_size=0,
+            cu_seqlens=cu_q,
+            cu_seqlens_k=cu_k,
+            scale=scale,
+            kernel_options={"backend": "cute", "bwd_recompute_p": recompute},
+            return_aux=AuxRequest(lse=True),
+        )
+        assert_numerics(out, ref_out, f"out k={topk} {idx_dtype} packed={packed} recompute={recompute}")
+        torch.testing.assert_close(aux.lse.double(), ref_aux.lse, atol=2e-3, rtol=2e-3)
+        grads = torch.autograd.grad(out, (q_t, qr_t, kv_t, kr_t, s_t), grad)
+        for name, got, want in zip(("dQ", "dQr", "dKV", "dKr", "dSink"), grads, ref_grads, strict=True):
+            assert_numerics(got, want, f"{name} k={topk} {idx_dtype} packed={packed} recompute={recompute}")
+
+
+def test_cute_raw_indices_strided_packed_tail_and_opcheck():
+    """Honor strided kv_indices, isolate NaN packed capacity tails, and satisfy opcheck."""
+    from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_bwd_op, _gather_attn_fwd_op
+
+    _skip_no_sm100()
+    torch.manual_seed(404)
+    device = torch.device("cuda")
+    # 1. Strided kv_indices: non-contiguous outer strides, non-unit inner stride, and singleton K=1 stride 2.
+    q = torch.randn((2, 16, 4, 512), device=device, dtype=torch.bfloat16) * 0.25
+    kv = torch.randn((2, 1, 10, 512), device=device, dtype=torch.bfloat16) * 0.25
+    base_outer = torch.randint(-1, 12, (4, 2, 33), device=device, dtype=torch.int32).transpose(0, 1)
+    base_inner = torch.randint(-1, 12, (2, 4, 66), device=device, dtype=torch.int64)[:, :, ::2]
+    base_singleton = torch.randint(-1, 12, (2, 4, 1), device=device, dtype=torch.int32)[..., ::2]
+    assert not base_outer.is_contiguous() and base_outer.stride(-1) == 1
+    assert base_inner.stride(-1) == 2
+    assert base_singleton.is_contiguous() and base_singleton.stride(-1) == 2
+    grad = torch.randn_like(q)
+    sink = torch.randn((16,), device=device, dtype=torch.float32) * 0.5
+    for label, ids in (
+        ("outer_strided", base_outer),
+        ("inner_strided", base_inner),
+        ("singleton_strided", base_singleton),
+    ):
+        q64, kv64, s64 = (
+            q.double().requires_grad_(True),
+            kv.double().requires_grad_(True),
+            sink.double().requires_grad_(True),
+        )
+        ref = gather_attn(q64, None, kv64, ids, s64, sliding_window_size=0, impl=Impl.REFERENCE)
+        ref_dq, ref_dkv, ref_ds = torch.autograd.grad(ref, (q64, kv64, s64), grad.double())
+        q_t, kv_t, s_t = (
+            q.clone().requires_grad_(True),
+            kv.clone().requires_grad_(True),
+            sink.clone().requires_grad_(True),
+        )
+        out = gather_attn(q_t, None, kv_t, ids, s_t, sliding_window_size=0, kernel_options={"backend": "cute"})
+        dq, dkv, ds = torch.autograd.grad(out, (q_t, kv_t, s_t), grad)
+        assert_numerics(out, ref, f"{label} out")
+        assert_numerics(dq, ref_dq, f"{label} dQ")
+        assert_numerics(dkv, ref_dkv, f"{label} dKV")
+        assert_numerics(ds, ref_ds, f"{label} dSink")
+
+    # 2. Packed inactive capacity tail filled with NaN must never contaminate live docs or dSink.
+    qp = torch.randn((1, 16, 8, 512), device=device, dtype=torch.bfloat16) * 0.25
+    kvp = torch.randn((1, 1, 12, 512), device=device, dtype=torch.bfloat16) * 0.25
+    qp[:, :, 6:] = float("nan")
+    kvp[:, :, 9:] = float("nan")
+    sinkp = torch.randn((16,), device=device, dtype=torch.float32) * 0.5
+    cu_q = torch.tensor([0, 3, 6], device=device, dtype=torch.int32)
+    cu_k = torch.tensor([0, 4, 9], device=device, dtype=torch.int32)
+    idsp = torch.randint(-1, 10, (1, 8, 65), device=device, dtype=torch.int64)
+    idsp[:, 6:, :] = 0  # would read NaN tail if dummy trailing doc were appended
+    qp64, kvp64, sp64 = [t.double().requires_grad_(True) for t in (qp, kvp, sinkp)]
+    ref_p, ref_aux_p = gather_attn(
+        qp64,
+        None,
+        kvp64,
+        idsp,
+        sp64,
+        sliding_window_size=0,
+        cu_seqlens=cu_q,
+        cu_seqlens_k=cu_k,
+        impl=Impl.REFERENCE,
+        return_aux=AuxRequest(lse=True),
+    )
+    gp = torch.randn_like(qp[:, :, :6])
+    ref_p_grads = torch.autograd.grad(ref_p[:, :, :6], (qp64, kvp64, sp64), gp.double())
+    qpt, kvpt, spt = [t.clone().requires_grad_(True) for t in (qp, kvp, sinkp)]
+    out_p, aux_p = gather_attn(
+        qpt,
+        None,
+        kvpt,
+        idsp,
+        spt,
+        sliding_window_size=0,
+        cu_seqlens=cu_q,
+        cu_seqlens_k=cu_k,
+        kernel_options={"backend": "cute"},
+        return_aux=AuxRequest(lse=True),
+    )
+    p_grads = torch.autograd.grad(out_p[:, :, :6], (qpt, kvpt, spt), gp)
+    assert_numerics(out_p[:, :, :6], ref_p[:, :, :6], "packed tail out")
+    torch.testing.assert_close(aux_p.lse[:, :, :6].double(), ref_aux_p.lse[:, :, :6], atol=2e-3, rtol=2e-3)
+    assert_numerics(p_grads[0][:, :, :6], ref_p_grads[0][:, :, :6], "packed tail dQ")
+    assert_numerics(p_grads[1][:, :, :9], ref_p_grads[1][:, :, :9], "packed tail dKV")
+    assert_numerics(p_grads[2], ref_p_grads[2], "packed tail dSink")
+
+    # 3. opcheck for no-window CuTe with non-128 top-k and int64 indices (dense + packed, recompute + saved-P).
+    qp_clean = torch.randn((1, 16, 6, 512), device=device, dtype=torch.bfloat16) * 0.25
+    kvp_clean = torch.randn((1, 1, 9, 512), device=device, dtype=torch.bfloat16) * 0.25
+    idsp_clean = torch.randint(-1, 6, (1, 6, 65), device=device, dtype=torch.int64)
+    for packed_flag in (False, True):
+        cq = cu_q if packed_flag else None
+        ck = cu_k if packed_flag else None
+        for recompute in (True, False):
+            args = (qp_clean, kvp_clean, None, idsp_clean, sinkp, cq, ck, 0, True, 512**-0.5)
+            torch.library.opcheck(_gather_attn_fwd_op, (*args, False, "cute", recompute), {"autotune": False})
+            torch.library.opcheck(_gather_attn_fwd_op, (*args, True, "cute", recompute), {"autotune": False})
+            o_op, l_op, st_op = _gather_attn_fwd_op(*args, True, "cute", recompute, autotune=False)
+            assert st_op[1] is None and st_op[2] is None and st_op[3] is None
+            torch.library.opcheck(
+                _gather_attn_bwd_op,
+                (
+                    qp_clean,
+                    kvp_clean,
+                    None,
+                    idsp_clean,
+                    st_op,
+                    sinkp,
+                    cq,
+                    ck,
+                    o_op,
+                    l_op,
+                    torch.randn_like(o_op),
+                    0,
+                    True,
+                    512**-0.5,
+                    "cute",
+                    recompute,
+                ),
+                {"autotune": False},
+            )
+
+
+def test_cute_no_window_skips_triton_index_kernel(monkeypatch):
+    """No-window CuTe calls read kv_indices directly without launching build_gather_indices."""
+    _skip_no_sm100()
+    from torch.profiler import ProfilerActivity, profile
+
+    from attn_gym.sparse.gather_attn.impl import indices as indices_mod
+
+    device = torch.device("cuda")
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError("No-window CuTe gather_attn must not invoke the Triton index builder")
+
+    monkeypatch.setattr(indices_mod, "build_gather_indices", _forbid)
+    monkeypatch.setattr(indices_mod, "_build_gather_indices_kernel", _forbid)
+
+    for heads in (16, 65):
+        for topk in (32, 65):
+            for idx_dtype in (torch.int32, torch.int64):
+                for packed in (False, True):
+                    batch = 1 if packed else 2
+                    sq = 6 if packed else 2
+                    cu_q = torch.tensor([0, 3, 6], device=device, dtype=torch.int32) if packed else None
+                    cu_k = torch.tensor([0, 4, 8], device=device, dtype=torch.int32) if packed else None
+                    q = torch.randn((batch, heads, sq, 512), device=device, dtype=torch.bfloat16, requires_grad=True)
+                    kv = torch.randn((batch, 1, 8, 512), device=device, dtype=torch.bfloat16, requires_grad=True)
+                    ids = torch.randint(-1, 6, (batch, sq, topk), device=device, dtype=idx_dtype)
+                    for recompute in (True, False):
+                        out = gather_attn(
+                            q,
+                            None,
+                            kv,
+                            ids,
+                            sliding_window_size=0,
+                            cu_seqlens=cu_q,
+                            cu_seqlens_k=cu_k,
+                            kernel_options={"backend": "cute", "bwd_recompute_p": recompute},
+                        )
+                        torch.autograd.grad(out, (q, kv), torch.ones_like(out))
+
+    # Confirm via CUDA profiler that inference launches only the MLA kernel and no Triton index kernel.
+    with torch.inference_mode():
+        q_inf = torch.randn((4, 16, 1, 512), device=device, dtype=torch.bfloat16)
+        kv_inf = torch.randn((4, 1, 128, 512), device=device, dtype=torch.bfloat16)
+        ids_inf = torch.arange(32, device=device, dtype=torch.int32).expand(4, 1, 32).contiguous()
+        for _ in range(5):
+            gather_attn(q_inf, None, kv_inf, ids_inf, sliding_window_size=0, kernel_options={"backend": "cute"})
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            got_inf = gather_attn(
+                q_inf, None, kv_inf, ids_inf, sliding_window_size=0, kernel_options={"backend": "cute"}
+            )
+            torch.cuda.synchronize()
+        ref_inf = gather_attn(
+            q_inf.double(), None, kv_inf.double(), ids_inf, sliding_window_size=0, impl=Impl.REFERENCE
+        )
+        assert_numerics(got_inf, ref_inf, "profiler inference out")
+        kernels = [
+            e.name for e in prof.events() if e.device_type.name == "CUDA" and not e.name.lower().startswith("mem")
+        ]
+        assert not any("build_gather_indices" in name for name in kernels), kernels
+        assert len(kernels) == 1, kernels
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("heads", [16, 65])
+@pytest.mark.parametrize("topk", [1, 32, 65, 129])
+@pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64], ids=["int32", "int64"])
+def test_cute_no_window_inference_odd_and_single_blocks(heads, topk, idx_dtype):
+    """Inference exercises 1-block and odd-block 1-CTA and gather4 schedules for int32 and int64."""
+    _skip_no_sm100()
+    torch.manual_seed(heads * 31 + topk)
+    device = torch.device("cuda")
+    q = torch.randn((2, heads, 3, 512), device=device, dtype=torch.bfloat16) * 0.25
+    kv = torch.randn((2, 1, 19, 512), device=device, dtype=torch.bfloat16) * 0.25
+    ids = torch.randint(-2, 23, (2, 3, topk), device=device, dtype=idx_dtype)
+    if idx_dtype == torch.int64:
+        ids[:, 0, 0] = (1 << 32) + 1
+    ref, ref_aux = gather_attn(
+        q.double(), None, kv.double(), ids, sliding_window_size=0, impl=Impl.REFERENCE, return_aux=AuxRequest(lse=True)
+    )
+    got, got_aux = gather_attn(
+        q, None, kv, ids, sliding_window_size=0, kernel_options={"backend": "cute"}, return_aux=AuxRequest(lse=True)
+    )
+    assert_numerics(got, ref, f"inf H={heads} K={topk} {idx_dtype}")
+    torch.testing.assert_close(got_aux.lse.double(), ref_aux.lse, atol=2e-3, rtol=2e-3)
+
+
+def test_cute_deterministic_occurrence_partial_topk_and_int64(monkeypatch):
+    """Per-occurrence deterministic backward stays active for partial top-k and int64 indices."""
+    _skip_no_sm100()
+    from attn_gym.sparse.gather_attn.impl import warpdrive_mla_bwd as bwd_mod
+
+    torch.manual_seed(505)
+    device = torch.device("cuda")
+    calls = []
+    orig_reduce = bwd_mod.reduce_occurrences
+
+    def _spy_reduce(*args, **kwargs):
+        calls.append(True)
+        return orig_reduce(*args, **kwargs)
+
+    monkeypatch.setattr(bwd_mod, "reduce_occurrences", _spy_reduce)
+    was_det = torch.are_deterministic_algorithms_enabled()
+    was_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True, warn_only=False)
+    try:
+        q = torch.randn((1, 64, 2, 512), device=device, dtype=torch.bfloat16) * 0.2
+        qr = torch.randn((1, 64, 2, 64), device=device, dtype=torch.bfloat16) * 0.2
+        kv = torch.randn((1, 1, 8192, 512), device=device, dtype=torch.bfloat16) * 0.2
+        kr = torch.randn((1, 1, 8192, 64), device=device, dtype=torch.bfloat16) * 0.2
+        ids = torch.randint(-1, 8200, (1, 2, 32), device=device, dtype=torch.int64)
+        ids[0, 0, 0] = 7
+        ids[0, 0, 1] = 7
+        ids[0, 0, 2] = (1 << 32) + 7
+        scale = 576**-0.5
+        q64, qr64, kv64, kr64 = [t.double().requires_grad_(True) for t in (q, qr, kv, kr)]
+        ref = gather_attn(
+            RopePair(q64, qr64),
+            None,
+            RopePair(kv64, kr64),
+            ids,
+            sliding_window_size=0,
+            scale=scale,
+            impl=Impl.REFERENCE,
+        )
+        grad = torch.randn_like(q)
+        ref_grads = torch.autograd.grad(ref, (q64, qr64, kv64, kr64), grad.double())
+        qt, qrt, kvt, krt = [t.clone().requires_grad_(True) for t in (q, qr, kv, kr)]
+        out = gather_attn(
+            RopePair(qt, qrt),
+            None,
+            RopePair(kvt, krt),
+            ids,
+            sliding_window_size=0,
+            scale=scale,
+            kernel_options={"backend": "cute"},
+        )
+        grads = torch.autograd.grad(out, (qt, qrt, kvt, krt), grad)
+        assert len(calls) == 2  # dV and dK occurrence reductions
+        for name, got, want in zip(("dQ", "dQr", "dKV", "dKr"), grads, ref_grads, strict=True):
+            assert_numerics(got, want, f"occurrence {name}")
+    finally:
+        torch.use_deterministic_algorithms(was_det, warn_only=was_warn)
