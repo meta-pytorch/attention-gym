@@ -180,6 +180,7 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
         varlen: bool,
         deterministic: bool,
         has_bwd_stats: bool = False,
+        store_occurrences: bool = False,
     ):
         assert hdim in (0, 64), f"expected hdim in (0, 64), got {hdim}"
         assert hdimv == 512, f"expected hdimv == 512, got {hdimv}"
@@ -194,6 +195,9 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
         self.recompute_p = recompute_p
         self.varlen = varlen
         self.deterministic = deterministic
+        if store_occurrences and (deterministic or varlen or is_causal):
+            raise ValueError("Per-occurrence dV storage requires fixed-length, noncausal CLC")
+        self.store_occurrences = store_occurrences
         self.has_bwd_stats = bool(has_bwd_stats) and self.recompute_p
 
         self.has_rope = recompute_p and (hdim == 64)
@@ -203,7 +207,7 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
         self.num_hdimv_splits = 2
         self.pad_qheads = self.tile_m != nheads
         self.merged_dS = self.has_rope
-        self.fuse_dk_rope = self.has_rope and (self.tile_m == 64)
+        self.fuse_dk_rope = self.has_rope and (self.tile_m == 64) and not self.store_occurrences
         # At 128 heads, stream the B operand as 3 x 16 KiB rather than 2 x 32 KiB.
         # The remaining 16 KiB gives dV its own pair of 64x32 FP32 slabs; the loader
         # can refill dO without waiting for scatter. All 512 TMEM columns fit exactly.
@@ -225,6 +229,8 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
             # the control and gather warps to avoid sm_107a spills at -O3.
             if not self.recompute_p:
                 compute, epi, control, gather = 160, 136, 136, 80
+            elif self.store_occurrences:
+                compute, epi, control, gather = 224, 112, 88, 88
             elif self.deterministic and not self.has_rope:
                 # The causal no-RoPE path also needs control headroom on sm_107a.
                 compute, epi, control, gather = 224, 128, 80, 80
@@ -1728,30 +1734,33 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
             for n_block_group in cutlass.range(num_groups, unroll=1):
                 n_block = Int32(2) * n_block_group + cta_rank
 
-                rIdxTopK = cute.make_rmem_tensor((rows_per_thread,), Int32)
-                rDupInfo = cute.make_rmem_tensor((rows_per_thread,), Int32)
-                cta_has_dup = Int32(0)
-                if const_expr(self.deterministic):
-                    if tidx < Int32(self.tile_n):
-                        params.sEpiIdx[tidx] = mIndexTopk_cur[n_block * Int32(self.tile_n) + tidx]
-                    self.epi_bar.sync()
-                    cta_has_dup = build_smem_dup_chain(
-                        params.sEpiIdx,
-                        params.sEpiDupInfo,
-                        params.sEpiHasDup,
-                        self.tile_n,
-                        tidx,
-                        self.epi_bar,
-                        seqlen_k,
-                        sync_after=False,
-                    )
-                    for j in cutlass.range_constexpr(rows_per_thread):
-                        r_self = tdVcdV[0, j, 0][0]
-                        rIdxTopK[j] = params.sEpiIdx[r_self]
-                        rDupInfo[j] = params.sEpiDupInfo[r_self]
+                if const_expr(self.store_occurrences):
+                    row_base = m_block * params.topk_length + n_block * self.tile_n
                 else:
-                    for j in cutlass.range_constexpr(rows_per_thread):
-                        rIdxTopK[j] = mIndexTopk_cur[n_block * Int32(self.tile_n) + tdVcdV[0, j, 0][0]]
+                    rIdxTopK = cute.make_rmem_tensor((rows_per_thread,), Int32)
+                    rDupInfo = cute.make_rmem_tensor((rows_per_thread,), Int32)
+                    cta_has_dup = Int32(0)
+                    if const_expr(self.deterministic):
+                        if tidx < Int32(self.tile_n):
+                            params.sEpiIdx[tidx] = mIndexTopk_cur[n_block * Int32(self.tile_n) + tidx]
+                        self.epi_bar.sync()
+                        cta_has_dup = build_smem_dup_chain(
+                            params.sEpiIdx,
+                            params.sEpiDupInfo,
+                            params.sEpiHasDup,
+                            self.tile_n,
+                            tidx,
+                            self.epi_bar,
+                            seqlen_k,
+                            sync_after=False,
+                        )
+                        for j in cutlass.range_constexpr(rows_per_thread):
+                            r_self = tdVcdV[0, j, 0][0]
+                            rIdxTopK[j] = params.sEpiIdx[r_self]
+                            rDupInfo[j] = params.sEpiDupInfo[r_self]
+                    else:
+                        for j in cutlass.range_constexpr(rows_per_thread):
+                            rIdxTopK[j] = mIndexTopk_cur[n_block * Int32(self.tile_n) + tdVcdV[0, j, 0][0]]
 
                 for split in cutlass.range_constexpr(self.num_hdimv_splits):
                     with dv.consume() as h_dv:
@@ -1773,22 +1782,32 @@ class SparseMlaBwdMainKernel(WarpSpecialized):
                                     tSR_rdV[None, None, None, w],
                                 )
 
-                            scatter_fp32x4_2half(
-                                mdV_cur,
-                                params.sdV,
-                                tSR_rdV,
-                                tdVcdV,
-                                rIdxTopK,
-                                rDupInfo,
-                                params.sEpiDupInfo,
-                                cta_has_dup,
-                                seqlen_k,
-                                (self.hdimv // 2) * split + 32 * i,
-                                self.hdimv // 4,
-                                i % slabs,
-                                self.tile_n,
-                                self.deterministic,
-                            )
+                            if const_expr(self.store_occurrences):
+                                # The reduction resolves duplicate and invalid positions, not the scatter warp.
+                                for j in cutlass.range_constexpr(rows_per_thread):
+                                    row = row_base + tdVcdV[0, j, 0][0]
+                                    col = tdVcdV[0, j, 0][1] + (self.hdimv // 2) * split + 32 * i
+                                    for w in cutlass.range_constexpr(2):
+                                        vec = (col + (self.hdimv // 4) * w) // 4
+                                        tgt = cute.local_tile(mdV_cur[Int64(row), None], (4,), (vec,))
+                                        cute.autovec_copy(tSR_rdV[None, j, 0, w], tgt)
+                            else:
+                                scatter_fp32x4_2half(
+                                    mdV_cur,
+                                    params.sdV,
+                                    tSR_rdV,
+                                    tdVcdV,
+                                    rIdxTopK,
+                                    rDupInfo,
+                                    params.sEpiDupInfo,
+                                    cta_has_dup,
+                                    seqlen_k,
+                                    (self.hdimv // 2) * split + 32 * i,
+                                    self.hdimv // 4,
+                                    i % slabs,
+                                    self.tile_n,
+                                    self.deterministic,
+                                )
 
                             # One slab per half: all S2R reads (including duplicate
                             # chains) must finish before the next R2S overwrite.
@@ -1870,6 +1889,8 @@ def compile_main_bwd(op: SparseMlaBwdMainKernel):
     mQv = make_compact_fake(dtype_cute, (*q_lead, nheads, hdimv), div16)
     mP = make_compact_fake(dtype_cute, (*q_lead, nheads, top_k), div16) if not recompute_p else None
     dv_shape = (det_slices, *k_lead, 1, hdimv) if deterministic else (*k_lead, 1, hdimv)
+    if op.store_occurrences:
+        dv_shape = (b, sym(), 1, hdimv)
     mdV = make_strided_fake(Float32, dv_shape, div32)
     mdS = make_compact_fake(dtype_cute, (*q_lead, nheads, top_k), div16)
     mIndexTopk = make_compact_fake(Int32, (*q_lead, top_k), div32)
