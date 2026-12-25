@@ -1,28 +1,35 @@
-"""Opaque CUDA operators keep Triton launch setup out of ``torch.compile`` tracing.
+"""Opaque CUDA operators keep launch setup out of ``torch.compile`` tracing.
 
 Schemas and fake implementations register at import time. Tracing uses output metadata only;
-execution passes real tensors to the Triton launcher, which chooses the grid and scratch sizes.
-The CUDA implementation and the fake both run :func:`check_inputs`, so raw operator
-callers are checked like the public API.
+execution passes real tensors to the warpdrive or Triton launcher, which chooses the grid and
+scratch sizes. The CUDA implementation and the fake both run :func:`check_inputs`, so raw
+operator callers are checked like the public API.
 """
 
 from __future__ import annotations
 
 import functools
+import importlib
 from collections.abc import Callable
 
 import torch
 from torch import Tensor
 
+from attn_gym._backends.arch import device_runs_sm100_kernels
 from attn_gym._cu_seqlens import validate_paged_metadata
 from attn_gym.utils import cdiv
+
+from .impl import routing
+
+# Top-level packages whose absence means CuTeDSL is not installed (or not importable).
+_CUTEDSL_PACKAGES = frozenset(("cutlass", "cuda", "tvm_ffi"))
 
 _SCHEMA_ARGS = (
     "(Tensor query, Tensor key_cache, Tensor value_cache, Tensor block_table, Tensor indices,"
     " Tensor cu_seqlens_q, Tensor seqused_k, Tensor? topk_length, Tensor? window_key_cache,"
     " Tensor? window_value_cache, Tensor? window_block_table, Tensor? attention_sink,"
     " int index_block_size, int window_size, float scale,"
-    " *, bool batch_invariant=False)"
+    " *, bool batch_invariant=False, str? backend=None)"
 )
 # Separate schemas let tracing know the output structure without an optional Tensor result.
 torch.library.define("attn_gym::paged_sparse_decode", _SCHEMA_ARGS + " -> Tensor")
@@ -113,6 +120,7 @@ def check_inputs(
     *,
     fused: bool,
     batch_invariant: bool = False,
+    backend: str | None = None,
 ) -> None:
     """Check an implementation's contract from metadata only: reading tensor contents would
     synchronize CUDA execution. The reference passes ``fused=False``. The integers have the types
@@ -169,18 +177,62 @@ def check_inputs(
         _check_operand("attention_sink", attention_sink, device)
 
     if fused:
+        if backend not in (None, "cute", "triton"):
+            raise ValueError(f"paged_sparse_decode backend must be None, 'cute' or 'triton', got {backend!r}.")
+        if batch_invariant and backend == "cute":
+            raise ValueError(
+                "paged_sparse_decode runs on the 'cute' backend here, which cannot honor "
+                "kernel_options['batch_invariant']=True. Use backend='triton' or omit 'backend'."
+            )
+        if backend == "cute":
+            shared_window = window_key_cache is None
+            window_kv = (
+                None
+                if shared_window or window_size == 0
+                else (window_key_cache, window_value_cache, window_block_table)
+            )
+            is_fake = isinstance(query, torch._subclasses.FakeTensor) or query.device.type == "meta"
+            wd_reason = routing.warpdrive_unsupported_reason(
+                query,
+                (key_cache, value_cache, block_table),
+                indices,
+                window_kv,
+                index_block_size,
+                check_alignment=not is_fake,
+            )
+            if wd_reason is not None:
+                raise ValueError(f"backend='cute' paged_sparse_decode {wd_reason}; use backend='triton'.")
         if query.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError(f"The fused paged_sparse_decode needs float16 or bfloat16 inputs, got {query.dtype}.")
-        for name, dim in (("head_dim", query.shape[-1]), ("head_dim_v", value_cache.shape[-1])):
-            if dim < 16 or dim & (dim - 1):
-                raise ValueError(
-                    f"The fused paged_sparse_decode needs {name} to be a power of two of at least "
-                    f"16, got {dim}; use impl='reference'."
-                )
-        # KV heads are grid Y. Grid Z in _batch_invariant uses _head_tile = 16 for both fused dtypes.
+        head_dim, head_dim_v = query.shape[-1], value_cache.shape[-1]
         kv_heads = key_cache.shape[2]
+        triton_reason = routing.triton_unsupported_reason(
+            query, value_cache, kv_heads, register_tile=not batch_invariant
+        )
+        warpdrive_dims = (
+            query.dtype == torch.bfloat16
+            and head_dim % routing.TILE_K == 0
+            and head_dim <= 576
+            and head_dim_v % routing.TILE_K == 0
+            and head_dim_v <= min(head_dim, 512)
+        )
+        can_auto_warpdrive = (
+            backend is None
+            and not batch_invariant
+            and warpdrive_dims
+            and query.is_cuda
+            and device_runs_sm100_kernels(query.device)
+        )
+        if backend != "cute" and triton_reason is not None and not can_auto_warpdrive:
+            if backend == "triton":
+                raise ValueError(
+                    f"paged_sparse_decode runs on the 'triton' backend here, which {triton_reason}; "
+                    "use backend='cute' or impl='reference'."
+                )
+            raise ValueError(f"The fused paged_sparse_decode {triton_reason}; use impl='reference'.")
+        # KV heads are grid Y. Grid Z in _batch_invariant uses _head_tile = 16 for both fused dtypes.
         grid_heads = kv_heads * cdiv(query.shape[1] // kv_heads, 16) if batch_invariant else kv_heads
-        if grid_heads > 65535 and query.shape[0] and seqused_k.shape[0]:
+        if backend != "cute" and grid_heads > 65535 and query.shape[0] and seqused_k.shape[0]:
             raise ValueError(
                 f"The fused paged_sparse_decode needs at most 65535 {'16-head tiles' if batch_invariant else 'KV heads'}, "
                 f"the CUDA grid Y/Z limit, got {grid_heads}; use impl='reference'."
@@ -197,6 +249,20 @@ def _forward(batch_invariant: bool) -> Callable[..., tuple[Tensor, Tensor | None
     from .impl.triton import paged_sparse_decode
 
     return paged_sparse_decode
+
+
+def _warpdrive_module(*, required: bool):
+    """Import the CuTeDSL kernel module once routing chose it; None without CuTeDSL unless required."""
+    try:
+        return importlib.import_module(".impl.warpdrive", __package__)
+    except ImportError as error:
+        if (error.name or "").partition(".")[0] not in _CUTEDSL_PACKAGES:
+            raise
+        if required:
+            raise ValueError(
+                "backend='cute' paged_sparse_decode needs CuTeDSL (nvidia-cutlass-dsl); use backend='triton'."
+            ) from error
+        return None
 
 
 def decode(
@@ -218,6 +284,7 @@ def decode(
     *,
     return_lse: bool,
     batch_invariant: bool = False,
+    backend: str | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """The CUDA operators' implementation."""
     check_inputs(
@@ -238,28 +305,34 @@ def decode(
         scale,
         fused=True,
         batch_invariant=batch_invariant,
+        backend=backend,
     )
     kv = key, value, table
     # An explicitly supplied window is a distinct source even when its tensors alias KV.
     shared_window = window_key is None
     # An unused separate cache must not force wide addressing or a new specialization.
     window_kv = kv if shared_window or window_size == 0 else (window_key, window_value, window_table)
-    with torch.cuda.device(query.get_device()):
-        return _forward(batch_invariant)(
-            query,
-            kv,
-            indices,
-            cu_q,
-            used,
-            topk_length,
-            window_kv,
-            sink,
-            index_block_size,
-            window_size,
-            scale,
-            shared_window=shared_window,
-            return_lse=return_lse,
+    args = (query, kv, indices, cu_q, used, topk_length, window_kv, sink, index_block_size, window_size, scale)
+    if not batch_invariant and backend != "triton":
+        reason = routing.warpdrive_unsupported_reason(
+            query, kv, indices, None if shared_window else window_kv, index_block_size
         )
+        if reason is not None and backend == "cute":
+            raise ValueError(f"backend='cute' paged_sparse_decode {reason}; use backend='triton'.")
+        if backend == "cute" or (
+            reason is None
+            and routing.auto_selects_warpdrive(query, kv, indices, index_block_size, window_size, shared_window)
+        ):
+            warpdrive = _warpdrive_module(required=backend == "cute")
+            if warpdrive is not None:
+                return warpdrive.paged_sparse_decode_warpdrive(
+                    *args, shared_window=shared_window, return_lse=return_lse
+                )
+    reason = routing.triton_unsupported_reason(query, value, key.shape[2], register_tile=not batch_invariant)
+    if reason is not None:
+        raise ValueError(f"The fused paged_sparse_decode {reason}; use impl='reference'.")
+    with torch.cuda.device(query.get_device()):
+        return _forward(batch_invariant)(*args, shared_window=shared_window, return_lse=return_lse)
 
 
 torch.library.impl(
@@ -275,14 +348,14 @@ torch.library.impl(
 
 
 @torch.library.register_fake("attn_gym::paged_sparse_decode")
-def _decode_fake(query, key_cache, value_cache, *args, batch_invariant=False) -> torch.Tensor:
-    check_inputs(query, key_cache, value_cache, *args, fused=True, batch_invariant=batch_invariant)
+def _decode_fake(query, key_cache, value_cache, *args, batch_invariant=False, backend=None) -> torch.Tensor:
+    check_inputs(query, key_cache, value_cache, *args, fused=True, batch_invariant=batch_invariant, backend=backend)
     return query.new_empty(*query.shape[:2], value_cache.shape[-1])
 
 
 @torch.library.register_fake("attn_gym::paged_sparse_decode_with_lse")
-def _decode_with_lse_fake(query, *args, batch_invariant=False) -> tuple[torch.Tensor, torch.Tensor]:
-    return _decode_fake(query, *args, batch_invariant=batch_invariant), query.new_empty(
+def _decode_with_lse_fake(query, *args, batch_invariant=False, backend=None) -> tuple[torch.Tensor, torch.Tensor]:
+    return _decode_fake(query, *args, batch_invariant=batch_invariant, backend=backend), query.new_empty(
         query.shape[:2], dtype=torch.float32
     )
 
