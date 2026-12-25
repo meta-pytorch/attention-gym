@@ -20,13 +20,14 @@ Layered boundary architecture:
 
 from __future__ import annotations
 
+import importlib.util
 import math
 from typing import Any
 
 import torch
 from torch import Tensor
 
-from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from attn_gym._backends.arch import cuda_runs_sm100_kernels, get_device_properties
 from attn_gym.lowp.impl.flash_attn_glue import (
     _mask_seqused_q_outputs,
     detect_flash_attn_fp8_caps,
@@ -42,15 +43,19 @@ from attn_gym.lowp.impl.reference import (
     ref_interleave_sf,
     ref_mxfp8_attention_bwd,
     ref_mxfp8_attention_fwd,
+    ref_mxfp8_decode,
     ref_quantize_fp8_paged,
 )
+from attn_gym.lowp.kv_cache import LowPrecisionKVCache
 from attn_gym.lowp.quant import hadamard_transform, quantize_fp8, quantize_mxfp8
 from attn_gym.lowp.types import (
     LOWP_ATTN_KERNEL_OPTION_SPEC,
+    LOWP_DECODE_KERNEL_OPTION_SPEC,
     LOWP_FP8_ATTN_KERNEL_OPTION_SPEC,
     BwdMode,
     FP8Tensor,
     LowPAttentionKernelOptions,
+    LowPDecodeKernelOptions,
     LowPFp8AttentionKernelOptions,
     MXFP8Tensor,
     PvNormalizer,
@@ -1028,3 +1033,387 @@ def sdpa_mxfp8(
     )
     assert isinstance(out, Tensor)
     return out.transpose(1, 2)
+
+
+_DECODE_TILE_M = 128
+_DECODE_SF_VEC_SIZE = 32
+
+
+_HAS_CUTLASS: bool | None = None
+
+
+@torch._dynamo.assume_constant_result
+def _has_cutlass() -> bool:
+    global _HAS_CUTLASS
+    if _HAS_CUTLASS is None:
+        _HAS_CUTLASS = importlib.util.find_spec("cutlass") is not None
+    return _HAS_CUTLASS
+
+
+def _pick_decode_splits(b: int, h_kv: int, max_s: int, head_dim: int, device: torch.device, requested: int) -> int:
+    if requested > 0:
+        return requested
+    max_tiles = max(1, math.ceil(max_s / _DECODE_TILE_M))
+    if max_tiles <= 2 or device.type != "cuda":
+        return 1
+    num_sms = get_device_properties(device).multi_processor_count
+    ctas_per_sm = 2 if head_dim <= 128 else 1
+    target_ctas = ctas_per_sm * num_sms
+    splits = max(1, min(max_tiles, target_ctas // max(1, b * h_kv)))
+    return min(splits, 32)
+
+
+def _validate_decode_op_inputs(
+    q_in: Tensor,
+    k_data: Tensor,
+    v_data: Tensor,
+    k_scale: Tensor,
+    v_scale: Tensor,
+    seqused_k: Tensor,
+    num_splits: int,
+    scale_rule: str,
+) -> tuple[int, int, int, int, int]:
+    if q_in.ndim != 4 or k_data.ndim != 4 or v_data.ndim != 4:
+        raise ValueError("warpdrive_mxfp8_decode requires 4-D q_in, k_data, and v_data")
+    if q_in.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"warpdrive_mxfp8_decode requires bfloat16 or float32 q_in, got {q_in.dtype}")
+    if k_data.dtype != torch.float8_e4m3fn or v_data.dtype != torch.float8_e4m3fn:
+        raise TypeError(f"k_data and v_data must be float8_e4m3fn, got {k_data.dtype} and {v_data.dtype}")
+    if k_scale.dtype != torch.float8_e8m0fnu or v_scale.dtype != torch.float8_e8m0fnu:
+        raise TypeError(f"k_scale and v_scale must be float8_e8m0fnu, got {k_scale.dtype} and {v_scale.dtype}")
+    dev = q_in.device
+    if any(t.device != dev for t in (k_data, v_data, k_scale, v_scale, seqused_k)):
+        raise ValueError("all warpdrive_mxfp8_decode tensor operands must be on the same device")
+    b, h_kv, qpk, d = q_in.shape
+    max_s = k_data.shape[1]
+    if d not in (64, 128, 256) or qpk <= 0 or qpk > 32 or max_s < _DECODE_TILE_M:
+        raise ValueError(
+            f"warpdrive_mxfp8_decode requires D in {{64,128,256}}, 1<=qpk<=32, max_s>={_DECODE_TILE_M}; "
+            f"got D={d}, qpk={qpk}, max_s={max_s}"
+        )
+    if tuple(k_data.shape) != (b, max_s, h_kv, d) or tuple(v_data.shape) != (b, max_s, h_kv, d):
+        raise ValueError("k_data and v_data must have shape (B, max_s, H_kv, D)")
+    if tuple(k_scale.shape) != (b, max_s, h_kv, d // _DECODE_SF_VEC_SIZE) or tuple(v_scale.shape) != (
+        b,
+        max_s,
+        h_kv,
+    ):
+        raise ValueError("k_scale/v_scale shapes do not match k_data/v_data")
+    if seqused_k.dtype != torch.int32 or tuple(seqused_k.shape) != (b,):
+        raise ValueError(f"seqused_k must be int32 ({b},), got {seqused_k.dtype} {tuple(seqused_k.shape)}")
+    if scale_rule not in ("ceil", "floor"):
+        raise ValueError(f"scale_rule must be 'ceil' or 'floor', got {scale_rule!r}")
+    if num_splits < 0:
+        raise ValueError(f"num_splits must be >= 0, got {num_splits}")
+    return b, h_kv, qpk, d, max_s
+
+
+def _validate_combine_op_inputs(
+    o_partial: Tensor, m_partial: Tensor, l_partial: Tensor, out_dtype: torch.dtype
+) -> tuple[int, int, int, int, int]:
+    if o_partial.ndim != 5:
+        raise ValueError(f"o_partial must be 5-D (B, H_kv, S, qpk, D), got {tuple(o_partial.shape)}")
+    if o_partial.dtype != torch.float32 or m_partial.dtype != torch.float32 or l_partial.dtype != torch.float32:
+        raise TypeError(
+            f"combine_splits requires float32 partials, got {o_partial.dtype}, {m_partial.dtype}, {l_partial.dtype}"
+        )
+    if out_dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise TypeError(f"combine_splits requires bfloat16, float16, or float32 out_dtype, got {out_dtype}")
+    b, h_kv, num_splits, qpk, d = o_partial.shape
+    expected_stat = (b, h_kv, num_splits, qpk)
+    if tuple(m_partial.shape) != expected_stat or tuple(l_partial.shape) != expected_stat:
+        raise ValueError(
+            f"m_partial/l_partial must have shape {expected_stat}, got {tuple(m_partial.shape)} and {tuple(l_partial.shape)}"
+        )
+    if m_partial.device != o_partial.device or l_partial.device != o_partial.device:
+        raise ValueError("o_partial, m_partial, and l_partial must be on the same device")
+    if d not in (32, 64, 128, 256):
+        raise ValueError(f"combine_splits requires head_dim in {{32, 64, 128, 256}}, got {d}")
+    return b, h_kv, num_splits, qpk, d
+
+
+# Eager torch-only operator registration; CUDA kernels are imported lazily inside the impl.
+torch.library.define(
+    "attn_gym::lowp_warpdrive_mxfp8_decode",
+    "(Tensor q_in, Tensor k_data, Tensor v_data, Tensor k_scale, Tensor v_scale, "
+    "Tensor seqused_k, float softmax_scale, int num_splits, str scale_rule) -> (Tensor, Tensor, Tensor)",
+)
+torch.library.define(
+    "attn_gym::lowp_combine_splits",
+    "(Tensor o_partial, Tensor m_partial, Tensor l_partial, ScalarType out_dtype, float softmax_scale) "
+    "-> (Tensor, Tensor)",
+)
+
+
+def _warpdrive_mxfp8_decode_cuda(
+    q_in: Tensor,
+    k_data: Tensor,
+    v_data: Tensor,
+    k_scale: Tensor,
+    v_scale: Tensor,
+    seqused_k: Tensor,
+    softmax_scale: float,
+    num_splits: int,
+    scale_rule: str,
+) -> tuple[Tensor, Tensor, Tensor]:
+    _validate_decode_op_inputs(q_in, k_data, v_data, k_scale, v_scale, seqused_k, num_splits, scale_rule)
+    from attn_gym.lowp.impl.warpdrive_decode import run_warpdrive_mxfp8_decode
+
+    o_p, m_p, l_p, _, _ = run_warpdrive_mxfp8_decode(
+        q_in,
+        k_data,
+        v_data,
+        k_scale,
+        v_scale,
+        seqused_k,
+        softmax_scale=softmax_scale,
+        num_splits=num_splits,
+        scale_rule=scale_rule,  # type: ignore[arg-type]
+        checked=False,
+    )
+    return o_p, m_p, l_p
+
+
+torch.library.impl("attn_gym::lowp_warpdrive_mxfp8_decode", "CUDA", _warpdrive_mxfp8_decode_cuda)
+
+
+@torch.library.register_fake("attn_gym::lowp_warpdrive_mxfp8_decode")
+def _warpdrive_mxfp8_decode_fake(
+    q_in: Tensor,
+    k_data: Tensor,
+    v_data: Tensor,
+    k_scale: Tensor,
+    v_scale: Tensor,
+    seqused_k: Tensor,
+    softmax_scale: float,
+    num_splits: int,
+    scale_rule: str,
+) -> tuple[Tensor, Tensor, Tensor]:
+    _ = softmax_scale
+    b, h_kv, qpk, d, max_s = _validate_decode_op_inputs(
+        q_in, k_data, v_data, k_scale, v_scale, seqused_k, num_splits, scale_rule
+    )
+    splits = _pick_decode_splits(b, h_kv, max_s, d, q_in.device, num_splits)
+    return (
+        torch.empty((b, h_kv, splits, qpk, d), dtype=torch.float32, device=q_in.device),
+        torch.empty((b, h_kv, splits, qpk), dtype=torch.float32, device=q_in.device),
+        torch.empty((b, h_kv, splits, qpk), dtype=torch.float32, device=q_in.device),
+    )
+
+
+def _combine_splits_cuda_dispatch(
+    o_partial: Tensor,
+    m_partial: Tensor,
+    l_partial: Tensor,
+    out_dtype: torch.dtype,
+    softmax_scale: float,
+) -> tuple[Tensor, Tensor]:
+    _validate_combine_op_inputs(o_partial, m_partial, l_partial, out_dtype)
+    from attn_gym.lowp.impl.split_combine import combine_splits_cuda
+
+    return combine_splits_cuda(o_partial, m_partial, l_partial, out_dtype, softmax_scale)
+
+
+torch.library.impl("attn_gym::lowp_combine_splits", "CUDA", _combine_splits_cuda_dispatch)
+
+
+@torch.library.register_fake("attn_gym::lowp_combine_splits")
+def _combine_splits_fake(
+    o_partial: Tensor,
+    m_partial: Tensor,
+    l_partial: Tensor,
+    out_dtype: torch.dtype,
+    softmax_scale: float,
+) -> tuple[Tensor, Tensor]:
+    _ = softmax_scale
+    b, h_kv, _num_splits, qpk, d = _validate_combine_op_inputs(o_partial, m_partial, l_partial, out_dtype)
+    h_q = h_kv * qpk
+    return (
+        torch.empty((b, 1, h_q, d), dtype=out_dtype, device=o_partial.device),
+        torch.empty((b, h_q, 1), dtype=torch.float32, device=o_partial.device),
+    )
+
+
+_warpdrive_mxfp8_decode_op = torch.ops.attn_gym.lowp_warpdrive_mxfp8_decode.default
+_combine_splits_op = torch.ops.attn_gym.lowp_combine_splits.default
+
+
+def _validate_decode_public_inputs(
+    q: Tensor,
+    kv_cache: LowPrecisionKVCache,
+    seqused_k: Tensor | None,
+) -> tuple[int, int, int, int, Tensor]:
+    if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise TypeError(f"mxfp8_decode requires bfloat16, float16, or float32 q, got {q.dtype}")
+    if q.ndim != 4 or q.shape[1] != 1:
+        raise ValueError(f"mxfp8_decode expects q shape (B, 1, H_q, D), got {tuple(q.shape)}")
+    b, _, h_q, d = q.shape
+    h_kv = kv_cache.num_kv_heads
+    if b != kv_cache.batch_size:
+        raise ValueError(f"q batch size ({b}) must match kv_cache.batch_size ({kv_cache.batch_size})")
+    if d != kv_cache.head_dim:
+        raise ValueError(f"q head_dim ({d}) must match kv_cache.head_dim ({kv_cache.head_dim})")
+    if h_q % h_kv != 0:
+        raise ValueError(f"H_q ({h_q}) must be divisible by H_kv ({h_kv})")
+    if q.device != kv_cache.device:
+        raise ValueError(f"q device ({q.device}) must match kv_cache device ({kv_cache.device})")
+    seqlens = kv_cache.seqlens if seqused_k is None else seqused_k
+    if seqlens.dtype != torch.int32 or seqlens.shape != (b,):
+        raise ValueError(f"seqused_k must be int32 ({b},), got {seqlens.dtype} {tuple(seqlens.shape)}")
+    if seqlens.device != q.device:
+        raise ValueError(f"seqused_k device ({seqlens.device}) must match q device ({q.device})")
+    return b, h_q, h_kv, d, seqlens.contiguous()
+
+
+def _decode_fused(
+    q: Tensor,
+    kv_cache: LowPrecisionKVCache,
+    *,
+    seqused_k: Tensor | None = None,
+    softmax_scale: float | None = None,
+    scale_rule: ScaleRule = "ceil",
+    num_splits: int = 0,
+    backend: str = "auto",
+    checked: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """Validate and execute fused MXFP8 decode on the SM100-family warpdrive SwapAB kernel."""
+    if backend not in ("auto", "warpdrive"):
+        raise ValueError(f"unsupported decode backend: {backend!r}")
+    if torch.is_grad_enabled() and q.requires_grad:
+        raise NotImplementedError(
+            "mxfp8_decode(impl='fused') does not support autograd; run under torch.no_grad() or pass impl='reference'"
+        )
+    b, h_q, h_kv, d, seqlens = _validate_decode_public_inputs(q, kv_cache, seqused_k)
+    if b == 0 or h_q == 0:
+        return (
+            torch.empty((b, 1, h_q, d), dtype=q.dtype, device=q.device),
+            torch.empty((b, h_q, 1), dtype=torch.float32, device=q.device),
+        )
+
+    qpk = h_q // h_kv
+    scale = (d**-0.5) if softmax_scale is None else float(softmax_scale)
+    rot = kv_cache.rotation
+    is_sm100 = q.is_cuda and cuda_runs_sm100_kernels(q.device)
+    has_cutlass = _has_cutlass()
+    can_warpdrive_swapab = (
+        is_sm100
+        and has_cutlass
+        and not kv_cache.is_paged
+        and kv_cache.v_layout == "per_token"
+        and d in (64, 128, 256)
+        and qpk <= 32
+        and kv_cache.max_seqlen >= 128
+    )
+    if not can_warpdrive_swapab:
+        raise RuntimeError(
+            "mxfp8_decode(impl='fused') requires SM100-family CUDA + cutlass, contiguous cache, "
+            f"v_layout='per_token', head_dim in {{64,128,256}}, GQA<=32, and max_seqlen>=128 "
+            f"(got is_sm100={is_sm100}, has_cutlass={has_cutlass}, paged={kv_cache.is_paged}, "
+            f"v_layout={kv_cache.v_layout!r}, D={d}, qpk={qpk}, max_seqlen={kv_cache.max_seqlen}); "
+            "pass impl='reference' for paged, head_dim, key_block, or CPU decode"
+        )
+
+    if rot.rotates_qk:
+        q_in = hadamard_transform(
+            q.float(),
+            block_size=rot.resolve_block_size(d),
+            kind=rot.kind,
+            seed=rot.seed,
+        )
+    elif q.dtype == torch.bfloat16:
+        q_in = q
+    else:
+        q_in = q.float()
+    q_in_g = q_in.reshape(b, h_kv, qpk, d).contiguous()
+    if checked:
+        from attn_gym.lowp.impl.warpdrive_decode import run_warpdrive_mxfp8_decode
+
+        o_partial, m_partial, l_partial, _, _ = run_warpdrive_mxfp8_decode(
+            q_in_g,
+            kv_cache.k_data,
+            kv_cache.v_data,
+            kv_cache.k_scale,
+            kv_cache.v_scale,
+            seqlens,
+            softmax_scale=scale,
+            num_splits=num_splits,
+            scale_rule=scale_rule,
+            checked=True,
+        )
+    else:
+        resolved_splits = _pick_decode_splits(b, h_kv, kv_cache.max_seqlen, d, q.device, num_splits)
+        o_partial, m_partial, l_partial = _warpdrive_mxfp8_decode_op(
+            q_in_g,
+            kv_cache.k_data,
+            kv_cache.v_data,
+            kv_cache.k_scale,
+            kv_cache.v_scale,
+            seqlens,
+            float(scale),
+            int(resolved_splits),
+            scale_rule,
+        )
+    out, lse = _combine_splits_op(o_partial, m_partial, l_partial, q.dtype, float(scale))
+    if rot.rotates_v:
+        out = hadamard_transform(out, block_size=rot.resolve_block_size(d), kind=rot.kind, seed=rot.seed, inverse=True)
+    return out, lse
+
+
+def mxfp8_decode(
+    q: Tensor,
+    kv_cache: LowPrecisionKVCache,
+    *,
+    seqused_k: Tensor | None = None,
+    softmax_scale: float | None = None,
+    scale_rule: ScaleRule = "ceil",
+    return_lse: bool = False,
+    impl: Impl | str = Impl.FUSED,
+    kernel_options: LowPDecodeKernelOptions | None = None,
+) -> Tensor | tuple[Tensor, Tensor]:
+    """Decode attention over a LowPrecisionKVCache (q shape (B, 1, H_q, D)).
+
+    ``impl='fused'`` runs the native SM100-family (SM100/SM103/SM107) warpdrive SwapAB MXFP8
+    kernel (``tcgen05.MmaMXF8F6F4Op`` QK + ``tcgen05.MmaF8F6F4Op`` PV) on contiguous
+    ``per_token`` caches; ``impl='reference'`` provides the exact FP64/FP32 oracle for
+    paged, ``head_dim``, ``key_block``, and CPU caches.
+    """
+    resolved_impl = resolve_impl(impl)
+    opts = validate_kernel_options(kernel_options, LOWP_DECODE_KERNEL_OPTION_SPEC, op_name="mxfp8_decode")
+    if scale_rule not in ("ceil", "floor"):
+        raise ValueError(f"scale_rule must be 'ceil' or 'floor', got {scale_rule!r}")
+    num_splits = opts["num_splits"]
+    if type(num_splits) is bool:
+        raise TypeError("kernel_options['num_splits'] must be an int, not bool")
+    if num_splits < 0:
+        raise ValueError(f"kernel_options['num_splits'] must be >= 0, got {num_splits}")
+    if softmax_scale is not None:
+        _validate_softmax_scale(float(softmax_scale))
+    b, h_q, _h_kv, d, seqlens = _validate_decode_public_inputs(q, kv_cache, seqused_k)
+    if resolved_impl is Impl.REFERENCE:
+        if b == 0 or h_q == 0:
+            out_e = torch.empty((b, 1, h_q, d), dtype=q.dtype, device=q.device)
+            lse_e = torch.empty((b, h_q, 1), dtype=torch.float32, device=q.device)
+            return (out_e, lse_e) if return_lse else out_e
+        k_hat, v_hat = kv_cache.dequantize(seqlens=seqlens, dtype=torch.float32, unrotate=False)
+        valid_mask = kv_cache.valid_key_mask(seqlens=seqlens)
+        out, lse = ref_mxfp8_decode(
+            q,
+            k_hat,
+            v_hat,
+            seqused_k=seqlens,
+            softmax_scale=softmax_scale,
+            rotation=kv_cache.rotation,
+            scale_rule=scale_rule,
+            valid_mask=valid_mask,
+        )
+        return (out, lse) if return_lse else out
+    out, lse = _decode_fused(
+        q,
+        kv_cache,
+        seqused_k=seqlens,
+        softmax_scale=softmax_scale,
+        scale_rule=scale_rule,
+        num_splits=num_splits,
+        backend=opts["backend"],
+    )
+    return (out, lse) if return_lse else out
