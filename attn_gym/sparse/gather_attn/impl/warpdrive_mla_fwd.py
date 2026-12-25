@@ -19,9 +19,10 @@ from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32, const_expr, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
-from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, runs_sm100_kernels
-from attn_gym._backends.cute.utils import tensor_supports_tma, untracked
+from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, device_runs_sm100_kernels
+from attn_gym._backends.cute.utils import cute_dtype, untracked
 from attn_gym._backends.device import initialized_cuda_device
+from attn_gym.sparse._overlap import has_internal_overlap, tensors_overlap
 from attn_gym.warpdrive import (
     Barriers,
     ClusterLaunchControl,
@@ -44,6 +45,7 @@ from attn_gym.warpdrive import (
     WarpSpecialized,
     WorkCursor,
     WorkStream,
+    fence_async_shared,
     role,
 )
 from attn_gym.warpdrive.cache import (
@@ -53,7 +55,7 @@ from attn_gym.warpdrive.cache import (
     make_fake_compact_tensor,
     make_fake_strided_tensor,
 )
-from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
+from attn_gym.warpdrive.cache.target import compile_target_scope, detect_cuda_compile_target
 from attn_gym.warpdrive.primitives.gather_copy import (
     cp_async_16b,
     find_sequence_warp,
@@ -149,6 +151,8 @@ class MLAParams:
     saved_p: cute.Tensor | None
     row_max: cute.Tensor | None
     o_lo: cute.Tensor | None
+    bwd_max: cute.Tensor | None
+    bwd_inv_sum: cute.Tensor | None
     scale: Float32
     s_layout: cute.Layout
     o_layout: cute.Layout
@@ -178,14 +182,17 @@ class SparseMlaFwdKernel(WarpSpecialized):
         store_o_lo: bool,
         sink_dtype: type | None,
         use_ldred_rowmax: bool = False,
+        store_bwd_stats: bool = False,
     ):
         if not 1 <= nheads <= 128:
             raise ValueError(f"expected 1 <= H <= 128, got {nheads}")
         self.nheads = nheads
         self.has_rope, self.causal, self.varlen = has_rope, causal, varlen
         self.store_p, self.store_o_lo = store_p, store_o_lo
-        self.sink_dtype, self.has_sink = sink_dtype, sink_dtype is not None
+        self.sink_dtype = None if sink_dtype is None else cute_dtype(sink_dtype).cute_type
+        self.has_sink = self.sink_dtype is not None
         self.use_ldred_rowmax = bool(use_ldred_rowmax)
+        self.store_bwd_stats = bool(store_bwd_stats)
         self.cluster = CtaPair()
         self.work = WorkStream(mapping=Raster(), schedule=ClusterLaunchControl(stages=1), scheduler_warp=10)
         self.softmax_bar = NamedBarrier(128)
@@ -207,8 +214,8 @@ class SparseMlaFwdKernel(WarpSpecialized):
         else:
             self.q = Ring(1, Warps, Umma)
             self.k = Ring(1, Warps, Umma)
-        self.k_cpasync = Barriers(1, counts=[128])
-        self.v_cpasync = Barriers(4, counts=[128] * 4)
+        self.k_cpasync = Barriers(1, counts=128)
+        self.v_cpasync = Barriers(4, counts=128)
         # K and V have no commit fence: the copy warps fence their own cp.async writes
         # (_arrive_completed), and the relay that publishes the stages writes nothing.
         self.v = Ring(4, Warps, Umma, buffer={"V": v, "Vt": vt}, commit_fence=())
@@ -237,6 +244,8 @@ class SparseMlaFwdKernel(WarpSpecialized):
         saved_p: cute.Tensor | None,
         row_max: cute.Tensor | None,
         o_lo: cute.Tensor | None,
+        bwd_max: cute.Tensor | None,
+        bwd_inv_sum: cute.Tensor | None,
         scale: Float32,
         stream: cuda.CUstream,
     ):
@@ -291,6 +300,8 @@ class SparseMlaFwdKernel(WarpSpecialized):
             saved_p,
             row_max,
             o_lo,
+            bwd_max,
+            bwd_inv_sum,
             scale,
             s_layout,
             o_layout,
@@ -465,7 +476,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
     @cute.jit
     def _arrive_completed(self, k_cpasync, v_cpasync, pending):
         """Fence completed ``cp.async`` writes into the async proxy and arrive on ``pending`` (4=K, -1=none)."""
-        cute.arch.fence_view_async_shared()
+        fence_async_shared()
         if pending == 4:
             cute.arch.mbarrier_arrive(k_cpasync)
         elif pending >= 0:
@@ -570,13 +581,9 @@ class SparseMlaFwdKernel(WarpSpecialized):
         pending = Int32(-1)
         while work.valid:
             token, _, batch = work.item
-            if const_expr(self.varlen):
-                k_off, limit = resolve_varlen_kv_span(p.cu_q, p.cu_k, token, me.lane, causal=self.causal)
-            else:
-                k_off = Int32(0)
-                sq = p.indices.shape[1]
-                sk = p.v.shape[1]
-                limit = sk - sq + token + 1 if const_expr(self.causal) else sk
+            k_off, limit = resolve_kv_span(
+                p.cu_q, p.cu_k, token, me.lane, p.indices.shape[1], p.v.shape[1], varlen=self.varlen, causal=self.causal
+            )
             gather = CpAsyncGather2Cta(p.indices[batch, token, None], me.tid, self.cluster.rank(), limit)
             v = cute.domain_offset((k_off, 0), p.v[batch, None, 0, None])
             k = cute.domain_offset((k_off, 0), p.k[batch, None, 0, None]) if const_expr(self.has_rope) else None
@@ -628,20 +635,6 @@ class SparseMlaFwdKernel(WarpSpecialized):
             pending = Int32(-1)
             work.advance()
         return bitmask, work
-
-    @cute.jit
-    def _accumulate_row_sum(self, r: cute.Tensor, old: Float32):
-        """Sum 64 unquantized FP32 probabilities into ``old`` via four independent ``fp32x2`` chains."""
-        sums = [cute.arch.add_packed_f32x2((old, Float32(0)), (r[0], r[1]))]
-        for j in cutlass.range_constexpr(1, 4):
-            sums.append((r[2 * j], r[2 * j + 1]))
-        for i in cutlass.range_constexpr(8, cute.size(r), 8):
-            for j in cutlass.range_constexpr(4):
-                sums[j] = cute.arch.add_packed_f32x2(sums[j], (r[i + 2 * j], r[i + 2 * j + 1]))
-        left = cute.arch.add_packed_f32x2(sums[0], sums[1])
-        right = cute.arch.add_packed_f32x2(sums[2], sums[3])
-        total = cute.arch.add_packed_f32x2(left, right)
-        return total[0] + total[1]
 
     @role(range(4), regs=160)
     @cute.jit
@@ -745,14 +738,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
                     if (half == 0) & (head < self.nheads):
                         p.row_max[batch, token, block, head] = safe_max
 
-                # Center before scaling, so a score equal to the maximum gives exactly exp2(0).
-                # An FMA with bias -max*scale_log2 keeps that product's rounding error, which
-                # exceeds 2**8 once logits reach ~1e11 (BF16 Q = K = 16000 at D=512).
-                for i in cutlass.range_constexpr(0, 64, 2):
-                    centered = cute.arch.sub_packed_f32x2((r[i], r[i + 1]), (safe_max, safe_max))
-                    a, b = cute.arch.mul_packed_f32x2(centered, (scale_log2, scale_log2))
-                    r[i] = cute.math.exp2(a, fastmath=True)
-                    r[i + 1] = cute.math.exp2(b, fastmath=True)
+                _center_scale_exp2(r, safe_max, scale_log2, 64)
                 rP = cute.make_rmem_tensor_like(r, cutlass.BFloat16)
                 rP.store(r.load().to(cutlass.BFloat16))
                 with p_ready.produce() as ph:
@@ -762,7 +748,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
                     if head < self.nheads:
                         gP = cute.local_tile(p.saved_p[batch, token, head, None], (64,), (2 * block + half,))
                         cute.autovec_copy(cute.make_tensor(rP.iterator, cute.make_layout(64)), gP)
-                running_sum = self._accumulate_row_sum(r, running_sum * acc_scale)
+                running_sum = _accumulate_row_sum(r, running_sum * acc_scale, 64)
                 # Neither warp may overwrite its half of scratch before the other warp has read it.
                 self.softmax_bar.sync()
 
@@ -788,90 +774,21 @@ class SparseMlaFwdKernel(WarpSpecialized):
         me: Local,
     ):
         """Correction/epilogue role: rescale TMEM ``O``, merge sink into ``LSE``, and store BF16 ``O``/``O_lo``."""
-        tid = me.tmem_row
-        row, half = tid % 64, tid // 64
-        head = self.cluster.rank() * 64 + row
-        tiles = [cute.make_tensor(tmem.ptr("O", k), p.o_layout)[(None, None), 0, 0] for k in range(2)]
-        atom_ld = cute.make_copy_atom(tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), Float32)
-        atom_st = cute.make_copy_atom(tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(32)), Float32)
-        ld = tcgen05.make_tmem_copy(atom_ld, tiles[0]).get_slice(tid)
-        st = tcgen05.make_tmem_copy(atom_st, tiles[0]).get_slice(tid)
-        src = [ld.partition_S(tile) for tile in tiles]
-        dst = [st.partition_D(tile) for tile in tiles]
-        cO = p.pv_mma.get_slice(self.cluster.rank()).partition_C(cute.make_identity_tensor((128, 256)))
-        r_shape = ld.partition_D(cO[(None, None), 0, 0])[None, None, 0].shape
-        blocks = p.indices.shape[2] // 128
-        while work.valid:
-            token, _, batch = work.item
-            with stats.consume():  # Nothing precedes the first PV.
-                pass
-            for _block in cutlass.range(blocks - 1, unroll=1):
-                with stats.consume() as sh:
-                    factor = sh.view(read=True)[row]
-                rescale = cute.arch.vote_ballot_sync(factor < 1.0) != 0
-                for split in cutlass.range_constexpr(2):
-                    with o.consume(split):
-                        if rescale:
-                            tmem.access("O", split, read=True, write=True)
-                            for chunk in cutlass.range_constexpr(4):
-                                tile = src[split][None, None, chunk]
-                                r = cute.make_rmem_tensor(r_shape, Float32)
-                                cute.copy(ld, tile, r)
-                                for i in cutlass.range_constexpr(0, 32, 2):
-                                    r[i], r[i + 1] = cute.arch.mul_packed_f32x2((r[i], r[i + 1]), (factor, factor))
-                                cute.copy(st, r, dst[split][None, None, chunk])
-
-            with final_stats.consume() as f:
-                data = f.view(read=True)
-                raw_max = data[row, 0]
-                denom = data[row, 1] + data[row, 2]
-            row_max_nat = raw_max * p.scale
-            has_keys = denom > 0.0
-            correction = Float32(1)
-            sink_nat = -Float32.inf
-            if cutlass.const_expr(self.has_sink):
-                if head < self.nheads:
-                    sink_nat = Float32(p.sink[head])
-                if has_keys:
-                    if sink_nat == Float32.inf:
-                        correction = Float32(0.0)
-                        denom = Float32(1.0)
-                        row_max_nat = Float32.inf
-                    elif sink_nat > row_max_nat:
-                        correction = cute.math.exp2((row_max_nat - sink_nat) * math.log2(math.e), fastmath=True)
-                        denom = denom * correction + 1.0
-                        row_max_nat = sink_nat
-                    elif sink_nat != -Float32.inf:
-                        denom += cute.math.exp2((sink_nat - row_max_nat) * math.log2(math.e), fastmath=True)
-            scale = cute.arch.rcp_approx(denom) * correction if has_keys else Float32(0.0)
-            if (half == 0) & (head < self.nheads):
-                lse = sink_nat
-                if has_keys:
-                    lse = (
-                        Float32.inf
-                        if row_max_nat == Float32.inf
-                        else row_max_nat + cute.math.log2(denom, fastmath=True) * math.log(2.0)
-                    )
-                p.lse[batch, token, head] = lse
-            for split in cutlass.range_constexpr(2):
-                with o.consume(split):
-                    tmem.access("O", split, read=True)
-                    for chunk in cutlass.range_constexpr(4):
-                        tile = src[split][None, None, chunk]
-                        r = cute.make_rmem_tensor(r_shape, Float32)
-                        cute.copy(ld, tile, r)
-                        if head < self.nheads:
-                            rflat = cute.make_tensor(r.iterator, cute.make_layout(32))
-                            scaled = rflat.load() * scale
-                            hi = scaled.to(cutlass.BFloat16)
-                            col_chunk = split * 8 + half * 4 + chunk
-                            out = cute.local_tile(p.out[batch, token, head, None], (32,), (col_chunk,))
-                            out.store(hi)
-                            if cutlass.const_expr(self.store_o_lo):
-                                lo = cute.local_tile(p.o_lo[batch, token, head, None], (32,), (col_chunk,))
-                                lo.store((scaled - hi.to(Float32)).to(cutlass.BFloat16))
-            work.advance()
-        return stats, final_stats, o, work
+        return _run_mla_correction(
+            p,
+            stats,
+            final_stats,
+            o,
+            work,
+            tmem,
+            me,
+            epochs=p.indices.shape[2] // 128,
+            head_offset=self.cluster.rank() * 64,
+            nheads=self.nheads,
+            has_sink=self.has_sink,
+            store_o_lo=self.store_o_lo,
+            store_bwd_stats=self.store_bwd_stats,
+        )
 
 
 @cute.jit
@@ -899,18 +816,332 @@ def resolve_varlen_kv_span(
     return k_off, limit
 
 
+@cute.jit
+def resolve_kv_span(
+    cu_q: cute.Tensor | None,
+    cu_k: cute.Tensor | None,
+    token: Int32,
+    lane: Int32,
+    sq: Int32,
+    sk: Int32,
+    *,
+    varlen: cutlass.Constexpr[bool],
+    causal: cutlass.Constexpr[bool],
+) -> tuple[Int32, Int32]:
+    """Return ``(k_off, valid_k_limit)`` for either packed varlen or dense batched queries."""
+    if const_expr(varlen):
+        return resolve_varlen_kv_span(cu_q, cu_k, token, lane, causal=causal)
+    limit = sk - sq + token + 1 if const_expr(causal) else sk
+    return Int32(0), limit
+
+
+@cute.jit
+def _accumulate_row_sum(r: cute.Tensor, old: Float32, n: cutlass.Constexpr[int]) -> Float32:
+    """Sum ``n`` (multiple of 8) unquantized FP32 probabilities into ``old`` via four ``fp32x2`` chains."""
+    sums = [cute.arch.add_packed_f32x2((old, Float32(0.0)), (r[0], r[1]))]
+    for j in cutlass.range_constexpr(1, 4):
+        sums.append((r[2 * j], r[2 * j + 1]))
+    for i in cutlass.range_constexpr(8, n, 8):
+        for j in cutlass.range_constexpr(4):
+            sums[j] = cute.arch.add_packed_f32x2(sums[j], (r[i + 2 * j], r[i + 2 * j + 1]))
+    left = cute.arch.add_packed_f32x2(sums[0], sums[1])
+    right = cute.arch.add_packed_f32x2(sums[2], sums[3])
+    total = cute.arch.add_packed_f32x2(left, right)
+    return total[0] + total[1]
+
+
+@cute.jit
+def _center_scale_exp2(r: cute.Tensor, safe_max: Float32, scale_log2: Float32, n: cutlass.Constexpr[int]) -> None:
+    """Center ``n`` scores around ``safe_max`` before scaling so ``score == safe_max`` gives exact ``exp2(0)``.
+
+    An FMA with bias ``-max * scale_log2`` keeps that product's rounding error, which exceeds
+    ``2**8`` once logits reach ``~1e11`` (BF16 ``Q = K = 16000`` at ``D = 512``).
+    """
+    for i in cutlass.range_constexpr(0, n, 2):
+        centered = cute.arch.sub_packed_f32x2((r[i], r[i + 1]), (safe_max, safe_max))
+        a, b = cute.arch.mul_packed_f32x2(centered, (scale_log2, scale_log2))
+        r[i] = cute.math.exp2(a, fastmath=True)
+        r[i + 1] = cute.math.exp2(b, fastmath=True)
+
+
+@cute.jit
+def _run_mla_correction(
+    p,
+    stats: Consumer,
+    final_stats: Consumer,
+    o: Consumer,
+    work: WorkCursor,
+    tmem: Tmem,
+    me: Local,
+    *,
+    epochs: Int32,
+    head_offset: Int32,
+    nheads: cutlass.Constexpr[int],
+    has_sink: cutlass.Constexpr[bool],
+    store_o_lo: cutlass.Constexpr[bool],
+    store_bwd_stats: cutlass.Constexpr[bool],
+):
+    """Shared correction/epilogue loop for 1-CTA and 2-CTA sparse MLA forward kernels."""
+    tid = me.tmem_row
+    row, half = tid % 64, tid // 64
+    head = head_offset + row
+    tiles = [cute.make_tensor(tmem.ptr("O", k), p.o_layout)[(None, None), 0, 0] for k in range(2)]
+    atom_ld = cute.make_copy_atom(tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), Float32)
+    atom_st = cute.make_copy_atom(tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(32)), Float32)
+    ld = tcgen05.make_tmem_copy(atom_ld, tiles[0]).get_slice(tid)
+    st = tcgen05.make_tmem_copy(atom_st, tiles[0]).get_slice(tid)
+    src = [ld.partition_S(tile) for tile in tiles]
+    dst = [st.partition_D(tile) for tile in tiles]
+    r_shape = ld.partition_D(cute.make_identity_tensor(tiles[0].shape))[None, None, 0].shape
+
+    while work.valid:
+        token, _, batch = work.item
+        b64, t64, h64 = Int64(batch), Int64(token), Int64(head)
+        stats.consume_unread()  # Nothing precedes the first PV.
+        for _ in cutlass.range(epochs - 1, unroll=1):
+            with stats.consume() as sh:
+                factor = sh.view(read=True)[row]
+            rescale = cute.arch.vote_ballot_sync(factor < 1.0) != 0
+            for split in cutlass.range_constexpr(2):
+                with o.consume(split):
+                    if rescale:
+                        tmem.access("O", split, read=True, write=True)
+                        for chunk in cutlass.range_constexpr(4):
+                            tile = src[split][None, None, chunk]
+                            r = cute.make_rmem_tensor(r_shape, Float32)
+                            cute.copy(ld, tile, r)
+                            for i in cutlass.range_constexpr(0, 32, 2):
+                                r[i], r[i + 1] = cute.arch.mul_packed_f32x2((r[i], r[i + 1]), (factor, factor))
+                            cute.copy(st, r, dst[split][None, None, chunk])
+
+        with final_stats.consume() as f:
+            data = f.view(read=True)
+            raw_max = data[row, 0]
+            denom = data[row, 1] + data[row, 2]
+        row_max_nat = raw_max * p.scale
+        has_keys = denom > 0.0
+        correction = Float32(1.0)
+        sink_nat = -Float32.inf
+        if const_expr(has_sink):
+            if head < nheads:
+                sink_nat = Float32(p.sink[h64])
+            if has_keys:
+                if sink_nat == Float32.inf:
+                    correction = Float32(0.0)
+                    denom = Float32(1.0)
+                    row_max_nat = Float32.inf
+                elif sink_nat > row_max_nat:
+                    correction = cute.math.exp2((row_max_nat - sink_nat) * math.log2(math.e), fastmath=True)
+                    denom = denom * correction + 1.0
+                    row_max_nat = sink_nat
+                elif sink_nat != -Float32.inf:
+                    denom += cute.math.exp2((sink_nat - row_max_nat) * math.log2(math.e), fastmath=True)
+        scale = cute.arch.rcp_approx(denom) * correction if has_keys else Float32(0.0)
+        if (half == 0) & (head < nheads):
+            lse = sink_nat
+            if has_keys:
+                lse = (
+                    Float32.inf
+                    if row_max_nat == Float32.inf
+                    else row_max_nat + cute.math.log2(denom, fastmath=True) * math.log(2.0)
+                )
+            p.lse[b64, t64, h64] = lse
+            if const_expr(store_bwd_stats):
+                p.bwd_max[b64, t64, h64] = raw_max
+                p.bwd_inv_sum[b64, t64, h64] = scale
+        for split in cutlass.range_constexpr(2):
+            with o.consume(split):
+                tmem.access("O", split, read=True)
+                for chunk in cutlass.range_constexpr(4):
+                    tile = src[split][None, None, chunk]
+                    r = cute.make_rmem_tensor(r_shape, Float32)
+                    cute.copy(ld, tile, r)
+                    if head < nheads:
+                        rflat = cute.make_tensor(r.iterator, cute.make_layout(32))
+                        scaled = rflat.load() * scale
+                        hi = scaled.to(BFloat16)
+                        col_chunk = split * 8 + half * 4 + chunk
+                        out = cute.local_tile(p.out[b64, t64, h64, None], (32,), (col_chunk,))
+                        out.store(hi)
+                        if const_expr(store_o_lo):
+                            lo = cute.local_tile(p.o_lo[b64, t64, h64, None], (32,), (col_chunk,))
+                            lo.store((scaled - hi.to(Float32)).to(BFloat16))
+        work.advance()
+    return stats, final_stats, o, work
+
+
 def _supports_ldred_rowmax(target) -> bool:
     """Return True when ``target`` is SM103+ and supports ``tcgen05.ld.red`` row-max loads."""
     cap = target.effective_capability
     return cap is not None and cap[0] == 10 and cap[1] >= 3
 
 
-@jit_cache
-def compile_sparse_mla_fwd(op: SparseMlaFwdKernel):
-    """Compile once per protocol, not per batch, sequence length, or gather length."""
-    target = get_compile_target()
-    if op.use_ldred_rowmax and target.effective_capability is not None and not _supports_ldred_rowmax(target):
-        raise ValueError(f"use_ldred_rowmax requires an SM103-family target, got {target.gpu_arch}")
+def _effective_scale(has_rope: bool, softmax_scale: float | None) -> float:
+    """Return the validated positive finite logit scale (defaulting to ``(512 + D_rope)**-0.5``)."""
+    scale = (512 + (64 if has_rope else 0)) ** -0.5 if softmax_scale is None else float(softmax_scale)
+    if not (math.isfinite(scale) and scale > 0):
+        raise ValueError("softmax_scale must be finite and positive")
+    return scale
+
+
+def _as_varlen_batched(tensor: torch.Tensor | None, varlen: bool) -> torch.Tensor | None:
+    """Add a leading singleton batch axis to varlen tensors for the 4D/3D kernel ABI."""
+    return tensor.unsqueeze(0) if varlen and tensor is not None else tensor
+
+
+def _saves_o_lo(
+    save_o_lo: bool | None,
+    save: bool,
+    operands: tuple[torch.Tensor | None, ...],
+    attention_sink: torch.Tensor | None,
+) -> bool:
+    """Return whether forward saves the BF16 output rounding residual O_lo."""
+    if save_o_lo is not None:
+        return save or bool(save_o_lo)
+    return save or (
+        torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (*operands, attention_sink))
+    )
+
+
+def _bf16_rows_support_tma(t: torch.Tensor) -> bool:
+    """Check the 16-byte TMA alignment of a BF16 CUDA operand, including singleton strides."""
+    strides = t.stride()
+    if strides[-1] != 1 or t.data_ptr() % 16:
+        return False
+    for stride in strides[:-1]:
+        if stride % 8:
+            return False
+    return True
+
+
+def _validate_and_allocate_mla_fwd(
+    q_latent: torch.Tensor,
+    kv_latent: torch.Tensor,
+    kv_indices: torch.Tensor,
+    *,
+    q_rope: torch.Tensor | None,
+    k_rope: torch.Tensor | None,
+    softmax_scale: float | None,
+    attention_sink: torch.Tensor | None,
+    cu_seqlens_q: torch.Tensor | None,
+    cu_seqlens_k: torch.Tensor | None,
+    return_p: bool,
+    bwd_recompute_p: bool,
+    save_o_lo: bool | None,
+    bwd_max: torch.Tensor | None,
+    bwd_inv_sum: torch.Tensor | None,
+    max_heads: int,
+    allow_int64_indices: bool,
+    fn_name: str,
+) -> tuple[
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None],
+    float,
+    bool,
+    bool,
+    bool,
+    int,
+    bool,
+]:
+    """Validate sparse MLA forward arguments, allocate outputs, and handle empty inputs."""
+    if (cu_seqlens_q is None) != (cu_seqlens_k is None):
+        raise ValueError("cu_seqlens_q and cu_seqlens_k must be provided together")
+    if (q_rope is None) != (k_rope is None):
+        raise ValueError("q_rope and k_rope must be provided together")
+    if (bwd_max is None) != (bwd_inv_sum is None):
+        raise ValueError("bwd_max and bwd_inv_sum must be provided together")
+    varlen = cu_seqlens_q is not None
+    rank = 3 if varlen else 4
+    if q_latent.ndim != rank or kv_latent.ndim != rank or kv_indices.ndim != rank - 1:
+        raise ValueError("expected sequence-major Q/KV and a per-query list of indices")
+    h, d = q_latent.shape[-2:]
+    if not 1 <= h <= max_heads or d != 512 or kv_latent.shape[-2:] != (1, 512):
+        raise ValueError(f"expected 1 <= H <= {max_heads}, latent width 512 and exactly one KV head")
+    if kv_indices.shape[:-1] != q_latent.shape[:-2] or (not varlen and q_latent.shape[0] != kv_latent.shape[0]):
+        raise ValueError("Q, KV, and indices must have matching batch and query axes")
+    if q_rope is not None and (
+        q_rope.shape != (*q_latent.shape[:-1], 64) or k_rope.shape != (*kv_latent.shape[:-1], 64)
+    ):
+        raise ValueError("RoPE tensors must match their latent operand, with width 64")
+    top_k = kv_indices.shape[-1]
+    allowed_idx_dtypes = (torch.int32, torch.int64) if allow_int64_indices else (torch.int32,)
+    if top_k < 128 or top_k % 128 or kv_indices.dtype not in allowed_idx_dtypes or kv_indices.stride(-1) != 1:
+        dtype_desc = "int32/int64" if allow_int64_indices else "int32"
+        raise ValueError(f"expected contiguous {dtype_desc} index rows of positive length divisible by 128")
+    device = q_latent.device
+    operands = (q_latent, kv_latent, q_rope, k_rope)
+    if any(
+        t is not None and t.device != device
+        for t in (*operands, kv_indices, cu_seqlens_q, cu_seqlens_k, attention_sink)
+    ):
+        raise ValueError("all sparse MLA tensors must be on the same CUDA device")
+    if device.type != "cuda" or not device_runs_sm100_kernels(device.index):
+        raise ValueError(f"{fn_name} requires {SM100_KERNELS_REQUIREMENT}")
+    for t in operands:
+        if t is not None:
+            if t.dtype != torch.bfloat16:
+                raise ValueError(f"{fn_name} requires bfloat16 Q and KV operands")
+            if not _bf16_rows_support_tma(t):
+                raise ValueError("Q/KV rows must be contiguous and 16-byte aligned")
+    if varlen and (
+        cu_seqlens_q.ndim != 1
+        or cu_seqlens_q.shape != cu_seqlens_k.shape
+        or cu_seqlens_q.numel() < 1
+        or any(t.dtype != torch.int32 or t.stride(0) != 1 for t in (cu_seqlens_q, cu_seqlens_k))
+    ):
+        raise ValueError("cumulative lengths must be paired contiguous int32 vectors of length B+1")
+    if attention_sink is not None and (
+        attention_sink.shape != (h,) or attention_sink.dtype not in (torch.float32, torch.bfloat16)
+    ):
+        raise ValueError("attention_sink must be a float32 or bfloat16 vector of length H")
+    prefix = q_latent.shape[:-2]
+    lse_shape = (*prefix, h)
+    if bwd_max is not None:
+        for name, t in (("bwd_max", bwd_max), ("bwd_inv_sum", bwd_inv_sum)):
+            if t.device != device:
+                raise ValueError("all sparse MLA tensors must be on the same CUDA device")
+            if t.dtype != torch.float32:
+                raise ValueError(f"{name} must have dtype float32, got {t.dtype}")
+            if t.shape != lse_shape:
+                raise ValueError(f"{name}.shape {tuple(t.shape)} must match {lse_shape}")
+            if t.stride(-1) != 1:
+                raise ValueError(f"{name} must be contiguous along the head dimension")
+            if has_internal_overlap(t):
+                raise ValueError(f"{name} must not have internally overlapping elements")
+        if tensors_overlap(bwd_max, bwd_inv_sum):
+            raise ValueError("bwd_max and bwd_inv_sum must not overlap")
+        for out_name, out_t in (("bwd_max", bwd_max), ("bwd_inv_sum", bwd_inv_sum)):
+            for in_t in (*operands, kv_indices, cu_seqlens_q, cu_seqlens_k, attention_sink):
+                if in_t is not None and tensors_overlap(out_t, in_t):
+                    raise ValueError(f"{out_name} must not overlap input tensors")
+    scale = _effective_scale(q_rope is not None, softmax_scale)
+    save = return_p or not bwd_recompute_p
+    low = _saves_o_lo(save_o_lo, save, operands, attention_sink)
+    out = q_latent.new_empty(q_latent.shape)
+    lse = q_latent.new_empty(lse_shape, dtype=torch.float32)
+    p = q_latent.new_empty((*prefix, h, top_k)) if save else None
+    maxima = lse.new_empty((*prefix, top_k // 128, h)) if save else None
+    o_lo = torch.empty_like(out) if low else None
+    result = (out, lse, p, maxima, o_lo)
+    if not out.numel():
+        return result, scale, save, low, varlen, h, True
+    if kv_latent.shape[-3] == 0:
+        # A zero-sized KV tensor may have a null data pointer in the FFI ABI.
+        for t in (out, p, maxima, o_lo):
+            if t is not None:
+                t.zero_()
+        if attention_sink is None:
+            lse.fill_(-math.inf)
+        else:
+            lse.copy_(untracked(attention_sink))
+        if bwd_max is not None:
+            bwd_max.fill_(-math.inf)
+            bwd_inv_sum.zero_()
+        return result, scale, save, low, varlen, h, True
+    return result, scale, save, low, varlen, h, False
+
+
+def _compile_mla_fwd_tvm_ffi(op, *, index_dtype, name: str, opt_level: int, target):
+    """Build symbolic TVM-FFI fake arguments shared by the sparse MLA forward compilers."""
     b, sq, sk = cute.sym_int(), cute.sym_int(), cute.sym_int()
     top_k = cute.sym_int(divisibility=128)
     h = op.nheads
@@ -924,7 +1155,7 @@ def compile_sparse_mla_fwd(op: SparseMlaFwdKernel):
         op,
         aligned(qo),
         aligned(kv),
-        make_fake_strided_tensor(Int32, (b, sq, top_k)),
+        make_fake_strided_tensor(index_dtype, (b, sq, top_k)),
         aligned((b, sq, h, 64)) if op.has_rope else None,
         aligned((b, sk, 1, 64)) if op.has_rope else None,
         cu,
@@ -935,10 +1166,129 @@ def compile_sparse_mla_fwd(op: SparseMlaFwdKernel):
         aligned((b, sq, h, top_k)) if op.store_p else None,
         make_fake_strided_tensor(Float32, (b, sq, cute.sym_int(), h)) if op.store_p else None,
         aligned(qo) if op.store_o_lo else None,
+        make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
+        make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
         Float32(1.0),
-        name="sparse_mla_fwd",
-        opt_level=2,
+        name=name,
+        opt_level=opt_level,
         gpu_arch=target.gpu_arch,
+    )
+
+
+def _launch_mla_fwd(
+    kernel,
+    q_latent: torch.Tensor,
+    kv_latent: torch.Tensor,
+    kv_indices: torch.Tensor,
+    *,
+    q_rope: torch.Tensor | None,
+    k_rope: torch.Tensor | None,
+    cu_seqlens_q: torch.Tensor | None,
+    cu_seqlens_k: torch.Tensor | None,
+    attention_sink: torch.Tensor | None,
+    result: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None],
+    bwd_max: torch.Tensor | None,
+    bwd_inv_sum: torch.Tensor | None,
+    scale: float,
+    varlen: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Launch a compiled 16-argument sparse MLA forward kernel on ``q_latent``'s CUDA device."""
+    out, lse, p, maxima, o_lo = result
+    with initialized_cuda_device(q_latent):
+        kernel(
+            _as_varlen_batched(q_latent, varlen),
+            _as_varlen_batched(kv_latent, varlen),
+            _as_varlen_batched(kv_indices, varlen),
+            _as_varlen_batched(q_rope, varlen),
+            _as_varlen_batched(k_rope, varlen),
+            cu_seqlens_q,
+            cu_seqlens_k,
+            attention_sink,
+            _as_varlen_batched(out, varlen),
+            _as_varlen_batched(lse, varlen),
+            _as_varlen_batched(p, varlen),
+            _as_varlen_batched(maxima, varlen),
+            _as_varlen_batched(o_lo, varlen),
+            _as_varlen_batched(bwd_max, varlen),
+            _as_varlen_batched(bwd_inv_sum, varlen),
+            scale,
+        )
+    return result
+
+
+@jit_cache
+def compile_sparse_mla_fwd(op: SparseMlaFwdKernel):
+    """Compile once per protocol, not per batch, sequence length, or gather length."""
+    target = get_compile_target()
+    if op.use_ldred_rowmax and target.effective_capability is not None and not _supports_ldred_rowmax(target):
+        raise ValueError(f"use_ldred_rowmax requires an SM103-family target, got {target.gpu_arch}")
+    return _compile_mla_fwd_tvm_ffi(op, index_dtype=Int32, name="sparse_mla_fwd", opt_level=2, target=target)
+
+
+def _sparse_mla_fwd_2cta(
+    q_latent: torch.Tensor,
+    kv_latent: torch.Tensor,
+    kv_indices: torch.Tensor,
+    *,
+    q_rope: torch.Tensor | None = None,
+    k_rope: torch.Tensor | None = None,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    attention_sink: torch.Tensor | None = None,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    return_p: bool = False,
+    bwd_recompute_p: bool = True,
+    save_o_lo: bool | None = None,
+    bwd_max: torch.Tensor | None = None,
+    bwd_inv_sum: torch.Tensor | None = None,
+    checked: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Launch the 2-CTA ``SparseMlaFwdKernel`` directly for any ``1 <= H <= 128``."""
+    result, scale, save, low, varlen, h, empty = _validate_and_allocate_mla_fwd(
+        q_latent,
+        kv_latent,
+        kv_indices,
+        q_rope=q_rope,
+        k_rope=k_rope,
+        softmax_scale=softmax_scale,
+        attention_sink=attention_sink,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        return_p=return_p,
+        bwd_recompute_p=bwd_recompute_p,
+        save_o_lo=save_o_lo,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+        max_heads=128,
+        allow_int64_indices=False,
+        fn_name="sparse_mla_fwd",
+    )
+    if empty:
+        return result
+    target = detect_cuda_compile_target(q_latent.device.index)
+    sink_type = None if attention_sink is None else cute_dtype(attention_sink.dtype).cute_type
+    build_kwargs = {"use_ldred_rowmax": _supports_ldred_rowmax(target), "checked": checked}
+    if bwd_max is not None:
+        build_kwargs["store_bwd_stats"] = True
+    op = SparseMlaFwdKernel.get_or_build(h, q_rope is not None, causal, varlen, save, low, sink_type, **build_kwargs)
+    with compile_target_scope(target):
+        kernel = compile_sparse_mla_fwd(op)
+    return _launch_mla_fwd(
+        kernel,
+        q_latent,
+        kv_latent,
+        kv_indices,
+        q_rope=q_rope,
+        k_rope=k_rope,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        attention_sink=attention_sink,
+        result=result,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+        scale=scale,
+        varlen=varlen,
     )
 
 
@@ -957,9 +1307,14 @@ def sparse_mla_fwd(
     return_p: bool = False,
     bwd_recompute_p: bool = True,
     save_o_lo: bool | None = None,
+    bwd_max: torch.Tensor | None = None,
+    bwd_inv_sum: torch.Tensor | None = None,
     checked: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Return ``(O, LSE, P, row_max, O_lo)`` for shared-KV sparse MLA.
+
+    Uses the 1-CTA kernel for ``1 <= H <= 64`` except in recompute-P training.
+    Recompute-P training and ``65 <= H <= 128`` use the 2-CTA kernel.
 
     Q is BF16 ``(B,Sq,H,512)``, KV is ``(B,Sk,1,512)``, and indices are int32
     ``(B,Sq,K)`` (K a positive multiple of 128). With paired cumulative lengths,
@@ -971,112 +1326,55 @@ def sparse_mla_fwd(
     ``return_p`` or ``not bwd_recompute_p`` saves BF16 unnormalized P and the
     unscaled running row maximum for each descending 128-key block. O_lo saves the
     BF16 residual of O before rounding, both in this mode and for grad inputs.
+    Optional preallocated FP32 ``bwd_max`` and ``bwd_inv_sum`` buffers (matching
+    ``LSE`` shape) record the exact unscaled running max and final inverse
+    normalizer for lossless backward softmax reconstruction under extreme logits.
     This is a forward launcher; it does not register an autograd formula.
     """
-    if (cu_seqlens_q is None) != (cu_seqlens_k is None):
-        raise ValueError("cu_seqlens_q and cu_seqlens_k must be provided together")
-    if (q_rope is None) != (k_rope is None):
-        raise ValueError("q_rope and k_rope must be provided together")
-    varlen = cu_seqlens_q is not None
-    rank = 3 if varlen else 4
-    if q_latent.ndim != rank or kv_latent.ndim != rank or kv_indices.ndim != rank - 1:
-        raise ValueError("expected sequence-major Q/KV and a per-query list of indices")
-    h, d = q_latent.shape[-2:]
-    if not 1 <= h <= 128 or d != 512 or kv_latent.shape[-2:] != (1, 512):
-        raise ValueError("expected 1 <= H <= 128, latent width 512 and exactly one KV head")
-    if kv_indices.shape[:-1] != q_latent.shape[:-2] or (not varlen and q_latent.shape[0] != kv_latent.shape[0]):
-        raise ValueError("Q, KV, and indices must have matching batch and query axes")
-    if q_rope is not None and (
-        q_rope.shape != (*q_latent.shape[:-1], 64) or k_rope.shape != (*kv_latent.shape[:-1], 64)
-    ):
-        raise ValueError("RoPE tensors must match their latent operand, with width 64")
-    top_k = kv_indices.shape[-1]
-    if top_k < 128 or top_k % 128 or kv_indices.dtype != torch.int32 or kv_indices.stride(-1) != 1:
-        raise ValueError("expected contiguous int32 index rows of positive length divisible by 128")
-    device = q_latent.device
-    operands = (q_latent, kv_latent, q_rope, k_rope)
-    if any(
-        t is not None and t.device != device
-        for t in (*operands, kv_indices, cu_seqlens_q, cu_seqlens_k, attention_sink)
-    ):
-        raise ValueError("all sparse MLA tensors must be on the same CUDA device")
-    if device.type != "cuda" or not runs_sm100_kernels(torch.cuda.get_device_capability(device)):
-        raise ValueError(f"sparse_mla_fwd requires {SM100_KERNELS_REQUIREMENT}")
-    for t in operands:
-        if t is not None:
-            if t.dtype != torch.bfloat16:
-                raise ValueError("sparse_mla_fwd requires bfloat16 Q and KV operands")
-            if not tensor_supports_tma(t):
-                raise ValueError("Q/KV rows must be contiguous and 16-byte aligned")
-    if varlen and (
-        cu_seqlens_q.ndim != 1
-        or cu_seqlens_q.shape != cu_seqlens_k.shape
-        or cu_seqlens_q.numel() < 1
-        or any(t.dtype != torch.int32 or t.stride(0) != 1 for t in (cu_seqlens_q, cu_seqlens_k))
-    ):
-        raise ValueError("cumulative lengths must be paired contiguous int32 vectors of length B+1")
-    if attention_sink is not None and (
-        attention_sink.shape != (h,) or attention_sink.dtype not in (torch.float32, torch.bfloat16)
-    ):
-        raise ValueError("attention_sink must be a float32 or bfloat16 vector of length H")
-    scale = (512 + (64 if q_rope is not None else 0)) ** -0.5 if softmax_scale is None else float(softmax_scale)
-    if not (math.isfinite(scale) and scale > 0):
-        raise ValueError("softmax_scale must be finite and positive")
-    save = return_p or not bwd_recompute_p
-    low = (
-        save or bool(save_o_lo)
-        if save_o_lo is not None
-        else (
-            save
-            or (torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (*operands, attention_sink)))
-        )
+    rank = 3 if cu_seqlens_q is not None else 4
+    # The 1-CTA dual GEMM sums alternating 64-feature slabs independently before adding.
+    # For cancellation parity with recompute-P backward, use the same sequential 512-wide reduction.
+    recompute_training = bwd_recompute_p and (
+        return_p
+        or bwd_max is not None
+        or _saves_o_lo(save_o_lo, False, (q_latent, kv_latent, q_rope, k_rope), attention_sink)
     )
-    prefix = q_latent.shape[:-2]
-    out = q_latent.new_empty(q_latent.shape)
-    lse = q_latent.new_empty((*prefix, h), dtype=torch.float32)
-    p = q_latent.new_empty((*prefix, h, top_k)) if save else None
-    maxima = lse.new_empty((*prefix, top_k // 128, h)) if save else None
-    o_lo = torch.empty_like(out) if low else None
-    result = out, lse, p, maxima, o_lo
-    if not out.numel():
-        return result
-    if kv_latent.shape[-3] == 0:
-        # A zero-sized KV tensor may have a null data pointer in the FFI ABI.
-        for t in (out, p, maxima, o_lo):
-            if t is not None:
-                t.zero_()
-        if attention_sink is None:
-            lse.fill_(-math.inf)
-        else:
-            lse.copy_(untracked(attention_sink))
-        return result
+    if q_latent.ndim == rank and 1 <= q_latent.shape[-2] <= 64 and not recompute_training:
+        from .warpdrive_mla_fwd_1cta import sparse_mla_fwd_1cta
 
-    def batch(t):
-        return t.unsqueeze(0) if varlen and t is not None else t
-
-    target = detect_compile_target(device.index)
-    use_ldred_rowmax = _supports_ldred_rowmax(target)
-    sink_type = None if attention_sink is None else (Float32 if attention_sink.dtype == torch.float32 else BFloat16)
-    op = SparseMlaFwdKernel.get_or_build(
-        h, q_rope is not None, causal, varlen, save, low, sink_type, use_ldred_rowmax=use_ldred_rowmax, checked=checked
-    )
-    with compile_target_scope(target):
-        kernel = compile_sparse_mla_fwd(op)
-    with initialized_cuda_device(q_latent):
-        kernel(
-            batch(q_latent),
-            batch(kv_latent),
-            batch(kv_indices),
-            batch(q_rope),
-            batch(k_rope),
-            cu_seqlens_q,
-            cu_seqlens_k,
-            attention_sink,
-            batch(out),
-            batch(lse),
-            batch(p),
-            batch(maxima),
-            batch(o_lo),
-            scale,
+        return sparse_mla_fwd_1cta(
+            q_latent,
+            kv_latent,
+            kv_indices,
+            q_rope=q_rope,
+            k_rope=k_rope,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            attention_sink=attention_sink,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            return_p=return_p,
+            bwd_recompute_p=bwd_recompute_p,
+            save_o_lo=save_o_lo,
+            bwd_max=bwd_max,
+            bwd_inv_sum=bwd_inv_sum,
+            checked=checked,
         )
-    return result
+    return _sparse_mla_fwd_2cta(
+        q_latent,
+        kv_latent,
+        kv_indices,
+        q_rope=q_rope,
+        k_rope=k_rope,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        attention_sink=attention_sink,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        return_p=return_p,
+        bwd_recompute_p=bwd_recompute_p,
+        save_o_lo=save_o_lo,
+        bwd_max=bwd_max,
+        bwd_inv_sum=bwd_inv_sum,
+        checked=checked,
+    )
