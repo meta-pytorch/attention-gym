@@ -360,17 +360,10 @@ def build_chain_backward(
     beta,
     cu_seqlens,
     checkpoints,
-    dq,
-    dk,
-    dv,
-    dgate,
-    dbeta,
     state_h,
     state_m,
     state_x,
     seed,
-    state_g,
-    state_dx_end,
     dseed,
     dstate0,
     b_t,
@@ -391,9 +384,10 @@ def build_chain_backward(
         raise ValueError("the piece states are fp32, 5-d only as the forward's entry states")
     if saved_x_rank and seed is not None:
         raise ValueError("a chain backward reading the forward's piece states takes no seed")
-    # Every tensor the launch addresses except the int32 offsets, routes, counters, prep rows and
-    # work tables: their fakes are compact with a static unit stride, and they hold a few entries
-    # per sequence or chunk, or a work table that ``drivers.plan.work_table`` bounds.
+    # The checkpoints bound the compact token and piece buffers the driver allocates. The int32
+    # offsets, routes, counters, prep rows and work tables have compact fakes with a static unit
+    # stride, and hold a few entries per sequence or chunk, or a work table that
+    # ``drivers.plan.work_table`` bounds.
     tensors = (
         q,
         k,
@@ -402,17 +396,9 @@ def build_chain_backward(
         gate,
         beta,
         checkpoints,
-        dq,
-        dk,
-        dv,
-        dgate,
-        dbeta,
-        state_h,
         state_m,
         state_x,
         seed,
-        state_g,
-        state_dx_end,
         dseed,
         dstate0,
     )

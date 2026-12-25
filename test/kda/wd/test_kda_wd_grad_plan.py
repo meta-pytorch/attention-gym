@@ -760,3 +760,48 @@ def test_staged_handles_hand_entry_states_to_the_backward() -> None:
         names = ("dq", "dk", "dv", "dgate", "dbeta", "dstate")
         for name, got, want in zip(names, grads, expected):
             assert torch.equal(got, want), name
+
+
+@pytest.mark.parametrize(
+    "lengths, chained",
+    [([1], False), ([1] * 200, False), ([31, 0, 33], False), ([16384], False), ([16384], True), ([8192] * 2, True)],
+)
+def test_backward_int64_decision_covers_every_buffer(monkeypatch, lengths, chained) -> None:
+    """The decision reads each floating-point tensor of the launch, or one that is compact and no
+    larger than the checkpoints it does read."""
+    from attn_gym.linear._delta_rule.warpdrive.bundles import kda_chain_backward, kda_warmup_backward
+    from attn_gym.linear._delta_rule.warpdrive.drivers import kda
+    from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
+
+    num_sm = torch.cuda.get_device_properties().multi_processor_count
+    table = PieceTable(2 * len(lengths)) if chained else None
+    monkeypatch.setattr(kda.BackwardPlan, "build", lambda *args: kda.BackwardPlan(table, num_sm))
+    kind = "chain" if chained else "warmup"
+    bundle = kda_chain_backward if chained else kda_warmup_backward
+    read, launched = [], []
+
+    def record_read(*tensors):
+        read.extend(tensors)
+        return False
+
+    def record_launch(compiled, *args, **kwargs):
+        for arg in args:
+            launched.extend(arg.values() if isinstance(arg, dict) else [arg])
+
+    monkeypatch.setattr(bundle, "requires_int64_abi", record_read)
+    monkeypatch.setattr(kda, f"run_{kind}_backward", record_launch)
+    inputs = make_gaussian_kda_inputs(sum(lengths), 2)
+    # The driver accepts spare state rows, so its state gradient can outsize the checkpoints.
+    state = torch.zeros(1, 2, 128, 128, device="cuda").expand(len(lengths) + 3000, -1, -1, -1)
+    d_output = torch.zeros_like(inputs[2])
+    kda.kda_backward(
+        *inputs, d_output, cumulative_sequence_offsets(lengths),
+        scale=1.0, initial_state=state, intra_chunk_dtypes="bf16",
+    )  # fmt: skip
+
+    seen = {id(tensor) for tensor in read}
+    bound = max(t.numel() for t in read if t is not None and t.dtype == inputs[0].dtype)
+    skipped = [t for t in launched if isinstance(t, torch.Tensor) and t.is_floating_point() and id(t) not in seen]
+    assert len(skipped) >= 5  # the token gradients
+    for tensor in skipped:
+        assert tensor.is_contiguous() and tensor.numel() <= bound, tuple(tensor.shape)

@@ -270,16 +270,11 @@ def build_warmup_backward(
     k,
     v,
     do,
-    dq,
-    dk,
-    dv,
     gate,
     beta,
     cu_seqlens,
     checkpoints,
     state_in,
-    dgate,
-    dbeta,
     dstate0,
     dstate_in,
     chunk_scratch,
@@ -302,23 +297,19 @@ def build_warmup_backward(
         facts = work_tables.split_table_facts(
             gate.select(0, 0), cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=b_t
         )
-    # Every tensor the launch addresses except the int32 offsets, routes, counters, prep rows and
-    # work tables: their fakes are compact with a static unit stride, and they hold a few entries
-    # per sequence or chunk, or a work table that ``drivers.plan.work_table`` bounds.
+    # The checkpoints bound the compact token and piece buffers the driver allocates. The int32
+    # offsets, routes, counters, prep rows and work tables have compact fakes with a static unit
+    # stride, and hold a few entries per sequence or chunk, or a work table that
+    # ``drivers.plan.work_table`` bounds.
     tensors = (
         q,
         k,
         v,
         do,
-        dq,
-        dk,
-        dv,
         gate,
         beta,
         checkpoints,
         state_in,
-        dgate,
-        dbeta,
         dstate0,
         dstate_in,
         chunk_scratch,
