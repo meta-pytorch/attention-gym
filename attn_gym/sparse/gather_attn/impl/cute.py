@@ -25,9 +25,9 @@ from attn_gym._backends.cute.utils import normalize_tma_tensor, untracked
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
-
-VALUE_DIM = 512
-ROPE_DIMS = (0, 64)
+from attn_gym.sparse._warpdrive_routing import MLA_MAX_HEADS
+from attn_gym.sparse._warpdrive_routing import MLA_ROPE_DIMS as ROPE_DIMS
+from attn_gym.sparse._warpdrive_routing import MLA_VALUE_DIM as VALUE_DIM
 
 
 @cache
@@ -75,7 +75,7 @@ def _metadata_violation(
         return ValueError("CuTe backend requires one KV head that is also the values.")
     if query.shape[-1] != VALUE_DIM or (query_rope is not None and query_rope.shape[-1] not in ROPE_DIMS):
         return ValueError("CuTe backend requires latent width 512 and RoPE width 0 or 64.")
-    if not 0 < query.shape[1] <= 128:
+    if not 0 < query.shape[1] <= MLA_MAX_HEADS:
         # Routing runs under tracing, where formatting a symbolic head count would specialize
         # the compiled Triton fallback; only the launch, with concrete shapes, reports it.
         got = f", got {query.shape[1]}" if report_heads else ""
