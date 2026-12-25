@@ -487,6 +487,34 @@ the automatic choice (grouped heads, separate values, or an unsupported GPU/layo
 LSE can be requested with `return_aux=AuxRequest(lse=True)` and is nondifferentiable on fused
 backends. Selection itself remains nondifferentiable.
 
+**CuTe inference rescaling.** `kernel_options={"rescale_threshold": 6.0}` is the default,
+matching FlashMLA. The threshold `T` is a finite, nonnegative float64-range number
+(`0.0 <= T <= sys.float_info.max`) in log₂ units. On eligible MLA inference calls (`1 <= H <= 64` on the 1-CTA kernel, and `65 <= H <= 128` on
+gather4 with CuTeDSL 4.8+, uniformly pitched KV, and aligned index rows), two numerical
+changes apply relative to the sequential two-CTA inference schedule:
+
+1. **Dual-partial QK reduction:** the single-gather schedule sums two 256-wide partial dot
+   products per key rather than a sequential 512-wide reduction, changing floating-point
+   association (including on adversarial cancellation patterns).
+2. **Delayed accumulator rescaling:** a warp rescales the running sum and output only when
+   any head's maximum rises more than `T` log₂ units above its current softmax center, which
+   changes rounding and can overflow large values before normalization.
+
+**Use `0.0` to restore exact per-block rescaling** (and the sequential two-CTA reduction for
+`65 <= H <= 128`). Omitting `rescale_threshold` uses `6.0` on eligible `1 <= H <= 128` MLA
+inference and `0.0` elsewhere. Passing an explicit value to Triton (including automatic Triton
+fallback or `batch_invariant=True`), or an explicit positive value to CuTe when autograd records
+the call or `65 <= H <= 128` gather4 delayed rescaling is ineligible (older CuTeDSL or
+unsupported layout), raises `ValueError`. `impl="reference"` validates and ignores the option.
+
+In a GB300 prototype sweep, `6.0` matched FA4's `8.0` throughput while leaving four times as
+much BF16 headroom. Before normalization a weight can reach `2**T` instead of 1. In a
+power-of-two sweep with `m` equal same-sign payloads at an integer rise `T`, the observed
+finite BF16 limit was `BF16max / (m * 2**T)` (first overflowing powers of two at `T=6`:
+`2**122` for one payload and `2**112` for 1024). This describes that measured sweep, not a
+general guarantee for arbitrary scores or sums; even exact rescaling cannot prevent overflow
+in the dot product or a large sum of values.
+
 Both fused backends support `torch.use_deterministic_algorithms(True)`: the native warpdrive
 CuTe sparse MLA backward uses a bitwise-deterministic reduction in fixed FP32 order —
 stable per-occurrence reduction (building an on-device inverse index and collapsing aligned

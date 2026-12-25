@@ -30,6 +30,38 @@ VALUE_DIM = 512
 ROPE_DIMS = (0, 64)
 
 
+@cache
+def _gather4_available() -> bool:
+    if not _cutedsl_available():
+        return False
+    from .warpdrive_mla_fwd_gather4 import GATHER4_AVAILABLE
+
+    return GATHER4_AVAILABLE
+
+
+def _can_delay_rescale(
+    query: torch.Tensor,
+    local_kv: torch.Tensor | None,
+    sparse_kv: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+) -> bool:
+    """Pure-metadata eligibility check for CuTe MLA delayed rescaling (fake-tensor safe)."""
+    if 1 <= query.shape[1] <= 64:
+        return True
+    if not (65 <= query.shape[1] <= 128) or not _gather4_available():
+        return False
+    kv_tokens = sparse_kv.shape[2] + (0 if local_kv is None else query.shape[2])
+    kv_rows = kv_tokens if cu_seqlens is not None else query.shape[0] * kv_tokens
+    if kv_rows > 2**31 - 1:
+        return False
+    return not (
+        local_kv is None
+        and cu_seqlens is None
+        and sparse_kv.shape[0] > 1
+        and sparse_kv.stride(0) != sparse_kv.shape[2] * sparse_kv.stride(2)
+    )
+
+
 def _metadata_violation(
     query: torch.Tensor,
     share_kv: bool,
@@ -174,6 +206,7 @@ def _launch_forward(
     needs_backward: bool,
     bwd_recompute_p: bool,
     *,
+    rescale_threshold: float | None = None,
     query_rope: torch.Tensor | None = None,
     sparse_rope: torch.Tensor | None = None,
     local_rope: torch.Tensor | None = None,
@@ -214,6 +247,19 @@ def _launch_forward(
     q_rope_in = _ensure_mla_aligned(untracked(q_rope))
     kv_rope_in = _ensure_mla_aligned(untracked(kv_rope))
     sink_in = None if attention_sink is None else untracked(attention_sink).contiguous()
+    if not needs_backward and rescale_threshold is not None and rescale_threshold > 0.0 and query.shape[1] > 64:
+        from .warpdrive_mla_fwd_gather4 import supports_gather4_mla_fwd
+
+        if not (
+            65 <= query.shape[1] <= 128
+            and supports_gather4_mla_fwd(kv_in, kv_rope_in, indices, varlen=cu_seqlens is not None)
+        ):
+            raise ValueError(
+                "gather_attn runs on the 'cute' backend here, which cannot honor "
+                f"kernel_options['rescale_threshold']={rescale_threshold!r} (delayed rescaling requires "
+                "1 <= H <= 64 or eligible gather4 inference for 65 <= H <= 128). Omit it, or pass 0.0"
+            )
+    effective_rescale = 0.0 if needs_backward else (6.0 if rescale_threshold is None else rescale_threshold)
     bwd_max = bwd_inv_sum = None
     if needs_backward:
         stats_shape = q_in.shape[:-1]
@@ -231,6 +277,7 @@ def _launch_forward(
         cu_seqlens_q=cu_q,
         cu_seqlens_k=cu_kv,
         bwd_recompute_p=True if not needs_backward else bwd_recompute_p,
+        rescale_threshold=effective_rescale,
         save_o_lo=needs_backward,
         bwd_max=bwd_max,
         bwd_inv_sum=bwd_inv_sum,

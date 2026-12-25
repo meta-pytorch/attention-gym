@@ -880,6 +880,7 @@ def _run_mla_correction(
     has_sink: cutlass.Constexpr[bool],
     store_o_lo: cutlass.Constexpr[bool],
     store_bwd_stats: cutlass.Constexpr[bool],
+    delayed_rescale: cutlass.Constexpr[bool] = False,
 ):
     """Shared correction/epilogue loop for 1-CTA and 2-CTA sparse MLA forward kernels."""
     tid = me.tmem_row
@@ -920,6 +921,7 @@ def _run_mla_correction(
             denom = data[row, 1] + data[row, 2]
         row_max_nat = raw_max * p.scale
         has_keys = denom > 0.0
+        zero_output = not has_keys
         correction = Float32(1.0)
         sink_nat = -Float32.inf
         if const_expr(has_sink):
@@ -927,16 +929,26 @@ def _run_mla_correction(
                 sink_nat = Float32(p.sink[h64])
             if has_keys:
                 if sink_nat == Float32.inf:
+                    zero_output = True
                     correction = Float32(0.0)
                     denom = Float32(1.0)
                     row_max_nat = Float32.inf
                 elif sink_nat > row_max_nat:
-                    correction = cute.math.exp2((row_max_nat - sink_nat) * math.log2(math.e), fastmath=True)
+                    # Delayed centers can shift sink_nat - row_max_nat into FP32 subnormals;
+                    # disable FTZ on the once-per-query correction when rescaling was delayed.
+                    correction = cute.math.exp2(
+                        (row_max_nat - sink_nat) * math.log2(math.e),
+                        fastmath=const_expr(not delayed_rescale),
+                    )
                     denom = denom * correction + 1.0
                     row_max_nat = sink_nat
                 elif sink_nat != -Float32.inf:
                     denom += cute.math.exp2((sink_nat - row_max_nat) * math.log2(math.e), fastmath=True)
-        scale = cute.arch.rcp_approx(denom) * correction if has_keys else Float32(0.0)
+        if const_expr(delayed_rescale):
+            # Preserve subnormal reciprocals (e.g. denom >= 2**127 under large thresholds).
+            scale = (correction / denom) if not zero_output else Float32(0.0)
+        else:
+            scale = cute.arch.rcp_approx(denom) * correction if has_keys else Float32(0.0)
         if (half == 0) & (head < nheads):
             lse = sink_nat
             if has_keys:
@@ -957,15 +969,24 @@ def _run_mla_correction(
                     r = cute.make_rmem_tensor(r_shape, Float32)
                     cute.copy(ld, tile, r)
                     if head < nheads:
-                        rflat = cute.make_tensor(r.iterator, cute.make_layout(32))
-                        scaled = rflat.load() * scale
-                        hi = scaled.to(BFloat16)
                         col_chunk = split * 8 + half * 4 + chunk
                         out = cute.local_tile(p.out[b64, t64, h64, None], (32,), (col_chunk,))
-                        out.store(hi)
-                        if const_expr(store_o_lo):
-                            lo = cute.local_tile(p.o_lo[b64, t64, h64, None], (32,), (col_chunk,))
-                            lo.store((scaled - hi.to(Float32)).to(BFloat16))
+                        if const_expr(delayed_rescale):
+                            if zero_output:
+                                zeros = cute.make_rmem_tensor((32,), BFloat16)
+                                zeros.fill(BFloat16(0.0))
+                                out.store(zeros.load())
+                            else:
+                                rflat = cute.make_tensor(r.iterator, cute.make_layout(32))
+                                out.store((rflat.load() * scale).to(BFloat16))
+                        else:
+                            rflat = cute.make_tensor(r.iterator, cute.make_layout(32))
+                            scaled = rflat.load() * scale
+                            hi = scaled.to(BFloat16)
+                            out.store(hi)
+                            if const_expr(store_o_lo):
+                                lo = cute.local_tile(p.o_lo[b64, t64, h64, None], (32,), (col_chunk,))
+                                lo.store((scaled - hi.to(Float32)).to(BFloat16))
         work.advance()
     return stats, final_stats, o, work
 
@@ -1140,7 +1161,7 @@ def _validate_and_allocate_mla_fwd(
     return result, scale, save, low, varlen, h, False
 
 
-def _compile_mla_fwd_tvm_ffi(op, *, index_dtype, name: str, opt_level: int, target):
+def _compile_mla_fwd_tvm_ffi(op, *, index_dtype, name: str, opt_level: int, target, extra_args: tuple = ()):
     """Build symbolic TVM-FFI fake arguments shared by the sparse MLA forward compilers."""
     b, sq, sk = cute.sym_int(), cute.sym_int(), cute.sym_int()
     top_k = cute.sym_int(divisibility=128)
@@ -1169,6 +1190,7 @@ def _compile_mla_fwd_tvm_ffi(op, *, index_dtype, name: str, opt_level: int, targ
         make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
         make_fake_strided_tensor(Float32, (b, sq, h)) if op.store_bwd_stats else None,
         Float32(1.0),
+        *extra_args,
         name=name,
         opt_level=opt_level,
         gpu_arch=target.gpu_arch,
@@ -1311,7 +1333,7 @@ def sparse_mla_fwd(
     save_o_lo: bool | None = None,
     bwd_max: torch.Tensor | None = None,
     bwd_inv_sum: torch.Tensor | None = None,
-    rescale_threshold: float = 0.0,
+    rescale_threshold: float = 6.0,
     checked: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Return ``(O, LSE, P, row_max, O_lo)`` for shared-KV sparse MLA.
@@ -1319,8 +1341,9 @@ def sparse_mla_fwd(
     Uses one CTA for ``1 <= H <= 64`` except in recompute-P training. For
     ``65 <= H <= 128``, saved-P training and delayed-rescale inference with
     aligned index rows and uniform KV pitch use a gather4 CTA pair. Set
-    ``rescale_threshold=0.0`` for exact per-block rescaling in inference.
-    Both exact inference and recompute-P training use the sequential pair.
+    ``rescale_threshold=0.0`` for exact per-block rescaling in inference (the
+    1-CTA kernel for ``1 <= H <= 64``; the sequential pair for ``65 <= H <= 128``).
+    Recompute-P training uses the sequential pair across all ``1 <= H <= 128``.
     Both single-gather kernels sum two partial dot products, which can round
     differently from the sequential reduction used by recompute-P backward.
 
@@ -1355,6 +1378,7 @@ def sparse_mla_fwd(
         from .warpdrive_mla_fwd_1cta import sparse_mla_fwd_1cta
 
         launch = sparse_mla_fwd_1cta
+        launch_options["rescale_threshold"] = rescale_threshold
     elif not recompute_training and 65 <= h <= 128 and (save or rescale_threshold > 0.0):
         from .warpdrive_mla_fwd_gather4 import sparse_mla_fwd_gather4, supports_gather4_mla_fwd
 
