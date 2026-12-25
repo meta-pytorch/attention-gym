@@ -854,6 +854,34 @@ def test_warpdrive_packed_tail_isolated_from_next_sequence() -> None:
     torch.testing.assert_close(final_actual[:, :1], expected, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize(
+    "tokens, heads, outer_strides",
+    [
+        (8, 2, (4096, 256, 128)),  # an unreachable batch stride
+        (8, 2, (2048, 128, 1024)),  # heads outside tokens
+        (8, 1, (1024, 128, 256)),  # contiguous, with an unreachable head stride
+        (1, 4, (512, 128, 128)),  # contiguous, with an unreachable token stride
+        (0, 2, (256, 256, 128)),
+    ],
+)
+def test_warpdrive_backward_gradients_keep_the_row_layout(tokens, heads, outer_strides) -> None:
+    """Token gradients have the strides of a fresh allocation like their operand's rows, which the
+    fake implementation reports, also where a contiguous operand leaves a stride free."""
+    from attn_gym.linear.kda.impl.warpdrive_ops import chunk_warpdrive_packed_local_bwd_op
+
+    def operand(strides, dtype):
+        shape = (1, tokens, heads, 128)[: len(strides)]
+        return torch.empty_strided(shape, strides, dtype=dtype, device="cuda").zero_()
+
+    q, k, value, d_output = (operand((*outer_strides, 1), torch.bfloat16) for _ in range(4))
+    gate = operand((*outer_strides, 1), torch.float32)
+    beta = torch.zeros(1, tokens, heads, device="cuda")
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    grads = chunk_warpdrive_packed_local_bwd_op(q, k, value, gate, beta, d_output, cu, False, SCALE, *PRECISION)
+    for name, grad, tensor in zip(("dq", "dk", "dv", "dgate", "dbeta"), grads, (q, k, value, gate, beta), strict=False):
+        assert grad.stride() == torch.empty_like(tensor[0]).unsqueeze(0).stride(), name
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("outer_strided", [False, True])
 def test_warpdrive_forward_op_registration(dtype: torch.dtype, outer_strided: bool) -> None:

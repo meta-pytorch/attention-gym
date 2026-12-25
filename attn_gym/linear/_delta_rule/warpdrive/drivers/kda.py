@@ -389,6 +389,15 @@ def saved_state_rows_bound(tokens, num_seqs, heads_out: int, device):
     return saved_rows_bound(tokens, num_seqs, heads_out, device, LENGTH_AWARE_MIN_MEAN_TOKENS, entries=True)
 
 
+def _empty_like_rows(operand: torch.Tensor) -> torch.Tensor:
+    """A ``[1, T, ...]`` gradient with the layout of the operand's rows, which the operator's fake
+    implementation reports."""
+    # Without modes of size zero or one, contiguity fixes every row stride.
+    if min(operand.shape[1:]) > 1 and operand.is_contiguous():
+        return torch.empty(operand.shape, dtype=operand.dtype, device=operand.device)
+    return torch.empty_like(operand.select(0, 0)).unsqueeze(0)
+
+
 def kda_backward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -407,7 +416,8 @@ def kda_backward(
     batch_invariant: bool = False,
     entry_states: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Recompute checkpoint series and differentiate KDA, with optional state/cotangent.
+    """Recompute checkpoint series and differentiate packed [1,T,H,D] KDA, with optional
+    state/cotangent.
     ``intra_chunk_dtypes`` is the forward's option, reused by recompute, summaries and
     gradient kernels. ``batch_invariant`` pins the plan as in ``kda_forward``. Pass the
     forward's ``entry_states`` buffer (NOTE [Piece entry states]); the chain plan reads it
@@ -420,8 +430,8 @@ def kda_backward(
     q, k, v, gate, beta, d_output, cu_seqlens = kernel_operands(q, k, v, gate, beta, d_output, cu_seqlens)
     initial_state = None if initial_state is None else align_tensor_base(untracked(initial_state))
     d_final_state = None if d_final_state is None else align_tensor_base(untracked(d_final_state))
-    tokens, _, dim_k = q.shape
-    heads_out = gate.shape[1]
+    _, tokens, _, dim_k = q.shape
+    heads_out = gate.shape[2]
     dim_v = v.shape[-1]
     num_seqs = cu_seqlens.shape[0] - 1
     device = q.device
@@ -439,12 +449,12 @@ def kda_backward(
 
     # Per output head; grouped inputs are summed into their own head count at the end.
     dq, dk, dv = (
-        torch.empty_like(t)
-        if t.shape[1] == heads_out
-        else torch.empty(tokens, heads_out, t.shape[-1], dtype=t.dtype, device=device)
+        _empty_like_rows(t)
+        if t.shape[2] == heads_out
+        else torch.empty(1, tokens, heads_out, t.shape[-1], dtype=t.dtype, device=device)
         for t in (q, k, v)
     )
-    dgate, dbeta = torch.empty_like(gate), torch.empty_like(beta)
+    dgate, dbeta = _empty_like_rows(gate), _empty_like_rows(beta)
     d_initial_state = None
     if initial_state is not None:
         # Empty sequences have an identity state map.
@@ -590,7 +600,7 @@ def kda_backward(
             scale,
         )
     dq, dk, dv = (
-        group_sum(grad, heads_out // t.shape[1], out_dtype=t.dtype) if t.shape[1] < heads_out else grad
+        group_sum(grad, heads_out // t.shape[2], out_dtype=t.dtype) if t.shape[2] < heads_out else grad
         for grad, t in ((dq, q), (dk, k), (dv, v))
     )
     return dq, dk, dv, dgate, dbeta, d_initial_state

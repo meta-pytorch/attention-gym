@@ -93,13 +93,13 @@ def chunk_delta_rule_bwd_warpdrive_packed(
                 raise ValueError(f"{name} must be on q.device")
             if not tensor_supports_tma(state):
                 raise TypeError(f"{name} requires a TMA-compatible inner mode")
-        *gradients, d_initial_state = kda_backward(
-            q.select(0, 0),
-            k.select(0, 0),
-            value.select(0, 0),
-            gate.select(0, 0),
-            beta.select(0, 0),
-            d_output.select(0, 0),
+        return kda_backward(
+            q,
+            k,
+            value,
+            gate,
+            beta,
+            d_output,
             cu_seqlens,
             scale=scale,
             split=split,
@@ -110,7 +110,6 @@ def chunk_delta_rule_bwd_warpdrive_packed(
             batch_invariant=batch_invariant,
             entry_states=entry_states,
         )
-        return (*(grad.unsqueeze(0) for grad in gradients), d_initial_state)
 
 
 __all__ = ["chunk_delta_rule_bwd_warpdrive_packed"]

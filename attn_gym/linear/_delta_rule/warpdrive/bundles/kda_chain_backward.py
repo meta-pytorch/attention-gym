@@ -48,7 +48,12 @@ from ..common import KDA_B_T as B_T
 from ..common import TORCH_NAMES
 from ..contract import floating_tensor_dtype, get_dtype, offsets_dtype, op_dtype_name
 from ..kda_common import OperandDtypes, operand_dtypes
-from .tvm_ffi import make_dynamic_signature_tensor, work_items_signature
+from .tvm_ffi import (
+    make_dynamic_signature_tensor,
+    make_packed_operand_signature,
+    token_rows,
+    work_items_signature,
+)
 
 # The rank of a backward's ``state_x`` holding the forward's piece states: an uncut forward's
 # entry states (NOTE [Entry state layout] in ``kda_prefill``) or a chain forward's ``X``.
@@ -105,6 +110,9 @@ def chain_backward_host(
     tma_slots: cute.Tensor,
     stream: cuda.CUstream,
 ) -> None:
+    q, k, v, do, dq, dk, dv, gate, beta, dgate, dbeta = (
+        token_rows(operand) for operand in (q, k, v, do, dq, dk, dv, gate, beta, dgate, dbeta)
+    )
     piece_chain.launch_chain_tables(
         B_T,
         piece_slots,
@@ -295,6 +303,7 @@ def _compile_chain_backward(
         + (f"_{forward_states}" if forward_states else "")
     )
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
+    operand = partial(make_packed_operand_signature, use_int64_offsets=use_int64_offsets)
     counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
     state = partial(tensor, cutlass.Float32, 4)
     # Backward compact tables keep int32 extents even when strided operands use the wide ABI.
@@ -311,9 +320,9 @@ def _compile_chain_backward(
         num_sm,
         *(cutlass.Int32(0) for _ in range(4)),
         cutlass.Float32(0),
-        *(tensor(io_dtype, 3) for _ in range(4)),  # q, k, v, do
-        tensor(gate_dtype, 3),
-        tensor(beta_dtype, 2, assumed_align=4),
+        *(operand(io_dtype, 4) for _ in range(4)),  # q, k, v, do
+        operand(gate_dtype, 4),
+        operand(beta_dtype, 3, assumed_align=4),
         tensor(cu_seqlens_dtype, 1, assumed_align=cu_seqlens_dtype.width // 8),
         counter(),  # cu_pieces
         tensor(cutlass.Int32, 1),  # main_rows
@@ -324,9 +333,9 @@ def _compile_chain_backward(
         work_items_signature(table_extent()),  # work_items_summary
         *(counter() for _ in range(4)),  # all, summary, series, bwd schedulers
         tensor(io_dtype, 4),  # checkpoints
-        *(tensor(io_dtype, 3) for _ in range(3)),  # dq, dk, dv
-        tensor(gate_dtype, 3),  # dgate
-        tensor(beta_dtype, 2, assumed_align=4),  # dbeta
+        *(operand(io_dtype, 4) for _ in range(3)),  # dq, dk, dv
+        operand(gate_dtype, 4),  # dgate
+        operand(beta_dtype, 3, assumed_align=4),  # dbeta
         None if forward_states else state(),  # state_h
         state(),  # state_m
         tensor(cutlass.Float32, saved_x_rank or 4),  # state_x
@@ -415,9 +424,9 @@ def build_chain_backward(
         floating_tensor_dtype(seed),
         floating_tensor_dtype(dseed),
         dstate0 is not None,
-        int(q.shape[2]),
-        int(v.shape[2]),
-        int(do.shape[2]),
+        int(q.shape[3]),
+        int(v.shape[3]),
+        int(do.shape[3]),
         int(chain_rows),
         int(num_sm),
         requires_int64_abi(*tensors),

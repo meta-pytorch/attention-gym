@@ -29,7 +29,6 @@ def test_v130_plans_match_reference(monkeypatch, scheme):
     from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable
 
     inputs = make_kda_test_inputs(128, heads=2, seed=827, normalize_qk=True, dtype=torch.bfloat16)
-    packed = tuple(t[0] for t in inputs)
     offsets = cumulative_sequence_offsets([64, 64])
     state = torch.randn(2, 2, 128, 128, device="cuda") * 0.01
     dstate = torch.randn_like(state) * 0.01
@@ -52,8 +51,8 @@ def test_v130_plans_match_reference(monkeypatch, scheme):
         **PRECISION,
     )
     grads = driver.kda_backward(
-        *packed,
-        do[0],
+        *inputs,
+        do,
         offsets,
         scale=128**-0.5,
         initial_state=state,
@@ -77,7 +76,7 @@ def test_v130_plans_match_reference(monkeypatch, scheme):
         gradients = torch.autograd.grad(outputs, targets, cotangents)
         references.append((*outputs, *gradients))
     actual = (out.unsqueeze(0),) if split else (out.unsqueeze(0), final)
-    actual += tuple(g.unsqueeze(0) for g in grads[:5])
+    actual += grads[:5]
     if not split:
         actual += (grads[5],)
     for index, (got, high, low) in enumerate(zip(actual, *references, strict=True)):
@@ -233,10 +232,9 @@ def test_warpdrive_compaction_keeps_empty_state_cotangents(monkeypatch, with_exi
     from attn_gym.testing.warpdrive import record_work_counts
 
     inputs = make_kda_test_inputs(32, heads=2, seed=433, normalize_qk=True)
-    packed = tuple(t[0] for t in inputs)
     state = torch.randn(4, 2, 128, 128, device="cuda") / 100
     dstate = torch.randn_like(state) if with_exit else None
-    do = torch.randn_like(packed[2])
+    do = torch.randn_like(inputs[2])
     keep = torch.tensor([True, False, True, False], device="cuda")
     sms = torch.cuda.get_device_properties().multi_processor_count
     monkeypatch.setattr(driver.ForwardPlan, "build", lambda *args: driver.ForwardPlan(None, 1, sms))
@@ -251,7 +249,7 @@ def test_warpdrive_compaction_keeps_empty_state_cotangents(monkeypatch, with_exi
             *inputs, cu, scale=1.0, initial_state=seed, output_final_state=True, **PRECISION
         )
         grads = driver.kda_backward(
-            *packed, do, cu, scale=1.0, initial_state=seed, d_final_state=exit_grad, **PRECISION
+            *inputs, do, cu, scale=1.0, initial_state=seed, d_final_state=exit_grad, **PRECISION
         )
         results.append((out, final, grads))
     compact, padded = results

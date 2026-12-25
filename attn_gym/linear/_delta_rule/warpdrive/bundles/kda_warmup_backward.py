@@ -44,7 +44,12 @@ from ..common import KDA_B_T as B_T
 from ..common import TORCH_NAMES
 from ..contract import floating_tensor_dtype, get_dtype, offsets_dtype, op_dtype_name
 from ..kda_common import OperandDtypes, operand_dtypes
-from .tvm_ffi import make_dynamic_signature_tensor, work_items_signature
+from .tvm_ffi import (
+    make_dynamic_signature_tensor,
+    make_packed_operand_signature,
+    token_rows,
+    work_items_signature,
+)
 
 
 @cute.jit
@@ -88,7 +93,11 @@ def warmup_backward_host(
     stream: cuda.CUstream,
 ) -> None:
     """``split`` is the split table's :class:`~work_tables.SplitStatic` (None: the uncut
-    table); the eight scalars after the ops are its runtime values (zeros when uncut)."""
+    table); the eight scalars after the ops are its runtime values (zeros when uncut). The token
+    operands and gradients arrive as ``[1, T, ...]``."""
+    q, k, v, do, dq, dk, dv, gate, beta, dgate, dbeta = (
+        token_rows(operand) for operand in (q, k, v, do, dq, dk, dv, gate, beta, dgate, dbeta)
+    )
     heads_out = cutlass.Int32(gate.shape[1])
     if cutlass.const_expr(split is not None):
         work_tables.launch_split_table(
@@ -221,6 +230,7 @@ def _compile_warmup_backward(
         + ("" if fastmath else "_nofm")
     )
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
+    operand = partial(make_packed_operand_signature, use_int64_offsets=use_int64_offsets)
     counter = partial(tensor, cutlass.Int32, 1, assumed_align=4)
     # Backward compact tables keep int32 extents even when strided operands use the wide ABI.
     table_extent = cute.sym_int
@@ -233,14 +243,14 @@ def _compile_warmup_backward(
         cutlass.Float32(0),
         *(cutlass.Int32(0) for _ in range(3)),
         cutlass.Float32(0),
-        *(tensor(io_dtype, 3) for _ in range(7)),  # q, k, v, do, dq, dk, dv
-        tensor(gate_dtype, 3),
-        tensor(beta_dtype, 2, assumed_align=4),
+        *(operand(io_dtype, 4) for _ in range(7)),  # q, k, v, do, dq, dk, dv
+        operand(gate_dtype, 4),
+        operand(beta_dtype, 3, assumed_align=4),
         tensor(cu_seqlens_dtype, 1, assumed_align=cu_seqlens_dtype.width // 8),
         tensor(io_dtype, 4),  # checkpoints
         tensor(state_dtype, 4),  # state_in
-        tensor(gate_dtype, 3),  # dgate
-        tensor(beta_dtype, 2, assumed_align=4),  # dbeta
+        operand(gate_dtype, 4),  # dgate
+        operand(beta_dtype, 3, assumed_align=4),  # dbeta
         tensor(cutlass.Float32, 4) if has_dstate0 else None,
         tensor(cutlass.Float32, 4) if has_dstate_in else None,
         work_items_signature(table_extent()),
@@ -290,7 +300,7 @@ def build_warmup_backward(
     facts = None
     if split:
         facts = work_tables.split_table_facts(
-            gate, cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=b_t
+            gate.select(0, 0), cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=b_t
         )
     # Every tensor the launch addresses except the int32 offsets, routes, counters, prep rows and
     # work tables: their fakes are compact with a static unit stride, and they hold a few entries
@@ -321,8 +331,8 @@ def build_warmup_backward(
         get_dtype(beta.dtype),
         floating_tensor_dtype(state_in),
         offsets_dtype(cu_seqlens),
-        int(q.shape[2]),
-        int(v.shape[2]),
+        int(q.shape[3]),
+        int(v.shape[3]),
         dstate0 is not None,
         dstate_in is not None,
         requires_int64_abi(*tensors),
