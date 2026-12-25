@@ -12,7 +12,7 @@ from types import FrameType
 import cutlass
 from cutlass._mlir import ir
 
-from attn_gym.warpdrive._copy_drain import mark_copy_drain_site
+from attn_gym.warpdrive._copy_drain import mark_copy_drain_site, respell_tmem_drain_arrives
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 _CONTEXTLIB = os.path.abspath(contextlib.__file__)  # frames of @contextmanager wrappers
@@ -36,9 +36,11 @@ class ProtocolError(Exception):
 #   copy-drain  one native S-to-T copy is identified in line-info PTX for the teardown check
 #   raw-buffer  self.buffer() calls inside the block are left off the unbound buffer list
 #             (alias.unbound_buffers); describe() marks a site that waived none in any role stale
+#   tmem-drain  the thread mbarrier arrives inside the block are tagged in the PTX, and
+#             ptx_check.check_tmem_handoffs skips them
 # Use a span across a counted loop. ``signal=False`` omits the signal, not the handle close.
 # Leave alias accesses unannotated, carry a Token, or use raw barriers.
-CHECKS = ("tma", "fence", "liveness", "bounds", "copy-drain", "raw-buffer")
+CHECKS = ("tma", "fence", "liveness", "bounds", "copy-drain", "raw-buffer", "tmem-drain")
 
 
 @dataclass
@@ -126,8 +128,8 @@ def unchecked(check: str, *, reason: str):
         raise ValueError(f"unknown check {check!r}; one of {CHECKS}")
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("unchecked(...) needs a non-empty reason")
-    if check == "copy-drain" and active_opt_out(check) is not None:
-        raise ProtocolError("unchecked('copy-drain') sites cannot be nested")
+    if check in ("copy-drain", "tmem-drain") and active_opt_out(check) is not None:
+        raise ProtocolError(f"unchecked({check!r}) sites cannot be nested")
     opt = OptOut(check, reason, user_site())
     _SEEN.append(opt)
     _ACTIVE.append(opt)
@@ -139,6 +141,13 @@ def unchecked(check: str, *, reason: str):
             if trace := current_trace():
                 opt.role = trace.role_name
             opt.suppressed.append(f"tcgen05.cp (PTX audit site {line})")
+        elif check == "tmem-drain":
+            with respell_tmem_drain_arrives(opt.site, len(_SEEN)) as arrives:
+                yield opt
+            if trace := current_trace():
+                opt.role = trace.role_name
+            if arrives:  # none: describe() reports a stale opt-out
+                opt.suppressed.append(f"{len(arrives)} mbarrier arrive(s)")
         else:
             yield opt
     finally:

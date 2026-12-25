@@ -125,6 +125,7 @@ from attn_gym.warpdrive import (
     bulk_commit_group,
     bulk_wait_group,
     role,
+    unchecked,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
@@ -228,6 +229,12 @@ from .umma import (
     mma_tmem_access,
     mma_ts_all_op,
     smem_desc,
+)
+
+DSTATE_RELEASE_HANDS_NO_STATE_IN = (
+    "dstate frees only cg1's acquire, which writes s_dstate, dstate and dstate_in; cg2's outstanding loads "
+    "are of state_in, written only by cg0 after a state_in acquire, which follows cg2's state_in release "
+    "and its tmem_load fence (wait::ld)"
 )
 
 RAW_STAGES = 2
@@ -1186,6 +1193,7 @@ class KdaBprop(WarpSpecialized):
                 dh.access(write=True)
                 for half in cutlass.range_constexpr(2):
                     self.store_dstate_words(params, value_dim, i * 16 + half * 8, words[4 * half :])
+        cute.arch.fence_view_async_tmem_load()  # dstate_in's loads complete before any later signal
         dh.commit()
         return dstate
 
@@ -1323,6 +1331,7 @@ class KdaBprop(WarpSpecialized):
         if cutlass.const_expr(wide):
             self.stage_u_smem(params, ov_hi, u_hi)
         cute.arch.fence_view_async_shared()
+        cute.arch.fence_view_async_tmem_load()  # the MMA rewrites u: complete its loads first
         before_sync_and_arrive(tsig + U_SMEM)
 
         # ---- dY -> sdY -------------------------------------------------------------------------
@@ -1344,6 +1353,7 @@ class KdaBprop(WarpSpecialized):
                 trans=True,
             )
         cute.arch.fence_view_async_shared()
+        cute.arch.fence_view_async_tmem_load()  # as for U (kstate), and before the beta release
         before_sync_and_arrive(tsig + DY_SMEM)
 
         # ---- beta dY, -beta dY -> TMEM -------------------------------------------------------
@@ -1642,7 +1652,8 @@ class KdaBprop(WarpSpecialized):
                 part_a, part_b = fadd2(pa0, pb0, pa1, pb1)
                 dgate_last = dgate_last + (part_a + part_b)
             dgate_last = _mul_rn(dgate_last, eg[B_T - 1])  # the tile holds dS itself
-            dsh.release()
+            with unchecked("tmem-drain", reason=DSTATE_RELEASE_HANDS_NO_STATE_IN):
+                dsh.release()
         sih.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
 
         dq_n = cute.make_rmem_tensor((B_T,), Float32)
@@ -1837,7 +1848,8 @@ class KdaBprop(WarpSpecialized):
                 part = part + shfl_bfly(part, 2)
                 part = _mul_rn(part, exp_last[cs])  # the tile holds dS itself
                 last_frag[cs] = part
-            dsh.release()
+            with unchecked("tmem-drain", reason=DSTATE_RELEASE_HANDS_NO_STATE_IN):
+                dsh.release()
         sih.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
 
         dq_f = cute.make_rmem_tensor((8,), Float32)

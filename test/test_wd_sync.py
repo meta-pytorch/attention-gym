@@ -5,7 +5,9 @@ d_v split, the gate dtype, the prefill variant) without either cache and runs
 ``ptx_check.check_tcgen05_sync`` on every path of its PTX: a tcgen05 operation after a wait
 needs ``tcgen05.fence::after_thread_sync``, a signal after a tcgen05 operation needs
 ``::before_thread_sync`` (PTX ISA 9.7.18.6.3), and every path reaching the TMEM teardown
-rendezvous completes its loads and stores. The layer emits the fences on managed
+rendezvous completes its loads and stores. ``check_tmem_handoffs`` also requires a thread's TMEM
+loads and stores to complete before every mbarrier arrive of that thread; the arrives that waive it
+are pinned by ``TMEM_DRAIN_WAIVERS``. The layer emits the fences on managed
 synchronization and the drain at teardown; the kernels' raw signals emit their own fences.
 Calls that skip a fence another one already provides (``skip_fence=``, a raw helper's
 ``fence=False``) are proven only here, per configuration. The configurations are those the public ops and drivers
@@ -18,8 +20,11 @@ classes; paged prefills and chain checkpoints need their bundles to exercise the
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import re
+import sys
 import warnings
+from pathlib import Path
 
 import pytest
 
@@ -27,13 +32,18 @@ pytest.importorskip("cutlass.cute")
 
 import cutlass
 
+from attn_gym.linear._delta_rule.warpdrive.kda_bprop import DSTATE_RELEASE_HANDS_NO_STATE_IN
+from attn_gym.linear._delta_rule.warpdrive.kda_bprop_summary import DSCALE_HANDS_NO_TMEM
 from attn_gym.linear._delta_rule.warpdrive.kda_common import OperandDtypes
+from attn_gym.linear._delta_rule.warpdrive.kda_summary import EXCHANGE_HANDS_NO_TMEM
 from attn_gym.warpdrive.fences import FENCE_KINDS
 from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
+from attn_gym.warpdrive.protocol import OptOut
 from attn_gym.warpdrive.ptx_check import (
     capture_ptx,
     check_bulk_copies,
     check_tcgen05_sync,
+    check_tmem_handoffs,
     read_ptx,
 )
 
@@ -688,6 +698,14 @@ FENCE_UNVERIFIED = {
 }
 
 
+# The unchecked("tmem-drain") waivers a module may hold, as (role, reason); each tags one arrive.
+TMEM_DRAIN_WAIVERS = {
+    "kda_bprop": {("cg2", DSTATE_RELEASE_HANDS_NO_STATE_IN)},
+    "kda_bprop_summary": {("cg1", DSCALE_HANDS_NO_TMEM)},
+    "kda_summary": {("cg1", EXCHANGE_HANDS_NO_TMEM)},
+}
+
+
 def _kernel_id(case) -> str:
     module, cls, args, kwargs = case
     precision = kwargs.get("precision") or [kwargs[k] for k in ("solve_dtype",) if k in kwargs]
@@ -718,14 +736,19 @@ def _unaudited(module: str, op) -> list[str]:
     return out
 
 
-def _check(tmp_path, build, *args, **kwargs) -> str:
-    """Compile, check the PTX fences and bulk copies, and return the PTX."""
+def _findings(tmp_path, build, *args, **kwargs) -> tuple[str, list]:
+    """The PTX of an uncached compile, and what the checks report in it."""
     with capture_ptx(tmp_path) as out:
         build.__wrapped__(*args, **kwargs)  # uncached: a cached kernel has no PTX
     (path,) = out.glob("*.ptx")
     ptx = read_ptx(path)
     findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
-    findings += check_bulk_copies(ptx)
+    return ptx, findings + check_bulk_copies(ptx) + check_tmem_handoffs(ptx)
+
+
+def _check(tmp_path, build, *args, **kwargs) -> str:
+    """Compile, check the PTX fences, TMEM handoffs and bulk copies, and return the PTX."""
+    ptx, findings = _findings(tmp_path, build, *args, **kwargs)
     assert not findings, "\n".join(f.describe() for f in findings)
     return ptx
 
@@ -768,6 +791,10 @@ def test_kernel_ptx_and_reports(requires_blackwell, tmp_path, case):
     unaudited = _unaudited(module, op)
     assert not unaudited, "\n".join(unaudited)
     assert op.checks().unbound_buffers == (), op.describe()
+    drains = [o for o in op._ws_results.opt_outs if isinstance(o, OptOut) and o.check == "tmem-drain"]
+    roles = {(o.role.partition("[")[0], o.reason) for o in drains}  # a shared body's instances share a waiver
+    assert roles == TMEM_DRAIN_WAIVERS.get(module, set()), op.describe()
+    assert [o.suppressed for o in drains] == [["1 mbarrier arrive(s)"]] * len(drains), op.describe()
     flagged = [r.describe() for r in op._ws_results.alias.results if r.status != "no hazard found"]
     assert not flagged, "\n".join(flagged)
     if module in GATE_MODULES:
@@ -820,6 +847,114 @@ def test_kda_bprop_summary_tf32_state_term_handoffs(requires_blackwell):
             assert actual == expected, (producer, epoch, mode)
 
 
+WAIT_LD, WAIT_ST = "fence_view_async_tmem_load", "fence_view_async_tmem_store"
+KDA = ("bf16", "fp32", 128, 128)
+KDA_TF32 = {"state_dtype": "fp32", "beta_dtype": "fp32", **TF32}
+SEEDED_KERNELS = {
+    "gdn_bprop": ("GdnBprop", ("bf16", 128, True, False, True), {"gate_dtype_name": "fp32", "dstate0_dtype": "fp32"}),
+    "gdn_bprop_summary": ("GdnBpropSummary", ("bf16", 128, 128), {}),
+    "gdn_prefill": ("GdnPrefillCompute", (*KDA, 1, True, True, False), {}),
+    "gdn_recompute": ("GdnRecompute", ("bf16", 128, 128, True), {"state_dtype": "fp32"}),
+    "kda_bprop": ("KdaBprop", (*KDA, True, True, True, 152), {"beta_dtype": "fp32"}),
+    "kda_bprop_summary": ("KdaBpropSummary", ("bf16", 128, 128, True), {}),
+    "kda_prefill": ("KdaPrefill", (*KDA, 1, True, True, 0, 152), KDA_TF32),
+    "kda_prep_prefill": (
+        "KdaPrepPrefill",
+        ("bf16", 128, 2, True, True, 0, 152),
+        {"state_dtype": "fp32", "solve_dtype": "tf32"},
+    ),
+    "kda_recompute": ("KdaRecompute", (*KDA, True, 152), KDA_TF32),
+    "kda_summary": ("KdaSummary", (*KDA, 152), {"beta_dtype": "fp32", **TF32}),
+    "attn_gym.warpdrive.examples.fa4_bwd": ("FlashAttentionBackward2Cta", (), {}),
+}
+# Waits that complete a handoff: (module, the wait, the line after it).
+SEEDED = [
+    ("gdn_bprop", WAIT_LD, 'if has_state:\n                SIG.before_sync_and_arrive(sig, "kk_free")'),
+    ("gdn_bprop", WAIT_LD, "uh.commit()"),  # the wait #1304 added
+    ("gdn_recompute", WAIT_ST, 'SIG.before_sync_and_arrive(sig, "y")'),
+    ("gdn_prefill", WAIT_ST, "tcgen05_before_thread_sync()"),
+    ("kda_prefill", WAIT_ST, 'warp_arrive(state_signals + STATE_SLOT["right_state_operand_ready"])'),
+    ("kda_summary", WAIT_ST, "warp_arrive(signals + (SIN_L if half == 0 else SIN_R))"),
+    ("kda_recompute", WAIT_ST, "warp_arrive(tstate + SIN_R)\n        store_tmem(right"),
+    ("kda_prep_prefill", WAIT_ST, "warp_arrive(tstate + UIN)\n"),
+    ("kda_bprop", WAIT_ST, "before_sync_and_arrive(tsig + NBDY_IN)"),
+    ("attn_gym.warpdrive.examples.fa4_bwd", WAIT_LD, "self.signal_ds()"),
+]
+# Ring fences that complete a handoff: (module, ring, side, the same wait by hand, the line after it).
+SEEDED_RINGS = [
+    ("gdn_bprop_summary", "do_prime", "commit_fence", WAIT_ST, "dph.commit()"),
+    ("kda_prep_prefill", "o_acc", "release_fence", WAIT_LD, "oh.commit()"),
+]
+
+
+def _module(kernel: str) -> str:
+    return kernel if "." in kernel else f"{PACKAGE}.{kernel}"
+
+
+def _edited(monkeypatch, tmp_path, module: str, wait: str, after: str, waits: int):
+    """Kernel ``module`` with ``waits`` copies of the call ``wait`` right before the line ``after``, imported from
+    a copy (CuTeDSL reads a role's source from its file)."""
+    module = _module(module)
+    source = Path(importlib.util.find_spec(module).origin).read_text()
+    call = f"cute.arch.{wait}()\n"
+    site = rf"^( *){re.escape(call)}\1(?={re.escape(after)})"
+    if not re.search(site, source, re.MULTILINE):  # the ring's fence is the only wait
+        site = rf"^( *)(?={re.escape(after)})"
+    edited, found = re.subn(site, lambda m: m[1] + (call + m[1]) * waits, source, flags=re.MULTILINE)
+    assert found == 1, (module, after, found)
+    path = tmp_path / f"{module.rpartition('.')[2]}.py"
+    path.write_text(edited)
+    spec = importlib.util.spec_from_file_location(module, path)
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mod)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _seeded_findings(kernel: str, mod, tmp_path, **fences) -> list:
+    name, args, dtypes = SEEDED_KERNELS[kernel]
+    op = getattr(mod, name)(*args, **dtypes)
+    for ring, (side, value) in fences.items():
+        setattr(getattr(op, ring), side, value)  # in place, on the built channel
+    (build,) = (f for n, f in vars(mod).items() if n.startswith("compile_") and n != "compile_tvm_ffi")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the alias report also names some of these edits
+        return _findings(tmp_path / "ptx", build, op)[1]
+
+
+@pytest.mark.parametrize("waits", [0, 2], ids=["missing", "repeated"])
+@pytest.mark.parametrize("kernel, wait, after", SEEDED, ids=lambda v: re.findall(r"\w+", v)[-1])
+def test_missing_completion_is_reported(requires_blackwell, monkeypatch, tmp_path, kernel, wait, after, waits):
+    """Only the handoff check reports a signal whose completing wait is gone; repeating the wait,
+    a harmless edit of the same line, reports nothing."""
+    if "fa4" in kernel:
+        pytest.importorskip("flash_attn.cute")
+    found = _seeded_findings(kernel, _edited(monkeypatch, tmp_path, kernel, wait, after, waits), tmp_path)
+    assert {f.rule for f in found} == (set() if waits else {"tmem-drain"}), [f.describe() for f in found]
+
+
+@pytest.mark.parametrize("waits", [0, 1], ids=["missing", "by-hand"])
+@pytest.mark.parametrize("kernel, ring, side, wait, after", SEEDED_RINGS, ids=["do_prime", "o_acc"])
+def test_missing_ring_completion_is_reported(
+    requires_blackwell, monkeypatch, tmp_path, kernel, ring, side, wait, after, waits
+):
+    """The same for a ring's fence; writing the wait by hand instead reports nothing."""
+    mod = _edited(monkeypatch, tmp_path, kernel, wait, after, waits)
+    found = _seeded_findings(kernel, mod, tmp_path, **{ring: (side, ())})
+    assert {f.rule for f in found} == (set() if waits else {"tmem-drain"}), [f.describe() for f in found]
+
+
+@pytest.mark.parametrize(
+    "kernel, ring, fence", [("kda_bprop_summary", "trip", ("tmem_load",)), ("kda_bprop", "state_in", ())]
+)
+def test_waiver_does_not_cover_the_release_it_relies_on(requires_blackwell, tmp_path, kernel, ring, fence):
+    """These waivers name a later release that completes the accesses. Without that release's
+    fence the check reports it, though the waiver is still there."""
+    mod = importlib.import_module(_module(kernel))
+    found = _seeded_findings(kernel, mod, tmp_path, **{ring: ("release_fence", fence)})
+    assert {f.rule for f in found} == {"tmem-drain"}, [f.describe() for f in found]
+
+
 def test_dropped_audited_fence_fails(requires_blackwell, tmp_path):
     """Dropping the wait::ld must identify cg2's Q/K loads before cg0's next write, even
     though the release is already unverified for unrelated TMEM traffic."""
@@ -829,7 +964,8 @@ def test_dropped_audited_fence_fails(requires_blackwell, tmp_path):
     op.qk_raw.release_fence = ()  # in place, on the built channel: the audit must catch it
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        _check(tmp_path, compile_kda_bprop, op)
+        _, found = _findings(tmp_path, compile_kda_bprop, op)
+    assert {f.rule for f in found} == {"tmem-drain"}, [f.describe() for f in found]
     unaudited = _unaudited("kda_bprop", op)
     (failure,) = unaudited
     assert "qk_raw release_fence none" in failure
@@ -892,11 +1028,13 @@ def test_bundle_ptx_is_fenced(requires_blackwell, tmp_path, case):
 
 
 @pytest.mark.parametrize("saved_entries,exit_cotangent", [(False, False), (True, False), (True, True)])
-def test_chain_backward_bundle_reports(requires_blackwell, saved_entries, exit_cotangent):
+def test_chain_backward_bundle_reports(requires_blackwell, tmp_path, saved_entries, exit_cotangent):
     """Saved entries remove V from the summary stage; without an exit cotangent it skips the last piece."""
     from attn_gym.linear._delta_rule.warpdrive.bundles.kda_chain_backward import _compile_chain_backward
 
-    _compile_chain_backward.__wrapped__(
+    _check(
+        tmp_path,
+        _compile_chain_backward,
         BF16,
         FP32,
         FP32,
@@ -913,6 +1051,39 @@ def test_chain_backward_bundle_reports(requires_blackwell, saved_entries, exit_c
         precision=OperandDtypes("tf32", "bf16" if saved_entries else "tf32"),
         saved_x_rank=5 if saved_entries else None,
     )
+
+
+@pytest.mark.parametrize("has_state", [False, True], ids=["stateless", "state"])
+def test_warmup_backward_bundle_ptx_is_fenced(requires_blackwell, tmp_path, has_state):
+    """The uncut backward bundle also runs KdaBprop and KdaBpropSummary."""
+    from attn_gym.linear._delta_rule.warpdrive.bundles.kda_warmup_backward import _compile_warmup_backward
+
+    state = FP32 if has_state else None
+    args = (None, 152, BF16, FP32, FP32, state, I32, 128, 128, has_state, has_state, False, TF32["precision"])
+    _check(tmp_path, _compile_warmup_backward, *args)
+
+
+@pytest.mark.parametrize("has_state", [False, True], ids=["stateless", "state"])
+def test_gdn_warmup_backward_bundle_ptx_is_fenced(requires_blackwell, tmp_path, has_state):
+    from attn_gym.linear._delta_rule.warpdrive.bundles.gdn_warmup_backward import _compile_warmup_backward
+
+    states = (FP32 if has_state else None,) * 3
+    _check(tmp_path, _compile_warmup_backward, None, BF16, FP32, FP32, I32, *states, 152, 128, 128, False)
+
+
+@pytest.mark.parametrize("h_dtype", [None, FP32], ids=["forward-states", "summary"])
+def test_gdn_chain_backward_head_ptx_is_fenced(requires_blackwell, tmp_path, h_dtype):
+    from attn_gym.linear._delta_rule.warpdrive.bundles.gdn_chain_backward import _compile_chain_backward_head
+
+    args = (BF16, FP32, FP32, I32, h_dtype, FP32, FP32, None, 152, 128, 128, 16, False)
+    _check(tmp_path, _compile_chain_backward_head, *args)
+
+
+def test_gdn_chain_backward_tail_ptx_is_fenced(requires_blackwell, tmp_path):
+    from attn_gym.linear._delta_rule.warpdrive.bundles.gdn_chain_backward import _compile_chain_backward_tail
+
+    args = (BF16, FP32, FP32, FP32, FP32, None, FP32, 152, 128, 128, 16, False)
+    _check(tmp_path, _compile_chain_backward_tail, *args)
 
 
 @pytest.mark.parametrize("restore", [False, True], ids=["trace", "restore"])

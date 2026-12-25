@@ -1177,6 +1177,9 @@ class KdaPrefill(WarpSpecialized):
                         active,
                         clear_empty,
                     )
+                    # The next item's KV GEMMs rewrite the state after the ticket release. Wait here:
+                    # inside the guarded stores the wait would split a block.
+                    cute.arch.fence_view_async_tmem_load()
                 next_work_item, tile = next_tile(next_work_item)
             work.advance()
         return (
@@ -1454,8 +1457,9 @@ class KdaPrefill(WarpSpecialized):
         skip = None if self.store_final_state else "after"
         with output_tiles.produce(skip_fence=skip, reason=AFTER_FENCE_COVERED) as oh:
             self.stage_o(params, oh, o_lo, o_hi, ov_lo, ov_hi, active)
-        # No TMEM store follows these loads before release, unlike in stage_state_chunk: wait.
-        cute.arch.fence_view_async_tmem_load()
+            # No TMEM store follows these loads before the signals, unlike in stage_state_chunk:
+            # wait before the commit, which comes before the release.
+            cute.arch.fence_view_async_tmem_load()
         oa.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
         return output_accum, output_tiles
 

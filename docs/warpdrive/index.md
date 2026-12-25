@@ -13,7 +13,7 @@ Connect them with channels:
 
 ```python
 self.ab = Ring(3, Tma((128 + 256) * 64 * 2), Umma)
-self.acc = Ring(1, Umma, Threads)
+self.acc = Ring(1, Umma, Threads, release_fence="tmem_load")
 ```
 
 You (your agent) still choose the tiles, layouts, warps and register budgets. warpdrive handles the barrier

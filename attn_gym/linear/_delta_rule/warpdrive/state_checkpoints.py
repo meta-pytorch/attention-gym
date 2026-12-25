@@ -134,6 +134,7 @@ def store_checkpoint(
     """Read only columns this role owns, after its update wait and before it decays them again.
 
     The destination is independent of the running cache's dtype, alignment and slot stride.
+    The loads stay uncompleted, as in ``store_tmem_state``.
     """
     if cutlass.const_expr(checkpoint is not None):
         position, dst = checkpoint

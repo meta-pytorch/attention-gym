@@ -992,6 +992,10 @@ class GdnPrefill(WarpSpecialized):
                         head_o,
                         seed_row,
                     )
+            if cutlass.const_expr(self.store_final_state):
+                # The next item's KV GEMMs rewrite the state after the ticket release. Wait here: inside
+                # the guarded stores the wait would split a block.
+                cute.arch.fence_view_async_tmem_load()
             tile, ticket = self.next_tile(ticket)
         return gate, v, state, qs, cg1, o, ticket
 

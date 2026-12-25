@@ -8,6 +8,7 @@ issues tcgen05 operations, except where a call skips a fence, and the TMEM teard
 """
 
 import re
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -28,21 +29,25 @@ from attn_gym.warpdrive import (
     NamedBarrier,
     Producer,
     Ring,
+    StaticPersistent,
     Threads,
     Tmem,
     TmemPlan,
     Warps,
     WarpSpecialized,
     role,
+    unchecked,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
-from attn_gym.warpdrive.protocol import fence_skip, teardown_skip
+from attn_gym.warpdrive.protocol import ProtocolError, fence_skip, teardown_skip
 from attn_gym.warpdrive.ptx_check import (
+    TMEM_DRAIN_TAG,
     UNCHECKED_COPY_DRAIN_FILE,
     check_bulk_copies,
     check_cluster_arrivals,
     check_tcgen05_sync,
+    check_tmem_handoffs,
 )
 
 # ---- the checker on hand-written PTX ----------------------------------------------------
@@ -523,6 +528,108 @@ def test_checker_rejects_modules_it_cannot_read(ptx, match):
         check_tcgen05_sync(ptx)
 
 
+# ---- TMEM completion before a signal, on hand-written PTX ----------------------------------
+
+ST = "\ttcgen05.st.sync.aligned.32x32b.x2.b32 [%r5], {%r3, %r4};"
+LD_RED = "\ttcgen05.ld.red.sync.aligned.32x32b.x2.max.f32 {%r3, %r4}, %r6, [%r5];"
+WAIT_LD = "\ttcgen05.wait::ld.sync.aligned;"
+WAIT_ST = "\ttcgen05.wait::st.sync.aligned;"
+# An arrive inside unchecked("tmem-drain"), as the compile emits it.
+TAGGED = f"\t{{\n\t.reg .b64 {TMEM_DRAIN_TAG}1;\n\tmbarrier.arrive.shared.b64 {TMEM_DRAIN_TAG}1, [%r1];\n\t}}"
+
+
+def _handoffs(*lines: str, block: str = "") -> list[tuple[str, str]]:
+    ptx = _entry("\n".join(lines)).replace(")\n{", f")\n{block}\n{{", 1)
+    return [(f.rule, f.origin_text.split(".")[1]) for f in check_tmem_handoffs(ptx)]
+
+
+@pytest.mark.parametrize(
+    "lines, found",
+    [
+        ((LD, ARRIVE), [("tmem-drain", "ld")]),
+        ((LD, WAIT_LD, ARRIVE), []),
+        ((LD, WAIT_ST, ARRIVE), [("tmem-drain", "ld")]),
+        ((LD, "\t@%p1 " + WAIT_LD.strip(), ARRIVE), [("tmem-drain", "ld")]),  # may be skipped
+        ((LD, "\ttcgen05.wait::ld.future;", ARRIVE), [("tmem-drain", "ld")]),  # an unknown wait completes nothing
+        ((ST, ARRIVE), [("tmem-drain", "st")]),
+        ((ST, WAIT_ST, ARRIVE), []),
+        ((ST, "\tmbarrier.arrive_drop.shared.b64 %rd1, [%r1];"), [("tmem-drain", "st")]),
+        ((LD, ST, WAIT_ST, ARRIVE), []),  # assumed: a later store's wait also completes the load
+        ((LD, ST, WAIT_LD, ARRIVE), [("tmem-drain", "st")]),
+        ((LD_RED, ST, WAIT_ST, ARRIVE), [("tmem-drain", "ld")]),  # the ISA pairs no ld.red with a store
+        ((ST, LD, WAIT_LD, ARRIVE), [("tmem-drain", "st")]),
+        ((LD, TAGGED), []),
+        ((LD, TAGGED, ARRIVE), [("tmem-drain", "ld")]),  # a waiver covers its own arrive
+        ((LD, WAIT_LD, TAGGED), [("tmem-waiver", "arrive")]),  # nothing left to waive
+        ((TAGGED,), [("tmem-waiver", "arrive")]),
+        ((TAGGED, LD, TAGGED), []),  # two copies of one waived arrive, as after unrolling
+        ((TAGGED, LD, TAGGED.replace("drain_1", "drain_2")), [("tmem-waiver", "arrive")]),  # two waivers
+    ],
+)
+def test_tmem_handoffs(lines, found):
+    assert _handoffs(*lines) == found
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        (ST, "\tL1: L2: " + ARRIVE.strip()),
+        (ST, "\tSCOPE: {" + ARRIVE + " }"),
+        (ST, "\tscope : {" + ARRIVE + " }"),
+        (ST, "\t{ END: }" + ARRIVE),
+        (ST, "\t%L1: " + ARRIVE.strip()),
+        ("\tL1: L2: " + ST.strip(), ARRIVE),
+        (ST, "\tMbarrier.arrive.shared.b64 _, [%r1];"),
+        (ST, "\tmov.b32 %r1, {%r2;" + ARRIVE + " }"),
+        (ST, '\t.pragma "nounroll" ' + ARRIVE.strip()),
+        (ST, "\t.maxnreg 32;", ARRIVE),
+        (ST, "\t.reg %t;", ARRIVE),
+        (ST, "\tmov.pred %p01, 0;", ARRIVE),  # ptxas reads %p01 as %p1
+        ("\ttcgen05.st.future.sync.aligned.32x32b.x1.b32 [%r5], {%r3};", ARRIVE),
+        ("\ttcgen05.ld.sync.aligned.32x32b.x3.b32 {%r3}, [%r5];", ARRIVE),
+        (ST, "\tcall helper;", ARRIVE),
+        (ST, "\tbrx.idx %r1, TARGETS;", ARRIVE),
+    ],
+)
+def test_tmem_handoffs_raise_on_ptx_they_cannot_read(lines):
+    """PTX the reader cannot decide raises; it never hides the store or the arrive after it."""
+    with pytest.raises(ValueError):
+        _handoffs(*lines)
+
+
+@pytest.mark.parametrize("before", ['.pragma "nounroll";', ".reqntid 32;"])
+def test_tmem_handoffs_raise_on_a_kernel_split_from_its_header(before):
+    """The body after such a directive is not skipped as a module-level statement."""
+    ptx = f".entry k() {before}\n{{ {ST} {ARRIVE} ret; }}\n.entry other() {{ ret; }}\n"
+    with pytest.raises(ValueError, match="header"):
+        check_tmem_handoffs(ptx)
+
+
+@pytest.mark.parametrize(
+    "setup, guard, runs",
+    [
+        ("mov.u32 %r8, %tid.x; setp.lt.u32 %p1, %r8, 32;", "@!%p1", False),
+        ("mov.pred %p1, 2;", "@%p1", True),  # a nonzero predicate constant is true
+        ("mov.s16 %r8, -1; setp.lt.s32 %p1, %r8, 0;", "@%p1", True),  # sign-extended into the register
+        ("mov.u32 %r8, 0; { .reg .b32 %r8; mov.u32 %r8, 1; } setp.ne.u32 %p1, %r8, 0;", "@!%p1", True),
+        ("mov.u32 %r8, 1; { .reg .b32 %r<9>; mov.u32 %r8, 0; } setp.ne.u32 %p1, %r8, 0;", "@%p1", True),
+        (".reg .b32 %laneid; mov.u32 %laneid, 99; setp.lt.u32 %p1, %laneid, 32;", "@!%p1", True),
+        ("{ .reg .v4 .b32 %tid; mov.u32 %r8, %tid.x; } setp.lt.u32 %p1, %r8, 32;", "@!%p1", True),
+        ("setp.lt.u32 %p1, %r9, 32;", "@%p1", True),  # not decided by the thread ID: both ways
+    ],
+)
+def test_tmem_handoff_guard_drops_an_arrive_only_when_it_never_runs(setup, guard, runs):
+    found = _handoffs(ST, setup, f"{guard} {ARRIVE.strip()}", block=".reqntid 32, 1, 1")
+    assert found == ([("tmem-drain", "st")] if runs else [])
+
+
+def test_tmem_handoffs_read_the_whole_block():
+    """Threads are told apart only in a one-dimensional block, wherever its lines break."""
+    body = ("mov.u32 %r8, %tid.x; setp.lt.u32 %p1, %r8, 32;", "@%p1 " + ST.strip(), "@!%p1 " + ARRIVE.strip())
+    assert _handoffs(*body, block=".reqntid 64\n, 1") == []
+    assert _handoffs(*body, block=".reqntid 64\n, 2") == [("tmem-drain", "st")]
+
+
 # ---- a TMEM handoff over every kind of managed synchronization ---------------------------
 
 EPOCHS = 6
@@ -556,9 +663,10 @@ class SyncToy(WarpSpecialized):
     meets the other at a ``NamedBarrier`` and loads the other's. Only the layer orders these
     TMEM accesses across threads."""
 
-    def __init__(self, skip: str | None = None):
+    def __init__(self, skip: str | None = None, *, fwd_release="tmem_load", waive: bool = False):
         self.skip = skip  # b's fwd consume skips this fence (a needed one)
-        self.fwd = Ring(2, Threads, Warps, commit_fence="tmem_store", release_fence="tmem_load")
+        self.waive = waive  # b's fwd consume is inside unchecked("tmem-drain")
+        self.fwd = Ring(2, Threads, Warps, commit_fence="tmem_store", release_fence=fwd_release)
         self.back = Ring(1, Threads, Threads, sync="named", commit_fence="tmem_store", release_fence="tmem_load")
         self.done = NamedBarrier(threads=2 * THREADS)
         self.tmem_plan = TmemPlan().region("x", 32, slots=2).region("y", 32).region("z", 32)
@@ -585,7 +693,8 @@ class SyncToy(WarpSpecialized):
             token = fwd.try_wait()
             skip = self.skip
             reason = None if skip is None else f"test: the {skip} fence is needed"
-            with fwd.consume(token=token, skip_fence=skip, reason=reason) as h:
+            waiver = unchecked("tmem-drain", reason="test: a waiver") if self.waive else nullcontext()
+            with waiver, fwd.consume(token=token, skip_fence=skip, reason=reason) as h:
                 value = _ld(_addr(tmem, "x", me) + h.index * 32)
             with back.produce():
                 _st(_addr(tmem, "y", me), value + 7)
@@ -617,6 +726,7 @@ def _ptx_findings(build, op, tmp_path, *, count_only_offsets=()):
     """Checker findings in the PTX of an uncached compile of ``op``."""
     text = compile_ptx(tmp_path, build, op)
     sync = check_tcgen05_sync(text, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
+    sync += check_tmem_handoffs(text)
     return text, sync + check_bulk_copies(text) + check_cluster_arrivals(text, count_only_offsets=count_only_offsets)
 
 
@@ -636,6 +746,74 @@ def test_toy_ptx_is_fenced(requires_blackwell, tmp_path):
     assert not found, "\n".join(f.describe() for f in found)
     assert text.count("tcgen05.fence::after_thread_sync") >= 6
     assert text.count("tcgen05.fence::before_thread_sync") >= 6
+
+
+def test_tmem_drain_waiver(requires_blackwell, tmp_path):
+    """Without the release's wait::ld the check reports b's arrive. A waiver tags it, once per
+    unrolled copy, and ``describe()`` names the site; a waiver around the fenced release is
+    reported instead, so it cannot outlive the reason for it."""
+    _, found = _ptx_findings(compile_toy, SyncToy(fwd_release=()), tmp_path / "dropped")
+    assert {f.rule for f in found} == {"tmem-drain"}, [f.describe() for f in found]
+    op = SyncToy(fwd_release=(), waive=True)
+    text, found = _ptx_findings(compile_toy, op, tmp_path / "waived")
+    assert TMEM_DRAIN_TAG in text and not found, [f.describe() for f in found]
+    assert re.search(r"unchecked tmem-drain @ test_warpdrive_thread_sync\.py:\d+", op.describe()), op.describe()
+    _, found = _ptx_findings(compile_toy, SyncToy(waive=True), tmp_path / "stale")
+    assert {f.rule for f in found} == {"tmem-waiver"}, [f.describe() for f in found]
+
+
+class UnrolledWaiverToy(SyncToy):
+    """Four copies of one waived arrive, unrolled: only the first precedes every uncompleted load."""
+
+    def __init__(self):
+        super().__init__()
+        self.kick = Ring(2, Threads, Threads)
+
+    @role(warps=range(8, 12))
+    @cute.jit
+    def c(self, ctx, *, kick: Producer, tmem: Tmem, me: Local):
+        for e in cutlass.range(4, unroll_full=True):
+            with unchecked("tmem-drain", reason="test: kick hands over no TMEM"), kick.produce():
+                pass
+            ctx.out[e, me.tid] = _ld(_addr(tmem, "w", me))
+        cute.arch.fence_view_async_tmem_load()
+        return kick
+
+    @role(warps=range(12, 16))
+    @cute.jit
+    def d(self, ctx, *, kick: Consumer):
+        for _ in cutlass.range(4, unroll=1):
+            with kick.consume():
+                pass
+        return kick
+
+
+def test_tmem_drain_waiver_covers_every_copy_of_its_arrive(requires_blackwell, tmp_path):
+    """A waiver is unused only if no copy the compiler made of its arrive needs it."""
+    op = UnrolledWaiverToy()
+    op.tmem_plan.region("w", 32)
+    text, found = _ptx_findings(compile_toy, op, tmp_path)
+    assert len(re.findall(rf"mbarrier\.arrive\S* {TMEM_DRAIN_TAG}", text)) == 4
+    assert not found, [f.describe() for f in found]
+
+
+def test_tmem_drain_waiver_without_an_arrive(requires_blackwell, tmp_path):
+    """A block that holds no arrive tags nothing, and ``describe()`` calls it stale. Blocks do not nest."""
+
+    class NoArrive(SyncToy):
+        @cute.kernel
+        def kernel(self, out):
+            self.begin_roles()
+            with unchecked("tmem-drain", reason="test: no arrive here"):
+                cute.arch.fence_view_async_shared()
+                with pytest.raises(ProtocolError, match="cannot be nested"):
+                    unchecked("tmem-drain", reason="test: nested").__enter__()
+            self.run_roles(SimpleNamespace(out=out))
+
+    op = NoArrive()
+    text = compile_ptx(tmp_path, compile_toy, op)
+    assert TMEM_DRAIN_TAG not in text
+    assert re.search(r"unchecked tmem-drain @ .*-> nothing \(stale opt-out\?\)", op.describe()), op.describe()
 
 
 def test_skips_name_a_fence_the_call_emits_and_a_reason():
@@ -676,8 +854,8 @@ def test_tcgen05_roles_alone_take_the_fences(requires_blackwell, tmp_path):
 
 
 def test_teardown_completes_tmem_accesses(requires_blackwell, tmp_path):
-    """The GEMM epilogue's last tcgen05.ld is completed by nothing but the teardown: it waits for
-    its loads (its release's fence orders them), then meets the MMA warp; the allocator warp
+    """The GEMM epilogue completes its tcgen05.ld before its release and again at the teardown,
+    then meets the MMA warp; the allocator warp
     fences again before tcgen05.dealloc. Nothing issues a TMEM store, and the MMA warp no load,
     so the roles skip those teardown waits (``skip_teardown_drain``)."""
     from attn_gym.warpdrive.examples.gemm import Gemm, compile_gemm
@@ -688,7 +866,8 @@ def test_teardown_completes_tmem_accesses(requires_blackwell, tmp_path):
     teardown = rf"barrier\.sync\s+{TMEM_TEARDOWN_BARRIER_ID},"
     assert len(re.findall(teardown, text)) == sum(r.uses_tmem for r in op._ws_roles) == 2
     wait = r"tcgen05\.wait::ld[^;]*;\s*(?:tcgen05\.fence::before_thread_sync;\s*)?"
-    assert len(re.findall(wait + teardown, text)) == text.count("tcgen05.wait::ld") == 1
+    assert len(re.findall(wait + teardown, text)) == 1
+    assert text.count("tcgen05.wait::ld") == 2  # the release's and the teardown's
     assert "tcgen05.wait::st" not in text
     assert re.search(r"tcgen05\.fence::after_thread_sync;[^;]*;\s*tcgen05\.dealloc", text)
 
@@ -707,12 +886,19 @@ def test_persistent_gemm_ptx_is_fenced(requires_blackwell, tmp_path, pair):
     assert not found, "\n".join(f.describe() for f in found)
 
 
-@pytest.mark.parametrize("kernel", ["grouped", "persistent", "persistent_late"])
-def test_gemm_epilogue_completes_its_loads_before_releasing_the_accumulator(requires_blackwell, tmp_path, kernel):
-    """The MMA role overwrites a released accumulator stage for the next tile, so the epilogue's
+@pytest.mark.parametrize("dropped", [False, True], ids=["fenced", "no-wait-ld"])
+@pytest.mark.parametrize("kernel", ["gemm", "grouped", "persistent", "persistent_late"])
+def test_gemm_epilogue_completes_its_loads_before_releasing_the_accumulator(
+    requires_blackwell, tmp_path, kernel, dropped
+):
+    """The MMA role may overwrite a released accumulator stage for the next tile, so the epilogue's
     release follows ``tcgen05.wait::ld`` (ISA 9.7.18.6.4.4): its registers holding the loaded
     values do not order the memory (9.7.18.6.4.5), and the teardown's wait comes too late."""
-    if kernel == "grouped":
+    if kernel == "gemm":
+        from attn_gym.warpdrive.examples.gemm import Gemm, compile_gemm
+
+        build, op = compile_gemm, Gemm()
+    elif kernel == "grouped":
         from attn_gym.warpdrive.examples.grouped_gemm import GroupedGemm, compile_grouped_gemm
 
         build, op = compile_grouped_gemm, GroupedGemm()
@@ -723,9 +909,40 @@ def test_gemm_epilogue_completes_its_loads_before_releasing_the_accumulator(requ
         )
 
         build, op = compile_persistent_gemm, PersistentGemm(early_release=kernel == "persistent")
-    text, found = _ptx_findings(build, op, tmp_path)
+    if dropped:
+        op.acc.release_fence = ()  # in place, on the built channel
+    _, found = _ptx_findings(build, op, tmp_path)
+    assert {f.rule for f in found} == ({"tmem-drain"} if dropped else set()), [f.describe() for f in found]
+
+
+@pytest.mark.parametrize(
+    "config, waivers",
+    [
+        ({}, 1),
+        ({"turnstile": True}, 2),
+        ({"tile_n": 64, "split_p": True}, 1),
+        ({"schedule": StaticPersistent()}, 1),
+        ({"use_ldred_rowmax": True}, 0),
+    ],
+    ids=["default", "turnstile", "split-p", "persistent", "ldred-rowmax"],
+)
+def test_fa4_fwd_ptx_is_fenced(requires_blackwell, tmp_path, monkeypatch, config, waivers):
+    """Correction completes its O_j loads before the release that lets the next item's PV overwrite
+    O_j. Softmax waives its stats commit and MUFU turn, which free no S_j. A tcgen05.ld.red (an SM103
+    compile) has no later store to complete it, so that configuration waits instead."""
+    pytest.importorskip("flash_attn.cute")
+    from cutlass.base_dsl import BaseDSL
+
+    from attn_gym.warpdrive.examples.fa4_fwd import FlashAttentionForward, compile_fa4_fwd
+
+    if "use_ldred_rowmax" in config:
+        monkeypatch.setattr(BaseDSL._get_dsl().envar, "arch", "sm_103a")  # compile only
+    op = FlashAttentionForward(**config)
+    text, found = _ptx_findings(compile_fa4_fwd, op, tmp_path)
     assert not found, "\n".join(f.describe() for f in found)
-    assert re.search(r"tcgen05\.wait::ld[^;]*;(?:[^;]*;){0,3}?[^;]*mbarrier\.arrive", text)
+    assert ("tcgen05.ld.red" in text) == ("use_ldred_rowmax" in config)
+    sites = set(re.findall(r"unchecked tmem-drain @ (fa4_fwd\.py:\d+)", op.describe()))
+    assert len(sites) == waivers, op.describe()
 
 
 @pytest.mark.parametrize("pair", [False, True], ids=["cta", "pair"])

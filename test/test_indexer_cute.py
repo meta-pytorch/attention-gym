@@ -294,10 +294,12 @@ def test_cute_score_compiles_once_across_shapes(heads, dim, packed):
 
 
 @pytest.mark.parametrize("heads,dim,packed", [(64, 128, False), (32, 128, True), (66, 96, False), (130, 96, True)])
-def test_cute_score_kernels_verify_tma(monkeypatch, heads, dim, packed):
-    """Tracing verifies every TMA ring's copies against its armed bytes and completion scope."""
+def test_cute_score_kernels_verify_tma(monkeypatch, tmp_path, heads, dim, packed):
+    """Tracing verifies every TMA ring's copies against its armed bytes and completion scope,
+    and every thread signal follows the completion of the thread's TMEM loads and stores."""
     from attn_gym.sparse.indexer.impl import cute as impl
     from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
+    from attn_gym.warpdrive.ptx_check import capture_ptx, check_tmem_handoffs, read_ptx
 
     entries = []
     compile_tvm_ffi = impl.compile_tvm_ffi
@@ -307,8 +309,11 @@ def test_cute_score_kernels_verify_tma(monkeypatch, heads, dim, packed):
         return compile_tvm_ffi(entry, *args, **kwargs)
 
     monkeypatch.setattr(impl, "compile_tvm_ffi", compile_and_keep)
-    with compile_target_scope(detect_compile_target()):
+    with compile_target_scope(detect_compile_target()), capture_ptx(tmp_path) as out:
         impl._compile_scores.__wrapped__(torch.bfloat16, heads, dim, True, 1, False, True, packed)
+    (path,) = out.glob("*.ptx")
+    findings = check_tmem_handoffs(read_ptx(path))
+    assert not findings, "\n".join(f.describe() for f in findings)
     (entry,) = entries
     op = getattr(entry, "__self__", entry)
     tma = [c.tma for c in op.checks().channels.values() if c.tma is not None]

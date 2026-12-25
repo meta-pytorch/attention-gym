@@ -323,6 +323,7 @@ def test_paged_mxfp8_score_handoffs(tmp_path, monkeypatch):
         capture_ptx,
         check_bulk_copies,
         check_tcgen05_sync,
+        check_tmem_handoffs,
         read_ptx,
     )
 
@@ -336,7 +337,7 @@ def test_paged_mxfp8_score_handoffs(tmp_path, monkeypatch):
     (ptx_file,) = out.glob("*.ptx")
     ptx = read_ptx(ptx_file)
     findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
-    findings += check_bulk_copies(ptx)
+    findings += check_bulk_copies(ptx) + check_tmem_handoffs(ptx)
     assert not findings, "\n".join(f.describe() for f in findings)
     checks = op.checks()
     assert checks.channels["q"].tma == checks.channels["k"].tma == "verified", op.describe()

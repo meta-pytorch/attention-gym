@@ -268,11 +268,14 @@ What the layer supplies, checks and leaves to you:
     ([thread-sync](#thread-sync)); they need a reason and change no check.
 
     `unchecked(check, reason=...)` accepts `"tma"`, `"fence"`, `"liveness"`, `"bounds"`,
-    `"copy-drain"` and `"raw-buffer"`. The first four respectively exclude copies through barrier pointers obtained inside the
+    `"copy-drain"`, `"tmem-drain"` and `"raw-buffer"`. The first four respectively exclude copies through barrier pointers obtained inside the
     block, annotated accesses from the fence check, channel/barrier ops from liveness (making
     the kernel unverified), or the indices and view offsets inside the block from a checked
     build's checks. `"copy-drain"` waives the PTX copy-completion diagnostic for one SMEM-to-TMEM
-    copy whose handoff was verified separately. `"raw-buffer"` takes `self.buffer()` calls
+    copy whose handoff was verified separately. `"tmem-drain"` waives the
+    [TMEM handoff check](dropping-down.md#tmem-loads-and-stores-before-a-handoff) for the thread
+    mbarrier arrives inside the block; it raises for one other than a CTA-scope release on the CTA's own
+    barrier. `"raw-buffer"` takes `self.buffer()` calls
     inside the block off the [unbound buffer](#unbound-buffers) list; `describe()` marks a
     block that waives no call in any role `(stale opt-out?)`. `describe()` records the reason
     and site.
@@ -324,8 +327,9 @@ What the layer supplies, checks and leaves to you:
     reason, site and the instructions it dropped; the layer does not prove the skip safe.
     `ptx_check.check_tcgen05_sync` checks every
     intraprocedural PTX path of a compiled kernel for both fences and the teardown drain; it
-    counts a guarded instruction as possibly skipped, rejects calls without a summary, and does not check in-loop
-    TMEM completion between threads. With `teardown_barrier=TMEM_TEARDOWN_BARRIER_ID` it also
+    counts a guarded instruction as possibly skipped, and rejects calls without a summary.
+    [`check_tmem_handoffs`](dropping-down.md#tmem-loads-and-stores-before-a-handoff) checks in-loop TMEM
+    completion before a thread's mbarrier arrives. With `teardown_barrier=TMEM_TEARDOWN_BARRIER_ID` it also
     reports a `copy-drain` finding if a `tcgen05.cp` (SMEM to TMEM) has an issuer path to that
     rendezvous with no identifiable completion handoff. A `tcgen05.commit` by itself is not
     an observation of completion. See [what the PTX check recognizes](dropping-down.md#tmem-copy-completion-at-teardown);

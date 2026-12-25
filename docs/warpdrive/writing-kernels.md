@@ -99,7 +99,7 @@ The GEMM constructor contains these declarations (an excerpt, not a standalone k
 
 ```python
 self.ab = Ring(ab_stages, Tma(stage_bytes), Umma, buffer={"A": a, "B": b})
-self.acc = Ring(acc_stages, Umma, Threads)
+self.acc = Ring(acc_stages, Umma, Threads, release_fence="tmem_load")
 self.tmem_plan = TmemPlan().region("acc", tile_n, acc_stages)
 self.work = WorkStream(schedule=OneShot())
 ```

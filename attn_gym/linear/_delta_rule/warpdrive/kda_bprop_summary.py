@@ -91,6 +91,7 @@ from attn_gym.warpdrive import (
     WorkCursor,
     WorkStream,
     role,
+    unchecked,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
 from attn_gym.warpdrive.primitives.ragged_tma import (
@@ -171,6 +172,11 @@ from .umma import (
     smem_desc,
 )
 from .work_item import SummaryRows
+
+DSCALE_HANDS_NO_TMEM = (
+    "dscale frees only CG0's SMEM slot; CG1's next trip release waits for the D/D16 stores (its tmem_store "
+    "fence) before the MMA's next trip acquire, which precedes every access to them"
+)
 
 RAW_STAGES = 2
 BETA_STAGES = 4
@@ -758,7 +764,7 @@ class KdaBpropSummary(WarpSpecialized):
             if n_chunks > 0:
                 if cutlass.const_expr(self.seeded):
                     th = trip.wait()
-                    with dscale.consume() as dh:
+                    with unchecked("tmem-drain", reason=DSCALE_HANDS_NO_TMEM), dscale.consume() as dh:
                         # Only an item ending at the sequence end carries the exit cotangent.
                         seed = compute_end == (end - start + B_T - 1) // B_T
                         tmem.access("dstate", write=True)
@@ -819,7 +825,7 @@ class KdaBpropSummary(WarpSpecialized):
                 # ---- D: rescale and D16 for the next chunk, or store C ------------------------------
                 th = trip.wait()
                 if r + 1 < n_chunks:
-                    with dscale.consume() as dh:
+                    with unchecked("tmem-drain", reason=DSCALE_HANDS_NO_TMEM), dscale.consume() as dh:
                         tmem.access("dstate", read=True, write=True)
                         tmem.access("dstate_in", write=True)
                         self.rescale(dh, state, state_in)

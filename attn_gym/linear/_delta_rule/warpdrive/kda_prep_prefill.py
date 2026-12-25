@@ -570,6 +570,8 @@ class KdaPrepPrefill(WarpSpecialized):
                             a1 = Float32(cutlass.select_(active, a1, Float32(0.0)))
                         words.append(fp32_to_fp16(a0, a1, dtype=self.io_dtype))
                     stmatrix(params.s_o + oh.index * (B_T * D_V * 2) + 2 * ov, words, trans=True)
+                    # Complete the loads before the commit; o_acc's release then waits for nothing.
+                    cute.arch.fence_view_async_tmem_load()
                     oh.commit()
                     oa.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
                 sched, tile = next_tile(sched)
@@ -690,6 +692,9 @@ class KdaPrepPrefill(WarpSpecialized):
                         active,
                         clear_empty,
                     )
+                    # The next item's KV GEMMs rewrite the state after the ticket release. Wait here:
+                    # inside the guarded stores the wait would split a block.
+                    cute.arch.fence_view_async_tmem_load()
                 sched, tile = next_tile(sched)
             work.advance()
         return raw, sched, work
