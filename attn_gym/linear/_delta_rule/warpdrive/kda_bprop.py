@@ -71,7 +71,7 @@ Channels (``n`` stages; Threads arrive per thread, as upstream's barriers count)
     raw      2  load (TMA Q,K,V,Gate)   -> cg0, cg1, cg2           (cg2 reads the exp2 exchange)
     do       2  load (TMA dO)           -> epilogue                 (mma: raw wait, see mma)
     state    1  load (TMA checkpoint)   -> mma (Umma), cg0
-    beta     4  cg0 warp 0 (external)   -> regmma, cg1
+    beta     4  cg0 (warp 0 writes)     -> regmma, cg1
     decay    2  cg0 (K/Q decay, K inv/restore, 2^g_last) -> mma (Umma), epilogue
     qk_raw  3/4 cg0 (raw Q/K TMEM)      -> cg2 (three stages for the TF32 solve, four otherwise)
     state_in 2  cg0 (state TMEM f16)    -> mma (Umma), cg2
@@ -515,12 +515,11 @@ class KdaBprop(WarpSpecialized):
             buffer=buf["State"],
             wait=CHANNEL_WAIT,
         )
-        # cg0's warp 0 fills beta (upstream: 32 thread arrivals); regmma and cg1 read it.
+        # cg0's warp 0 fills beta, and all four of its warps publish it; regmma and cg1 read it.
         self.beta = Ring(
             BETA_STAGES,
-            consumer=Threads,
-            external="producer",
-            override={"full_counts": 32},
+            Warps,
+            Threads,
             buffer=buf["Beta"],
             wait=CHANNEL_WAIT,
         )
@@ -789,6 +788,7 @@ class KdaBprop(WarpSpecialized):
         decay: Producer,
         qk_raw: Producer,
         state_in: Producer,
+        beta: Producer,
         sched: Consumer,
         work: WorkCursor,
         tsig: Barriers,
@@ -803,8 +803,6 @@ class KdaBprop(WarpSpecialized):
         if cutlass.const_expr(channel_rows < 32):
             channel_active = lane < channel_rows
             channel = warp * channel_rows + (lane & (channel_rows - 1))
-        beta_empty = self.barrier_ptr("beta") + BETA_STAGES
-        beta_full = self.barrier_ptr("beta")
         base = Int32(0)
         while work.valid:
             unit, _, _ = work.item
@@ -818,16 +816,16 @@ class KdaBprop(WarpSpecialized):
                     chunk = compute_end - 1 - rev
                     chunk_start = chunk * B_T
                     # ---- beta (warp 0): one chunk's scalars, zero past the sequence end --------
-                    if warp == 0:
-                        bstage = n & (BETA_STAGES - 1)
-                        self.sig_wait("beta_empty", beta_empty + bstage, ((n >> 2) + 1) & 1, fence=False)
-                        if lane < B_T:
+                    # Before: the last chunk's state release (without a state, qk_raw's commit)
+                    # fences cg0's TMEM stores. After: qk_raw's acquire does.
+                    with beta.produce(skip_fence="both", reason=BOTH_FENCES_COVERED) as bh:
+                        bh.access(write=True, by="threads")
+                        if warp == 0 and lane < B_T:
                             token = chunk_start + lane
                             value = Float32(0.0)
                             if token < seqlen:
                                 value = params.beta[start + token, head].to(Float32)
-                            sts_f32(params.s_beta + 4 * (bstage * B_T + lane), value)
-                        cute.arch.mbarrier_arrive(beta_full + bstage)
+                            sts_f32(params.s_beta + 4 * (bh.index * B_T + lane), value)
                     raw, state, decay, qk_raw, state_in = self.cg0_chunk(
                         params,
                         raw,
@@ -847,7 +845,7 @@ class KdaBprop(WarpSpecialized):
                 base += n_chunks
                 sched, tile = next_tile(sched, skip_fence="before")
             work.advance()
-        return raw, state, decay, qk_raw, state_in, sched, work
+        return raw, state, decay, qk_raw, state_in, beta, sched, work
 
     @cute.jit
     def cg0_chunk(
