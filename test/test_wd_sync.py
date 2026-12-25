@@ -664,10 +664,6 @@ FENCE_UNVERIFIED = {
         _GENERIC_TO_UMMA + " (Kdecay); with tf32 decay products the regmma consumer reads only the "
         "tf32 tiles (Kdecay32, Kinv), which the check reports as a missing Kdecay access"
     ),
-    ("kda_prep", "raw release_fence smem_async"): (
-        "warp 0 refills the stage by TMA after the empty wait (external producer); consumers "
-        "read it, and with an fp32 gate write it, generically: smem_async"
-    ),
     ("kda_prep_prefill", "o_acc release_fence tmem_load"): (
         "cg1's tcgen05.ld of qs precedes the MMA's qs writes, with no pipelining st: wait::ld"
     ),
