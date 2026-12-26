@@ -388,23 +388,24 @@ def gather_attn(
                 dtype=query_latent.dtype,
                 device=query_latent.device,
             )
-        output, lse = reference.gather_attn(
-            query_latent,
-            local_latent,
-            sparse_latent,
-            kv_indices,
-            attention_sink,
-            cu_seqlens,
-            cu_seqlens_k,
-            sliding_window_size,
-            share_kv,
-            scale=scale,
-            query_rope=query_rope,
-            sparse_rope=sparse_rope,
-            local_rope=local_rope,
-            local_v=local_v,
-            sparse_v=sparse_v,
-        )
+        with torch.autocast(query_latent.device.type, enabled=False):
+            output, lse = reference.gather_attn(
+                query_latent,
+                local_latent,
+                sparse_latent,
+                kv_indices,
+                attention_sink,
+                cu_seqlens,
+                cu_seqlens_k,
+                sliding_window_size,
+                share_kv,
+                scale=scale,
+                query_rope=query_rope,
+                sparse_rope=sparse_rope,
+                local_rope=local_rope,
+                local_v=local_v,
+                sparse_v=sparse_v,
+            )
     else:
         if query_latent.device.type != "cuda":
             raise ValueError("fused gather_attn requires CUDA tensors; use impl='reference'")
