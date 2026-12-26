@@ -122,7 +122,12 @@ def wire_mechanism(graph: Graph, edge: Edge, chans: dict) -> str:
 
 
 def consumer_mechanism(ch, graph: Graph, node: str):
-    """The mechanism the consumer drawn as ``node`` signals with (its role's, when per-role)."""
+    """The mechanism the consumer drawn as ``node`` signals with (its role's, when per-role).
+
+    A ``released_by`` ring's consumer has no signal, so its wire shows the FULL it waits for.
+    """
+    if ch.released_by is not None:
+        return ch.producer
     if not ch.per_role:
         return ch.consumer
     ref = next(n.ref for n in graph.nodes if n.id == node)

@@ -68,6 +68,30 @@ What the layer supplies, checks and leaves to you:
     use, an exclusive consumer may need a [rendezvous](channels.md#static-ownership-check):
     ownership alone does not make its phase wait exact.
 
+    For [`released_by` rings](channels.md#reuse-through-another-channel), collection checks the
+    carrier's name, kind and participants. Compilation checks the traced cursors, loop bounds,
+    predicates, commits and waits: each consumer's close of epoch `e` must precede a carrier
+    commit that every producer waits for before it acquires `e + n`, the next use of that stage.
+    Unsupported schedules raise even when the alias and liveness diagnostics are off. The check
+    assumes immutable work metadata, a common work stream and consistent broadcast values.
+
+    It also checks annotated TMEM accesses, including their completion before the commit that hands
+    the region over. It covers the region named like the ring and any region accessed under both
+    ends' handles. Every role that touches a region must annotate it. After a consumer access, the
+    producer must wait for the carrier before it next touches the same columns and lanes, even if
+    that comes before epoch `e + n` (stages that share a slot) or the consumer has not yet waited
+    (a seed). This does not tell branches apart: unroll a loop whose slot alternates by round. A
+    ring that carries TMEM (an `Umma` producer or a `tmem_store` commit fence) raises if no region
+    matches. Any other ring compiles, and `describe()` reports that its storage is unchecked. Use
+    `tmem.wait_store()` for a standalone `tcgen05.wait::st` that the check can see. A fence run by
+    a span's `commit(i)` or `release(i)` doesn't count, since it runs only on the loop's last trip.
+    Every MMA access to these regions, even one that only shares reads, needs a later commit in its
+    round of an `Umma` ring in the `released_by` relation: teardown completes `tcgen05.ld/st`, not
+    MMAs. A write that seeds a region before the loop of a lagged `if i > 0` wait must use thread
+    stores and `tmem.wait_store()`. Correct annotations, physical footprints, aliases, SMEM
+    payloads and progress remain separate obligations. The alias and liveness analyses do not treat
+    a `release` on such a ring as a signal.
+
 4. <a id="liveness"></a>**Liveness.** `verified` means every role's managed channel ops form
     a balanced, acyclic, straight-line protocol in one CTA. Compile-time loops are already
     expanded. The check matches channel, slot, epoch and all bound participants; it includes

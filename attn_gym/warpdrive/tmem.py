@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from cutlass import cute
+
 from attn_gym.warpdrive.protocol import ProtocolError, ProtocolLog, teardown_skip
 
 TMEM_COLS = 512
@@ -142,6 +144,12 @@ class TmemView:
         if self._trace is not None:
             self._trace.event("raw", storage=("tmem", name))
         return col
+
+    def wait_store(self):
+        """Complete prior TMEM stores and record the fence for ordering checks."""
+        cute.arch.fence_view_async_tmem_store()
+        if self._trace is not None:
+            self._trace.event("fence", kind="tmem_store")
 
     def skip_teardown_drain(self, waits: str = "both", *, reason: str):
         """Skip this role's ``tcgen05.wait::ld`` (``waits="load"``), ``::st`` (``"store"``) or

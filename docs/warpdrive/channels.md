@@ -76,8 +76,8 @@ first publication. Matching epochs preserve publication order and prevent reuse 
 declared consumers release.
 
 **Acquire/wait advances the end; commit/release does not.** A handle keeps its index
-and phase after the end moves on. In each CTA, full mbarriers occupy `[0, n)` and empty
-mbarriers `[n, 2*n)` from the channel's base.
+and phase after the end moves on. In each CTA, FULL mbarriers occupy `[0, n)` from the
+channel's base. When present, EMPTY mbarriers occupy `[n, 2*n)`.
 
 The mechanisms choose what completes the handoff:
 
@@ -94,6 +94,40 @@ SMEM, whichever CTA issues the copies. See [multicast](clusters.md#multicast) fo
 
 A single-mechanism TMA or UMMA side binds to one single-warp role: one active instance per
 epoch for round-robin, or one owner per epoch for [exclusive consumers](#exclusive-consumers).
+
+## Reuse through another channel
+
+When another handoff already orders reuse, a ring can omit its EMPTY barriers:
+
+```python
+self.y = Ring(1, Threads, released_by="state", commit_fence="tmem_store")
+self.state = Ring(1, Umma, released_by="y")
+```
+
+`released_by` names one channel, the carrier. Every consumer of the ring produces the carrier
+and commits it after closing its handle. Every producer of the ring consumes the carrier and
+waits for that epoch before reacquiring the stage. Above, the MMA role reads `y` and then
+commits `state`; the compute role waits for `state` before it rewrites `y`.
+
+Bind both ends as usual. Each stage has only a FULL barrier. The producer still acquires a
+handle before filling the stage, but the acquire doesn't wait. The consumer still releases its
+handle after reading, but the release doesn't signal. Commit and wait keep their usual mechanisms
+and fences. The ring takes no buffer, consumer mechanism, release fence or overrides, and its ends
+support only `acquire`/`commit`, `wait`/`release` and `consume_unread`. `barrier_ptr()` rejects
+the ring and its carrier.
+
+The carrier's FULL handoff must be the whole return path. A tuple of channels, or a return
+through a carrier's EMPTY barrier (`"decay.empty"`), raises: declare a consumer signal there.
+
+The [phase check](guarantees.md#participation) accepts single-CTA rings whose sides both use
+JOIN sharing; the carrier can be an ordinary ring or another `released_by` ring, but not a TMA
+one. Use straight-line exchanges or one loop nest that every role shares. Predicate both ends
+identically: an absent exchange advances neither end. A predicate may read loop indices, scalar
+kernel arguments, elements of kernel-argument tensors, and words that another ring broadcasts. A
+published but unused epoch still needs `consume_unread()`. The check also accepts a leading
+`if i > 0` wait for the previous iteration, paired with an `if n > 0` drain after `range(n)`.
+[GDN recompute](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/linear/_delta_rule/warpdrive/gdn_recompute.py)
+uses six of these rings.
 
 ## Wait mode
 

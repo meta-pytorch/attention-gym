@@ -35,7 +35,7 @@ function inspect(ref) {
     : item.title;
   inspection.append(heading);
   if (h) inspection.append(handshake(h));
-  const colors = h ? {"FULL when": h.full.color, "EMPTY when": h.empty.color} : {};
+  const colors = h ? {"FULL when": h.full.color, "EMPTY when": h.empty?.color} : {};
   // A role's CTA map already says where it runs.
   const facts = item.guide ||
     {"Docstring": item.doc, "Size": item.size, "Where": item.ctas ? "" : item.where};
@@ -67,10 +67,10 @@ function roleDrilldown(ref, item) {
   const out = [];
   if (item.ctas) out.push(ctaMap(ref, item));
   if (!item.handoffs.length) return out;
-  const side = (s) =>
+  const side = (s) => !s ? "<td>—</td>" :
     `<td><b class="sig ${escapeText(s.color)}">${escapeText(s.word)}</b> ${escapeText(s.by)}<small>${escapeText(s.count)}</small></td>`;
   const rows = item.handoffs.map((row) =>
-    `<tr><td><button type="button" class="use ${escapeText(row.verb)} ${escapeText(row.signals.color)}" data-chip="${escapeText(row.chip)}">${escapeText(row.verb)}</button></td>` +
+    `<tr><td><button type="button" class="use ${escapeText(row.verb)} ${escapeText((row.signals || row.waits).color)}" data-chip="${escapeText(row.chip)}">${escapeText(row.verb)}</button></td>` +
     `<th scope="row"><button type="button" data-chip="${escapeText(row.chip)}">${escapeText(details[row.chip].title)}</button>` +
     (row.slots.length ? `<small>slot ${escapeText(row.slots.join(", "))}</small>` : "") + "</th>" +
     side(row.waits) + side(row.signals) + "</tr>");
@@ -132,7 +132,7 @@ function handshake(h) {
   const most = Math.max(h.writers.length, h.readers.length);
   const mid = Math.max(54, most * 8 + 6), height = 2 * mid + 4;
   const left = wide(h.writers, 8.2) + 4, right = wide(h.readers, 8.2) + 4;
-  const labels = [h.full, h.empty].flatMap((s) => [`FULL · ${s.by}`.length * 6.6, s.count.length * 6]);
+  const labels = [h.full, h.empty].filter(Boolean).flatMap((s) => [`FULL · ${s.by}`.length * 6.6, s.count.length * 6]);
   const span = Math.max(300, ...labels) + 28, x0 = left + 14, x1 = x0 + span, cx = (x0 + x1) / 2;
   const width = x1 + 14 + right;
   const names = (list, x, anchor) => list.map((n, i) =>
@@ -152,9 +152,9 @@ function handshake(h) {
   el.innerHTML = `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img">` +
     names(h.writers, left, "end") + names(h.readers, x1 + 14, "start") +
     wire(mid - 16, x0, x1, h.full, "FULL", mid - 25, mid - 40) + slots +
-    wire(mid + 16, x1, x0, h.empty, "EMPTY", mid + 33, mid + 48) + "</svg>";
+    (h.empty ? wire(mid + 16, x1, x0, h.empty, "EMPTY", mid + 33, mid + 48) : "") + "</svg>";
   el.firstChild.setAttribute("aria-label",
-    `FULL runs from ${h.writers.join(", ")} to ${h.readers.join(", ")}; EMPTY runs back.`);
+    `FULL runs from ${h.writers.join(", ")} to ${h.readers.join(", ")}${h.empty ? "; EMPTY runs back" : ""}.`);
   return el;
 }
 function pin(ref) {

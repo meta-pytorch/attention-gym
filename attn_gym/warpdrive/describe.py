@@ -237,13 +237,16 @@ def named_rotation(ch, side: str) -> str:
 
 
 def channel_signal(ch) -> str:
+    if ch.released_by is not None:
+        return _mech(ch.producer)
     return f"{_mech(ch.producer)} -> {_mech(ch.consumer)}"
 
 
 def channel_barriers(ch, cluster) -> list[tuple[str, str]]:
     """Format named-barrier IDs/counts or mbarrier full/empty counts and TMA arming.
 
-    Returns labelled pairs: ``("named", ...)`` or ``("full", ...)``, ``("empty", ...)``.
+    Returns labelled pairs: ``("named", ...)`` or ``("full", ...)``, then ``("empty", ...)`` or
+    ``("released_by", carrier)``.
     """
     if ch.named:
         # One hardware barrier per slot and side; producers and consumers both arrive.
@@ -264,6 +267,8 @@ def channel_barriers(ch, cluster) -> list[tuple[str, str]]:
         armers = [r for r, targets in sc.full_targets.items() if targets]
         armed = sc.pair and (sc.tx_ctas > 1 or armers == [0])
         full += f", tx {sc.tx} B" + (" (leader-armed)" if armed else "")
+    if ch.released_by is not None:
+        return [("full", full), ("released_by", ch.released_by)]
     empty = fmt_per_cta(sc.empty_counts, empty_ranks, by_rank=sc.pair, pair=pair)
     return [("full", full), ("empty", empty)]
 
@@ -361,6 +366,16 @@ def _channels(kernel) -> str:
             details.append(("epochs", "ownership not traced"))
         elif checks[name].epochs is not None:
             details.append(("epochs", kernel._ws_results.ownership[name].detail))
+        if ch.released_by is not None and kernel._ws_results.ready:
+            regions = kernel._ws_results.released_by[name]
+            details.append(
+                (
+                    "reuse",
+                    f"checked for TMEM {', '.join(regions)}"
+                    if regions
+                    else "order checked; no annotated TMEM region matched, so storage is unchecked",
+                )
+            )
         if ch.external is not None:
             counts = ch.external_counts.replace("_", " ")
             details.append(

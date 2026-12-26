@@ -350,6 +350,46 @@ def test_html_draws_channels_as_chips_between_their_roles():
     assert "cta leader: runs on the leader CTA of each MMA pair" in g.details[mma]["lines"]
 
 
+class ReleasedBy(WarpSpecialized):
+    """Two MMA results without EMPTY barriers: ``one`` has one reader and ``both`` has two."""
+
+    def __init__(self):
+        self.operand = Ring(1)
+        self.one = Ring(1, Umma, released_by="operand")
+        self.both = Ring(1, Umma, released_by="operand")
+
+    @role(warps=0)
+    @cute.jit
+    def mma(self, operand: Consumer, one: Producer, both: Producer):
+        pass
+
+    @role(warps=1)
+    @cute.jit
+    def first(self, operand: Producer, one: Consumer, both: Consumer):
+        pass
+
+    @role(warps=2)
+    @cute.jit
+    def second(self, operand: Producer, both: Consumer):
+        pass
+
+
+def test_released_by_wires_show_the_only_signal():
+    """A consumer that signals no EMPTY gets the colour of the FULL it waits for, in both formats."""
+    op = ReleasedBy()
+    g = Page(op.describe(format="html"))
+    for channel, reader in (("one", "first"), ("both", "first"), ("both", "second")):
+        assert g.ends(g.by_title(channel), g.by_title(reader)) == [{"wire", "flow", "umma"}]
+        row = handoff(g, reader, channel, "reads")
+        assert row["waits"]["color"] == "umma" and row["signals"] is None
+    text = op.describe(format="mermaid")
+    chart = Mermaid(text)
+    junction = chart.node("both · Ring(1)")
+    leaving = {i for i, (src, *_) in enumerate(chart.edges) if src == junction}
+    umma = re.search(r"^  linkStyle ([\d,]+) stroke:#3b689c", text, re.MULTILINE)
+    assert len(leaving) == 2 and leaving <= set(map(int, umma[1].split(",")))
+
+
 def test_html_hubs_and_raw_code():
     """Hubs join their users; raw code is a node at its channel's external end."""
     g = Page(SyncToy().describe(format="html"))

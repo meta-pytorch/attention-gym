@@ -483,6 +483,10 @@ class RoleTrace:
         self.teardown_skip = None  # TmemView.skip_teardown_drain's FenceSkip
         self._blocks: list = []  # (block, key, kind) of every region an event was recorded in
         self.root = current_block()
+        # Live SSA operands for the released_by check. Never retained in the cache record.
+        self.phase_channels: set[str] = set()  # the released_by rings and their carriers
+        self.phase_steps: dict[str, list] = {}
+        self.phase_views: list = []
 
     def where(self) -> tuple:
         """The enclosing dynamic regions of the current insertion point, outermost first."""
