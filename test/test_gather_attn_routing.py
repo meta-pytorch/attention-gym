@@ -127,6 +127,21 @@ def test_backend_request_is_forwarded(cuda_inputs, monkeypatch, backend):
     assert select.call_count == (1 if backend is None else 0)
 
 
+def test_compiled_graph_keeps_the_environment_probe_constant(monkeypatch):
+    """torch.compile runs the probe once while tracing instead of tracing into it."""
+    probe = Mock(return_value=False)
+    monkeypatch.setattr(cute, "device_runs_sm100_kernels", probe)
+
+    @torch.compile(backend="eager", fullgraph=True)
+    def branch(x):
+        return x + 1 if cute._environment_supported(x.device, False, False) else x - 1
+
+    x = torch.zeros(2)
+    for _ in range(2):
+        torch.testing.assert_close(branch(x), x - 1)
+    probe.assert_called_once()
+
+
 @pytest.mark.parametrize("recorded", [True, False], ids=["train", "no-grad"])
 @pytest.mark.parametrize("route", ["explicit", "missing-fa4", "deterministic", "grouped"])
 def test_triton_rejects_saved_probabilities_when_autograd_records(cuda_inputs, monkeypatch, route, recorded):

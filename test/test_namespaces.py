@@ -72,6 +72,16 @@ def test_gate_transform_enum_is_shared_with_decode():
     assert GateTransform is DecodeGateTransform
 
 
+def test_import_keeps_dynamo_lazy():
+    """torch._dynamo and torch._inductor are slow to import, so importing attn_gym must not load them."""
+    script = (
+        "import sys, attn_gym, attn_gym.warpdrive\n"
+        "loaded = {'torch._dynamo', 'torch._inductor'} & set(sys.modules)\n"
+        "assert not loaded, loaded"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
 def test_linear_base_import_keeps_cutedsl_lazy():
     """The optional CuTeDSL backend must never become an eager import, and the Triton short
     convolution loads on first execution while its fake implementation already exists for tracing."""
