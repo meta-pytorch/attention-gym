@@ -7,7 +7,7 @@ needs ``tcgen05.fence::after_thread_sync``, a signal after a tcgen05 operation n
 ``::before_thread_sync`` (PTX ISA 9.7.18.6.3), and every path reaching the TMEM teardown
 rendezvous completes its loads and stores. ``check_tmem_handoffs`` also requires a thread's TMEM
 loads and stores to complete before every mbarrier arrive of that thread; the arrives that waive it
-are pinned by ``TMEM_DRAIN_WAIVERS``. The layer emits the fences on managed
+are pinned by ``TMEM_DRAIN_WAIVERS``. ``check_cp_async_handoffs`` requires the same of its ``cp.async`` copies. The layer emits the fences on managed
 synchronization and the drain at teardown; the kernels' raw signals emit their own fences.
 Calls that skip a fence another one already provides (``skip_fence=``, a raw helper's
 ``fence=False``) are proven only here, per configuration. The configurations are those the public ops and drivers
@@ -42,6 +42,7 @@ from attn_gym.warpdrive.protocol import OptOut
 from attn_gym.warpdrive.ptx_check import (
     capture_ptx,
     check_bulk_copies,
+    check_cp_async_handoffs,
     check_tcgen05_sync,
     check_tmem_handoffs,
     read_ptx,
@@ -739,11 +740,11 @@ def _findings(tmp_path, build, *args, **kwargs) -> tuple[str, list]:
     (path,) = out.glob("*.ptx")
     ptx = read_ptx(path)
     findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
-    return ptx, findings + check_bulk_copies(ptx) + check_tmem_handoffs(ptx)
+    return ptx, findings + check_bulk_copies(ptx) + check_tmem_handoffs(ptx) + check_cp_async_handoffs(ptx)
 
 
 def _check(tmp_path, build, *args, **kwargs) -> str:
-    """Compile, check the PTX fences, TMEM handoffs and bulk copies, and return the PTX."""
+    """Compile, check the PTX fences, TMEM and cp.async handoffs and bulk copies, and return the PTX."""
     ptx, findings = _findings(tmp_path, build, *args, **kwargs)
     assert not findings, "\n".join(f.describe() for f in findings)
     return ptx
@@ -898,6 +899,11 @@ def _edited(monkeypatch, tmp_path, module: str, wait: str, after: str, waits: in
         site = rf"^( *)(?={re.escape(after)})"
     edited, found = re.subn(site, lambda m: m[1] + (call + m[1]) * waits, source, flags=re.MULTILINE)
     assert found == 1, (module, after, found)
+    return _import_edited(monkeypatch, tmp_path, module, edited)
+
+
+def _import_edited(monkeypatch, tmp_path, module: str, edited: str):
+    """Import the source ``edited`` as ``module`` from a file under ``tmp_path``."""
     path = tmp_path / f"{module.rpartition('.')[2]}.py"
     path.write_text(edited)
     spec = importlib.util.spec_from_file_location(module, path)
@@ -927,6 +933,42 @@ def test_missing_completion_is_reported(requires_blackwell, monkeypatch, tmp_pat
         pytest.importorskip("flash_attn.cute")
     found = _seeded_findings(kernel, _edited(monkeypatch, tmp_path, kernel, wait, after, waits), tmp_path)
     assert {f.rule for f in found} == (set() if waits else {"tmem-drain"}), [f.describe() for f in found]
+
+
+COMMIT_GROUP, WAIT_GROUP = "cute.arch.cp_async_commit_group()", "cute.arch.cp_async_wait_group({})"
+DRAIN = (COMMIT_GROUP, WAIT_GROUP.format(0))
+# What replaces the beta stage's copy and hardware arrival, and the rules it breaks. An
+# ordinary commit signals at once, so the thread must first complete its copies.
+BETA_HANDOFFS = {
+    "drained": (("{copy}", *DRAIN, "bh.commit()"), set()),
+    "drained-twice": (("{copy}", *DRAIN, *DRAIN, "bh.commit()"), set()),
+    "undrained": (("{copy}", "bh.commit()"), {"cp-async", "cp-async-exit"}),
+    "one-lane-waits": (("{copy}", COMMIT_GROUP, "if lane == 0:", "    " + DRAIN[1], "bh.commit()"), {"cp-async"}),
+    "wait-without-a-group": (("{copy}", DRAIN[1], "bh.commit()"), {"cp-async", "cp-async-exit"}),
+    "wait-leaves-a-group": (("{copy}", COMMIT_GROUP, WAIT_GROUP.format(1), "bh.commit()"), {"cp-async"}),
+    # The view outlives its handle, so the lifetime check cannot see the copy.
+    "copy-after-commit": (("dst = bh.data", "{signal}", "{copy_to_dst}"), {"cp-async", "cp-async-exit"}),
+    "ordinary-store": (("{copy}", "bh.data[lane + 32] = Float32(0.0)", "{signal}"), {"cp-async-store"}),
+}
+
+
+@pytest.mark.parametrize("handoff", BETA_HANDOFFS)
+@pytest.mark.parametrize("kernel", ["gdn_bprop", "gdn_prefill"])
+def test_beta_copies_land_before_the_stage_is_published(requires_blackwell, monkeypatch, tmp_path, kernel, handoff):
+    """Only a commit that waits for every lane's copies may replace the hardware arrival."""
+    lines, rules = BETA_HANDOFFS[handoff]
+    source = Path(importlib.util.find_spec(_module(kernel)).origin).read_text()
+    site = r"^( *)(copy_beta\(bh\.data, .*)\n(?: *#.*\n)?( *cute\.arch\.cp_async_mbarrier_arrive_noinc.*\n *bh\.commit\(signal=False\))$"
+
+    def rewrite(m):
+        named = {"copy": m[2], "signal": m[3].strip(), "copy_to_dst": m[2].replace("bh.data", "dst")}
+        return "\n".join(m[1] + line.format(**named) for line in lines)
+
+    edited, found = re.subn(site, rewrite, source, flags=re.MULTILINE)
+    assert found == 1
+    mod = _import_edited(monkeypatch, tmp_path, _module(kernel), edited)
+    found = _seeded_findings(kernel, mod, tmp_path)
+    assert {f.rule for f in found} == rules, [f.describe() for f in found]
 
 
 @pytest.mark.parametrize("waits", [0, 1], ids=["missing", "by-hand"])

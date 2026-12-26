@@ -1420,13 +1420,15 @@ class WarpSpecialized(metaclass=_KernelType):
             off += b.n
         return plan, off
 
-    def barrier_offset(self, name: str, side: Literal["full", "empty"]) -> int:
-        """Byte offset of a channel's first FULL or EMPTY mbarrier from the barrier array base."""
+    def barrier_offset(self, name: str, side: Literal["full", "empty"] = "full") -> int:
+        """Byte offset of a channel's first FULL or EMPTY mbarrier, or of the first of a
+        ``Barriers`` (``side`` left out), from the barrier array base."""
         self._collect()
         if side not in ("full", "empty"):
             raise ValueError(f"expected 'full' or 'empty', got {side!r}")
-        if name not in self._ws_chans or self._ws_chans[name].named:
-            raise ValueError(f"no mbarrier channel named {name!r}")
+        raw = name in self._ws_raw_bars and side == "full"
+        if not raw and (name not in self._ws_chans or self._ws_chans[name].named):
+            raise ValueError(f"no mbarrier channel or Barriers named {name!r} with side {side!r}")
         plan, _ = self._barrier_plan()
         start = next(off for owner, off, _ in plan if owner == name)
         return 8 * (start if side == "full" else start + self._ws_chans[name].n)

@@ -2,6 +2,7 @@
 
 import inspect
 import math
+import re
 
 import pytest
 import torch
@@ -455,6 +456,29 @@ def test_no_grad_with_learnable_sink_skips_o_lo():
     with torch.no_grad():
         _, _, p, row_max, o_lo = sparse_mla_fwd(q, kv, idx, attention_sink=sink)
     assert p is None and row_max is None and o_lo is None
+
+
+@pytest.mark.parametrize("rope", [False, True])
+def test_publishes_a_stage_only_after_its_copies_land(tmp_path, rope):
+    """The copy threads publish the previous stage with the newest copy group still in flight, no more."""
+    from attn_gym.warpdrive.ptx_check import capture_ptx, check_cp_async_handoffs, read_ptx
+
+    op = SparseMlaFwdKernel(64, rope, False, True, True, True, None)
+    with capture_ptx(tmp_path) as out:
+        compile_sparse_mla_fwd.__wrapped__(op)
+    ptx = read_ptx(next(out.glob("*.ptx")))
+    # A stage's barrier publishes older copies. The bitmask ring publishes ordinary stores.
+    v = op.barrier_offset("v_cpasync")
+    offsets = {op.barrier_offset("k_cpasync"), *range(v, v + 32, 8), op.barrier_offset("bitmask")}
+    findings = check_cp_async_handoffs(ptx, in_flight_offsets=offsets)
+    assert not findings, "\n".join(f.describe() for f in findings)
+
+    waits = [m.span(1) for m in re.finditer(r"cp\.async\.wait_group\s+(1);", ptx)]
+    assert waits
+    # Nothing is published behind the first wait, and the next one covers its group.
+    for start, end in waits[1:]:
+        weaker = check_cp_async_handoffs(ptx[:start] + "2" + ptx[end:], in_flight_offsets=offsets)
+        assert {f.rule for f in weaker} == {"cp-async"}
 
 
 def test_ldred_rowmax_matches_software_and_emits_hw_load(tmp_path):
