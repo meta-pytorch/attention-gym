@@ -302,8 +302,8 @@ fresh trace is needed.
 
 `compile_tvm_ffi(..., transform_object=fn)` passes the exported native object (the bytes of the
 `.o`) through `fn` before loading it, for post-link changes CuTeDSL cannot express, such as
-patching relocations. The compile returns an `ObjectKernel` that runs the transformed bytes on its
-first call, and `jit_cache` persists those same bytes, so a disk hit runs the patched object too.
+patching relocations. `jit_cache` persists and runs the transformed bytes, so a cold call and a disk
+hit both run the patched object.
 The transform's source is part of the disk key when the compile module reaches it through its
 imports (see [What the key covers](#what-the-key-covers)); otherwise list it in `extra_sources`.
 
