@@ -100,6 +100,12 @@ RULES = {
         "order the issuing thread's other memory operations.",
         f"PTX ISA 9.5 8.9.1.1 Asynchronous Operations ({PTX}#program-order-async-operations)",
     ),
+    "cp_async_arrive": Rule(
+        "cp.async.mbarrier.arrive publishes the cp.async copies its thread issued before it; it is no "
+        "release of the thread's other memory operations, nor of what the thread waited for.",
+        f"PTX ISA 9.5 9.7.15.16.18 cp.async.mbarrier.arrive "
+        f"({PTX}#parallel-synchronization-and-communication-instructions-cp-async-mbarrier-arrive)",
+    ),
     "channel": Rule(
         "A managed signal (commit/release) followed by the matching wait/acquire of the same "
         "channel, slot and epoch orders what the signaller completed before it; the consumers "
@@ -496,7 +502,7 @@ def _required(storage: str, mine: tuple, theirs: tuple) -> tuple[str, ...]:
 
 
 def mech_name(mech) -> str:
-    """A signal mechanism's name: ``"Threads"``, ``"Warps"``, ``"Umma"`` or ``"Tma"``."""
+    """A signal mechanism's name: ``"Threads"``, ``"Warps"``, ``"CpAsync"``, ``"Umma"`` or ``"Tma"``."""
     return getattr(mech, "__name__", type(mech).__name__)
 
 
@@ -623,7 +629,7 @@ def completion(
         return Finding(
             HAZARD,
             f"a {signal} signal does not publish this thread's accesses",
-            "commit" if mech == "Umma" else "complete_tx",
+            {"Umma": "commit", "CpAsync": "cp_async_arrive"}.get(mech, "complete_tx"),
         )
     if a.storage[0] == "smem":  # RULES["proxy"]: a generic access before any async-proxy one
         kinds = ("smem_async",) if other.agent in ("tma", "umma") else ()
@@ -986,6 +992,7 @@ class _Graph:
         self.cache: dict = {}  # (access, position, other agent) -> (reachable, failures, any)
         self._link(items, raw_epochs)
         self._prune_guesses()
+        self._drop_copy_commits()
 
     def _ops(self, role, want):
         """Group positions by ``(channel, slot, producer)`` and work item.
@@ -1124,6 +1131,20 @@ class _Graph:
         targets = opens.get(item, []) + opens.get(item + 1, [])
         for p in closes:
             self.guess_edges.setdefault((id(src), p), []).extend((dst, q, why) for q in targets)
+
+    def _drop_copy_commits(self):
+        """Remove the edges of CpAsync commits, which publish cp.async copies (never annotated) and
+        nothing their thread waited for (RULES["cp_async_arrive"]). They order no recorded access,
+        but their waits do run later, which ``_prune_guesses`` uses first."""
+        for role in self.roles:
+            for p, (e, _) in enumerate(self.seq[id(role)]):
+                ev = role.events[e]
+                if ev.kind != "close" or not ev.data["signal"]:
+                    continue
+                rec = ev.data["handle"]
+                if rec.producer and mech_name(rec.chan.producer) == "CpAsync":
+                    self.edges.pop((id(role), p), None)
+                    self.guess_edges.pop((id(role), p), None)
 
     def _prune_guesses(self):
         """Drop guesses that contradict established or raw ordering.
@@ -1519,7 +1540,12 @@ def _order(a: Access, b: Access, warp_pairs, get_graph, raw_epochs: dict[str, st
     # accesses need the unrolled graph. Ring stages still use their own handles: each handle
     # covers one epoch.
     for ha in _handoff_handles(a) if a.role is not b.role or ring_stage else ():
-        if _handle_on(b, ha.chan, ha.slot) is not None:
+        if (hb := _handle_on(b, ha.chan, ha.slot)) is not None:
+            if mech_name(ha.chan.producer) == "CpAsync" and not ha.producer and not hb.producer:
+                # Consumers meet only through the producer's commit, which relays nothing: only
+                # another channel can order them.
+                ring_stage = False
+                continue
             failed = _handoff(a, b, ha.chan, ha.slot, warp_pairs)
             if not failed:
                 why = raw_epochs.get(ha.chan.name)

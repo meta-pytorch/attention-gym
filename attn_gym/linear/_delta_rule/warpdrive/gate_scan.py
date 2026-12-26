@@ -49,7 +49,7 @@ def chunk_log2_cumsum(gate: cute.Tensor, head, start, end, lane):
 @cute.jit
 def copy_beta(stage: cute.Tensor, beta: cute.Tensor, head, lane, tokens, valid):
     """Copy this lane's two FP32 beta scalars, zero-filling the tail of the stage.
-    The caller attaches completion to the stage's full barrier."""
+    The caller completes the copies, for example through a ``CpAsync`` channel's commit."""
     atom = cute.make_copy_atom(cute.nvgpu.cpasync.CopyG2SOp(), Float32, num_bits_per_copy=32)
     pred = cute.make_rmem_tensor((1,), cutlass.Boolean)
     for col in cutlass.range_constexpr(2):

@@ -87,13 +87,54 @@ The mechanisms choose what completes the handoff:
 | `Umma` | An elected `tcgen05.commit` signals completion of the issuing thread's prior MMAs. With a declared fence, every lane fences and the warp syncs first. |
 | `Threads` | Every thread of every bound role arrives. |
 | `Warps` | All bound threads participate; each warp syncs, then one elected lane arrives. |
+| `CpAsync` | Every thread of every bound role commits; the hardware arrives for it once its `cp.async` copies land. See [`cp.async` producers](#cpasync-producers). |
 
-`Tma` is producer-only. `tx_bytes` is the bytes per stage landing in each destination CTA's
+`Tma` and `CpAsync` are producer-only. `tx_bytes` is the bytes per stage landing in each destination CTA's
 SMEM, whichever CTA issues the copies. See [multicast](clusters.md#multicast) for
 `Tma(tx_bytes, multicast="n")`.
 
 A single-mechanism TMA or UMMA side binds to one single-warp role: one active instance per
 epoch for round-robin, or one owner per epoch for [exclusive consumers](#exclusive-consumers).
+
+## `cp.async` producers
+
+Threads that gather a stage with non-bulk `cp.async` do not have to wait for their copies. On a
+`CpAsync` ring the commit is `cp.async.mbarrier.arrive.noinc`: the stage is full once every
+producing thread's copies have landed. GDN's beta rings use it:
+
+```python
+self.beta = Ring(2, CpAsync, Threads, buffer=beta)
+
+# the producer role; every lane copies its own words
+with beta.produce() as h:
+    copy_beta(h.data, params.beta, head, lane, tokens, valid)
+```
+
+An ordinary `Threads` or `Warps` commit signals at once, while the copies may still be in flight.
+
+- **Every thread commits**, even one that copied nothing. The commit covers all `cp.async` copies the
+  thread issued before it, so finish one `CpAsync` stage before filling the next.
+- **Fill the stage with nothing else.** PTX gives this arrival no release semantics for ordinary stores, so
+  annotating a write on a producer handle raises. Leave `cp.async` destinations unannotated. Scalars that
+  the same threads store go through a `Threads` ring of their own. Readers may reuse the storage before
+  they release it, as GDN backward does for dBeta: their release publishes those stores. If the
+  producer reads them back, its commit does not order that read before the next readers' stores.
+- **The commit relays nothing.** What the thread waited for on another channel is not passed on to this
+  ring's readers. The [alias check](guarantees.md#aliases) does not count such a path as ordering.
+- **Copy only while the handle is open.** `h.data` raises after the commit, but a view saved before it does
+  not, and a copy through one lands in a stage already handed over.
+- **Readers run in the producers' CTAs.** The instruction reaches only its own CTA's barriers (ptxas
+  rejects `::cluster` on it). A relay role can wait on a CTA-local ring and publish to another CTA.
+- **Readers are threads.** `CpAsync -> Umma` is rejected, and so is any read annotated `by="umma"` or
+  `by="tma"`. Those read through the async proxy, so a `fence.proxy.async` has to run after the copies land,
+  when the copying thread has moved on. Whether another thread's fence covers its copies is an open
+  question to NVIDIA (P20). Use a `Threads` or `Warps` producer that commits its copy group and runs
+  `cp_async_wait_group(0)` in every lane, then fences: `commit_fence="smem_async"`, which an `Umma` consumer
+  derives when the channel has a `buffer=`. A `commit_fence` on `CpAsync` itself is rejected, since it would
+  run before the copies land.
+
+Run [`check_cp_async_handoffs`](dropping-down.md#cpasync-copies-before-a-handoff) on the kernel's PTX. It
+finds some stores and late copies that the trace cannot see; it does not know which stage they belong to.
 
 ## Wait mode
 
@@ -120,6 +161,7 @@ advance the end and return a handle for the taken stage; the APIs are not interc
 | CUTLASS Python API | warpdrive counterpart |
 |---|---|
 | `PipelineAsync` with async-thread sides | `Ring(n, Threads, Threads)` |
+| `PipelineCpAsync` | `Ring(n, CpAsync, Threads)` |
 | `PipelineTmaUmma` | `Ring(n, Tma(bytes_per_cta), Umma)`; acquire arms bytes, TMA completes FULL, UMMA releases EMPTY |
 | `producer_acquire(state)` / `consumer_wait(state)` | `end.acquire()` / `end.wait()` |
 | `producer_commit(state)` / `consumer_release(state)` | `h.commit()` / `h.release()` |
@@ -140,7 +182,7 @@ For CTA-local mbarriers, each stage's count sums its bound roles' contributions:
 
 | Mechanism | Contribution per role instance |
 |---|---|
-| `Threads` | `32 * role.num_warps` |
+| `Threads`, `CpAsync` | `32 * role.num_warps` |
 | `Warps` | `role.num_warps` |
 | `Tma` / `Umma` | 1 |
 

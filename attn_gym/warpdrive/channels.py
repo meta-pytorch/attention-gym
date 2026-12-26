@@ -10,6 +10,8 @@ fixes the arrivals its barrier expects:
 * ``Threads``: every thread of every role instance bound to the slot arrives.
 * ``Warps``: every thread of those instances signals, but each warp syncs (``__syncwarp``) and
   one elected lane arrives: one arrival per warp.
+* ``CpAsync`` (producer only): every thread of those instances commits, and the hardware arrives for
+  it once its ``cp.async`` copies land.
 
 The layer derives each slot's arrival count from the role instances bound to it, so a channel
 with several consumer roles (fan-out) has a join barrier that completes only after all of them
@@ -144,8 +146,32 @@ class Warps:
     """
 
 
+class CpAsync:
+    """Producer side filled by non-bulk ``cp.async``: ``commit()`` is one hardware arrival per thread of the
+    bound role instances (``cp.async.mbarrier.arrive.noinc``), made once every ``cp.async`` the thread
+    issued before it lands.
+
+    The thread does not wait, so the stage must hold nothing else: PTX gives this arrival no release
+    semantics for ordinary stores, and leaves no point after the copies land where the thread could
+    run a fence. That rules out a commit fence and an ``Umma`` consumer. The instruction reaches only this
+    CTA's barriers, so producers and consumers share a CTA.
+    """
+
+
+_NO_ASYNC_READER = (
+    "An MMA or a TMA store reads SMEM through the async proxy, which needs a fence.proxy.async after the copies "
+    "land, when the copying thread has moved on; whether another thread's fence covers them is an open question "
+    "to NVIDIA (P20). Use a Threads or Warps producer that runs cp_async_commit_group() and "
+    "cp_async_wait_group(0) in every lane before it commits, with commit_fence='smem_async' (derived for an Umma "
+    "consumer when the channel has a buffer=)"
+)
+
+# Sides signalled by every thread, or by one lane per warp, of the bound role instances.
+THREAD_SIDES = (Threads, Warps, CpAsync)
+
+
 def arrivals(mech, threads: int) -> int:
-    if mech is Threads:
+    if mech is Threads or mech is CpAsync:
         return threads
     return threads // 32 if mech is Warps else 1
 
@@ -220,6 +246,8 @@ class Channel:
 
     ``producer_role``/``consumer_roles``: optional names of the roles allowed on each side,
     checked against the role annotations.
+
+    ``producer`` is ``Threads``, ``Warps``, ``CpAsync``, ``Umma`` or ``Tma(bytes)``.
 
     ``consumer`` may be a ``{role: mechanism}`` dict (``Threads``, ``Warps`` or ``Umma``) for a
     consumer side whose roles signal differently, e.g. an MMA warp and CUDA threads
@@ -350,12 +378,16 @@ class Channel:
             )
         for side in SIDES:
             for mech in self.mechanisms(side):
-                if mech not in (Threads, Warps, Umma) and not isinstance(mech, Tma):
+                if mech not in (*THREAD_SIDES, Umma) and not isinstance(mech, Tma):
                     raise ValueError(
-                        f"channel {side} mechanism must be Threads, Warps, Umma, or Tma(bytes), got {mech!r}"
+                        f"channel {side} mechanism must be Threads, Warps, CpAsync, Umma, or Tma(bytes), got {mech!r}"
                     )
         if any(isinstance(mech, Tma) for mech in self.mechanisms("consumer")):
             raise ValueError("TMA is a producer mechanism")
+        if CpAsync in self.mechanisms("consumer"):
+            raise ValueError("CpAsync is a producer mechanism")
+        if self.producer is CpAsync and Umma in self.mechanisms("consumer"):
+            raise ValueError(f"CpAsync -> Umma is not supported. {_NO_ASYNC_READER}")
         self.commit_fence_overridden = self.commit_fence is not None
         self.commit_fence = _fences("commit_fence", self.commit_fence)
         self.release_fence_overridden = self.release_fence is not None
@@ -366,6 +398,8 @@ class Channel:
             )
         if isinstance(self.producer, Tma) and self.commit_fence:
             raise ValueError("TMA producers do not arrive, so they have no commit to fence")
+        if self.producer is CpAsync and self.commit_fence:
+            raise ValueError("CpAsync commits before its copies land, so a commit fence could not cover them")
         if self.remote_scope not in (None, "cta", "cluster", "cluster_smem"):
             raise ValueError(f"remote_scope must be 'cta', 'cluster' or 'cluster_smem', got {self.remote_scope!r}")
         if self.buffer is not None:
@@ -815,6 +849,20 @@ class _Stage:
     def _record_access(self, b: StageBuffer, read: bool, write: bool, by):
         if by not in AGENTS:
             raise ValueError(f"access agent must be one of {AGENTS}, got {by!r}")
+        rec = self._owner()  # None: a consumer's preview
+        if self._end._chan.producer is CpAsync:
+            where = f"by {by} annotated on {self.describe()} at {user_site()}"
+            if write and rec is not None and rec.producer:
+                raise ProtocolError(
+                    f"{self._end._trace.role_name}: write {where}: a CpAsync commit publishes the thread's cp.async "
+                    "copies only, not a store or a TMA copy. Fill that stage through a Threads channel; "
+                    "leave the destination of a cp.async unannotated (h.data, or h.view() without write=)"
+                )
+            if read and by != "threads":
+                raise ProtocolError(
+                    f"{self._end._trace.role_name}: read {where}: the async proxy would read a CpAsync stage. "
+                    f"{_NO_ASYNC_READER}"
+                )
         return self._end._trace.event(
             "access",
             storage=("smem", b.storage),
@@ -822,7 +870,7 @@ class _Stage:
             read=read,
             write=write,
             agent=by,
-            handle=self._owner(),
+            handle=rec,
         )
 
     def _record_raw(self, b: StageBuffer):
@@ -1644,6 +1692,9 @@ class _End:
         elif mech is Threads:
             before_sync(self._trace, skip)
             self._thread_arrive(bar)
+        elif mech is CpAsync:  # CTA-local (cluster.derive_scope)
+            before_sync(self._trace, skip)
+            cute.arch.cp_async_mbarrier_arrive_noinc(bar)
         elif mech is Warps:
             before_sync(self._trace, skip)
             cute.arch.sync_warp()

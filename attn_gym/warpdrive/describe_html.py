@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from attn_gym.warpdrive.channels import (
     SIDES,
     Channel,
+    CpAsync,
     RoundRobin,
     Sharing,
     Threads,
@@ -422,7 +423,7 @@ def _signal_name(ch, side: str, mech, role: str | None = None) -> str:
         return "both sides arrive"
     if isinstance(mech, Tma):
         return "the scheduler, no TMA copy" if ch.internal else f"TMA {mech.tx_bytes:,} B per CTA"
-    name = "UMMA commit" if mech is Umma else "one lane per warp" if mech is Warps else "threads"
+    name = {Umma: "UMMA commit", Warps: "one lane per warp", CpAsync: "cp.async copies"}.get(mech, "threads")
     sharing = ch.sharing(side)
     if isinstance(sharing, RoundRobin):
         if role is None:
@@ -455,6 +456,9 @@ def _signal_description(ch, side: str, mech) -> str:
         total = f"; {tx:,} B expected at the barrier" if tx and tx != mech.tx_bytes else ""
         return f"the TMA copies land ({mech.tx_bytes:,} B per CTA{total})."
     join = _joins(ch, side)
+    if mech is CpAsync:
+        note = _sharing_note(ch, side)
+        return f"the writing threads' cp.async copies land. The hardware arrives once per thread.{note}"
     if isinstance(ch.sharing(side), RoundRobin) and mech in (Warps, Threads):
         if mech is Warps:
             return f"each participating {doing} warp is done. One elected lane per warp arrives."

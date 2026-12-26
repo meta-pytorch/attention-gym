@@ -87,6 +87,10 @@ Follow the guide's lifecycle, prologue and launch sections. In particular:
 - For short cluster kernels, consider `exit_release = False` to avoid a GPU-wide memory barrier.
   Keep the default unless the [three exit conditions](../../../docs/warpdrive/clusters.md#relax-the-exit-barrier)
   hold, including for any raw remote accesses.
+- Fill a stage with non-bulk `cp.async` through a `CpAsync` producer when threads of the same CTA read
+  it, and put nothing but those copies in the stage
+  ([`cp.async` producers](../../../docs/warpdrive/channels.md#cpasync-producers)). For an MMA
+  or TMA reader, drain the copies in every lane before an ordinary commit with an `smem_async` fence.
 - For raw synchronization, overrides or opt-outs, explain the exact ordering supplied instead.
   Never suppress a check just to obtain a successful compile. Inspect unverified TMA/alias
   sites rather than interpreting silence as proof.

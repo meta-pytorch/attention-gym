@@ -27,6 +27,7 @@ from attn_gym.warpdrive.cache._key import canonical_key, module_source_digest
 from attn_gym.warpdrive.cache.jit import fast_key
 from attn_gym.warpdrive.channels import (
     SIDES,
+    THREAD_SIDES,
     Barriers,
     Channel,
     ConsumerEnd,
@@ -34,11 +35,9 @@ from attn_gym.warpdrive.channels import (
     RoundRobin,
     Sharing,
     StageBuffer,
-    Threads,
     TurnEnd,
     Turnstile,
     Umma,
-    Warps,
     _named_sync,
     advance_state,
     arrivals,
@@ -2174,7 +2173,7 @@ def _check_signal_once(name: str, side: str, chan, bound):
     """A ``Tma`` or ``Umma`` signal is one elected arrival: one single-warp instance signals
     each epoch."""
     mech = chan.mechanism(side, bound[0][0].role)
-    if mech is Threads or mech is Warps:
+    if mech in THREAD_SIDES:
         return
     how = getattr(mech, "__name__", repr(mech))  # Umma, or Tma(tx_bytes=...)
     if chan.sharing(side) is not Sharing.EXCLUSIVE and sum(chan.epoch_walk(side, ri)[0] == 0 for ri, _ in bound) > 1:
