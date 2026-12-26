@@ -141,13 +141,18 @@ def test_relaxed_arrival_is_allowed_only_for_the_pair_dealloc():
     before, after = "tcgen05.fence::before_thread_sync;", "tcgen05.fence::after_thread_sync;"
     peer = "mapa.shared::cluster.u32 %r3, %r2, 1;"
     arrive = "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%r3], 1;"
-    wait = "wait:\n mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r2], 0; @!%p1 bra wait;"
+    probe = "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r2], 0;"
+    wait = f"wait:\n {probe} @!%p1 bra wait;"
+    # CuTeDSL's loop: a peeled first probe, then a retry on the negated predicate of the second.
+    retry = probe.replace("%p1", "%p3") + "not.pred %p4, %p3;"
+    peeled = f"{probe} @%p1 bra done; wait:\n {retry} @%p4 bra wait; done:\n"
     free = "tcgen05.dealloc.cta_group::2.sync.aligned.b32 %r4, 32;"
 
     def rules(*body):  # the store by an earlier role: the handshake does not publish it
         return {f.rule for f in check_cluster_arrivals(_entry("st.shared.b32 [%r1], 1;" + "".join(body)))}
 
     assert not rules(before, peer, arrive, wait, after, free)
+    assert not rules(before, peer, arrive, peeled, after, free)
     for broken in (
         (peer, arrive, wait, after, free),
         (before, peer, arrive, after, free),
@@ -158,6 +163,15 @@ def test_relaxed_arrival_is_allowed_only_for_the_pair_dealloc():
         (before, peer, arrive, "bra other;", wait, after, free, "other:\n"),
         (before, peer, arrive, "@%p2 bra skip;", wait, "skip:\n", after, free),
         (before, peer, arrive.replace("%r3", "%r2"), wait, after, free),
+        (before, peer, arrive, probe, after, free),  # one probe, never retried
+        (before, peer, arrive, probe, "@!%p1 bra skip;", after, "skip:\n", free),  # a miss skips the fence
+        (before, peer, arrive, probe, "@!%p1 bra skip;", "skip:\n", after, free),
+        (before, peer, arrive, wait.replace("@!%p1", "@%p1"), after, free),  # retries on success
+        (before, peer, arrive, peeled.replace("@%p1", "@!%p1"), after, free),
+        (before, peer, arrive, peeled.replace("@%p4", "@!%p4"), after, free),
+        (before, peer, arrive, wait.replace("@!%p1", "setp.eq.u32 %p1, %r5, 0; @!%p1"), after, free),
+        (before, peer, arrive, peeled.replace("not.pred", "@%p2 not.pred"), after, free),
+        (before, peer, arrive, wait, "@%p2 " + after, free),
     ):
         assert rules(*broken) >= {"cluster-fence", "cluster-store"}, broken
 

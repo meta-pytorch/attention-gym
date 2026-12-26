@@ -825,31 +825,54 @@ def _fenced_by(instrs, entries: set[int], i: int, fence: str) -> bool:
     return False
 
 
-def _dealloc_handshake(instrs, entries: set[int], i: int, addresses: dict) -> bool:
+def _dealloc_handshake(instrs, labels, i: int, addresses: dict) -> bool:
     """Whether arrival ``i`` is a pair's TMEM free: tcgen05 fence, arrival, cluster wait on the same
-    barrier, tcgen05 fence, dealloc. It publishes tcgen05 accesses only, which the fences order."""
+    barrier, tcgen05 fence, dealloc. It publishes tcgen05 accesses only, which the fences order.
+
+    Every path from the arrival must see a probe succeed, then fence, before it deallocates. A
+    path's state is ``(ready, fenced, facts)``; a fact ``(p, v)`` says that the last probe succeeded
+    if and only if predicate ``p`` is ``v``."""
     arrival = addresses.get(i)
     if not (arrival and arrival.mapped and arrival.family):
         return False
-    if not _fenced_by(instrs, entries, i, "tcgen05.fence::before_thread_sync"):
+    if not _fenced_by(instrs, set(labels.values()), i, "tcgen05.fence::before_thread_sync"):
         return False
-    waited = fenced = False
-    for j in range(i + 1, len(instrs)):
-        op, guard = instrs[j].opcode, instrs[j].guard
+    freed = False
+    work, seen = [(j, False, False, frozenset()) for j in _next(instrs, labels, i, True)], set()
+    while work:
+        state = work.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        j, ready, fenced, facts = state
+        ins = instrs[j]
+        op, guard = ins.opcode, ins.guard
+        if op in ("bra", "bra.uni"):
+            for taken in (True, False) if guard else (True,):
+                hit = guard and (guard[0], guard[1] == taken) in facts
+                work += [(k, ready or bool(hit), fenced, facts) for k in _next(instrs, labels, j, taken)]
+            continue
         if op.startswith("tcgen05.dealloc.cta_group::2."):
-            return fenced
-        if not _RELEASE_BOUNDARY.match(op) or (op.startswith("bra") and guard and waited):
-            continue  # a guarded branch before the first probe could skip the wait
+            if not fenced or guard:
+                return False
+            freed = True
+            continue
+        known = dict(facts)
+        written = _results(ins)
+        facts = frozenset(fact for fact in facts if fact[0] not in written)
         if op.startswith("mbarrier.try_wait.") and ".cluster." in op and not guard:
             wait = addresses.get(j)
             if not (wait and wait.family == arrival.family):
                 return False
-            waited = True
-        elif op == "tcgen05.fence::after_thread_sync" and waited and not guard:
-            fenced = True
-        else:
+            facts = frozenset({(ins.operands[0], True)})
+        elif op == "tcgen05.fence::after_thread_sync" and not guard:
+            fenced = ready
+        elif _RELEASE_BOUNDARY.match(op):
             return False
-    return False
+        elif op == "not.pred" and not guard and ins.operands[1] in known:
+            facts |= {(ins.operands[0], not known[ins.operands[1]])}
+        work += [(k, ready, fenced, facts) for k in _next(instrs, labels, j, True)]
+    return freed
 
 
 def _cluster_transfer(ins: _Instr, index: int, state: tuple, *, remote: set[int]) -> tuple[tuple, list]:
@@ -919,7 +942,7 @@ def check_cluster_arrivals(ptx: str, *, count_only_offsets: Collection[int] = ()
         remote = set()
         for i in arrivals:
             op, addr = instrs[i].opcode, addresses.get(i)
-            handshake = ".relaxed.cluster." in op and _dealloc_handshake(instrs, entries, i, addresses)
+            handshake = ".relaxed.cluster." in op and _dealloc_handshake(instrs, labels, i, addresses)
             if ".relaxed.cluster." in op and not handshake:
                 if not _fenced_by(instrs, entries, i, "fence.release.sync_restrict::shared::cta.cluster"):
                     found[i, "cluster-fence"] = i

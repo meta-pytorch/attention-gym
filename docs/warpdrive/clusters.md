@@ -85,15 +85,28 @@ including a multicast partner outside its pair. Return the final end state:
 All threads reach the exit cluster barrier after dispatch and TMEM teardown. See the
 [exit obligations](guarantees.md#what-a-successful-check-means) for work outside that protocol.
 
-That barrier is a release, because a thread's last remote arrival may still be in flight. A
-release costs a GPU-wide memory barrier. `run_roles(params, exit_release=False)` relaxes it: the
-layer then drains every cross-CTA channel with a tail, so that each CTA waits for the arrivals
-sent to it. Use it when both hold:
+### Relax the exit barrier
+
+By default the exit barrier is a release, because a thread's last remote arrival may still be in
+flight. A release costs a GPU-wide memory barrier, which shows in kernels that run for a few tens of
+microseconds. `exit_release=False` relaxes it:
+
+```python
+self.begin_roles(work=bound)
+self.run_roles(params, exit_release=False)  # the only remote accesses are the channels' own
+```
+
+The layer then drains every cross-CTA channel with a tail, so that each CTA waits for the arrivals
+sent to it. The option affects clusters only: a single CTA has no exit barrier and ignores it, so a
+kernel that supports both can always pass it. [Persistent GEMM](examples.md) does.
+
+Pass it when both hold, and keep the default if you are not sure:
 
 - The kernel's own remote accesses complete before the roles of the CTA they target return. These
   are raw arrivals, asynchronous copies, and loads, stores or atomics through `mapa`. The layer
-  does not see them.
-- No code after `run_roles` relies on the barrier to order memory.
+  does not see them. A kernel whose only cross-CTA traffic is its channels has none.
+- No code after `run_roles` relies on the barrier to order memory. For example, a role that stores
+  into a peer's shared memory for the peer to read after `run_roles` needs the release.
 
 Every filled stage of those channels must be released, or the tail hangs; `retire()` raises as on
 other tailed channels. `describe()` shows only the tails that a channel always has.
