@@ -93,6 +93,7 @@ def _visible_bounds(q, k, causal, compress_ratio, cu_seqlens, cu_seqlens_k, sequ
     documents = documents.clamp_max(num_documents - 1)
     starts = cu_seqlens_k.index_select(0, documents)
     capacity = (cu_seqlens_k.index_select(0, documents + 1) - starts).clamp_min(0).to(torch.int64)
+    capacity = torch.minimum(capacity, (k.shape[1] - starts).clamp_min(0).to(torch.int64))
     local = positions - cu_seqlens.index_select(0, documents)
     if seqused_k is not None:
         used = seqused_k.index_select(0, documents)

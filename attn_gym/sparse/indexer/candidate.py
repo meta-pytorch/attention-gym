@@ -16,7 +16,7 @@ def sparse_lightning_indexer(
     *,
     cu_seqlens: Tensor | None = None,
     cu_seqlens_k: Tensor | None = None,
-    impl: Impl | str = Impl.REFERENCE,
+    impl: Impl | str = Impl.FUSED,
 ) -> Tensor:
     """Select the best ``topk`` positions from an explicit candidate set.
 
@@ -33,8 +33,8 @@ def sparse_lightning_indexer(
             candidate positions, ``-1`` padded; document-local when packed.
         topk: Non-negative output width.
         cu_seqlens, cu_seqlens_k: Optional packed offsets matching the producer.
-        impl: Only ``"reference"`` is implemented; ``"fused"`` raises
-            ``NotImplementedError``.
+        impl: ``Impl.FUSED`` (the default) raises ``NotImplementedError``;
+            pass ``"reference"`` to run the reference implementation.
 
     Returns:
         Contiguous ``[B, T, topk]`` INT32 candidate positions (document-local

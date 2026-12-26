@@ -173,6 +173,10 @@ def test_candidate_output_shape_and_default_return():
     assert out[0].shape == (2, 8, 3) and out[1].shape == (2, 8, 4)
     assert out[0].dtype == out[1].dtype == torch.int32
     assert isinstance(lightning_indexer(q, k, w, 3, causal=True, impl="reference"), torch.Tensor)
+    zero_topk = _source(q, k, w, 0, candidate_topk_blocks=2, index_block_size=2, causal=True)
+    assert zero_topk[0].shape == (2, 8, 0) and zero_topk[1].shape == (2, 8, 4)
+    no_candidates = _source(q, k, w, 3, candidate_topk_blocks=0, index_block_size=2, causal=True)
+    assert no_candidates[0].shape == (2, 8, 3) and no_candidates[1].shape == (2, 8, 0)
 
 
 def test_candidate_and_seqused_validation():

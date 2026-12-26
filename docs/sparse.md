@@ -214,6 +214,9 @@ maximum score of its visible positions. The newest visible block is pinned when
 `causal=True`; blocks with no visible positions are never selected, and the best blocks
 are expanded to their visible positions in `candidate_indices`. Valid entries are unique
 and ascending, with `-1` padding, and `causal=False` pins no block.
+The reference materializes `[B, T, S]` scores and a
+`candidate_topk_blocks * index_block_size`-wide candidate tensor; it is intended for
+correctness checks and small inputs.
 
 `seqused_k` scores packed query chunks against cached history: shape `[N]`, contiguous
 `int32` on `q.device`, with `cu_seqlens` / `cu_seqlens_k`. It holds each sequence's raw
@@ -631,6 +634,7 @@ from attn_gym.sparse import sparse_lightning_indexer
 indices = sparse_lightning_indexer(
     q, k, weights,
     candidate_indices, 512,
+    impl="reference",
 )
 # q: [B, T, H, D], k: [B, S, D], weights: [B, T, H]
 # candidate_indices: [B, T, C] int32/int64 candidate positions, -1 padded
@@ -644,6 +648,7 @@ collapse and negative or out-of-range entries are ignored. With `cu_seqlens` and
 the packed endpoint return only `-1`.
 
 Only `impl="reference"` is implemented; selection is nondifferentiable and returns
-valid indices ascending with `-1` padding.
+valid indices ascending with `-1` padding. The reference materializes `[B, T, S]` scores
+and is intended for small inputs.
 
 ::: attn_gym.sparse.indexer.sparse_lightning_indexer

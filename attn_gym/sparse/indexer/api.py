@@ -92,9 +92,10 @@ def lightning_indexer(
     query chunk passes the token count through the end of its chunk, not the full
     sequence length, and indexes against an all-gathered candidate pool.
 
-    With ``candidate_topk_blocks``, a plain ``(indices, candidate_indices)`` tuple
-    is returned: blocks are scored by max visible score (newest visible block pinned
-    when ``causal``) and expanded to visible positions; ``indices`` remains position Top-K.
+    With ``candidate_topk_blocks`` not ``None``, a plain ``(indices, candidate_indices)``
+    tuple is returned: blocks are scored by max visible score (newest visible block
+    pinned when ``causal``) and expanded to visible positions; ``indices`` remains
+    position Top-K.
 
     Args:
         q: Query tensor, [B, T, H, D].
@@ -145,7 +146,7 @@ def lightning_indexer(
             not the full sequence length. Values are caller invariants. Reference only.
 
         candidate_topk_blocks: Optional non-negative candidate-block capacity.
-            When set, returns ``(indices, candidate_indices)`` with visible
+            When not ``None``, returns ``(indices, candidate_indices)`` with visible
             positions of selected blocks and -1 padding. Reference only.
 
         index_block_size: Positive number of candidate positions per block,
@@ -184,7 +185,7 @@ def lightning_indexer(
         indices; topk=0 returns an empty last dimension. Packed selection excludes other
         documents before top-k, not by filtering its result.
 
-        With ``candidate_topk_blocks``, returns a plain tuple
+        With ``candidate_topk_blocks`` not ``None``, returns a plain tuple
         ``(indices, candidate_indices)``; candidate indices are contiguous
         [B, T, candidate_topk_blocks * index_block_size] INT32 visibility-filtered
         selected positions with -1 padding.
@@ -229,8 +230,6 @@ def lightning_indexer(
     base = (q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, q_scale, k_scale)
     args = (*base[:6], options["backend"] or "auto", *base[6:])
     if selected_impl == Impl.REFERENCE:
-        if seqused_k is not None and cu_seqlens is None:
-            raise ValueError("seqused_k requires packed cu_seqlens and cu_seqlens_k.")
         # The fused operator runs this check itself.
         check_indexer(*args, fused=False, batch_invariant=False)
         validate_seqused_k(seqused_k, cu_seqlens, q.device)
