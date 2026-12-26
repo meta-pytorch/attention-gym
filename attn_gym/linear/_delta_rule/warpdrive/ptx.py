@@ -16,7 +16,8 @@ memory addresses are 32-bit ``.shared`` offsets (``ptr.toint()`` of an SMEM poin
 import cutlass
 from cutlass import Int32, cute
 from cutlass._mlir.dialects import nvvm as mlir_nvvm
-from cutlass.cute.arch import inline_ptx
+
+from attn_gym.warpdrive.compat import inline_ptx
 
 FULL_MASK = 0xFFFFFFFF
 SHFL_UP = mlir_nvvm.ShflKind.up

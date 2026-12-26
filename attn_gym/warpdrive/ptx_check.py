@@ -355,7 +355,7 @@ def _hidden_registers(number: int, text: str, scopes: tuple[int, ...]) -> list[s
         if all(names):
             expanded = [f"{n[1]}{i}" for n in names if n[2] for i in range(int(n[2]))]
             expanded += [n[1] for n in names if not n[2]]
-            return [n for n in expanded if len(scopes) > 1 or n in ("%tid", "%laneid")]
+            return [n for n in expanded if len(scopes) > 1 or n in ("%tid", "%ntid", "%laneid")]
     elif _DIRECTIVE.fullmatch(text):
         return []
     raise ValueError(f"PTX line {number}: unsupported directive {text[:80]!r}")
@@ -639,6 +639,8 @@ def _evaluate(ins: _Instr, values: dict, special: dict) -> tuple[int, ...] | Non
             return tuple(number(shift(number(a), b)) for a, b in zip(args[0], counts, strict=True))
         case "setp", 2 if name[5:] in _COMPARE:
             return lanes(_COMPARE[name[5:]])
+        case "mad", 3 if name == "mad.lo":
+            return lanes(lambda a, b, c: a * b + c)
         case "selp", 3:
             return tuple(number(a if p else b) for a, b, p in zip(*args, strict=True))
         case "shfl", 4 if name == "shfl.sync.idx":
@@ -651,12 +653,16 @@ def _evaluate(ins: _Instr, values: dict, special: dict) -> tuple[int, ...] | Non
     return None
 
 
-def _lane_values(instrs, labels, warp: int) -> dict[str, tuple[int, ...] | None]:
-    """The 32 lane values of each register that ``warp`` writes, None where they do not follow
+def _lane_values(instrs, labels, warp: int, threads: int) -> dict[str, tuple[int, ...] | None]:
+    """The 32 lane values of each register that ``warp`` of a one-dimensional block of
+    ``threads`` writes, None where they do not follow
     from the thread ID. A register holds one value if every instruction that the warp can run
     and that writes it gives that value, so the walk repeats until the values, and with them
     the instructions the warp can run, stop changing."""
     special = {"%tid.x": tuple(warp * 32 + lane for lane in _LANES), "%laneid": tuple(_LANES)}
+    # libNVVM in CuTeDSL 4.6 and 4.7 flattens the thread ID without folding these.
+    block = {"%tid.y": 0, "%tid.z": 0, "%ntid.x": threads, "%ntid.y": 1, "%ntid.z": 1}
+    special |= {name: (value,) * 32 for name, value in block.items()}
     values: dict[str, tuple[int, ...] | None] = {}
 
     def runs(ins: _Instr) -> bool | None:
@@ -704,7 +710,7 @@ def _threads(instrs, labels, directives: str) -> Iterator[dict[int, bool]]:
         yield {}
     seen = set()
     for warp in range(warps):
-        values = _lane_values(instrs, labels, warp)
+        values = _lane_values(instrs, labels, warp, dims[0])
         guards = [
             (i, values[ins.guard[0]], ins.guard[1])
             for i, ins in enumerate(instrs)

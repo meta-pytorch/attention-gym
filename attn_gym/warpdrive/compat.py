@@ -7,7 +7,7 @@ kernel or launch hot path. Keep renamed APIs here so kernels use stable names.
 from importlib.metadata import version
 
 import cutlass
-from cutlass import Boolean, Int32, cute
+from cutlass import Boolean, Float32, Int32, cute
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.tensor import _Tensor as TENSOR_CLASS  # indexes every tensor (bounds.py)
@@ -61,9 +61,28 @@ if cutedsl_version_matches(">=4.8"):
     from cutlass.memory import SmemAllocator, TmemAllocator, get_num_tmem_alloc_cols
     from cutlass.tensor_utils import LayoutEnum
 
+    _mbarrier_arrive = cute.arch.mbarrier_arrive
+    inline_ptx = cute.arch.inline_ptx
     store_async_dsmem = cute.arch.store_async_dsmem
 else:
     from cutlass.utils import LayoutEnum, SmemAllocator, TmemAllocator, get_num_tmem_alloc_cols
+
+    @dsl_user_op
+    def inline_ptx(ptx_code: str, *, read_only_args=None, loc=None, ip=None, **kwargs):
+        """Backport 4.8's register copy of every Float32 input: libNVVM in CuTeDSL 4.6/4.7 fails to
+        compile inline PTX that reads a constant Float32."""
+
+        def in_register(arg):
+            if isinstance(arg, (float, Float32)):
+                value = Float32(arg).ir_value(loc=loc, ip=ip)
+            elif isinstance(arg, ir.Value) and arg.type == T.f32():  # cutlass.select_ returns one
+                value = arg
+            else:
+                return arg
+            return Float32(llvm.inline_asm(T.f32(), [value], "mov.f32 $0, $1;", "=f,f", loc=loc, ip=ip))
+
+        args = [in_register(arg) for arg in read_only_args or ()]
+        return cute.arch.inline_ptx(ptx_code, read_only_args=args, loc=loc, ip=ip, **kwargs)
 
     @dsl_user_op
     def store_async_dsmem(
@@ -108,18 +127,6 @@ else:
             ip=ip,
         )
 
-
-if cutedsl_version_matches(">=4.7"):
-    from cutlass.base_dsl import Arch
-
-    # The legacy FastDivmodDivisor warns from 4.7; the divmod arithmetic is the same.
-    FastDivmodDivisor = cute.FastDivmodDivisorV2
-    _mbarrier_arrive = cute.arch.mbarrier_arrive
-else:
-    from cutlass.base_dsl.arch import Arch
-
-    FastDivmodDivisor = cute.FastDivmodDivisor
-
     @dsl_user_op
     def _mbarrier_arrive(
         mbar_ptr: cute.Pointer,
@@ -131,7 +138,7 @@ else:
         loc=None,
         ip=None,
     ) -> None:
-        """CuTeDSL 4.6 exposes scope and relaxed ordering on the NVVM op only."""
+        """CuTeDSL 4.7 exposes relaxed ordering, and 4.6 also scope, on the NVVM op only."""
         if peer_cta_rank_in_cluster is None:
             addr = mbar_ptr.to_llvm_ptr(loc=loc, ip=ip)
         else:
@@ -146,6 +153,17 @@ else:
             loc=loc,
             ip=ip,
         )
+
+
+if cutedsl_version_matches(">=4.7"):
+    from cutlass.base_dsl import Arch
+
+    # The legacy FastDivmodDivisor warns from 4.7; the divmod arithmetic is the same.
+    FastDivmodDivisor = cute.FastDivmodDivisorV2
+else:
+    from cutlass.base_dsl.arch import Arch
+
+    FastDivmodDivisor = cute.FastDivmodDivisor
 
 
 def mbarrier_arrive(mbar_ptr: cute.Pointer, target: int | Int32 | None = None, *, scope: str = "cta") -> None:
@@ -226,6 +244,7 @@ __all__ = [
     "cutedsl_version_matches",
     "dsl_user_op",
     "get_num_tmem_alloc_cols",
+    "inline_ptx",
     "mbarrier_arrive",
     "mbarrier_try_wait",
     "mbarrier_wait",

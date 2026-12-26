@@ -345,6 +345,8 @@ code, outside kernels and launch hot paths.
 
 For example, use `attn_gym.warpdrive.advance_state(state, n)` to advance a raw `PipelineState`
 by several epochs. Calling `state.advance(n)` directly requires CuTeDSL 4.8.
+Import `inline_ptx` from `compat` too: before 4.8, `cute.arch.inline_ptx` fails to compile when it
+reads a constant `Float32`.
 
 CuTeDSL 4.9 plans to switch `%` on signed integers from C remainder (the sign of the dividend)
 to Python modulo (the sign of the divisor); `//` already floors in every version.

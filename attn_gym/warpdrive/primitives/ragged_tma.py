@@ -55,11 +55,11 @@ import cutlass._mlir.dialects.cute as _cute_ir
 import cutlass._mlir.dialects.cute_nvgpu as _cute_nvgpu_ir
 import torch
 from cutlass import cute
-from cutlass.cute.arch import inline_ptx
 from cutlass.cute.nvgpu import cpasync
 
 from attn_gym.warpdrive import bounds
 from attn_gym.warpdrive.cache import make_fake_compact_tensor
+from attn_gym.warpdrive.compat import inline_ptx
 from attn_gym.warpdrive.primitives.tma_tiles import box_shape, tma_load, tma_store
 
 DESCRIPTOR_WORDS = 16  # int64 words of one 128-byte TMA descriptor
@@ -178,9 +178,10 @@ def _descriptor_type(space: cute.AddressSpace):
 
 
 @cutlass.dsl_user_op
-def _shared_descriptor(rt: RaggedTma, *, loc=None, ip=None) -> cutlass.Int64:
-    """The generic address of ``rt``'s shared descriptor (a kernel parameter)."""
-    exec_atom = _cute_nvgpu_ir.atom_make_exec_tma(rt.atom._trait.value, loc=loc, ip=ip)
+def _shared_descriptor(atom: cute.CopyAtom, *, loc=None, ip=None) -> cutlass.Int64:
+    """The generic address of ``atom``'s shared descriptor (a kernel parameter). Takes the atom, not
+    its ``RaggedTma``: CuTeDSL 4.7's ``dsl_user_op`` turns a ``NamedTuple`` argument into a plain tuple."""
+    exec_atom = _cute_nvgpu_ir.atom_make_exec_tma(atom._trait.value, loc=loc, ip=ip)
     ptr_type = _descriptor_type(cute.AddressSpace.generic)
     return _cute_nvgpu_ir.get_tma_desc_addr(ptr_type, exec_atom, loc=loc, ip=ip).toint()
 
@@ -273,7 +274,7 @@ def segment_descriptors(rts: tuple, segment_end, key, moves_rows=True) -> tuple:
     edge = rts[0].edge
     if cutlass.const_expr(any(rt.edge != edge for rt in rts)):
         raise ValueError(f"segment_descriptors needs ragged TMAs of one edge: {rts}")
-    addrs = tuple(_shared_descriptor(rt) for rt in rts)
+    addrs = tuple(_shared_descriptor(rt.atom) for rt in rts)
     if moves_rows and segment_end < edge:
         addrs = _write_descriptors(rts, segment_end, key)
     return tuple(descriptor_at(addr) for addr in addrs)

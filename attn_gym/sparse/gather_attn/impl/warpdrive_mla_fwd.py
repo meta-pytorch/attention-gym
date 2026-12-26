@@ -827,23 +827,24 @@ class SparseMlaFwdKernel(WarpSpecialized):
                 denom = data[row, 1] + data[row, 2]
             row_max_nat = raw_max * p.scale
             has_keys = denom > 0.0
-            correction = Float32(1)
+            # Not ``correction``: a local named like its role fails to compile before CuTeDSL 4.8.
+            sink_factor = Float32(1)
             sink_nat = -Float32.inf
             if cutlass.const_expr(self.has_sink):
                 if head < self.nheads:
                     sink_nat = Float32(p.sink[head])
                 if has_keys:
                     if sink_nat == Float32.inf:
-                        correction = Float32(0.0)
+                        sink_factor = Float32(0.0)
                         denom = Float32(1.0)
                         row_max_nat = Float32.inf
                     elif sink_nat > row_max_nat:
-                        correction = cute.math.exp2((row_max_nat - sink_nat) * math.log2(math.e), fastmath=True)
-                        denom = denom * correction + 1.0
+                        sink_factor = cute.math.exp2((row_max_nat - sink_nat) * math.log2(math.e), fastmath=True)
+                        denom = denom * sink_factor + 1.0
                         row_max_nat = sink_nat
                     elif sink_nat != -Float32.inf:
                         denom += cute.math.exp2((sink_nat - row_max_nat) * math.log2(math.e), fastmath=True)
-            scale = cute.arch.rcp_approx(denom) * correction if has_keys else Float32(0.0)
+            scale = cute.arch.rcp_approx(denom) * sink_factor if has_keys else Float32(0.0)
             if (half == 0) & (head < self.nheads):
                 lse = sink_nat
                 if has_keys:
