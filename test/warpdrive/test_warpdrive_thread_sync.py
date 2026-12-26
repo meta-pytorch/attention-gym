@@ -23,6 +23,7 @@ from cutlass.cute.arch import inline_ptx
 from kernel_ptx import compile_ptx
 
 from attn_gym.warpdrive import (
+    ClusterLaunchControl,
     Consumer,
     CtaPair,
     Local,
@@ -962,8 +963,10 @@ def test_gemm_epilogue_completes_its_loads_before_releasing_the_accumulator(
         ({"tile_n": 64, "split_p": True}, 1),
         ({"schedule": StaticPersistent()}, 1),
         ({"use_ldred_rowmax": True}, 0),
+        ({"schedule": ClusterLaunchControl(), "cluster": CtaPair()}, 1),
+        ({"schedule": ClusterLaunchControl(), "cluster": CtaPair(), "split_p": True}, 1),
     ],
-    ids=["default", "turnstile", "split-p", "persistent", "ldred-rowmax"],
+    ids=["default", "turnstile", "split-p", "persistent", "ldred-rowmax", "pair", "pair-split-p"],
 )
 def test_fa4_fwd_ptx_is_fenced(requires_blackwell, tmp_path, monkeypatch, config, waivers):
     """Correction completes its O_j loads before the release that lets the next item's PV overwrite
@@ -977,7 +980,15 @@ def test_fa4_fwd_ptx_is_fenced(requires_blackwell, tmp_path, monkeypatch, config
     if "use_ldred_rowmax" in config:
         monkeypatch.setattr(BaseDSL._get_dsl().envar, "arch", "sm_103a")  # compile only
     op = FlashAttentionForward(**config)
-    text, found = _ptx_findings(compile_fa4_fwd, op, tmp_path)
+    # Softmax's s releases and p_last commits hand TMEM to the leader's MMA role. The SMEM it stored
+    # before them is Stats, which only its own CTA reads, after the stats channel's FULL wait.
+    # Correction's s releases follow its sO stores, which only its own CTA's epilogue reads.
+    tmem_only = {
+        op.barrier_offset(name, side) + 8 * stage
+        for name, side in (("s", "empty"), ("p_last", "full"))
+        for stage in range(getattr(op, name).n)
+    }
+    text, found = _ptx_findings(compile_fa4_fwd, op, tmp_path, count_only_offsets=tmem_only)
     assert not found, "\n".join(f.describe() for f in found)
     assert ("tcgen05.ld.red" in text) == ("use_ldred_rowmax" in config)
     sites = set(re.findall(r"unchecked tmem-drain @ (fa4_fwd\.py:\d+)", op.describe()))
