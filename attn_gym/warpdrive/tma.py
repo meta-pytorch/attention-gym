@@ -485,7 +485,11 @@ def _copy_bytes(copy_op, copy_bits, bulk: bool, split: int | None) -> int | None
         return None
     # Avoid copy_op.operands[2]: CuTeDSL's !cute.memref value caster emits cute.get_iter at the
     # current insertion point, breaking SSA dominance when the copy lives in a nested region.
-    dst = re.search(r'!cute\.memref<([a-z]+)(\d+)\w*, smem[^"]*"([^"]*)">\) -> \(\)\s*$', str(copy_op))
+    # Ask for the generic form the pattern reads. str() gets there by verifying the unfinished
+    # kernel, failing and falling back, which took about 10 ms per copy
+    # on a Grace CPU (CuTeDSL 4.8.1, 2026-12).
+    text = copy_op.get_asm(print_generic_op_form=True)
+    dst = re.search(r'!cute\.memref<([a-z]+)(\d+)\w*, smem[^"]*"([^"]*)">\) -> \(\)\s*$', text)
     if dst is None:
         return None
     size = _shape_size(dst.group(3).split(":")[0])
