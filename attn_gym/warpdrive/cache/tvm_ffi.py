@@ -97,27 +97,33 @@ def _export_object(compiled: Any) -> bytes:
 
 
 class ObjectKernel:
-    """A kernel run from the bytes of its exported TVM-FFI object.
+    """A kernel run from the bytes of its exported TVM-FFI object; every fresh build is one.
 
     ``jit_cache`` persists exactly these bytes, so a build loaded from disk runs the same
     object as the one returned by the compile. The object is loaded on the first call, so a
-    compile worker that only exports it never loads it.
+    compile worker that only exports it never loads it. ``ir_module`` is the compiled module,
+    for tools that inspect a build.
     """
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, ir_module: Any) -> None:
         self.data = data
+        self.ir_module = ir_module
 
     @functools.cached_property
-    def _launch(self) -> Any:
+    def launch(self) -> Any:
+        """The loaded TVM-FFI function, which ``jit_cache`` hands out to skip this wrapper."""
         with tempfile.TemporaryDirectory() as directory:
             obj = Path(directory) / "kernel.o"
             obj.write_bytes(self.data)
             return jit._load_compiled(obj)
 
     def __call__(self, *args: Any) -> Any:
-        return self._launch(*args)
+        return self.launch(*args)
 
     def export_to_c(self, object_file_path: str, function_name: str = jit.EXPORT_FUNCTION_NAME) -> None:
+        """Write the object. CuTeDSL's other formats (LLVM IR, bitcode) and symbol names need its own compile."""
+        if Path(object_file_path).suffix != ".o":
+            raise ValueError(f"ObjectKernel exports a .o object, not {object_file_path!r}")
         if function_name != jit.EXPORT_FUNCTION_NAME:
             raise ValueError(f"the object exports {jit.EXPORT_FUNCTION_NAME!r}, not {function_name!r}")
         Path(object_file_path).write_bytes(self.data)
@@ -130,7 +136,7 @@ def compile_tvm_ffi(
     opt_level: int | None = None,
     gpu_arch: str | None = None,
     transform_object: Callable[[bytes], bytes] | None = None,
-) -> Any:
+) -> ObjectKernel | None:
     """Compile a fake-tensor signature with the TVM-FFI environment-stream ABI.
 
     ``compile_args`` are the callable's runtime signature without the stream; tensors must be
@@ -142,12 +148,15 @@ def compile_tvm_ffi(
     changes the generated code, so a caller that needs a specific level must pass it. Every
     compile also passes ``compat.COMPILE_OPTIONS``, which pins C semantics for signed ``%``.
     ``gpu_arch`` overrides CuTeDSL's default target, which otherwise comes from ordinal 0.
-    Without an execution engine for that target, the build is exported and loaded as an
-    ``ObjectKernel``.
+
+    The build is exported once and runs as an ``ObjectKernel``. CuTeDSL's own execution engine
+    would generate the same host code twice more (once for MCJIT, once for JITLink), so it is
+    built only for ``CUTE_DSL_KEEP=sass``, whose dump CuTeDSL writes on that path alone.
+    With ``CUTE_DSL_DRYRUN`` CuTeDSL only traces, so this returns None as ``cute.compile`` does.
 
     ``transform_object`` rewrites the exported native object (the bytes of the ``.o``) before
     it is loaded, for post-link changes CuTeDSL cannot express, such as patching relocations.
-    The result is an ``ObjectKernel`` of the transformed bytes, which ``jit_cache`` persists.
+    ``jit_cache`` persists the transformed bytes.
     The transform is part of the disk key only through the compile module's imports; name its
     source in ``extra_sources`` if the compile module does not import it.
     """
@@ -165,6 +174,7 @@ def compile_tvm_ffi(
         raise TypeError("compile_tvm_ffi() accepts fake CuTe tensors, not runtime Torch tensors")
 
     from cutlass import cute
+    from cutlass.cutlass_dsl import CuTeDSL
 
     from attn_gym.warpdrive.compat import COMPILE_OPTIONS
 
@@ -184,12 +194,15 @@ def compile_tvm_ffi(
     # The opt-outs and index checks of what is traced belong to this compile; a kernel
     # entrypoint also scopes its own trace (__cute_trace_scope__).
     scope = getattr(entrypoint, "__cute_trace_scope__", None)
+    keep_sass = CuTeDSL._get_dsl().envar.keep_sass
     with compile_scope(), indexing(False) if scope is None else scope():
-        compiled = compile_fn(entrypoint, *compile_args, stream)
-    if transform_object is None and (gpu_arch is None or compiled.engine is not None):
-        return compiled
+        compiled = compile_fn(entrypoint, *compile_args, stream, no_jit_engine=not keep_sass)
+    if compiled is None:
+        return None
     data = _export_object(compiled)
-    return ObjectKernel(data if transform_object is None else transform_object(data))
+    if transform_object is not None:
+        data = transform_object(data)
+    return ObjectKernel(data, compiled.ir_module)
 
 
 __all__ = [

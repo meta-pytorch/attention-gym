@@ -442,7 +442,11 @@ def jit_cache(
         hit: bool,
         holders: list[Any],
     ) -> T:
+        from .tvm_ffi import ObjectKernel  # deferred: tvm_ffi imports this module
+
         nonlocal hits, misses
+        if isinstance(built[0], ObjectKernel):  # keep what a disk hit returns: the loaded function
+            built = (built[0].launch, built[1])
         with state_lock:
             memory_cache[key] = built
             runtime_cache[runtime_key] = built

@@ -111,8 +111,16 @@ def test_compile_tvm_ffi_enforces_the_compile_contract():
         compile_tvm_ffi(object(), {"nested": torch.empty(0)}, name="valid_name")
 
 
+class NativeBuild(FakeCompiled):
+    """What a CuTeDSL compile returns: exportable, with its module."""
+
+    ir_module = "module"
+
+
 def test_compile_tvm_ffi_adds_fake_stream_and_typed_option(monkeypatch):
     cute = pytest.importorskip("cutlass.cute")
+    from cutlass.cutlass_dsl import CuTeDSL
+
     from attn_gym.warpdrive.compat import COMPILE_OPTIONS
 
     fake_stream = object()
@@ -126,7 +134,7 @@ def test_compile_tvm_ffi_adds_fake_stream_and_typed_option(monkeypatch):
 
         def __call__(self, entrypoint, *args, **kwargs):
             observed.update(entrypoint=entrypoint, args=args, kwargs=kwargs)
-            return "compiled"
+            return NativeBuild("native")
 
     class EntryPoint:
         @staticmethod
@@ -142,14 +150,17 @@ def test_compile_tvm_ffi_adds_fake_stream_and_typed_option(monkeypatch):
         "make_fake_stream",
         lambda *, use_tvm_ffi_env_stream: fake_stream if use_tvm_ffi_env_stream else None,
     )
+    envar = CuTeDSL._get_dsl().envar
+    monkeypatch.setattr(envar, "keep_sass", False)
     entrypoint = EntryPoint()
 
-    assert compile_tvm_ffi(entrypoint, fake_tensor) == "compiled"
+    kernel = compile_tvm_ffi(entrypoint, fake_tensor)
+    assert (kernel.data, kernel.ir_module) == (b"func:native", "module")
     assert observed == {
         "option": (cute.EnableTVMFFI, *COMPILE_OPTIONS),
         "entrypoint": entrypoint,
         "args": (fake_tensor, fake_stream),
-        "kwargs": {},
+        "kwargs": {"no_jit_engine": True},  # the exported object runs; an engine would go unused
         "name_prefix": "stable_kernel_name",
     }
 
@@ -157,19 +168,26 @@ def test_compile_tvm_ffi_adds_fake_stream_and_typed_option(monkeypatch):
     *options, level = observed["option"]
     assert options == [cute.EnableTVMFFI, *COMPILE_OPTIONS] and isinstance(level, cute.OptLevel)
 
+    monkeypatch.setattr(envar, "keep_sass", True)
+    compile_tvm_ffi(entrypoint, fake_tensor)
+    assert observed["kwargs"] == {"no_jit_engine": False}  # CuTeDSL dumps SASS only while it builds an engine
+
+    monkeypatch.setattr(cute, "compile", {(cute.EnableTVMFFI, *COMPILE_OPTIONS): lambda *_, **__: None})
+    assert compile_tvm_ffi(entrypoint, fake_tensor) is None  # CUTE_DSL_DRYRUN only traces
+
 
 def test_transformed_object_is_what_runs_and_what_the_disk_cache_reloads(isolated_cache, monkeypatch):
+    """A cold call launches what a disk hit does, the loaded function; a worker never loads it."""
     cute = pytest.importorskip("cutlass.cute")
-    from attn_gym.warpdrive.cache.tvm_ffi import ObjectKernel
     from attn_gym.warpdrive.compat import COMPILE_OPTIONS
 
     compiles = 0
     loads = []
 
-    def fake_compile(entrypoint, *args):
+    def fake_compile(entrypoint, *args, **kwargs):
         nonlocal compiles
         compiles += 1
-        return FakeCompiled("native")
+        return NativeBuild("native")
 
     def record_load(path: Path) -> FakeCompiled:
         loads.append(path.read_text())
@@ -189,29 +207,34 @@ def test_transformed_object_is_what_runs_and_what_the_disk_cache_reloads(isolate
             EntryPoint(), name="patched_kernel", transform_object=lambda data: data.replace(b"native", b"patched")
         )
 
-    kernel = compile_kernel()
-    assert isinstance(kernel, ObjectKernel) and not loads  # exporting it to disk did not load it
-    assert kernel() == "patched" and loads == ["func:patched"]
-    with pytest.raises(ValueError, match="exports"):
-        kernel.export_to_c(str(isolated_cache / "other.o"), function_name="other")
+    compile_kernel.precompile()
+    assert compiles == 1 and not loads
+    from_disk = compile_kernel()
+    assert from_disk() == "patched" and loads == ["func:patched"]
 
     compile_kernel.cache_clear()
-    assert compile_kernel()() == "patched"
-    assert compiles == 1
+    shutil.rmtree(isolated_cache)
+    cold = compile_kernel()
+    assert type(cold) is type(from_disk) and cold() == "patched"
+    assert compiles == 2 and loads == ["func:patched"] * 2
 
 
-def test_cross_compiled_build_runs_its_exported_object(isolated_cache, monkeypatch):
+def test_a_build_outside_jit_cache_loads_its_object_on_the_first_call(isolated_cache, monkeypatch):
     cute = pytest.importorskip("cutlass.cute")
     from attn_gym.warpdrive.cache.tvm_ffi import ObjectKernel
 
-    class NoEngine(FakeCompiled):
-        engine = None
-
     class AnyOptions:
         def __getitem__(self, options):
-            return lambda *_: NoEngine("foreign")
+            return lambda *_, **__: NativeBuild("foreign")
+
+    loads = []
+
+    def record_load(path: Path) -> FakeCompiled:
+        loads.append(path)
+        return load_fake_compiled(path)
 
     monkeypatch.setattr(cute, "compile", AnyOptions())
+    monkeypatch.setattr(cute_cache, "_load_compiled", record_load)
     monkeypatch.setattr(cute.runtime, "make_fake_stream", lambda **_: None)
 
     class EntryPoint:
@@ -219,7 +242,12 @@ def test_cross_compiled_build_runs_its_exported_object(isolated_cache, monkeypat
             pass
 
     kernel = compile_tvm_ffi(EntryPoint(), name="foreign_kernel", gpu_arch="sm_90a")
-    assert isinstance(kernel, ObjectKernel) and kernel() == "foreign"
+    assert isinstance(kernel, ObjectKernel) and not loads
+    assert kernel() == kernel() == "foreign" and len(loads) == 1
+    with pytest.raises(ValueError, match="exports"):
+        kernel.export_to_c(str(isolated_cache / "other.o"), function_name="other")
+    with pytest.raises(ValueError, match=r"exports a \.o object"):
+        kernel.export_to_c(str(isolated_cache / "kernel.ll"))
 
 
 FIRST_NAN = struct.unpack("!d", bytes.fromhex("7ff8000000000001"))[0]
