@@ -286,8 +286,8 @@ class Channel:
     suspend-time hint, which ptxas lowers to a ``NANOSLEEP.SYNCS`` fallback; ``"spin"`` retries
     a hint-less ``try_wait`` (the C++ ``ClusterBarrier::wait`` loop). Spinning can shorten a
     serial handoff chain whose waits are usually satisfied quickly, but it competes for issue
-    slots with co-resident warps, so measure per channel. Probes, tails and named channels are
-    unaffected.
+    slots with co-resident warps, so measure per channel. Probes and named channels are
+    unaffected; producer tails always spin.
 
     ``external``: ``"producer"`` or ``"consumer"`` when raw code (a raw role, or kernel code)
     drives that side through ``WarpSpecialized.barrier_ptr``. No role binds that side, so
