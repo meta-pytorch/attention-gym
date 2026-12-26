@@ -248,6 +248,8 @@ class PersistentGemmParams:
 
 
 class PersistentGemm(WarpSpecialized):
+    exit_release = False  # the only remote accesses are the channels' own
+
     def __init__(
         self,
         schedule=None,

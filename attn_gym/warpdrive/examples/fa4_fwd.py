@@ -137,6 +137,8 @@ SPLIT_P = 3
 
 
 class FlashAttentionForward(WarpSpecialized):
+    exit_release = False  # the only remote accesses are the channels' own
+
     def __init__(
         self,
         kv_stages: int | None = None,

@@ -149,14 +149,17 @@ else:
 
 
 def mbarrier_arrive(mbar_ptr: cute.Pointer, target: int | Int32 | None = None, *, scope: str = "cta") -> None:
-    """Arrive with the requested release semantics, independent of the target address."""
+    """Arrive with the requested release semantics, independent of the target address.
+    ``"cluster_relaxed"`` orders no memory: the caller's own fences must."""
     if scope == "cta":
         _mbarrier_arrive(mbar_ptr, target)
         return
     # PTX 9.5 §9.7.15.4: release local SMEM via the generic proxy before the strong write.
     if scope == "cluster_smem":
         nvvm.fence_sync_restrict(order=nvvm.MemOrderKind.RELEASE)
-    _mbarrier_arrive(mbar_ptr, target, scope=nvvm.MemScopeKind.CLUSTER, relaxed=scope == "cluster_smem")
+    _mbarrier_arrive(
+        mbar_ptr, target, scope=nvvm.MemScopeKind.CLUSTER, relaxed=scope in ("cluster_smem", "cluster_relaxed")
+    )
 
 
 @dsl_user_op

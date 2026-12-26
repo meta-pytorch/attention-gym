@@ -319,7 +319,7 @@ class Scope:
     when every signalling CTA uses the same mask, else ``{rank: mask}``.
     ``tail``: producers drain the empty barriers before exit. A consumer in another CTA signals
     them asynchronously (``tcgen05.commit`` multicast), and a CTA must not exit with such
-    arrivals in flight.
+    arrivals in flight. With ``exit_release = False`` the kernel sets it on every cross-CTA channel.
     """
 
     pair: bool

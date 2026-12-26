@@ -125,6 +125,7 @@ SMEM bases, byte offsets and indexing modes through `mapa`. A relaxed cluster wa
 arrival also rules out CTA waits. The checker cannot match a fixed stage to a dynamic one or
 verify transaction byte counts. In [2-CTA FA4 backward](examples.md), `signal_ds` signals
 locally and the managed relay publishes each CTA's operand to the leader.
+A CTA pair's TMEM dealloc handshake needs no restricted fence: tcgen05 fences order it.
 
 Even if both sides use CTA scope, `cluster-store` reports a remote arrival reachable from the
 same lane's shared store without an intervening lane fence, membar or cluster release. A CTA

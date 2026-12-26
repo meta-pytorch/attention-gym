@@ -987,8 +987,9 @@ class Handle(_Stage):
         if self._end._chan.scope is not None and self._end._chan.scope.tail:
             raise ProtocolError(
                 f"{self._end._trace.role_name}: retire() on {self.describe()}: producers of this "
-                "pair-scoped channel drain every stage before exit, and a retired stage is never "
-                "released; commit it instead"
+                "pair-scoped channel drain every stage before exit (always for a Umma consumer, else "
+                "with exit_release = False), and a retired stage is never released; commit "
+                "it instead"
             )
         self._close(True, "retire")
 
@@ -1955,7 +1956,7 @@ class ProducerEnd(_End):
 
     def tail(self, *, skip_fence=None, reason=None):
         """Wait until every stage this end filled has been released. The layer emits this at
-        role exit on pair-scoped channels whose consumer signals from another CTA.
+        role exit when the channel's ``scope.tail`` is set.
         ``skip_fence="after"`` and ``reason`` as for ``acquire``."""
         if self._chan.named:
             raise ProtocolError(f"{self._chan.name}.tail() needs empty mbarriers, not sync='named'")
