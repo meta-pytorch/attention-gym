@@ -197,19 +197,27 @@ Selection with NaN/Inf scores is unspecified and may differ across backends.
 `lightning_indexer` can return visible candidate positions for `sparse_lightning_indexer`:
 
 ```python
-indices, candidate_indices = lightning_indexer(
+from attn_gym.sparse import AuxRequest, lightning_indexer
+
+indices, aux = lightning_indexer(
     q, k, weights, 512, candidate_topk_blocks=2048, index_block_size=8,
     causal=True, cu_seqlens=cu_seqlens, cu_seqlens_k=cu_seqlens_k, seqused_k=seqused_k,
+    return_aux=AuxRequest(candidate_indices=True),
     impl="reference",
 )
+candidate_indices = aux.candidate_indices
 ```
 
 `indices` remains the unrestricted position Top-K. Candidate positions (not raw-token offsets or
-page IDs) are grouped into blocks of `index_block_size`; a block scores by its maximum visible
-score, the newest visible block is pinned when `causal=True`, and the best blocks expand to
-their visible positions in `candidate_indices` (unique, ascending, `-1` padded; `causal=False`
-pins no block). The reference materializes `[B, T, S]` scores and candidate output; use for small
-inputs.
+page IDs) are grouped into blocks of `index_block_size`; grouping restarts at each packed
+document's position zero. A block scores by its maximum visible score, the newest visible block
+is pinned when `causal=True`, and the best blocks expand to their visible positions in
+`aux.candidate_indices` (unique, ascending, `-1` padded; `causal=False` pins no block). The
+reference materializes `[B, T, S]` scores and candidate output; use for small inputs.
+
+`return_aux` controls whether auxiliary data is returned. `AuxRequest(candidate_indices=True)`
+requests candidate positions; with the default `candidate_topk_blocks=0`, the candidate tensor is
+empty. A nonzero `candidate_topk_blocks` requires that request.
 
 `seqused_k` (contiguous `int32` `[N]` on `q.device`, packed only) holds each sequence's raw token
 count through the end of the current query rows. With `n` query rows, `seqused_k >= n` and row `i`
@@ -631,7 +639,8 @@ indices = sparse_lightning_indexer(
 `candidate_indices` are document-local when packed and already visibility-filtered by their
 producer; they are a set (duplicates collapse; negative or out-of-range values are ignored).
 Pass the producer's packed offsets. The consumer does not accept MXFP8 `scales`; `q`, `k`, and
-`weights` must share a floating-point dtype. Selection is nondifferentiable; the reference returns
-valid indices ascending with `-1` padding and materializes `[B, T, S]` scores.
+`weights` must share a floating-point dtype. It defaults to `impl="reference"`; fused execution
+is not implemented yet. Selection is nondifferentiable; the reference returns valid indices
+ascending with `-1` padding and materializes `[B, T, S]` scores.
 
 ::: attn_gym.sparse.indexer.sparse_lightning_indexer

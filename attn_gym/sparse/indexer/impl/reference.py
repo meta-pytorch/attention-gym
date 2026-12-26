@@ -39,8 +39,9 @@ def launch(
     q_scale: Tensor | None = None,
     k_scale: Tensor | None = None,
     seqused_k: Tensor | None = None,
-    candidate_topk_blocks: int | None = None,
+    candidate_topk_blocks: int = 0,
     index_block_size: int = 8,
+    return_candidate_indices: bool = False,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """Multi-head weighted ReLU Top-K, reference implementation.
 
@@ -64,13 +65,14 @@ def launch(
         seqused_k: Optional raw token counts including the current queries.
         candidate_topk_blocks: Optional candidate-block capacity.
         index_block_size: Candidate positions covered by one candidate block.
+        return_candidate_indices: Whether to also return candidate positions.
 
     Returns:
         [B, T, topk] INT32 tensor, or a plain tuple ``(indices, candidate_indices)``.
     """
     batch, queries = q.shape[:2]
     candidates = k.shape[1]
-    candidate_width = None if candidate_topk_blocks is None else candidate_topk_blocks * index_block_size
+    candidate_width = candidate_topk_blocks * index_block_size if return_candidate_indices else None
     output = torch.full((batch, queries, topk), -1, dtype=torch.int32, device=q.device)
     candidate_output = None
     if candidate_width is not None:

@@ -89,6 +89,9 @@ class AuxRequest:
 
     Attributes:
         lse: If True, include the log-sum-exp tensor in the returned auxiliary data.
+        candidate_indices: If True, include candidate-block positions when the
+            operation produces them.
     """
 
     lse: bool = False
+    candidate_indices: bool = False

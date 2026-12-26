@@ -10,6 +10,7 @@ from .gather_attn import (
 )
 from .indexer import (
     BlockScales,
+    IndexerAux,
     IndexerKernelOptions,
     PagedIndexerKernelOptions,
     lightning_indexer,
@@ -29,6 +30,7 @@ __all__ = [
     "GatherAttnAux",
     "GatherAttnKernelOptions",
     "Impl",
+    "IndexerAux",
     "IndexerKernelOptions",
     "PagedIndexerKernelOptions",
     "PagedKV",
