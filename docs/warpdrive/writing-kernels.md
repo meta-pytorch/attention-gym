@@ -161,6 +161,13 @@ Predicate the data access, not the handoff. For a ragged output, every epilogue 
 and releases its handle; only in-bounds lanes store. Otherwise the barrier may wait forever
 for the lanes you excluded.
 
+Choose a warp by its warp index, not its thread range: write `if me.warp == 0:` around an
+`elect_one()`, not `if me.tid < 32:`. Both pick the same lanes, but `me.warp` is warp-uniform, and
+ptxas may fail to prove that the thread test is. It can then wrap TMA and MMA instructions, even
+those of another role, in loops over lanes. The result stays correct and can be much slower: one
+fused pair kernel took 37-50% longer. In the kernel's SASS (`nvdisasm -c`), these loops end in
+`BRA.U.ANY`.
+
 Follow the [lifetime rule](guarantees.md#lifetimes). Use explicit
 [`acquire/wait/commit/release`](channels.md#overlapping-handles) for non-nested lifetimes,
 or a [span](channels.md#spans) across a counted loop.

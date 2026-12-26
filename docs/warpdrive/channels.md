@@ -109,7 +109,7 @@ self.trip = Ring(1, Umma, Threads, wait="spin")  # a serial MMA <-> CUDA-core ha
 Spinning can shorten a serial chain of handoffs that are usually satisfied quickly, but the
 spinning warps compete for issue slots with co-resident warps. Choose it per channel and
 measure. It applies to `acquire`/`wait`, span `begin` and
-`peek`; probes, producer tails and named channels are unaffected. `describe()` lists
+`peek`; probes and named channels are unaffected, and producer tails always spin. `describe()` lists
 `wait spin` under the channel.
 
 ## CUTLASS crosswalk
