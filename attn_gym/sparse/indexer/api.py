@@ -253,15 +253,40 @@ def lightning_indexer(
     options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="lightning_indexer")
     # The reference honors the math, not the kernel options.
     batch_invariant = options["batch_invariant"] and selected_impl == Impl.FUSED
-    base = (q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k, q_scale, k_scale)
-    args = (*base[:6], options["backend"] or "auto", *base[6:])
+    args = (
+        q,
+        k,
+        weights,
+        topk,
+        causal,
+        compress_ratio,
+        options["backend"] or "auto",
+        cu_seqlens,
+        cu_seqlens_k,
+        q_scale,
+        k_scale,
+    )
     if selected_impl == Impl.REFERENCE:
         # The fused operator runs this check itself.
         check_indexer(*args, fused=False, batch_invariant=False)
         validate_seqused_k(seqused_k, cu_seqlens, q.device)
         from .impl import reference
 
-        return reference.launch(*base, seqused_k, candidate_topk_blocks, index_block_size)
+        return reference.launch(
+            q,
+            k,
+            weights,
+            topk,
+            causal,
+            compress_ratio,
+            cu_seqlens,
+            cu_seqlens_k,
+            q_scale,
+            k_scale,
+            seqused_k,
+            candidate_topk_blocks,
+            index_block_size,
+        )
     if seqused_k is not None or candidate_topk_blocks is not None:
         raise NotImplementedError(
             "seqused_k and candidate outputs are currently implemented only with impl='reference'."
