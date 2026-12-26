@@ -217,10 +217,12 @@ and ascending, with `-1` padding, and `causal=False` pins no block.
 
 `seqused_k` scores packed query chunks against cached history: shape `[N]`, contiguous
 `int32` on `q.device`, with `cu_seqlens` / `cu_seqlens_k`. It holds each sequence's raw
-token count including current queries. The last `n` rows are at absolute positions
-`seqused_k - n + row`; visibility is capped at `seqused_k // compress_ratio` and the
-candidate-pool capacity. This lets each context-parallel rank index its query chunk
-against an all-gathered KV pool. Values and offsets are caller invariants.
+token count through the end of the current query rows. With `n` query rows in a document,
+`seqused_k >= n` and the rows sit at absolute positions `seqused_k - n + row`; a
+context-parallel rank owning an interior chunk passes the token count at the end of its
+chunk, not the full sequence length. Visibility is capped at
+`seqused_k // compress_ratio` and the candidate-pool capacity. This lets each rank
+index its chunk against an all-gathered KV pool. Values and offsets are caller invariants.
 
 Both options are reference-only (`impl="fused"` raises `NotImplementedError`).
 

@@ -20,9 +20,11 @@ def sparse_lightning_indexer(
 ) -> Tensor:
     """Select the best ``topk`` positions from an explicit candidate set.
 
-    Rescores only ``candidate_indices`` with this call's own ``q``, ``k``, and
-    ``weights``. Indices must already be valid for each query and are treated as
-    a set: duplicates collapse and negative or out-of-range entries are ignored.
+    Returns the best ``topk`` positions among ``candidate_indices``, rescoring them
+    with this call's own ``q``, ``k``, and ``weights``. Candidate indices must
+    already be valid for each query and are treated as a set: duplicates collapse
+    and negative or out-of-range entries are ignored. ``q``, ``k``, and ``weights``
+    must be floating-point tensors sharing one dtype; MXFP8 ``scales`` are not accepted.
 
     Args:
         q, k, weights: Query ``[B, T, H, D]``, candidate pool ``[B, S, D]``, and

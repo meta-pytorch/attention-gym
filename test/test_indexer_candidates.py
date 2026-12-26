@@ -141,6 +141,32 @@ def test_packed_seqused_candidate_output():
     assert torch.all(source[0][0, endpoint:] == -1) and torch.all(source[1][0, endpoint:] == -1)
 
 
+@pytest.mark.parametrize(
+    "causal,ratio,seqused,counts",
+    [(True, 2, 6, [1, 2, 2, 3]), (False, 1, 3, [3, 3, 3, 3])],
+)
+def test_packed_seqused_compression_cap(causal, ratio, seqused, counts):
+    tokens, span = 4, 8
+    q = torch.ones(1, tokens, 1, 1, dtype=torch.float64)
+    k = torch.arange(1, span + 1, dtype=torch.float64).view(1, span, 1)
+    w = torch.ones(1, tokens, 1, dtype=torch.float64)
+    _, candidates = _source(
+        q,
+        k,
+        w,
+        4,
+        candidate_topk_blocks=4,
+        index_block_size=2,
+        causal=causal,
+        compress_ratio=ratio,
+        cu_seqlens=torch.tensor([0, tokens], dtype=torch.int32),
+        cu_seqlens_k=torch.tensor([0, span], dtype=torch.int32),
+        seqused_k=torch.tensor([seqused], dtype=torch.int32),
+    )
+    for row, count in zip(candidates[0], counts):
+        assert row[:count].tolist() == list(range(count)) and torch.all(row[count:] == -1)
+
+
 def test_candidate_output_shape_and_default_return():
     q, k, w = _dense_inputs(tokens=8, seed=12)
     out = _source(q, k, w, 3, candidate_topk_blocks=2, index_block_size=2, causal=True)
@@ -167,3 +193,14 @@ def test_candidate_and_seqused_validation():
     check(ValueError, "contiguous", seqused_k=torch.arange(4, dtype=torch.int32)[::2])
     with pytest.raises(NotImplementedError):
         lightning_indexer(q, k, w, 2, candidate_topk_blocks=2, causal=True, impl="fused")
+    with pytest.raises(NotImplementedError):
+        lightning_indexer(
+            q,
+            k,
+            w,
+            2,
+            seqused_k=torch.full((2,), 8, dtype=torch.int32),
+            cu_seqlens=cu,
+            cu_seqlens_k=cu,
+            impl="fused",
+        )
