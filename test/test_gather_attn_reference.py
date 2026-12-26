@@ -8,7 +8,8 @@ from attn_gym.testing.gather_attn import gather_attn_oracle, make_gather_attn_te
 
 @pytest.mark.parametrize("share_kv", [False, True])
 @pytest.mark.parametrize("num_topk_blocks", [0, 1, 3])
-def test_batch_invariance(share_kv, num_topk_blocks):
+@pytest.mark.parametrize("autocast", [False, True])
+def test_batch_invariance(share_kv, num_topk_blocks, autocast):
     """Outputs should be identical regardless of batch position."""
     b, h, s, head_dim = 3, 5, 14, 17
     kv_heads = 1 if share_kv else h
@@ -33,15 +34,16 @@ def test_batch_invariance(share_kv, num_topk_blocks):
     sliding_window_size = 3
 
     # Run full batch
-    full_out = gather_attn(
-        query,
-        local_kv,
-        sparse_kv,
-        kv_indices,
-        attention_sink,
-        sliding_window_size=sliding_window_size,
-        impl=Impl.REFERENCE,
-    )
+    with torch.autocast("cpu", enabled=autocast):
+        full_out = gather_attn(
+            query,
+            local_kv,
+            sparse_kv,
+            kv_indices,
+            attention_sink,
+            sliding_window_size=sliding_window_size,
+            impl=Impl.REFERENCE,
+        )
 
     # Run each batch element independently and compare
     for i in range(b):
