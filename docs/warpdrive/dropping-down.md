@@ -235,12 +235,9 @@ cute.arch.cp_async_wait_group(0)  # in every lane that copied
 h.commit()
 ```
 
-or let the hardware arrive for the thread once its copies land:
-
-```python
-cute.arch.cp_async_mbarrier_arrive_noinc(h.full_barrier)  # one arrival per thread
-h.commit(signal=False)
-```
+or declare the producer [`CpAsync`](channels.md#cpasync-producers), whose commit is one hardware arrival
+per thread once its copies land. The raw form of that arrival on a barrier of your own is
+`cute.arch.cp_async_mbarrier_arrive_noinc(bar)`.
 
 `ptx_check.check_cp_async_handoffs(ptx)` follows each thread's branches and loops and reports:
 

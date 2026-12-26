@@ -83,6 +83,7 @@ from attn_gym.warpdrive import (
     BEFORE_FENCE_COVERED,
     BOTH_FENCES_COVERED,
     Consumer,
+    CpAsync,
     Local,
     NamedBarrier,
     OneShot,
@@ -287,8 +288,7 @@ class GdnPrefill(WarpSpecialized):
         self.v = Ring(V_STAGES, Tma(B_T * d_v * 2), Threads, buffer=v_buf)
         self.gate = Ring(GATE_STAGES, Threads, Threads, buffer=gate_buf)
         if compute:
-            # cp.async fills: one noinc arrival per gate lane, as the Threads count expects.
-            self.beta = Ring(BETA_STAGES, Threads, Threads, buffer=beta_buf)
+            self.beta = Ring(BETA_STAGES, CpAsync, Threads, buffer=beta_buf)
             self.tinv = Ring(TINV_STAGES, Threads, Umma, buffer=tinv_buf)
             self.inverse = NamedBarrier(threads=128)
         else:
@@ -536,11 +536,8 @@ class GdnPrefill(WarpSpecialized):
                 params.sGate[pos, 0, gh.index] = g[col]
                 params.sGate[pos, 1, gh.index] = cute.math.exp2(g[col], fastmath=True)
         if cutlass.const_expr(self.tinv_source == "compute"):
-            bh = beta.acquire()
-            copy_beta(bh.data, params.beta, head_o, lane, toks, valid)
-            # Each lane's arrival lands when its copies do: the 32 arrivals the count expects.
-            cute.arch.cp_async_mbarrier_arrive_noinc(bh.full_barrier)
-            bh.commit(signal=False)
+            with beta.produce() as bh:
+                copy_beta(bh.data, params.beta, head_o, lane, toks, valid)
         return gate, beta
 
     # ---- MMA warp ----------------------------------------------------------------------

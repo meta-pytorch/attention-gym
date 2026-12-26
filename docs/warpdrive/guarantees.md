@@ -17,9 +17,10 @@ What the layer supplies, checks and leaves to you:
     budgets, allocates barriers and storage, initializes barriers and dispatches roles.
     Collection rejects invalid bindings, overlapping roles, incompatible mechanisms and
     register budgets that exceed the launch's starting pool. Mechanisms are `Tma`, `Umma`,
-    `Threads` and `Warps`; non-bulk `cp.async` needs raw synchronization. Use `launch_config(bound)` for
-    the declared block/cluster shape and work-index bounds. You must enter `begin_roles()`
-    and `run_roles()` convergently, initialize `Barriers(counts=None)` before dispatch, and
+    `Threads`, `Warps` and `CpAsync` (a producer whose readers are threads in the same CTA; a
+    `cp.async` stage that an MMA reads needs a wait before the commit). Use
+    `launch_config(bound)` for the declared block/cluster shape and work-index bounds. You must
+    enter `begin_roles()` and `run_roles()` convergently, initialize `Barriers(counts=None)` before dispatch, and
     respect CUDA resource limits. User indices, pointer arithmetic, layouts, numerical results
     and arbitrary async work at exit are not validated, except TMEM: every TMEM user completes
     its `tcgen05.ld`/`st` at role exit ([teardown](#thread-sync)). A
@@ -49,13 +50,15 @@ What the layer supplies, checks and leaves to you:
     the next turn, so a read after the turn raises. A write annotation still raises; `h.data`
     is accepted, and consumers are assumed to only read the stage.
     These checks do not prove runtime preview matching, catch accesses before a span's wait,
-    or track tensors and pointers taken before the close. Stop using a stage once its handle
+    or track tensors and pointers taken before the close (for `cp.async` copies,
+    [`check_cp_async_handoffs`](dropping-down.md#cpasync-copies-before-a-handoff) finds some). Stop using a stage once its handle
     closes (`commit`, `release` or `retire`).
 
 3. <a id="participation"></a>**Participation and reuse.** Managed channels track stages and
     phases, derive arrival counts, and publish/reuse stages through the declared mechanisms.
     `Threads` counts all bound threads; `Warps` synchronizes every participating lane before
-    one elected arrival per warp. Predicate data accesses, not handoffs. Counts do not elect
+    one elected arrival per warp; `CpAsync` counts all bound threads and publishes only the
+    `cp.async` copies each issued before its commit. Predicate data accesses, not handoffs. Counts do not elect
     lanes or establish that the intended threads arrived.
 
     The local held-stage check rejects a wait at least one ring lap beyond a handle the same

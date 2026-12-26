@@ -354,7 +354,7 @@ def _masks(targets: dict) -> int | dict:
 def derive_scope(chan, cluster) -> Scope:
     """Derive ``chan``'s scope from the placement of its bound role instances."""
     internal = chan.internal
-    from attn_gym.warpdrive.channels import Threads, Tma, Umma, Warps, arrivals
+    from attn_gym.warpdrive.channels import THREAD_SIDES, CpAsync, Tma, Umma, arrivals
 
     bound = [*chan.producers, *chan.consumers]
     ranks = range(cluster.size)
@@ -401,7 +401,7 @@ def derive_scope(chan, cluster) -> Scope:
             for j in range(chan.n):
                 insts = [ri for ri, slot in signalers if slot in (None, j)]
                 senders = [(ri, s) for ri in insts for s in placed[ri.name] if c in targets.get(s, ())]
-                if mech is Threads or mech is Warps:
+                if mech in THREAD_SIDES:
                     per_slot.append(sum(arrivals(mech, ri.num_threads) for ri, _ in senders))
                 else:  # Umma commit multicast or one TMA arm: one arrival per signalling CTA
                     per_slot.append(len({s for _, s in senders}))
@@ -464,6 +464,13 @@ def derive_scope(chan, cluster) -> Scope:
         raise ProtocolError(
             f"channel {chan.name}: per-role consumer mechanisms are CTA-local only, but its "
             "roles run in different CTAs; give both sides the same placement"
+        )
+
+    if chan.producer is CpAsync:
+        raise ProtocolError(
+            f"channel {chan.name}: CpAsync producers and their consumers must run in the same CTAs, since "
+            "cp.async.mbarrier.arrive reaches only its own CTA's barriers (ptxas rejects ::cluster on it); have a "
+            "relay role wait on a CTA-local CpAsync channel and publish to the other CTA"
         )
 
     # What one signal can reach: its own CTA when every participant has the same placement,

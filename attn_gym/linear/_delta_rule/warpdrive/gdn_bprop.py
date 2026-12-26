@@ -78,6 +78,7 @@ from attn_gym.warpdrive import (
     BOTH_FENCES_COVERED,
     Barriers,
     Consumer,
+    CpAsync,
     Local,
     NamedBarrier,
     OneShot,
@@ -383,7 +384,7 @@ class GdnBprop(WarpSpecialized):
         self.state = Ring(1, Tma(st * 2), {"mma": Umma, "cg0": Threads}, buffer=state_buf)
         scalars = {"cumsum": cumsum, "cumprod": cumprod}
         self.gate = Ring(SCALAR_STAGES, Threads, Threads, buffer=scalars)
-        self.beta = Ring(SCALAR_STAGES, Threads, Threads, buffer=beta)
+        self.beta = Ring(SCALAR_STAGES, CpAsync, Threads, buffer=beta)
         self.a = Ring(1, Threads, Umma, buffer=a_buf)
         self.tinv = Ring(1, Threads, Umma, buffer=tinv_buf)
         self.dm = Ring(1, Threads, Umma, commit_fence="smem_async")
@@ -590,12 +591,9 @@ class GdnBprop(WarpSpecialized):
                     for col in cutlass.range_constexpr(2):
                         s_cumsum[lane + 32 * col, h.index] = g[col]
                         s_cumprod[lane + 32 * col, h.index] = cute.math.exp2(g[col], fastmath=True)
-                # Beta through cp.async (zero past the end); each lane's copy completion is
-                # its arrival on the stage (upstream's cp.async.mbarrier.arrive.noinc).
-                bh = beta.acquire()
-                copy_beta(bh.data, params.beta, it.head, lane, toks, valid)
-                cute.arch.cp_async_mbarrier_arrive_noinc(bh.full_barrier)
-                bh.commit(signal=False)
+                # Beta through cp.async (zero past the end).
+                with beta.produce() as bh:
+                    copy_beta(bh.data, params.beta, it.head, lane, toks, valid)
             # ---- store chunk rev - 1's dGate and dBeta, once the compute groups released it --
             if rev > 0:
                 start = it.batch_start + (it.compute_end - rev) * B_T

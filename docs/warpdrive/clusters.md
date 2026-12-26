@@ -331,6 +331,7 @@ For each target and stage, count the signaling instances and CTAs:
 |---|---|
 | `Threads` | `32 * role.num_warps` per signaling instance and CTA |
 | `Warps` | `role.num_warps` per signaling instance and CTA; all lanes participate, one elected arrival per warp |
+| `CpAsync` | `32 * role.num_warps`; producers and consumers must run in the same CTAs |
 | TMA / UMMA | One per signaling CTA |
 
 Nontarget ranks have placeholder count 1 and no promised waiter. A mask has one bit per

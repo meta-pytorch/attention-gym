@@ -937,8 +937,8 @@ def test_missing_completion_is_reported(requires_blackwell, monkeypatch, tmp_pat
 
 COMMIT_GROUP, WAIT_GROUP = "cute.arch.cp_async_commit_group()", "cute.arch.cp_async_wait_group({})"
 DRAIN = (COMMIT_GROUP, WAIT_GROUP.format(0))
-# What replaces the beta stage's copy and hardware arrival, and the rules it breaks. An
-# ordinary commit signals at once, so the thread must first complete its copies.
+# What a beta stage's copy and commit are replaced with, and the rules that breaks. ``bh.commit()`` signals
+# at once, as on a ``Threads`` ring, so the thread must first complete its copies. ``{commit}`` keeps the ``CpAsync`` ring.
 BETA_HANDOFFS = {
     "drained": (("{copy}", *DRAIN, "bh.commit()"), set()),
     "drained-twice": (("{copy}", *DRAIN, *DRAIN, "bh.commit()"), set()),
@@ -947,25 +947,28 @@ BETA_HANDOFFS = {
     "wait-without-a-group": (("{copy}", DRAIN[1], "bh.commit()"), {"cp-async", "cp-async-exit"}),
     "wait-leaves-a-group": (("{copy}", COMMIT_GROUP, WAIT_GROUP.format(1), "bh.commit()"), {"cp-async"}),
     # The view outlives its handle, so the lifetime check cannot see the copy.
-    "copy-after-commit": (("dst = bh.data", "{signal}", "{copy_to_dst}"), {"cp-async", "cp-async-exit"}),
-    "ordinary-store": (("{copy}", "bh.data[lane + 32] = Float32(0.0)", "{signal}"), {"cp-async-store"}),
+    "copy-after-commit": (("dst = bh.data", "{commit}", "{copy_to_dst}"), {"cp-async", "cp-async-exit"}),
+    "ordinary-store": (("{copy}", "bh.data[lane + 32] = Float32(0.0)", "{commit}"), {"cp-async-store"}),
 }
 
 
 @pytest.mark.parametrize("handoff", BETA_HANDOFFS)
 @pytest.mark.parametrize("kernel", ["gdn_bprop", "gdn_prefill"])
 def test_beta_copies_land_before_the_stage_is_published(requires_blackwell, monkeypatch, tmp_path, kernel, handoff):
-    """Only a commit that waits for every lane's copies may replace the hardware arrival."""
+    """Only a commit that waits for every lane's copies may replace the hardware's, which covers nothing else."""
     lines, rules = BETA_HANDOFFS[handoff]
     source = Path(importlib.util.find_spec(_module(kernel)).origin).read_text()
-    site = r"^( *)(copy_beta\(bh\.data, .*)\n(?: *#.*\n)?( *cute\.arch\.cp_async_mbarrier_arrive_noinc.*\n *bh\.commit\(signal=False\))$"
+    site = r"^( *)with beta\.produce\(\) as bh:\n *(copy_beta\(bh\.data, .*)$"
 
     def rewrite(m):
-        named = {"copy": m[2], "signal": m[3].strip(), "copy_to_dst": m[2].replace("bh.data", "dst")}
-        return "\n".join(m[1] + line.format(**named) for line in lines)
+        named = {"copy": m[2], "commit": "bh.commit()", "copy_to_dst": m[2].replace("bh.data", "dst")}
+        return "\n".join(m[1] + line.format(**named) for line in ("bh = beta.acquire()", *lines))
 
     edited, found = re.subn(site, rewrite, source, flags=re.MULTILINE)
     assert found == 1
+    if "{commit}" not in lines:
+        edited, found = re.subn(r"(self\.beta = Ring\(\w+, )CpAsync", r"\1Threads", edited)
+        assert found == 1
     mod = _import_edited(monkeypatch, tmp_path, _module(kernel), edited)
     found = _seeded_findings(kernel, mod, tmp_path)
     assert {f.rule for f in found} == rules, [f.describe() for f in found]

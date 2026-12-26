@@ -27,6 +27,7 @@ Channels support these handoffs (``channels.py``):
   the named roles; other participants on that side join every epoch. ``Sharing.EXCLUSIVE``
   gives one consumer role ownership per epoch; the others ``skip()`` it.
 * ``Channel(external="consumer", override=...)`` leaves one side to raw code.
+* ``CpAsync`` fills a stage with ``cp.async``: the hardware signals when a thread's copies land.
 * ``sync="named"`` uses CTA named barriers for Threads-to-Threads handoffs.
 * ``try_wait()``/``try_acquire()`` probe readiness; ``wait``/``acquire(token=...)`` skip the
   blocking wait when ready. ``peek()`` returns a read-only ``Preview`` of the next wait's epoch.
@@ -111,6 +112,7 @@ _EXPORTS = {
     "attn_gym.warpdrive.channels": (
         "Barriers",
         "Channel",
+        "CpAsync",
         "Handle",
         "Preview",
         "Ring",
@@ -180,6 +182,7 @@ __all__ = [
     "Cluster",
     "ClusterLaunchControl",
     "Consumer",
+    "CpAsync",
     "CtaPair",
     "Handle",
     "IndexSchedule",

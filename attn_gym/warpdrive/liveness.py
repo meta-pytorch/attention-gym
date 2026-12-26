@@ -126,14 +126,14 @@ def _unverified(error: Exception) -> Liveness:
 
 
 def _channels(kernel) -> dict[str, Channel]:
-    from attn_gym.warpdrive.channels import Sharing, Threads, Tma, Umma, Warps
+    from attn_gym.warpdrive.channels import THREAD_SIDES, Sharing, Tma, Umma
 
     def modeled(mechanism) -> bool:
-        # A TMA copy or a tcgen05 commit completes on its own once issued: nothing another role
-        # does can hold it back. The commit or release issues a tcgen05 commit. A TMA commit
+        # A TMA copy, a cp.async or a tcgen05 commit completes on its own once issued: nothing
+        # another role does can hold it back. The commit or release issues a tcgen05 commit. A TMA commit
         # issues nothing, so the fill is placed where the role reads the stage's barrier for
         # its copy (the "tma pointer" op).
-        return mechanism in (Threads, Warps, Umma) or isinstance(mechanism, Tma)
+        return mechanism in (*THREAD_SIDES, Umma) or isinstance(mechanism, Tma)
 
     if kernel.cluster.size != 1:
         raise Unsupported("cross-CTA placement")
