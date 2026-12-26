@@ -1115,7 +1115,7 @@ class WorkStream:
         # fill it needs no proxy fence after the relay warp's reads.
         # scope.tail is False: peer relays drain through the terminal sentinel and release
         # rank 0's EMPTY barrier (Warps, one elected cluster release) before the kernel's
-        # cluster exit barrier (cluster_arrive()/cluster_wait()). Revisit if a future
+        # cluster exit barrier, a release (exit_release=False tails it instead). Revisit if a future
         # schedule adds a TMA/UMMA consumer or drops the sentinel drain.
         ring = Ring(
             self.schedule.stages,

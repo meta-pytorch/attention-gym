@@ -137,6 +137,31 @@ def test_restricted_release_cannot_cross_boundary(boundary):
     assert "cluster-fence" in {f.rule for f in check_cluster_arrivals(ptx)}
 
 
+def test_relaxed_arrival_is_allowed_only_for_the_pair_dealloc():
+    before, after = "tcgen05.fence::before_thread_sync;", "tcgen05.fence::after_thread_sync;"
+    peer = "mapa.shared::cluster.u32 %r3, %r2, 1;"
+    arrive = "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%r3], 1;"
+    wait = "wait:\n mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r2], 0; @!%p1 bra wait;"
+    free = "tcgen05.dealloc.cta_group::2.sync.aligned.b32 %r4, 32;"
+
+    def rules(*body):  # the store by an earlier role: the handshake does not publish it
+        return {f.rule for f in check_cluster_arrivals(_entry("st.shared.b32 [%r1], 1;" + "".join(body)))}
+
+    assert not rules(before, peer, arrive, wait, after, free)
+    for broken in (
+        (peer, arrive, wait, after, free),
+        (before, peer, arrive, after, free),
+        (before, peer, arrive, wait, free),
+        (before, peer, arrive, wait.replace(".acquire.cluster", ""), after, free),
+        (before, peer, arrive, wait.replace("[%r2]", "[%r2+8]"), after, free),
+        (before, peer, arrive, "ld.shared.b32 %r9, [%r1];", wait, after, free),
+        (before, peer, arrive, "bra other;", wait, after, free, "other:\n"),
+        (before, peer, arrive, "@%p2 bra skip;", wait, "skip:\n", after, free),
+        (before, peer, arrive.replace("%r3", "%r2"), wait, after, free),
+    ):
+        assert rules(*broken) >= {"cluster-fence", "cluster-store"}, broken
+
+
 @pytest.mark.parametrize("between", ["", "bar.warp.sync -1;", "@%p1 membar.cta;", "@%p1 bra skip; membar.cta; skip:\n"])
 def test_remote_arrival_needs_lane_fence_on_every_path(between):
     ptx = _entry("st.shared.b32 [%r1], 1;" + between + REMOTE)

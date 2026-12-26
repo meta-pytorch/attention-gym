@@ -515,24 +515,27 @@ class ClusterToy(WarpSpecialized):
 
 
 class ThreadsToy(WarpSpecialized):
-    def __init__(self, cluster, mode: str = "ok"):
+    def __init__(self, cluster, mode: str = "ok", exit_release: bool = True):
         self.cluster = cluster
         self.mode = mode
+        self.exit_release = exit_release
         self.up = Ring(2, Threads, Threads)
         self.down = Ring(2, Threads, Threads)
 
-    get_name, _write, kernel, __call__ = (
-        ClusterToy.get_name,
-        ClusterToy._write,
-        ClusterToy.kernel,
-        ClusterToy.__call__,
-    )
+    get_name, _write, __call__ = ClusterToy.get_name, ClusterToy._write, ClusterToy.__call__
+
+    @cute.kernel
+    def kernel(self, out: cute.Tensor, n: cutlass.Int32):
+        self.begin_roles()
+        self.run_roles(SimpleNamespace(out=out, n=n), exit_release=self.exit_release)
 
     @role(warps=0)
     @cute.jit
     def src(self, up: Producer, ctx):
         for _ in cutlass.range(ctx.n, unroll=1):
             up.acquire().commit()
+        if cutlass.const_expr(self.mode == "retire"):
+            up.acquire().retire()
         return up
 
     @role(warps=1, cta="leader")
@@ -647,6 +650,18 @@ TOY_RUNS = [
 ]
 
 
+@pytest.mark.parametrize("cluster", [PAIR, PAIRS_4X2, Cluster(2, 2)], ids=lambda c: c.get_key())
+def test_relaxed_exit_runs(requires_blackwell, cluster):
+    """Back-to-back launches with changing trip counts, including none."""
+    fn = compile_toy(ThreadsToy(cluster, exit_release=False))
+    counts = [0, 1, 2, 5, 64] * 20
+    outs = torch.zeros(len(counts), 3 * 8 + 2, device="cuda", dtype=torch.int32)
+    for out, n in zip(outs, counts):
+        fn(out, n)
+    got = outs[:, :24].view(-1, 3, 8)[..., : cluster.size]
+    assert (got == torch.tensor(counts, device="cuda")[:, None, None]).all()
+
+
 @pytest.mark.parametrize(
     "toy, cluster, mode", TOY_RUNS, ids=[f"{t.__name__}-{c.get_key()}-{m}" for t, c, m in TOY_RUNS]
 )
@@ -664,6 +679,31 @@ def test_toy_runs(requires_blackwell, toy, cluster, mode):
         got = out[:24].view(3, 8)[:, : cluster.size]
         want = 2 * n + 1 if toy is ClusterToy else n
         assert (got == want).all(), (n, got)
+
+
+def _cluster_barriers(ptx: str) -> list[str]:
+    """The qualifiers of each ``barrier.cluster.arrive``: the entry barrier, then the exit barrier."""
+    return re.findall(r"barrier\.cluster\.arrive([\w.]*);\s*barrier\.cluster\.wait", ptx)
+
+
+def test_cluster_exit_covers_remote_arrivals_in_flight(tmp_path):
+    """The consumers' last releases go to another CTA. The exit barrier releases them, or each
+    producer role ends by waiting for both stages of its ring."""
+    from kernel_ptx import compile_ptx
+
+    released, drained = (
+        compile_ptx(tmp_path / str(flag), compile_toy, ThreadsToy(PAIR, exit_release=flag)) for flag in (True, False)
+    )
+    assert _cluster_barriers(released) == [".relaxed", ""]
+    assert _cluster_barriers(drained) == [".relaxed", ".relaxed"]
+    waits = [ptx.count("mbarrier.try_wait") for ptx in (released, drained)]
+    assert waits[1] >= waits[0] + 4
+
+
+def test_relaxed_exit_rejects_a_retired_stage():
+    """Its tail would wait forever for the stage's release."""
+    with pytest.raises(Exception, match="drain every stage before exit"):
+        compile_toy(ThreadsToy(PAIR, "retire", exit_release=False))
 
 
 def test_retire_on_tailed_pair_channel_is_rejected(requires_blackwell):
@@ -969,7 +1009,9 @@ def test_cluster_remote_scope_emits_acquire_cluster_waits_and_local_cta_arrives(
 def test_cluster_acquire_waits_isolated_for_work_ring_and_tmem_teardown(
     requires_blackwell, tmp_path, name, schedule, cluster
 ):
-    """Verify cluster-scope acquire waits + remote releases independently for _free_tmem and work_ring."""
+    """The dealloc handshake is a relaxed cluster arrival between tcgen05 fences and the drained
+    static GEMM exits relaxed; the work relay publishes with one cluster release, and rank 0
+    waits for its last release."""
     from kernel_ptx import compile_ptx
 
     from attn_gym.warpdrive.examples.persistent_gemm import compile_persistent_gemm
@@ -977,10 +1019,19 @@ def test_cluster_acquire_waits_isolated_for_work_ring_and_tmem_teardown(
     op = PersistentGemm(schedule=schedule, cluster=cluster)
     ptx = compile_ptx(tmp_path, compile_persistent_gemm, op)
     assert "mbarrier.try_wait.parity.acquire.cluster.shared::cta" in ptx
-    assert "mbarrier.arrive.release.cluster.shared::cluster" in ptx
-    if name == "work_ring_only":
+    releases = ptx.count("mbarrier.arrive.release.cluster.shared::cluster")
+    assert _cluster_barriers(ptx) == [".relaxed", ".relaxed"]
+    if name == "tmem_teardown_only":
+        assert releases == 0
+        relayed = r"tcgen05\.fence::after_thread_sync;\s*tcgen05\.fence::before_thread_sync;"
+        arrive = r"[^{}]*?mbarrier\.arrive\.relaxed\.cluster\.shared::cluster"
+        wait = r"[^{}]*?mbarrier\.try_wait\.parity\.acquire\.cluster[^{}]*?tcgen05\.fence::after_thread_sync;"
+        assert re.search(relayed + arrive + wait + r"[^;]*;\s*tcgen05\.dealloc\.cta_group::2", ptx)
+    else:
         # Only the single peer work.relay warp emits a cluster-scope release; worker roles stay CTA-local.
-        assert ptx.count("mbarrier.arrive.release.cluster.shared::cluster") == 1
+        assert releases == 1
+        # The relay's FULL wait, and rank 0's: one EMPTY acquire per publication and one tail per stage.
+        assert ptx.count("mbarrier.try_wait.parity.acquire.cluster") >= 8
 
 
 @pytest.mark.parametrize("kind", ["clc", "atomic"])

@@ -451,7 +451,7 @@ class PersistentGemm(WarpSpecialized):
             mC_tma=mC_tma,
             sC=sC,
         )
-        self.run_roles(params)
+        self.run_roles(params, exit_release=False)  # the only remote accesses are the channels' own
 
     def load_partitions(self, tiled_mma, mma_rank, tma_a, tma_b, sA, sB, gA, gB) -> dict:
         """Return this CTA's A/B TMA partitions and multicast masks.

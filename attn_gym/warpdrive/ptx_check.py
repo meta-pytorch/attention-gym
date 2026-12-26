@@ -57,7 +57,7 @@ one-dimensional ``.reqntid`` is checked on every path.
 
 ``check_cluster_arrivals`` reports ``cluster-arrive`` for mismatched remote scopes or a
 mixed restricted handoff (including local arrivals), ``cluster-fence`` for a relaxed cluster arrival or wait missing its
-restricted fence, and ``cluster-store`` for a remote arrival reachable from this lane's
+restricted fence (not a pair's TMEM dealloc handshake), and ``cluster-store`` for a remote arrival reachable from this lane's
 unfenced SMEM store, even if both sides use CTA scope.
 
 ``check_tmem_handoffs`` reports ``tmem-drain``, an mbarrier arrive reachable from the same thread's
@@ -813,14 +813,41 @@ _RELEASE_BOUNDARY = re.compile(
 )
 
 
-def _restricted_release(instrs, entries: set[int], i: int) -> bool:
+def _fenced_by(instrs, entries: set[int], i: int, fence: str) -> bool:
     """Look past register and peer-address setup, but never across a branch target."""
     while i > 0 and i not in entries:
         i -= 1
         ins = instrs[i]
-        if ins.opcode == "fence.release.sync_restrict::shared::cta.cluster":
+        if ins.opcode == fence:
             return ins.guard is None
         if _RELEASE_BOUNDARY.match(ins.opcode):
+            return False
+    return False
+
+
+def _dealloc_handshake(instrs, entries: set[int], i: int, addresses: dict) -> bool:
+    """Whether arrival ``i`` is a pair's TMEM free: tcgen05 fence, arrival, cluster wait on the same
+    barrier, tcgen05 fence, dealloc. It publishes tcgen05 accesses only, which the fences order."""
+    arrival = addresses.get(i)
+    if not (arrival and arrival.mapped and arrival.family):
+        return False
+    if not _fenced_by(instrs, entries, i, "tcgen05.fence::before_thread_sync"):
+        return False
+    waited = fenced = False
+    for j in range(i + 1, len(instrs)):
+        op, guard = instrs[j].opcode, instrs[j].guard
+        if op.startswith("tcgen05.dealloc.cta_group::2."):
+            return fenced
+        if not _RELEASE_BOUNDARY.match(op) or (op.startswith("bra") and guard and waited):
+            continue  # a guarded branch before the first probe could skip the wait
+        if op.startswith("mbarrier.try_wait.") and ".cluster." in op and not guard:
+            wait = addresses.get(j)
+            if not (wait and wait.family == arrival.family):
+                return False
+            waited = True
+        elif op == "tcgen05.fence::after_thread_sync" and waited and not guard:
+            fenced = True
+        else:
             return False
     return False
 
@@ -860,6 +887,8 @@ def check_cluster_arrivals(ptx: str, *, count_only_offsets: Collection[int] = ()
     Like ``check_bulk_copies``, this sees neither other lanes' stores nor generic addresses
     for stores. It does not establish proxy ordering for an MMA or identify payloads.
 
+    A pair's TMEM dealloc handshake is exempt from the fence and store checks: it publishes no SMEM.
+
     ``.shared::cluster`` selects the address space, not the release scope (default CTA).
     Match barrier families across roles via ``mapa`` and SMEM offsets, not ranks or phases.
     Both addresses must have the same base, literal offset and indexing mode; a fixed stage
@@ -882,8 +911,6 @@ def check_cluster_arrivals(ptx: str, *, count_only_offsets: Collection[int] = ()
                     found[i, "cluster-fence"] = i
             elif op.startswith(("mbarrier.arrive.", "mbarrier.arrive_drop.")):
                 arrivals[i] = ins.operands[1]
-                if ".relaxed.cluster." in op and not _restricted_release(instrs, entries, i):
-                    found[i, "cluster-fence"] = i
         addresses = _barrier_addresses(instrs, waits | arrivals, across_ctas=True)
         by_family = {}
         for i in waits:
@@ -892,6 +919,10 @@ def check_cluster_arrivals(ptx: str, *, count_only_offsets: Collection[int] = ()
         remote = set()
         for i in arrivals:
             op, addr = instrs[i].opcode, addresses.get(i)
+            handshake = ".relaxed.cluster." in op and _dealloc_handshake(instrs, entries, i, addresses)
+            if ".relaxed.cluster." in op and not handshake:
+                if not _fenced_by(instrs, entries, i, "fence.release.sync_restrict::shared::cta.cluster"):
+                    found[i, "cluster-fence"] = i
             # An expect_tx arm precedes the st.async payload and cannot publish it (PTX §8.8).
             publishes = ".expect_tx." not in op and (
                 ".shared::cluster." in op or ".multicast" in op or (addr and addr.mapped)
@@ -907,7 +938,7 @@ def check_cluster_arrivals(ptx: str, *, count_only_offsets: Collection[int] = ()
                         break
                 if addr.family[1] in count_only_offsets:
                     continue
-            if publishes:
+            if publishes and not handshake:
                 remote.add(i)
         if remote:
             transfer = partial(_cluster_transfer, remote=remote)

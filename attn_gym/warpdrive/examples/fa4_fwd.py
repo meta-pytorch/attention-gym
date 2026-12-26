@@ -709,7 +709,7 @@ class FlashAttentionForward(WarpSpecialized):
             n_blocks=mK.shape[0] // self.tile_n,
             seqlen_q=mQ.shape[0],
         )
-        self.run_roles(params)
+        self.run_roles(params, exit_release=False)  # the only remote accesses are the channels' own
 
     @cute.jit
     def __call__(

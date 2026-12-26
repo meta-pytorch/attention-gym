@@ -85,6 +85,19 @@ including a multicast partner outside its pair. Return the final end state:
 All threads reach the exit cluster barrier after dispatch and TMEM teardown. See the
 [exit obligations](guarantees.md#what-a-successful-check-means) for work outside that protocol.
 
+That barrier is a release, because a thread's last remote arrival may still be in flight. A
+release costs a GPU-wide memory barrier. `run_roles(params, exit_release=False)` relaxes it: the
+layer then drains every cross-CTA channel with a tail, so that each CTA waits for the arrivals
+sent to it. Use it when both hold:
+
+- The kernel's own remote accesses complete before the roles of the CTA they target return. These
+  are raw arrivals, asynchronous copies, and loads, stores or atomics through `mapa`. The layer
+  does not see them.
+- No code after `run_roles` relies on the barrier to order memory.
+
+Every filled stage of those channels must be released, or the tail hangs; `retire()` raises as on
+other tailed channels. `describe()` shows only the tails that a channel always has.
+
 ## Larger clusters
 
 ```python
@@ -363,7 +376,8 @@ These rules use PTX ISA 9.5:
 
 At exit, consumers have waited on every stage filled for them: copies and remote arms have
 landed before the exit cluster barrier. Thread releases precede those threads' arrival at
-that barrier. Remote UMMA releases need the producer tails described next.
+that barrier, a release by default; with `exit_release=False` producer tails wait for them.
+Remote UMMA releases always need the producer tails.
 
 </details>
 

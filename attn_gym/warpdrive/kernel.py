@@ -1666,7 +1666,7 @@ class WarpSpecialized(metaclass=_KernelType):
                     cute.arch.mbarrier_init(bars + offset + lane, rank_value(arrivals, rank))
 
     @cute.jit
-    def run_roles(self, params, trace_buffer=None, *, entry_sync: bool = True):
+    def run_roles(self, params, trace_buffer=None, *, entry_sync: bool = True, exit_release: bool = True):
         """Dispatch the roles with the kernel's params, then tear down. ``trace_buffer``: the
         int64 profile buffer of a ``"globaltimer"`` trace (any shape; allocated by
         ``trace_session.trace_session``); ignored by other backends.
@@ -1675,9 +1675,18 @@ class WarpSpecialized(metaclass=_KernelType):
         body, before or after ``begin_roles``, accesses no memory that another thread's role
         accesses with a conflicting write, so that sync orders nothing of the body's. Declared
         mbarriers or TMEM keep it: it publishes their initialization and the TMEM base address.
-        A cluster always syncs."""
+        A cluster always syncs.
+
+        A cluster also syncs at exit, with a release, because a thread's last remote arrival may
+        be in flight. ``exit_release=False`` relaxes it, which saves a GPU-wide memory barrier:
+        every producer of a cross-CTA channel then drains its stages (``tail()``) at role exit, and
+        hangs if one is never released. It states that the kernel's own remote accesses (raw
+        arrivals, async copies, and loads, stores and atomics through ``mapa``) complete before the
+        roles of the CTA they target return, and that no code after ``run_roles`` needs memory
+        ordered by this sync."""
         needs_sync = entry_sync or bool(self._ws_bars) or self._ws_tmem is not None
         params = self._role_context(params)
+        self._ws_exit_release = exit_release
         self._ws_trace = self._start_trace(trace_buffer)
         clustered = self.cluster.size > 1
         if cutlass.const_expr(not clustered):
@@ -1712,10 +1721,15 @@ class WarpSpecialized(metaclass=_KernelType):
                 if _in_warpgroups(warp_idx, groups[gi][1]):
                     self._dispatch_group(groups[gi], params, warp_idx, rank)
         if cutlass.const_expr(clustered):
-            # Remote arrivals into a CTA must land before it exits. Each thread-issued remote
-            # arrive precedes that thread's cluster arrive (a release), and producers whose
-            # stages another CTA's tcgen05.commit releases drained them above (tails).
-            cute.arch.cluster_arrive()
+            # Remote arrivals into a CTA must land before it exits. Either each thread's remote
+            # arrives precede its cluster arrive (a release, so a GPU-wide memory barrier), or
+            # every producer drained its stages above. A consumer releases a stage after its FULL
+            # wait, so that observes both sides' arrivals. Stages another CTA's tcgen05.commit
+            # releases are always drained: a release does not order that asynchronous arrival.
+            if cutlass.const_expr(exit_release):
+                cute.arch.cluster_arrive()
+            else:
+                cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
         self._finish_trace()
 
@@ -1841,6 +1855,7 @@ class WarpSpecialized(metaclass=_KernelType):
         trace = RoleTrace(name, log, ranges, self.trace_waits, instance=instance, instances=len(unit))
         trace.tcgen05 = self._issues_tcgen05(r)
         trace.raw = r.raw
+        trace.drains = not self._ws_exit_release
         trace.channels = frozenset(
             chan_name
             for chan_name, ch in self._ws_chans.items()
@@ -1873,7 +1888,7 @@ class WarpSpecialized(metaclass=_KernelType):
                 if isinstance(cur, WorkCursor):
                     cur._exit_item()
             for end in final:
-                if isinstance(end, ProducerEnd) and end.scope.tail:
+                if isinstance(end, ProducerEnd) and end.drains:
                     end.tail()
         if whole_range:
             ranges.pop(name)
@@ -1970,9 +1985,15 @@ class WarpSpecialized(metaclass=_KernelType):
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         if warp == self._ws_tmem_alloc_warp:
             if cutlass.const_expr(self.cluster.pair):
+                # Only tcgen05 accesses need ordering here, and the thread-sync fences give it
+                # around a relaxed arrival (PTX ISA 9.7.18.6.4.4). Its scope must be the cluster:
+                # the fences compose with morally strong operations. A release would add a
+                # GPU-wide memory barrier. The first pair relays the rendezvous.
+                tcgen05_after_thread_sync()
+                tcgen05_before_thread_sync()
                 bar = self._ws_tmem_dealloc_bar
                 peer = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) ^ 1
-                mbarrier_arrive(bar, peer, scope="cluster")
+                mbarrier_arrive(bar, peer, scope="cluster_relaxed")
                 mbarrier_wait(bar, 0, scope="cluster")
             tcgen05_after_thread_sync()
             cute.arch.dealloc_tmem(ptr, self.tmem_plan.alloc_cols, is_two_cta=self.cluster.pair)

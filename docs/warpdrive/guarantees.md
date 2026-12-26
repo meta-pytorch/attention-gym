@@ -304,8 +304,9 @@ What the layer supplies, checks and leaves to you:
     other roles do after theirs, so every one of these roles' synchronizations is fenced,
     including waits for TMA fills. At role exit every TMEM user completes its loads and stores
     (`tcgen05.wait::ld`/`::st`: neither a register dependency nor a barrier does) and fences
-    before the teardown rendezvous; the allocator warp fences after it (after a pair's dealloc
-    handshake) before `tcgen05.dealloc`. MMAs and copies are not drained there: they complete
+    before the teardown rendezvous; the allocator warp fences after it before
+    `tcgen05.dealloc`. In a pair it also fences around a relaxed cluster-scope handshake with the
+    peer's allocator warp. MMAs and copies are not drained there: they complete
     through their commits, which their consumers waited for. In-loop handoffs still need their
     own completion before the signal (`release_fence="tmem_load"`). Raw waits and signals (`Barriers`, external sides, barrier pointers,
     native named barriers) need `tcgen05_before_thread_sync()`/`tcgen05_after_thread_sync()`
@@ -347,6 +348,7 @@ What the layer supplies, checks and leaves to you:
     waits at CTA scope under the MMA reuse assumption. Cross-CTA channels that keep
     `remote_scope="cta"` (e.g. `Umma`/count-only handoffs) do not establish cross-CTA generic
     memory ordering and assume no generic read/write ordering is needed across CTAs.
+    A producer tail on one relies on its wait only to observe that the arrival landed.
     `entry_sync=True` emits `barrier.cluster.arrive.relaxed` + `wait`, which pairs with
     `fence.mbarrier_init.release.cluster` to publish barrier initialization, not ordinary user
     SMEM written before `run_roles()`.
