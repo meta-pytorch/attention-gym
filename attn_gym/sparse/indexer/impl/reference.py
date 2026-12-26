@@ -81,47 +81,56 @@ def _visible_bounds(q, k, causal, compress_ratio, cu_seqlens, cu_seqlens_k, sequ
         starts = torch.zeros((batch, queries, 1), dtype=torch.int32, device=device)
         if seqused_k is not None:
             raise ValueError("seqused_k requires packed cu_seqlens and cu_seqlens_k.")
-        counts = (torch.arange(1, queries + 1, device=device) // compress_ratio).clamp_max(k.shape[1])
-        if not causal:
+        if causal:
+            counts = (torch.arange(1, queries + 1, device=device) // compress_ratio).clamp_max(k.shape[1])
+        else:
             counts = torch.full((queries,), k.shape[1], device=device)
         return starts, counts.view(1, queries, 1).expand(batch, -1, -1)
     positions = torch.arange(queries, device=device)
+    num_documents = cu_seqlens.shape[0] - 1
     documents = torch.searchsorted(cu_seqlens[1:], positions, right=True)
-    starts = cu_seqlens_k.gather(0, documents)
-    capacity = cu_seqlens_k.gather(0, (documents + 1).clamp_max(cu_seqlens.shape[0] - 1)) - starts
-    capacity = capacity.clamp_min(0).to(torch.int64)
-    local = positions - cu_seqlens.gather(0, documents)
+    active = documents < num_documents
+    documents = documents.clamp_max(num_documents - 1)
+    starts = cu_seqlens_k.index_select(0, documents)
+    capacity = (cu_seqlens_k.index_select(0, documents + 1) - starts).clamp_min(0).to(torch.int64)
+    capacity = torch.minimum(capacity, (k.shape[1] - starts).clamp_min(0).to(torch.int64))
+    local = positions - cu_seqlens.index_select(0, documents)
     if seqused_k is not None:
-        docs = documents.clamp_max(cu_seqlens.shape[0] - 2)
-        used = seqused_k.gather(0, docs)
-        local = local + used - (cu_seqlens.gather(0, docs + 1) - cu_seqlens.gather(0, docs))
+        used = seqused_k.index_select(0, documents)
+        lengths = cu_seqlens.index_select(0, documents + 1) - cu_seqlens.index_select(0, documents)
+        local = local + used - lengths
         capacity = torch.minimum(capacity, (used // compress_ratio).clamp_min(0))
+    capacity = torch.where(active, capacity, 0)
     counts = torch.minimum((local + 1) // compress_ratio, capacity).clamp_min(0) if causal else capacity
     return starts.view(1, queries, 1), counts.view(1, queries, 1)
 
 
 def _candidate_indices(masked_scores, starts, visible_counts, candidate_topk_blocks, index_block_size, causal):
-    """Return visible positions of selected blocks, padded to capacity."""
+    """Return visible positions of the selected candidate blocks, padded to capacity."""
     batch, queries, candidates = masked_scores.shape
     device = masked_scores.device
     bs = index_block_size
-    nb = (candidates + bs - 1) // bs
-    ids = ((torch.arange(candidates, device=device)[None, None] - starts) // bs).clamp(0, nb - 1)
-    block = masked_scores.new_full((batch, queries, nb), -torch.inf)
-    block.scatter_reduce_(-1, ids, masked_scores, reduce="amax", include_self=True)
-    if causal:
-        last = ((visible_counts - 1).clamp_min(0) // bs).clamp(max=nb - 1)
-        pin = torch.zeros((batch, queries, nb), dtype=torch.bool, device=device).scatter_(-1, last, visible_counts > 0)
-        block = block.masked_fill(pin, torch.inf)
-    vals, ids = block.topk(min(candidate_topk_blocks, nb), dim=-1)
-    ordered = torch.where(vals > -torch.inf, ids, nb).sort(dim=-1).values
-    blocks = F.pad(torch.where(ordered < nb, ordered, -1), (0, candidate_topk_blocks - ordered.shape[-1]), value=-1)
-    local = blocks.unsqueeze(-1) * bs + torch.arange(bs, device=device)
-    return (
-        torch.where((blocks.unsqueeze(-1) >= 0) & (local < visible_counts.unsqueeze(-1)), local, -1)
-        .to(torch.int32)
-        .flatten(-2)
+    num_blocks = (candidates + bs - 1) // bs
+    block_ids = ((torch.arange(candidates, device=device).view(1, 1, candidates) - starts) // bs).clamp(
+        0, num_blocks - 1
     )
+    block_scores = masked_scores.new_full((batch, queries, num_blocks), float("-inf"))
+    block_scores.scatter_reduce_(-1, block_ids, masked_scores, reduce="amax", include_self=True)
+    if causal:
+        last_block = ((visible_counts - 1).clamp_min(0) // bs).clamp(max=num_blocks - 1)
+        pinned = torch.zeros((batch, queries, num_blocks), dtype=torch.bool, device=device).scatter_(
+            -1, last_block, visible_counts > 0
+        )
+        block_scores = block_scores.masked_fill(pinned, float("inf"))
+    top_values, top_indices = block_scores.topk(min(candidate_topk_blocks, num_blocks), dim=-1)
+    ordered = torch.where(top_values > float("-inf"), top_indices, num_blocks).sort(dim=-1).values
+    blocks = F.pad(
+        torch.where(ordered < num_blocks, ordered, -1), (0, candidate_topk_blocks - ordered.shape[-1]), value=-1
+    )
+    offsets = torch.arange(bs, device=device)
+    local = blocks.unsqueeze(-1) * bs + offsets
+    valid = (blocks.unsqueeze(-1) >= 0) & (local < visible_counts.unsqueeze(-1))
+    return torch.where(valid, local, torch.full_like(local, -1)).to(torch.int32).flatten(-2)
 
 
 def launch(
@@ -158,8 +167,9 @@ def launch(
         cu_seqlens_k: Packed candidate offsets, [N + 1].
         q_scale: Optional E8M0 per-32-element scales, [B, T, H, D/32].
         k_scale: Optional E8M0 per-32-element scales, [B, S, D/32].
-        seqused_k, candidate_topk_blocks, index_block_size: Optional raw token counts and
-            candidate-block output controls.
+        seqused_k: Optional raw token counts including the current queries.
+        candidate_topk_blocks: Optional candidate-block capacity.
+        index_block_size: Candidate positions covered by one candidate block.
 
     Returns:
         [B, T, topk] INT32 tensor, or a plain tuple ``(indices, candidate_indices)``.
@@ -167,12 +177,11 @@ def launch(
     batch, queries = q.shape[:2]
     candidates = k.shape[1]
     candidate_width = None if candidate_topk_blocks is None else candidate_topk_blocks * index_block_size
-    output = torch.full((batch, queries, topk), -1, dtype=torch.int32, device=q.device)
-    candidate_output = None
-    if candidate_width is not None:
-        candidate_output = output.new_full((batch, queries, candidate_width), -1)
-    if candidates == 0 or topk == 0 and candidate_output is None:
-        return (output, candidate_output) if candidate_output is not None else output
+    if topk == 0 and candidate_width is None or candidates == 0:
+        output = torch.full((batch, queries, topk), -1, dtype=torch.int32, device=q.device)
+        if candidate_width is None:
+            return output
+        return output, torch.full((batch, queries, candidate_width), -1, dtype=torch.int32, device=q.device)
     starts, visible_counts = _visible_bounds(q, k, causal, compress_ratio, cu_seqlens, cu_seqlens_k, seqused_k)
     ends = starts + visible_counts
     key_positions = torch.arange(candidates, device=q.device)[None, :]
@@ -183,6 +192,10 @@ def launch(
     if q_scale is not None:
         bytes_per_query += batch * q.shape[-2] * candidates * 32
     tile_queries = max(1, (64 * 1024 * 1024) // bytes_per_query)
+    output = torch.full((batch, queries, topk), -1, dtype=torch.int32, device=q.device)
+    candidate_output = None
+    if candidate_width is not None:
+        candidate_output = torch.full((batch, queries, candidate_width), -1, dtype=torch.int32, device=q.device)
     for begin in range(0, queries, tile_queries):
         rows = slice(begin, begin + tile_queries)
         tile_starts = starts[:, rows]

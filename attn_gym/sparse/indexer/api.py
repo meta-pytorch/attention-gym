@@ -1,6 +1,6 @@
 """Public weighted-ReLU Top-K selection and backend-independent validation."""
 
-from typing import Any, Literal, NamedTuple, TypedDict, overload
+from typing import Literal, NamedTuple, TypedDict, overload
 
 import torch
 from torch import Tensor
@@ -60,13 +60,41 @@ def _check_argument_types(
 
 @overload
 def lightning_indexer(
-    q: Tensor, k: Tensor, weights: Tensor, topk: int, *, candidate_topk_blocks: None = ..., **kwargs: Any
+    q: Tensor,
+    k: Tensor,
+    weights: Tensor,
+    topk: int,
+    *,
+    causal: bool = ...,
+    compress_ratio: int = ...,
+    cu_seqlens: Tensor | None = ...,
+    cu_seqlens_k: Tensor | None = ...,
+    seqused_k: Tensor | None = ...,
+    candidate_topk_blocks: None = ...,
+    index_block_size: int = ...,
+    scales: tuple[Tensor, Tensor] | None = ...,
+    impl: Impl | str = ...,
+    kernel_options: IndexerKernelOptions | None = ...,
 ) -> Tensor: ...
 
 
 @overload
 def lightning_indexer(
-    q: Tensor, k: Tensor, weights: Tensor, topk: int, *, candidate_topk_blocks: int, **kwargs: Any
+    q: Tensor,
+    k: Tensor,
+    weights: Tensor,
+    topk: int,
+    *,
+    causal: bool = ...,
+    compress_ratio: int = ...,
+    cu_seqlens: Tensor | None = ...,
+    cu_seqlens_k: Tensor | None = ...,
+    seqused_k: Tensor | None = ...,
+    candidate_topk_blocks: int,
+    index_block_size: int = ...,
+    scales: tuple[Tensor, Tensor] | None = ...,
+    impl: Impl | str = ...,
+    kernel_options: IndexerKernelOptions | None = ...,
 ) -> tuple[Tensor, Tensor]: ...
 
 
@@ -97,6 +125,9 @@ def lightning_indexer(
                            / sqrt(H * D)
         output[b, t, :]  = topk(score[b, t, :]).indices
 
+    ``seqused_k`` takes raw token counts through the query rows' chunk end;
+    ``candidate_topk_blocks`` also returns visible candidate positions.
+
     Args:
         q: Query tensor, [B, T, H, D].
 
@@ -113,6 +144,7 @@ def lightning_indexer(
         causal: If True, query t can only select candidates
             ``s < (t + 1) // compress_ratio``, i.e. those whose covered tokens all
             lie at positions <= t (candidates ``0..t`` when ``compress_ratio=1``).
+            With ``seqused_k``, ``t`` is the absolute sequence position.
 
         compress_ratio: Number of consecutive tokens summarized by each
             candidate, as in DeepSeek compressed sparse attention. A trailing
@@ -128,16 +160,25 @@ def lightning_indexer(
             cu_seqlens_k. Offset values are caller invariants, not host-validated.
 
         cu_seqlens_k: Packed candidate offsets shaped ``[N + 1]``, contiguous
-            ``int32`` on ``q.device``; zero-based, nondecreasing, ending at or before S.
-            Each span equals query length // compress_ratio, or candidate-pool capacity
-            with ``seqused_k``. Returned indices are zero-based per document.
+            ``int32`` on ``q.device``. They start at zero, never decrease, and end
+            at or before S. Without ``seqused_k``, each document's span must equal
+            its query length divided by compress_ratio, rounded down; with
+            ``seqused_k`` it is the candidate-pool capacity. Returned indices are
+            zero-based within that document's candidate pool; without packed offsets
+            they index the batch element's pool.
 
-        seqused_k: Optional packed-only ``int32`` ``[N]`` on ``q.device``: raw token count
-            through the query rows' chunk end (``n`` rows at ``seqused_k - n + row``). Reference only.
+        seqused_k: Optional contiguous ``int32`` on ``q.device``, shape ``[N]``;
+            requires packed ``cu_seqlens`` and ``cu_seqlens_k``. Raw token count through
+            the end of the current query rows; with ``n`` rows, positions are
+            ``seqused_k - n + row`` (``seqused_k >= n``). Interior context-parallel
+            chunks pass their end. Values are caller invariants. Reference only.
 
-        candidate_topk_blocks: Optional non-negative candidate-block capacity; with
-            ``index_block_size`` (default 8), returns ``candidate_indices`` when not ``None``.
-            Reference only.
+        candidate_topk_blocks: Optional non-negative candidate-block capacity.
+            When not ``None``, returns ``(indices, candidate_indices)`` with visible
+            positions of selected blocks and -1 padding. Reference only.
+
+        index_block_size: Positive number of candidate positions per block,
+            default 8; candidate output width is ``candidate_topk_blocks * index_block_size``.
 
         scales: Optional ``(q_scale, k_scale)`` tuple or :class:`BlockScales` for MXFP8.
             Both tensors are E8M0 (``torch.float8_e8m0fnu``), shaped [B, T, H, D // 32]
@@ -171,6 +212,12 @@ def lightning_indexer(
         Rows with fewer than topk valid candidates contain -1 padding after the valid
         indices; topk=0 returns an empty last dimension. Packed selection excludes other
         documents before top-k, not by filtering its result.
+
+        With ``candidate_topk_blocks`` not ``None``, returns ``(indices, candidate_indices)``;
+        candidate_indices is contiguous [B, T, candidate_topk_blocks * index_block_size] INT32.
+
+    ``seqused_k`` and candidate outputs are reference-only; ``impl="fused"`` raises
+    ``NotImplementedError``.
 
     Fused backends support ``torch.compile(fullgraph=True)`` and CUDA Graph replay.
     Both support FP16/BF16 with T <= 2**20. Only the warpdrive CuTe scorer supports

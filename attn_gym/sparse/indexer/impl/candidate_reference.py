@@ -8,22 +8,28 @@ from .reference import _visible_bounds, score_and_select
 
 def _candidate_mask(candidate_indices, starts, ends, candidates):
     """Expand document-local candidate indices into a [B, T, S] mask."""
-    b, t, c = candidate_indices.shape
-    if c == 0 or candidates == 0:
-        return torch.zeros((b, t, candidates), dtype=torch.bool, device=candidate_indices.device)
-    idx = candidate_indices.to(torch.int64)
-    valid = (idx >= 0) & (idx < ends - starts)
-    mask = torch.zeros((b, t, candidates + 1), dtype=torch.bool, device=idx.device)
-    mask.scatter_(-1, torch.where(valid, idx + starts, candidates).flatten(2), True)
-    return mask[..., :candidates]
+    batch, queries, capacity = candidate_indices.shape
+    device = candidate_indices.device
+    if capacity == 0 or candidates == 0:
+        return torch.zeros((batch, queries, candidates), dtype=torch.bool, device=device)
+    indices = candidate_indices.to(torch.int64)
+    valid = (indices >= 0) & (indices < ends - starts)
+    global_positions = (indices + starts).clamp(0, candidates - 1)
+    counts = torch.zeros((batch, queries, candidates), dtype=torch.int32, device=device)
+    counts.scatter_add_(-1, global_positions.flatten(2), valid.flatten(2).to(torch.int32))
+    return counts > 0
+
+
+def _sort_and_pad(indices, topk, candidates):
+    """Sort selected document-local indices ascending and move -1 padding to the end."""
+    if indices.shape[-1] < topk:
+        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=-1)
+    ordered = indices.masked_fill(indices < 0, candidates).sort(dim=-1).values
+    return ordered.masked_fill(ordered >= candidates, -1).to(torch.int32)
 
 
 def launch(q, k, weights, candidate_indices, topk, cu_seqlens, cu_seqlens_k):
     """Score explicit candidate positions and return document-local Top-K indices."""
     starts, visible = _visible_bounds(q, k, False, 1, cu_seqlens, cu_seqlens_k, None)
     eligible = _candidate_mask(candidate_indices, starts, starts + visible, k.shape[1])
-    indices = score_and_select(q, k, weights, topk, eligible, starts)
-    if indices.shape[-1] < topk:
-        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=-1)
-    ordered = indices.masked_fill(indices < 0, k.shape[1]).sort(dim=-1).values
-    return ordered.masked_fill(ordered >= k.shape[1], -1).to(torch.int32)
+    return _sort_and_pad(score_and_select(q, k, weights, topk, eligible, starts), topk, k.shape[1])
