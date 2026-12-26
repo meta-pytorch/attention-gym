@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from attn_gym.sparse import AuxRequest, IndexerAux, lightning_indexer, sparse_lightning_indexer
+from attn_gym.sparse import IndexerAuxRequest, IndexerAux, lightning_indexer, sparse_lightning_indexer
 from attn_gym.testing.indexer import assert_indexer_selection, indexer_reference_scores, make_indexer_test_inputs
 
 
@@ -119,7 +119,9 @@ _sparse = partial(sparse_lightning_indexer, impl="reference")
 
 
 def _candidates(*args, **kwargs):
-    indices, aux = lightning_indexer(*args, impl="reference", return_aux=AuxRequest(candidate_indices=True), **kwargs)
+    indices, aux = lightning_indexer(
+        *args, impl="reference", return_aux=IndexerAuxRequest(candidate_indices=True), **kwargs
+    )
     return indices, aux.candidate_indices
 
 
@@ -252,12 +254,12 @@ def test_packed_seqused_compression_cap(causal, ratio, seqused, counts):
 def test_candidate_output_shape_and_default_return():
     q, k, w = _inputs(tokens=8, seed=12)
     assert isinstance(lightning_indexer(q, k, w, 3, causal=True, impl="reference"), torch.Tensor)
-    request = AuxRequest(candidate_indices=True)
+    request = IndexerAuxRequest(candidate_indices=True)
     indices, aux = _source(q, k, w, 3, candidate_topk_blocks=2, index_block_size=2, causal=True, return_aux=request)
     assert isinstance(aux, IndexerAux)
     assert indices.shape == (2, 8, 3) and aux.candidate_indices.shape == (2, 8, 4)
     assert indices.dtype == aux.candidate_indices.dtype == torch.int32
-    _, no_candidates = _source(q, k, w, 3, causal=True, return_aux=AuxRequest())
+    _, no_candidates = _source(q, k, w, 3, causal=True, return_aux=IndexerAuxRequest())
     assert no_candidates.candidate_indices is None
     zero = _candidates(q, k, w, 0, candidate_topk_blocks=2, index_block_size=2, causal=True)
     none = _candidates(q, k, w, 3, candidate_topk_blocks=0, index_block_size=2, causal=True)
@@ -283,8 +285,10 @@ def test_candidate_and_seqused_validation():
     check(ValueError, r"shape \[2\]", seqused_k=torch.full((3,), 8, dtype=torch.int32))
     check(TypeError, "dtype int32", seqused_k=torch.full((2,), 8, dtype=torch.int64))
     check(ValueError, "contiguous", seqused_k=torch.arange(4, dtype=torch.int32)[::2])
+    check(TypeError, "causal must be a bool", causal=None)
+    check(TypeError, "compress_ratio must be a Python int", compress_ratio=None)
     for kwargs in (
-        dict(candidate_topk_blocks=2, causal=True, return_aux=AuxRequest(candidate_indices=True)),
+        dict(candidate_topk_blocks=2, causal=True, return_aux=IndexerAuxRequest(candidate_indices=True)),
         dict(seqused_k=torch.full((2,), 8, dtype=torch.int32)),
     ):
         with pytest.raises(NotImplementedError):

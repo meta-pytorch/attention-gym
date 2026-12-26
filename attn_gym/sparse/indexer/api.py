@@ -6,7 +6,7 @@ from typing import Literal, NamedTuple, TypedDict, overload
 import torch
 from torch import Tensor
 
-from attn_gym.types import AuxRequest, Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
+from attn_gym.types import Impl, KernelOptionSpec, resolve_impl, validate_kernel_options
 
 from .ops import _indexer_op
 from .validation import (
@@ -37,6 +37,17 @@ class IndexerAux:
     candidate_indices: Tensor | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class IndexerAuxRequest:
+    """Specifies which optional outputs :func:`lightning_indexer` returns.
+
+    Attributes:
+        candidate_indices: If True, include visible candidate-block positions.
+    """
+
+    candidate_indices: bool = False
+
+
 class IndexerKernelOptions(TypedDict, total=False):
     """Fused ``lightning_indexer`` options, validated and then ignored by ``Impl.REFERENCE``."""
 
@@ -53,15 +64,13 @@ KERNEL_OPTION_SPEC: KernelOptionSpec = {
 }
 
 
-def _check_argument_types(
+def _check_operand_types(
     q: Tensor,
     k: Tensor,
     weights: Tensor,
     topk: int,
-    causal: bool | None = None,
-    compress_ratio: int | None = None,
-    cu_seqlens: Tensor | None = None,
-    cu_seqlens_k: Tensor | None = None,
+    cu_seqlens: Tensor | None,
+    cu_seqlens_k: Tensor | None,
     seqused_k: Tensor | None = None,
 ) -> None:
     """Check the Python types the operator schema would otherwise coerce or reject opaquely."""
@@ -71,9 +80,24 @@ def _check_argument_types(
             raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}.")
     if not isinstance(topk, int) or isinstance(topk, bool):
         raise TypeError(f"topk must be a Python int, got {type(topk).__name__}.")
-    if causal is not None and not isinstance(causal, bool):
+
+
+def _check_argument_types(
+    q: Tensor,
+    k: Tensor,
+    weights: Tensor,
+    topk: int,
+    causal: bool,
+    compress_ratio: int,
+    cu_seqlens: Tensor | None,
+    cu_seqlens_k: Tensor | None,
+    seqused_k: Tensor | None = None,
+) -> None:
+    """Check the Python types the operator schema would otherwise coerce or reject opaquely."""
+    _check_operand_types(q, k, weights, topk, cu_seqlens, cu_seqlens_k, seqused_k)
+    if not isinstance(causal, bool):
         raise TypeError(f"causal must be a bool, got {type(causal).__name__}.")
-    if compress_ratio is not None and (not isinstance(compress_ratio, int) or isinstance(compress_ratio, bool)):
+    if not isinstance(compress_ratio, int) or isinstance(compress_ratio, bool):
         raise TypeError(f"compress_ratio must be a Python int, got {type(compress_ratio).__name__}.")
 
 
@@ -115,7 +139,7 @@ def lightning_indexer(
     scales: tuple[Tensor, Tensor] | None = ...,
     impl: Impl | str = ...,
     kernel_options: IndexerKernelOptions | None = ...,
-    return_aux: AuxRequest = ...,
+    return_aux: IndexerAuxRequest = ...,
 ) -> tuple[Tensor, IndexerAux]: ...
 
 
@@ -135,7 +159,7 @@ def lightning_indexer(
     scales: tuple[Tensor, Tensor] | None = None,
     impl: Impl | str = Impl.FUSED,
     kernel_options: IndexerKernelOptions | None = None,
-    return_aux: AuxRequest | None = None,
+    return_aux: IndexerAuxRequest | None = None,
 ) -> Tensor | tuple[Tensor, IndexerAux]:
     """Return the Top-K candidate indices for every (batch, query) row.
 
@@ -148,7 +172,7 @@ def lightning_indexer(
         output[b, t, :]  = topk(score[b, t, :]).indices
 
     ``seqused_k`` takes raw token counts through the query rows' chunk end.
-    ``return_aux=AuxRequest(candidate_indices=True)`` also returns visible candidate
+    ``return_aux=IndexerAuxRequest(candidate_indices=True)`` also returns visible candidate
     positions.
 
     Args:
@@ -198,7 +222,7 @@ def lightning_indexer(
             chunks pass their end. Values are caller invariants. Reference only.
 
         candidate_topk_blocks: Non-negative candidate-block capacity, default 0.
-            Requires ``return_aux=AuxRequest(candidate_indices=True)`` when nonzero.
+            Requires ``return_aux=IndexerAuxRequest(candidate_indices=True)`` when nonzero.
             Blocks are scored by their maximum visible score; the newest visible block
             is pinned when ``causal=True`` and the best blocks expand to visible
             positions. Zero returns an empty candidate tensor when requested. Reference only.
@@ -229,7 +253,7 @@ def lightning_indexer(
             support this mode. Matching IDs requires identical queries, weights and transformed
             candidate keys on one GPU model and software stack.
 
-        return_aux: If None (default), return only ``indices``. With an ``AuxRequest``,
+        return_aux: If None (default), return only ``indices``. With an ``IndexerAuxRequest``,
             return ``(indices, IndexerAux)``; set ``candidate_indices=True`` to include
             contiguous INT32 ``[B, T, candidate_topk_blocks * index_block_size]``
             candidate positions with ``-1`` padding.
@@ -244,7 +268,7 @@ def lightning_indexer(
         indices; topk=0 returns an empty last dimension. Packed selection excludes other
         documents before top-k, not by filtering its result.
 
-        If ``return_aux`` is an ``AuxRequest``, returns ``(indices, IndexerAux)``;
+        If ``return_aux`` is an ``IndexerAuxRequest``, returns ``(indices, IndexerAux)``;
         ``aux.candidate_indices`` is None unless ``return_aux.candidate_indices`` is True.
 
     ``seqused_k`` and candidate outputs are reference-only; ``impl="fused"`` raises
@@ -283,7 +307,7 @@ def lightning_indexer(
     validate_candidate_config(candidate_topk_blocks, index_block_size)
     want_candidates = return_aux is not None and return_aux.candidate_indices
     if candidate_topk_blocks != 0 and not want_candidates:
-        raise ValueError("candidate_topk_blocks requires return_aux=AuxRequest(candidate_indices=True).")
+        raise ValueError("candidate_topk_blocks requires return_aux=IndexerAuxRequest(candidate_indices=True).")
     options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="lightning_indexer")
     # The reference honors the math, not the kernel options.
     batch_invariant = options["batch_invariant"] and selected_impl == Impl.FUSED
@@ -372,7 +396,7 @@ def sparse_lightning_indexer(
         ``-1`` padding; valid reference indices are ascending. Selection is nondifferentiable.
     """
     selected_impl = resolve_impl(impl)
-    _check_argument_types(q, k, weights, topk, cu_seqlens=cu_seqlens, cu_seqlens_k=cu_seqlens_k)
+    _check_operand_types(q, k, weights, topk, cu_seqlens, cu_seqlens_k)
     if not isinstance(candidate_indices, torch.Tensor):
         raise TypeError(f"candidate_indices must be a torch.Tensor, got {type(candidate_indices).__name__}.")
     check_candidate_indexer(q, k, weights, candidate_indices, topk, cu_seqlens, cu_seqlens_k)

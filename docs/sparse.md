@@ -197,12 +197,12 @@ Selection with NaN/Inf scores is unspecified and may differ across backends.
 `lightning_indexer` can return visible candidate positions for `sparse_lightning_indexer`:
 
 ```python
-from attn_gym.sparse import AuxRequest, lightning_indexer
+from attn_gym.sparse import IndexerAuxRequest, lightning_indexer
 
 indices, aux = lightning_indexer(
     q, k, weights, 512, candidate_topk_blocks=2048, index_block_size=8,
     causal=True, cu_seqlens=cu_seqlens, cu_seqlens_k=cu_seqlens_k, seqused_k=seqused_k,
-    return_aux=AuxRequest(candidate_indices=True),
+    return_aux=IndexerAuxRequest(candidate_indices=True),
     impl="reference",
 )
 candidate_indices = aux.candidate_indices
@@ -215,7 +215,7 @@ is pinned when `causal=True`, and the best blocks expand to their visible positi
 `aux.candidate_indices` (unique, ascending, `-1` padded; `causal=False` pins no block). The
 reference materializes `[B, T, S]` scores and candidate output; use for small inputs.
 
-`return_aux` controls whether auxiliary data is returned. `AuxRequest(candidate_indices=True)`
+`return_aux` controls whether auxiliary data is returned. `IndexerAuxRequest(candidate_indices=True)`
 requests candidate positions; with the default `candidate_topk_blocks=0`, the candidate tensor is
 empty. A nonzero `candidate_topk_blocks` requires that request.
 
