@@ -31,6 +31,13 @@ WAIT = "\tcp.async.bulk.wait_group.read 0;"
 # The warp index as CuTeDSL computes it, and each lane's index.
 WARP = "\tmov.u32 %r1, %tid.x;\n\tshr.u32 %r2, %r1, 5;\n\tshfl.sync.idx.b32 %r3, %r2, 0, 31, -1;"
 LANE = "\tmov.u32 %r3, %laneid;"
+# libNVVM in CuTeDSL 4.6 and 4.7 flattens the thread ID of a one-dimensional block.
+FLAT = (
+    "\tmov.u32 %r1, %tid.x;\n\tmov.u32 %r4, %tid.y;\n\tmov.u32 %r5, %tid.z;\n"
+    "\tmov.u32 %r6, %ntid.x;\n\tmov.u32 %r7, %ntid.y;\n"
+    "\tmad.lo.s32 %r8, %r7, %r5, %r4;\n\tmad.lo.s32 %r0, %r8, %r6, %r1;\n"
+    "\tshr.u32 %r2, %r0, 5;\n\tshfl.sync.idx.b32 %r3, %r2, 0, 31, -1;"
+)
 
 
 def _rules(*lines: str, block: str = "", end: str = "\tret;") -> list[str]:
@@ -90,7 +97,7 @@ def test_rules(lines, rules):
     assert _rules(*lines) == rules
 
 
-@pytest.mark.parametrize("who", [WARP, LANE], ids=["warp", "lane"])
+@pytest.mark.parametrize("who", [WARP, LANE, FLAT], ids=["warp", "lane", "flat"])
 def test_roles_are_checked_apart(who):
     """One role stores to shared memory and another issues a TMA store: no thread runs both, but
     a path through both branches does, which is what a kernel gets whose block is unknown or

@@ -655,6 +655,7 @@ def test_tmem_handoffs_raise_on_a_kernel_split_from_its_header(before):
         ("mov.u32 %r8, 1; { .reg .b32 %r<9>; mov.u32 %r8, 0; } setp.ne.u32 %p1, %r8, 0;", "@%p1", True),
         (".reg .b32 %laneid; mov.u32 %laneid, 99; setp.lt.u32 %p1, %laneid, 32;", "@!%p1", True),
         ("{ .reg .v4 .b32 %tid; mov.u32 %r8, %tid.x; } setp.lt.u32 %p1, %r8, 32;", "@!%p1", True),
+        (".reg .v4 .b32 %ntid; mov.u32 %r8, %ntid.x; setp.ne.u32 %p1, %r8, 32;", "@%p1", True),
         ("setp.lt.u32 %p1, %r9, 32;", "@%p1", True),  # not decided by the thread ID: both ways
     ],
 )
