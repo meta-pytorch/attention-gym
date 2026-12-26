@@ -7,12 +7,14 @@ it also shows check reports, opt-outs and the traced protocol.
 
 from __future__ import annotations
 
+import importlib
 import textwrap
 from dataclasses import dataclass
 from typing import Literal
 
 from attn_gym.warpdrive.channels import SIDES, Barriers, RoundRobin, Threads, Tma, Umma, Warps
 from attn_gym.warpdrive.fences import FenceStatus
+from attn_gym.warpdrive.named import TMEM_TEARDOWN_BARRIER_ID
 from attn_gym.warpdrive.ownership import OwnershipStatus
 from attn_gym.warpdrive.protocol import FenceSkip, OptOut
 from attn_gym.warpdrive.scheduling import _tile_grid, scheduler_role
@@ -83,7 +85,7 @@ def kernel_checks(kernel) -> KernelChecks:
     )
 
 
-def describe_kernel(kernel) -> str:
+def describe_kernel(kernel, *, ptx: str | None = None, sass: str | None = None) -> str:
     sections = [
         _header(kernel),
         _roles(kernel),
@@ -99,6 +101,22 @@ def describe_kernel(kernel) -> str:
         _fences(kernel),
         _protocol(kernel),
     ]
+    if kernel._ws_results.ready and ptx is None and sass is None:
+        sections.append("Code not checked here: pass PTX or SASS text to describe(ptx=..., sass=...).")
+    if ptx is not None:
+        # Like the graph renderers, keep the host-only checker out of kernel source keys.
+        checker = importlib.import_module(".ptx_check", __package__)
+        findings = checker.check_all(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
+        details = "\n".join(f"  {finding.describe()}" for finding in findings)
+        sections.append("PTX checks\n" + (details or "  No findings"))
+    if sass is not None:
+        count = sass.count("BRA.U.ANY")
+        sections.append(f"SASS checks\n  BRA.U.ANY occurrences: {count}")
+        if count:
+            sections.append(
+                "Performance warnings\n  Check for per-lane loops around MMA or TMA\n"
+                "  and use warp-uniform predicates such as me.warp == 0."
+            )
     return "\n\n".join(s for s in sections if s)
 
 

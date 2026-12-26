@@ -140,6 +140,31 @@ checks.aliases  # {("P", "S"): "no hazard found", ...}; ("X", "X") for a buffer 
 `"not checked yet"` means no report is available for that check, including after a trace
 fails before producing it.
 
+### Check PTX and SASS
+
+Pass either or both as **text** to `describe()`. For example, given dumps from the same build:
+
+```python
+from pathlib import Path
+from attn_gym.warpdrive.ptx_check import read_ptx
+
+print(op.describe(ptx=read_ptx("kernel.ptx"), sass=Path("kernel.sass").read_text()))
+```
+
+The **PTX checks** section reports synchronization, TMEM handoff, bulk copy and cluster
+arrival findings. These are conservative: `describe()` assumes no count-only exemptions.
+For a barrier known not to publish SMEM, such as FA4 backward's `dp` EMPTY, investigate with
+[`check_cluster_arrivals(ptx, count_only_offsets=...)`](dropping-down.md#raw-signals-across-ctas).
+
+**SASS checks** counts `BRA.U.ANY` occurrences in the disassembly
+(`nvdisasm -c kernel.cubin > kernel.sass`). A nonzero count adds **Performance warnings**.
+Inspect the loop body before
+attributing a slowdown to [per-lane execution](playbook.md#check-the-design-against-the-kernel).
+
+These checks run only on the text you pass, not on compile or cache lookup. The kernel
+neither saves the dumps nor verifies which build they came from. For fresh PTX, see
+`test/warpdrive/kernel_ptx.py`. The [SASS tool](testing.md#suites) dumps both for standard examples.
+
 ## Tracing backends
 
 ```python

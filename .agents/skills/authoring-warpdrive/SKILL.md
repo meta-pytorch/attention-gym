@@ -40,7 +40,9 @@ rejection it expects. They are not library error codes or an authoring checklist
 
 ## Establish the protocol before implementing
 
-State the input/output contract, numerical reference and supported shapes. For each work
+State the input/output contract, numerical reference and supported shapes. Use the
+[design and optimization playbook](../../../docs/warpdrive/playbook.md) to count waves for
+candidate tiles and compare what a unit could reuse across items. For each work
 item, record which CTA/cluster owns the result, the roles and their warps, and each channel's
 producer, consumers, epoch count and storage lifetime. A short diagram or table is enough.
 Include feedback edges: identify the initial available value or capacity that allows progress.
@@ -82,10 +84,9 @@ Follow the guide's lifecycle, prologue and launch sections. In particular:
   [launch-path spellings](../../../docs/developers/host-overhead.md#write-a-launch-path): `select(0, 0)` views,
   the device guards in `attn_gym/_backends/device.py` and no caching on tensors. A backward launcher
   needs `initialized_cuda_device`.
-- A cluster kernel whose only cross-CTA accesses are its channels' own sets
-  `exit_release = False` on its class, which avoids a GPU-wide memory barrier at exit. Keep the
-  default for raw remote accesses you have not checked
-  ([relax the exit barrier](../../../docs/warpdrive/clusters.md#relax-the-exit-barrier)).
+- For short cluster kernels, consider `exit_release = False` to avoid a GPU-wide memory barrier.
+  Keep the default unless the [three exit conditions](../../../docs/warpdrive/clusters.md#relax-the-exit-barrier)
+  hold, including for any raw remote accesses.
 - For raw synchronization, overrides or opt-outs, explain the exact ordering supplied instead.
   Never suppress a check just to obtain a successful compile. Inspect unverified TMA/alias
   sites rather than interpreting silence as proof.
@@ -114,6 +115,11 @@ supported empty/ragged work, multiple persistent items, repeated launches, and t
 schedule/cluster variants. For newly introduced async or alias lifetimes, add targeted
 ordering tests and appropriate sanitizer checks. Don't run long campaigns merely because the
 maintainer catalog lists them; follow the repository's scope and authorization rules.
+
+[Check the design](../../../docs/warpdrive/playbook.md#check-the-design-against-the-kernel)
+against `op.describe()` before and after compilation. Change inputs between dependent launches.
+[Pass fresh PTX and SASS](../../../docs/warpdrive/tracing.md#check-ptx-and-sass) to `describe()`
+for synchronization findings and possible `BRA.U.ANY` loops around MMA or TMA.
 
 Establish correctness before benchmarking. The example `bench_*.py` scripts next to each
 kernel show the interleaved CUDA-graph timing pattern; [tracing](../../../docs/warpdrive/tracing.md)

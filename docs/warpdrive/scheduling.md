@@ -548,10 +548,14 @@ Use `single_item()` instead of reading `blockIdx` yourself:
 @role(warps=range(4), regs=160, raw=True)
 @cute.jit
 def epilogue(self, params, *, tmem: Tmem):
-    valid, (m, n, _) = self.work.single_item()
-    if valid:
+    work = self.work.single_item()
+    if work.valid:
+        m, n, _ = work.item
         ...
 ```
+
+You can also unpack `valid, item = self.work.single_item()`. The first field is a predicate,
+not a block index. The second is the result of your mapping's `unpack`.
 
 It handles the fallback grid, clusters, mappings, readiness and dropped items like a managed
 cursor. Call it after `begin_roles()`, only with a nonpersistent local schedule such as

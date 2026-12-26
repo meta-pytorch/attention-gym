@@ -54,7 +54,8 @@ Before choosing a schedule, answer the same questions for your operation:
 - Which inputs and reduction steps produce it?
 - Do all roles agree on those steps?
 
-Start with `OneShot()` unless the algorithm needs persistence. The
+[Count waves and compare ownership](playbook.md) before settling on a tile. Use
+`OneShot()` as a baseline for independent tiles. The
 [persistent GEMM](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/warpdrive/examples/persistent_gemm.py) shows roles reused across items, CTA pairs
 and alternate schedules, with an ABI that supports changing the schedule.
 
@@ -211,7 +212,7 @@ A kernel whose warps all run the same loop still uses warpdrive: declare one rol
 warp and no channels. The layer then supplies the constructor-keyed compile, `describe()`, the
 work stream and SMEM declared in `smem_plan`; it adds no producer or consumer you don't need.
 [`StateChain`](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/linear/_delta_rule/warpdrive/piece_chain.py)
-is the reference: four (or eight) warps walk a recurrence with `cp.async` staging and
+is one example: four (or eight) warps walk a recurrence with `cp.async` staging and
 `mma.sync` math, all raw. The skeleton:
 
 ```python

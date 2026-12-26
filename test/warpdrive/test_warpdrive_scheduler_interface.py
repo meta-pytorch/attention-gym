@@ -419,9 +419,9 @@ class RawItemToy(StreamToy):
     @role(warps=range(1, 3), raw=True)
     @cute.jit
     def b(self, ctx):
-        valid, item = self.work.single_item()
-        if valid and cute.arch.lane_idx() == 0 and cute.arch.warp_idx() == 1:
-            _hit(1, item, ctx)
+        work = self.work.single_item()
+        if work.valid and cute.arch.lane_idx() == 0 and cute.arch.warp_idx() == 1:
+            _hit(1, work.item, ctx)
 
     @cute.kernel
     def kernel(self, hits: cute.Tensor, em: Int32, en: Int32, bound):

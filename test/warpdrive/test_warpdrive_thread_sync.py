@@ -45,7 +45,7 @@ from attn_gym.warpdrive.protocol import ProtocolError, fence_skip, teardown_skip
 from attn_gym.warpdrive.ptx_check import (
     TMEM_DRAIN_TAG,
     UNCHECKED_COPY_DRAIN_FILE,
-    check_bulk_copies,
+    check_all,
     check_cluster_arrivals,
     check_tcgen05_sync,
     check_tmem_handoffs,
@@ -765,9 +765,20 @@ def compile_toy(op):
 def _ptx_findings(build, op, tmp_path, *, count_only_offsets=()):
     """Checker findings in the PTX of an uncached compile of ``op``."""
     text = compile_ptx(tmp_path, build, op)
-    sync = check_tcgen05_sync(text, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
-    sync += check_tmem_handoffs(text)
-    return text, sync + check_bulk_copies(text) + check_cluster_arrivals(text, count_only_offsets=count_only_offsets)
+    return text, check_all(text, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID, count_only_offsets=count_only_offsets)
+
+
+def test_describe_checks_supplied_code_only():
+    op = SyncToy()
+    plain = op.describe()
+    text = op.describe(ptx=_entry(LD + ARRIVE), sass="/*0200*/ @P0 BRA.U.ANY .L_loop;")
+    assert "mbarrier arrive before this thread's tcgen05.ld/st completed" in text
+    assert "Performance warnings" in text and "BRA.U.ANY occurrences: 1" in text
+    clean = op.describe(sass="/*0100*/ R2UR.BROADCAST UR4, R5;")
+    assert "Performance warnings" not in clean and "BRA.U.ANY occurrences: 0" in clean
+    assert op.describe() == plain
+    with pytest.raises(ValueError, match="text"):
+        op.describe(format="html", sass="BRA.U.ANY .L_loop;")
 
 
 def test_toy_hands_tmem_back_and_forth(requires_blackwell):

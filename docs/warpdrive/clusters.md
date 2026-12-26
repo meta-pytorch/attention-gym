@@ -100,16 +100,15 @@ The layer then drains every cross-CTA channel with a tail, so that each CTA wait
 sent to it. The option affects clusters only: a single CTA has no exit barrier and ignores it, so a
 kernel that supports both can always set it. [Persistent GEMM](examples.md) does.
 
-Set it when both hold, and keep the default if you are not sure:
+Set it when all three hold, and keep the default if you are not sure:
 
 - The kernel's own remote accesses complete before the roles of the CTA they target return. These
   are raw arrivals, asynchronous copies, and loads, stores or atomics through `mapa`. The layer
   does not see them. A kernel whose only cross-CTA traffic is its channels has none.
 - No code after `run_roles` relies on the barrier to order memory. For example, a role that stores
   into a peer's shared memory for the peer to read after `run_roles` needs the release.
-
-Every filled stage of those channels must be released, or the tail hangs; `retire()` raises as on
-other tailed channels. `describe()` marks each channel that has a tail.
+- Consumers release every filled stage on the cross-CTA channels the layer drains, or the tail
+  hangs. `retire()` raises as on other tailed channels. `describe()` marks each channel that has a tail.
 
 ## Larger clusters
 

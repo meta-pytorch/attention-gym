@@ -81,6 +81,7 @@ nav:
   - warpdrive:
       - warpdrive/index.md
       - Write a kernel: warpdrive/writing-kernels.md
+      - Design and optimize: warpdrive/playbook.md
       - Safety contract: warpdrive/guarantees.md
       - Roles: warpdrive/roles.md
       - Scheduling: warpdrive/scheduling.md
