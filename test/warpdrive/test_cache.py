@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import weakref
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
@@ -30,6 +31,7 @@ from attn_gym.testing.compile_cache import (
     record_worker_compiles,
 )
 from attn_gym.warpdrive.cache import _key as cute_key
+from attn_gym.warpdrive.cache import _location as cute_location
 from attn_gym.warpdrive.cache import compile as cute_compile
 from attn_gym.warpdrive.cache import (
     compile_many,
@@ -42,6 +44,13 @@ from attn_gym.warpdrive.cache import target as cute_target
 
 # The compile target is process-wide state; every test starts and ends without one.
 pytestmark = pytest.mark.usefixtures("reset_compile_target")
+
+
+@pytest.fixture(autouse=True)
+def _private_cache_directory(tmp_path_factory, monkeypatch) -> None:
+    """Computing a key stores import scans, so no test may use the caller's cache directory."""
+    monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(tmp_path_factory.mktemp("cache")))
+
 
 _HANG_ENV = "ATTN_GYM_TEST_CUTE_HANG"
 
@@ -770,7 +779,7 @@ def test_compile_many_forks_parallel_workers_once_per_cold_variant(tmp_path, mon
     configs = tuple(CompileConfig(str(index), float(index + 1)) for index in range(2))
     log_path = record_worker_compiles(tmp_path, monkeypatch, concurrent=len(configs))
     monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(tmp_path / "environment-cache"))
-    monkeypatch.setattr(cute_cache, "_cache_path", None)  # restored after the test
+    monkeypatch.setattr(cute_location, "_cache_path", None)  # restored after the test
     cute_cache.set_cache_path(cache_directory)
     monkeypatch.delenv("CUTE_DSL_NO_CACHE", raising=False)
     monkeypatch.setattr(cute_cache, "_load_compiled", load_fake_compiled)
@@ -828,7 +837,7 @@ def driver_cache(tmp_path, monkeypatch) -> cute_target.CompileTarget:
     for."""
     pytest.importorskip("cutlass")
     pytest.importorskip("tvm_ffi")
-    monkeypatch.setattr(cute_cache, "_cache_path", None)  # restored after the test
+    monkeypatch.setattr(cute_location, "_cache_path", None)  # restored after the test
     cute_cache.set_cache_path(tmp_path / "cache")
     monkeypatch.delenv("CUTE_DSL_NO_CACHE", raising=False)
     return cute_target.CompileTarget(device_type="cuda", capability=(10, 0), name="test-gpu", sm_count=100)
@@ -1161,7 +1170,7 @@ def test_package_run_as_main_hashes_its_own_and_warpdrive_sources(tmp_path: Path
     cache.mkdir(parents=True)
     for package in (cache, cache.parent, cache.parent.parent):
         (package / "__init__.py").touch()
-    for name in ("_key.py", "target.py"):
+    for name in ("_key.py", "_location.py", "target.py"):
         shutil.copyfile(Path(cute_key.__file__).with_name(name), cache / name)
 
     checkout = tmp_path / "a"
@@ -1204,6 +1213,54 @@ def test_package_run_as_main_hashes_its_own_and_warpdrive_sources(tmp_path: Path
     with (cache / "target.py").open("a") as source:
         source.write("\n# edited compiler dependency\n")
     assert digest() != new_tile, "missed warpdrive behind the model helper"
+
+
+def test_import_scans_are_reused_by_content(isolated_cache, tmp_path, monkeypatch):
+    """A later process reads a file's scan from disk, and a scan never outlives the content,
+    the package, the scanner or the intact entry it came from."""
+    source = tmp_path / "kernel.py"
+    source.write_text("import pkg.a\nfrom . import b\n")
+    scans = []
+    scan = cute_key._scan_imports
+    monkeypatch.setattr(cute_key, "_scan_imports", lambda *args: scans.append(args) or scan(*args))
+
+    def names(package: str = "pkg") -> frozenset[str]:
+        cute_key._imported_names.cache_clear()  # as in a new process
+        return cute_key._imported_names(source, package)
+
+    first = names()
+    assert first == {"pkg.a", "pkg", "pkg.b"} and names() == first and len(scans) == 1
+    assert "other.b" in names("other") and len(scans) == 2
+
+    source.write_text("import pkg.c\n")
+    assert names() == {"pkg.c"} and len(scans) == 3
+    for entry in (isolated_cache / "imports").iterdir():
+        entry.write_bytes(entry.read_bytes()[:-1])
+    assert names() == {"pkg.c"} and len(scans) == 4
+    monkeypatch.setattr(cute_key, "_SCANNER_DIGEST", b"another scanner")
+    assert names() == {"pkg.c"} and len(scans) == 5
+
+    monkeypatch.setenv("CUTE_DSL_NO_CACHE", "1")
+    assert names() == {"pkg.c"} and len(scans) == 6  # did not read the entry
+    source.write_text("import pkg.d\n")
+    assert names() == {"pkg.d"} and len(scans) == 7
+    monkeypatch.delenv("CUTE_DSL_NO_CACHE")
+    assert names() == {"pkg.d"} and len(scans) == 8  # nor did it write one
+    monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(source))  # a file: nothing can be stored under it
+    assert names() == {"pkg.d"} and len(scans) == 9
+
+
+def test_key_module_imports_from_a_zip(tmp_path):
+    """Importing attn_gym imports the key module, so it must not need its source as a file."""
+    cache = Path(cute_key.__file__).parent
+    with zipfile.ZipFile(tmp_path / "package.zip", "w") as package:
+        for directory in ("attn_gym", "attn_gym/warpdrive", "attn_gym/warpdrive/cache"):
+            package.writestr(f"{directory}/__init__.py", "")
+        for name in ("_key.py", "_location.py", "target.py"):
+            package.write(cache / name, f"attn_gym/warpdrive/cache/{name}")
+    script = "from attn_gym.warpdrive.cache import _key; assert '.zip' in _key.__file__"
+    environment = {**os.environ, "PYTHONPATH": str(tmp_path / "package.zip")}
+    subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env=environment, check=True, timeout=30)
 
 
 def test_module_source_digest_follows_the_module_closure(synthetic_package):

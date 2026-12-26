@@ -35,6 +35,7 @@ import torch
 from ._key import make_key as _make_key
 from ._key import make_runtime_key as _make_runtime_key
 from ._key import source_fingerprint as _source_fingerprint
+from ._location import atomic_writer, cache_enabled, get_cache_path, set_cache_path  # noqa: F401 (re-exported)
 from .target import CompileTarget, get_compile_target
 
 if TYPE_CHECKING:
@@ -145,33 +146,6 @@ class _FileLock:
             self.fd = -1
 
 
-_cache_path: Path | None = None
-
-
-def set_cache_path(path: str | os.PathLike[str] | None) -> None:
-    """Store persistent artifacts under ``path``; ``None`` restores the environment default."""
-    global _cache_path
-    _cache_path = None if path is None else Path(path).expanduser()
-
-
-def get_cache_path() -> Path:
-    """Return the root directory used for persistent CuTeDSL artifacts."""
-    if _cache_path is not None:
-        return _cache_path
-    configured = os.getenv("WARPDRIVE_CACHE_DIR")
-    if configured:
-        return Path(configured).expanduser()
-    xdg_cache = os.getenv("XDG_CACHE_HOME")
-    cache_home = Path(xdg_cache).expanduser() if xdg_cache else Path.home() / ".cache"
-    return cache_home / "warpdrive"
-
-
-def cache_enabled() -> bool:
-    """False when ``CUTE_DSL_NO_CACHE`` is set to anything but 0/false/no/off (any case)."""
-    value = os.getenv("CUTE_DSL_NO_CACHE")
-    return value is None or value.lower() in {"0", "false", "no", "off"}
-
-
 def _cache_entry(
     fn: Callable[..., Any],
     args: tuple[Any, ...],
@@ -250,16 +224,10 @@ def _restore_traces(holders: list[Any], records: tuple[Any, ...] | None) -> None
 
 def _publish_records(records: tuple[Any, ...], destination: Path) -> None:
     """Atomically publish an entry's trace records; callers do so before its object file."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{destination.stem}.", suffix=".tmp.trace", dir=destination.parent)
-    try:
-        with os.fdopen(fd, "wb") as artifact:
-            pickle.dump(records, artifact, protocol=pickle.HIGHEST_PROTOCOL)
-            artifact.flush()
-            os.fsync(artifact.fileno())
-        os.replace(temporary_name, destination)
-    finally:
-        Path(temporary_name).unlink(missing_ok=True)
+    with atomic_writer(destination) as artifact:
+        pickle.dump(records, artifact, protocol=pickle.HIGHEST_PROTOCOL)
+        artifact.flush()
+        os.fsync(artifact.fileno())
 
 
 def _load_records(path: Path) -> tuple[Any, ...] | None:
@@ -384,7 +352,8 @@ def jit_cache(
     and a fork remove this function's entries from the memos of all live arguments.
 
     Args:
-        persistent: False keeps only the process-local cache.
+        persistent: False keeps this function's kernels out of the disk cache. The import scans
+            behind their keys are still stored there.
         lock_timeout: Seconds to wait for another process's lock on an entry before compiling
             without the disk cache. ``precompile`` raises ``CacheLockError`` instead, and
             its base ``CacheStorageError`` for any failure to lock or write the entry.

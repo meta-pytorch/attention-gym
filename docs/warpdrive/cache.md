@@ -174,6 +174,9 @@ A **cache key** identifies a compiled variant. The disk key accounts for:
   Unrelated files and imports from other packages are not part of this source scan. A standalone
   script has no package of its own; its source and its `attn_gym` imports still count.
 
+Finding those imports means parsing every file, so the cache keeps each file's list of imports under
+`imports/`, named by a hash of the file's content.
+
 Changing one of these inputs produces a different disk key, so the next process builds or
 loads the corresponding variant. This is not live source reloading: source fingerprints are
 cached within a process. Restart the process after editing source.
