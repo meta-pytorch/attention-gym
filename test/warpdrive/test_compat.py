@@ -88,11 +88,12 @@ def test_import_selects_only_available_api(monkeypatch, installed: str):
     from cutlass import cute
 
     arch, divisor, arrive, store, ptx = (object() for _ in range(5))
-    monkeypatch.setattr(cute.arch, "inline_ptx", ptx)  # every version has one; only 4.8's is used
+    # Every version has these two; compat uses only 4.8's.
+    monkeypatch.setattr(cute.arch, "inline_ptx", ptx)
+    monkeypatch.setattr(cute.arch, "mbarrier_arrive", arrive)
     if Version(installed) >= Version("4.7"):
         monkeypatch.setattr(cutlass.base_dsl, "Arch", arch, raising=False)
         monkeypatch.setattr(cute, "FastDivmodDivisorV2", divisor, raising=False)
-        monkeypatch.setattr(cute.arch, "mbarrier_arrive", arrive, raising=False)
     else:
         arch_module = types.ModuleType("cutlass.base_dsl.arch")
         arch_module.Arch = arch
@@ -109,7 +110,7 @@ def test_import_selects_only_available_api(monkeypatch, installed: str):
     spec.loader.exec_module(selected)
     assert selected.Arch is arch
     assert selected.FastDivmodDivisor is divisor
-    assert (selected._mbarrier_arrive is arrive) == (Version(installed) >= Version("4.7"))
+    assert (selected._mbarrier_arrive is arrive) == modern
     assert (selected.store_async_dsmem is store) == modern
     assert (selected.inline_ptx is ptx) == modern
     assert selected.NATIVE_MULTI_ADVANCE == modern
