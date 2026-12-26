@@ -20,8 +20,8 @@ import cutlass
 from cutlass import cute
 from probe_kernels import probe_kernel
 
+from attn_gym.testing.warpdrive import alias_section, status
 from attn_gym.testing.warpdrive import raises_protocol as _raises_protocol
-from attn_gym.testing.warpdrive import status
 from attn_gym.warpdrive import (
     Consumer,
     CtaPair,
@@ -371,10 +371,23 @@ def test_decode_ptx_handoffs(requires_blackwell, decode, tmp_path, kernel, tile_
 
     with warnings.catch_warnings(), capture_ptx(tmp_path) as out:
         warnings.simplefilter("ignore")
-        decode.compile_decode.__wrapped__(getattr(decode, kernel)(tile_hq))
+        op = getattr(decode, kernel)(tile_hq)
+        decode.compile_decode.__wrapped__(op)
+    assert ("O", "K") in op.checks().aliases
+    assert "acquires K without annotating" not in alias_section(op)
     (path,) = out.glob("*.ptx")
     findings = check_tmem_handoffs(read_ptx(path))
     assert not findings, "\n".join(f.describe() for f in findings)
+
+
+@pytest.mark.parametrize("kernel", ["SwapABDecode", "SharedKVDecode"])
+def test_decode_epi_requires_proxy_fence(requires_blackwell, decode, kernel):
+    """Correction writes O through the generic proxy before q_store reads it with TMA."""
+    op = getattr(decode, kernel)(8, alias_check="strict")
+    assert op.epi.commit_fence == ("smem_async",)
+    op.epi.commit_fence = ()
+    with pytest.raises(ProtocolError, match="epi commit_fence none  missing fence"):
+        decode.compile_decode.__wrapped__(op)
 
 
 def reference_partials(q, k, v, splits, used, counts, tile_n=256):
