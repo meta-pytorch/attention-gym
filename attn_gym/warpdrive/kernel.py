@@ -1361,10 +1361,14 @@ class WarpSpecialized(metaclass=_KernelType):
     def num_threads(self) -> int:
         return self.num_warps * WARP_SIZE
 
-    def describe(self, format: str = "text") -> str:
+    def describe(self, format: str = "text", *, ptx: str | None = None, sass: str | None = None) -> str:
         """Plain-text summary of what the layer derived (``describe.py``): roles and register
         budgets, channels (per-CTA arrival counts, TMA bytes, masks, overrides, TMA check
         status), streams and TMEM; after a compile, also check opt-outs and the traced protocol.
+
+        For text output, pass PTX or disassembled SASS as strings to check synchronization
+        or flag possible per-lane loops. Supply the matching build: no code is captured or
+        retained by the kernel.
 
         ``format="mermaid"`` or ``"dot"`` draws the declarations as a graph
         (``describe_graph.py``): roles as nodes, channels as producer -> consumer edges,
@@ -1372,7 +1376,9 @@ class WarpSpecialized(metaclass=_KernelType):
         page with an inspector for the selected role or channel (``describe_html.py``)."""
         self._collect()
         if format == "text":
-            return describe_kernel(self)
+            return describe_kernel(self, ptx=ptx, sass=sass)
+        if ptx is not None or sass is not None:
+            raise ValueError("PTX and SASS diagnostics require text output")
         # Host-only renderers. Importing them at call time by relative name keeps them out of
         # every kernel's compile key, which hashes the modules a kernel imports
         # (docs/warpdrive/cache.md, "Make source dependencies visible").

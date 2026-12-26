@@ -1317,6 +1317,15 @@ def check_tmem_handoffs(ptx: str) -> list[Finding]:
     return [f for f in found if f.rule == "tmem-drain"] + stale
 
 
+def check_all(ptx: str, *, teardown_barrier: int, count_only_offsets: Collection[int] = ()) -> list[Finding]:
+    """Run the synchronization, TMEM handoff, bulk copy and cluster arrival checks."""
+    findings = check_tcgen05_sync(ptx, teardown_barrier=teardown_barrier)
+    findings.extend(check_tmem_handoffs(ptx))
+    findings.extend(check_bulk_copies(ptx))
+    findings.extend(check_cluster_arrivals(ptx, count_only_offsets=count_only_offsets))
+    return findings
+
+
 @contextmanager
 def capture_ptx(directory: Path | str) -> Iterator[Path]:
     """Dump the PTX of every CuTeDSL compile inside the block into ``directory`` (created),

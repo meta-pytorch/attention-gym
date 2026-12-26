@@ -118,7 +118,8 @@ maintainer catalog lists them; follow the repository's scope and authorization r
 
 [Check the design](../../../docs/warpdrive/playbook.md#check-the-design-against-the-kernel)
 against `op.describe()` before and after compilation. Change inputs between dependent launches.
-For unexplained slowdowns, inspect SASS for `BRA.U.ANY` loops around MMA or TMA before tuning.
+[Pass fresh PTX and SASS](../../../docs/warpdrive/tracing.md#check-ptx-and-sass) to `describe()`
+for synchronization findings and possible `BRA.U.ANY` loops around MMA or TMA.
 
 Establish correctness before benchmarking. The example `bench_*.py` scripts next to each
 kernel show the interleaved CUDA-graph timing pattern; [tracing](../../../docs/warpdrive/tracing.md)

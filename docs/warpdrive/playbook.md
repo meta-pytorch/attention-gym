@@ -71,12 +71,10 @@ especially if you also have raw remote accesses.
    in `Gemm.epilogue`, `partition_S` describes the TMEM source. Size the registers from the
    **destination** subtile (`partition_D`). For a store the registers are the source.
 2. **Check what ran.** Follow the [testing tiers](testing.md#every-new-or-ported-kernel):
-   separate checked builds from fresh production PTX (see `test/warpdrive/kernel_ptx.py`).
-   Run `cutracer lint` and the applicable `ptx_check` functions: `check_tcgen05_sync` and
-   `check_tmem_handoffs` for TMEM, `check_bulk_copies` for bulk stores, `check_cluster_arrivals`
-   for relaxed cluster arrivals. For changed async handoffs, inspect `cutracer races-coverage`
-   after `cutracer races-run`:
-   did the boundary case dispatch the variant you timed?
+   separate checked builds from fresh production PTX. Run `cutracer lint` and pass the PTX
+   to [`op.describe(ptx=ptx, sass=sass)`](tracing.md#check-ptx-and-sass) for the `ptx_check`
+   findings and optional SASS warnings. For changed async handoffs, verify the boundary case
+   dispatches the variant you timed, then inspect `cutracer races-coverage` after `cutracer races-run`.
 3. **Change inputs between back-to-back launches.** In an experimental two-kernel
    grouped GEMM with programmatic dependent launch (not the example in this repository),
    identical inputs hid wrong results. In the setup kernel, calling

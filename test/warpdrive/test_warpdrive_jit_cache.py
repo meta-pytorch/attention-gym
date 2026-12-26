@@ -404,6 +404,7 @@ HOST_ONLY = (
     "describe_html.py",
     "html_page.py",
     "pipeline_plan.py",
+    "ptx_check.py",
     "schedule_html.py",
     "trace_session.py",
     "examples/schedule_views.py",
