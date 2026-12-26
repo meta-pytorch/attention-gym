@@ -24,6 +24,7 @@ Requires `nvidia-cutlass-dsl` 4.6.2 through 4.8 (tested on 4.6, 4.7 and 4.8; 4.9
 **Start with [Write a kernel](writing-kernels.md):** run the complete GEMM, define a work
 item, connect the roles, and validate the handoffs. The [safety contract](guarantees.md) explains
 what warpdrive handles and what you must establish. You can still compile busted kernels, but its harder.
+[Design and optimize](playbook.md) compares schedules and shows how to investigate a slow kernel.
 We also got a skill boss: [authoring skill](https://github.com/meta-pytorch/attention-gym/blob/main/.agents/skills/authoring-warpdrive/SKILL.md).
 
 **For the vocabulary,** see [channels](channels.md#stages-and-phases). The
