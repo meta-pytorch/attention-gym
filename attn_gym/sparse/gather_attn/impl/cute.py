@@ -89,7 +89,6 @@ def _fa4_available(with_sink: bool, *, padded_heads: bool = False) -> bool:
     return True
 
 
-@torch.compiler.assume_constant_result
 def _environment_supported(device: torch.device, with_sink: bool, padded_heads: bool) -> bool:
     """Device and installed FA4 capabilities are stable for the lifetime of a compiled graph.
 
@@ -98,6 +97,11 @@ def _environment_supported(device: torch.device, with_sink: bool, padded_heads: 
     if not device_runs_sm100_kernels(device):
         return False
     return _fa4_available(with_sink, padded_heads=padded_heads)
+
+
+# What torch.compiler.assume_constant_result sets. Calling it here would load torch._dynamo during
+# ``import attn_gym``.
+_environment_supported._dynamo_marked_constant = True
 
 
 def is_supported(query, attention_sink, share_kv, query_rope) -> bool:
