@@ -1,6 +1,6 @@
 """Public weighted-ReLU Top-K selection and backend-independent validation."""
 
-from typing import Literal, NamedTuple, TypedDict
+from typing import Literal, NamedTuple, TypedDict, overload
 
 import torch
 from torch import Tensor
@@ -56,6 +56,46 @@ def _check_argument_types(
         raise TypeError(f"causal must be a bool, got {type(causal).__name__}.")
     if not isinstance(compress_ratio, int) or isinstance(compress_ratio, bool):
         raise TypeError(f"compress_ratio must be a Python int, got {type(compress_ratio).__name__}.")
+
+
+@overload
+def lightning_indexer(
+    q: Tensor,
+    k: Tensor,
+    weights: Tensor,
+    topk: int,
+    *,
+    causal: bool = ...,
+    compress_ratio: int = ...,
+    cu_seqlens: Tensor | None = ...,
+    cu_seqlens_k: Tensor | None = ...,
+    seqused_k: Tensor | None = ...,
+    candidate_topk_blocks: None = ...,
+    index_block_size: int = ...,
+    scales: tuple[Tensor, Tensor] | None = ...,
+    impl: Impl | str = ...,
+    kernel_options: IndexerKernelOptions | None = ...,
+) -> Tensor: ...
+
+
+@overload
+def lightning_indexer(
+    q: Tensor,
+    k: Tensor,
+    weights: Tensor,
+    topk: int,
+    *,
+    causal: bool = ...,
+    compress_ratio: int = ...,
+    cu_seqlens: Tensor | None = ...,
+    cu_seqlens_k: Tensor | None = ...,
+    seqused_k: Tensor | None = ...,
+    candidate_topk_blocks: int,
+    index_block_size: int = ...,
+    scales: tuple[Tensor, Tensor] | None = ...,
+    impl: Impl | str = ...,
+    kernel_options: IndexerKernelOptions | None = ...,
+) -> tuple[Tensor, Tensor]: ...
 
 
 def lightning_indexer(
