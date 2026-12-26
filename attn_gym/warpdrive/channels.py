@@ -286,8 +286,8 @@ class Channel:
     suspend-time hint, which ptxas lowers to a ``NANOSLEEP.SYNCS`` fallback; ``"spin"`` retries
     a hint-less ``try_wait`` (the C++ ``ClusterBarrier::wait`` loop). Spinning can shorten a
     serial handoff chain whose waits are usually satisfied quickly, but it competes for issue
-    slots with co-resident warps, so measure per channel. Probes, tails and named channels are
-    unaffected.
+    slots with co-resident warps, so measure per channel. Probes and named channels are
+    unaffected; producer tails always spin.
 
     ``external``: ``"producer"`` or ``"consumer"`` when raw code (a raw role, or kernel code)
     drives that side through ``WarpSpecialized.barrier_ptr``. No role binds that side, so
@@ -1964,16 +1964,18 @@ class ProducerEnd(_End):
         self._trace.record(self._chan.name, "tail", None)
         n = self._chan.n
         scope = self._wait_scope()
+        # Spin whatever the channel's wait mode: ptxas can otherwise take the phase left by the role's
+        # loop as lane-varying, and wrap other roles' TMA and MMA instructions in loops over lanes.
         with wait_range(self._trace, f"{self._chan.name}.tail"):
             if self._chan.fixed:
                 # Only slots this end acquired: another instance's slot keeps its own parity.
                 for j in sorted(self._rec.steps):
-                    mbarrier_wait(self._empty(j), (self._state >> j) & 1, scope=scope)
+                    _spin_wait(self._empty(j), (self._state >> j) & 1, scope)
             else:
                 st = self._state.clone()
                 # Only drain this producer's stages, even when another producer ends earlier.
                 for _ in range(n // self._stride):
-                    mbarrier_wait(self._empty(st.index), st.phase, scope=scope)
+                    _spin_wait(self._empty(st.index), st.phase, scope)
                     advance_state(st, self._stride)
         after_sync(self._trace, skip)
 

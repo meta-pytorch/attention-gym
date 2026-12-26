@@ -240,7 +240,8 @@ on that unchanged barrier pointer, or another participant can spin-wait on the s
 family on its way to teardown. A restricted commit that signals only MMA operand reads does
 not track a copy. For a peer the wait must start at parity zero on forward control-flow paths: a producer can
 acquire an initially EMPTY stage (parity one) *before* the copy, then return without a tail.
-It recognizes PTX parity wait/test spin loops, not mere probes. It follows loops without a
+It recognizes PTX parity wait/test spin loops, not mere probes. It does not recognize the peeled loop
+of `wait="spin"` channels and producer tails, so it can report a handoff that such a wait completes. It follows loops without a
 chosen trip count and remembers repeated guard predicates until redefinition. It uses the thread-ID analysis described under [bulk copies](#hand-written-tma-stores)
 to identify separate participants.
 

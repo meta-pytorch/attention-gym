@@ -161,6 +161,10 @@ Predicate the data access, not the handoff. For a ragged output, every epilogue 
 and releases its handle; only in-bounds lanes store. Otherwise the barrier may wait forever
 for the lanes you excluded.
 
+To run code on one warp, prefer `if me.warp == 0:` to `if me.tid < 32:`: `me.warp` is warp-uniform by
+construction. Where ptxas takes a TMA or MMA operand as lane-varying, it wraps the instruction in a
+loop over lanes. In the kernel's SASS (`nvdisasm -c`), such a loop ends in `BRA.U.ANY`.
+
 Follow the [lifetime rule](guarantees.md#lifetimes). Use explicit
 [`acquire/wait/commit/release`](channels.md#overlapping-handles) for non-nested lifetimes,
 or a [span](channels.md#spans) across a counted loop.
