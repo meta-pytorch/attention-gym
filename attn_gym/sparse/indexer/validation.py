@@ -221,8 +221,6 @@ def check_paged_indexer(
 
 
 def validate_candidate_indices(candidate_indices: Tensor, q: Tensor) -> None:
-    if not isinstance(candidate_indices, Tensor):
-        raise TypeError(f"candidate_indices must be a torch.Tensor, got {type(candidate_indices).__name__}.")
     if candidate_indices.ndim != 3 or candidate_indices.shape[:2] != q.shape[:2]:
         raise ValueError(
             f"candidate_indices must have shape [B={q.shape[0]}, T={q.shape[1]}, C], got {list(candidate_indices.shape)}."
@@ -243,11 +241,6 @@ def check_candidate_indexer(
     cu_seqlens_k: Tensor | None = None,
 ) -> None:
     """Check the candidate-restricted consumer's metadata without reading values."""
-    for name, tensor in {"q": q, "k": k, "weights": weights}.items():
-        if not isinstance(tensor, Tensor):
-            raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}.")
-    if not isinstance(topk, int) or isinstance(topk, bool):
-        raise TypeError(f"topk must be a Python int, got {type(topk).__name__}.")
     check_indexer(
         q, k, weights, topk, True, 1, "auto", cu_seqlens, cu_seqlens_k, fused=False, validate_dense_count=False
     )

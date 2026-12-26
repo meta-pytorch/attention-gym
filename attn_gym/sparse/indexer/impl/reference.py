@@ -90,7 +90,7 @@ def launch(
     for begin in range(0, queries, tile_queries):
         rows = slice(begin, begin + tile_queries)
         valid = (key_positions >= starts[rows]) & (key_positions < ends[rows])
-        indices, masked_scores = score_and_select(
+        result = score_and_select(
             q[:, rows],
             k,
             weights[:, rows],
@@ -99,9 +99,12 @@ def launch(
             starts[rows],
             q_scale=None if q_scale is None else q_scale[:, rows],
             k_scale=k_scale,
-            return_scores=True,
+            return_scores=candidate_output is not None,
         )
-        if candidate_output is not None:
+        if candidate_output is None:
+            indices = result
+        else:
+            indices, masked_scores = result
             candidate_output[:, rows, :] = _candidate_indices(
                 masked_scores, starts[rows], ends[rows], candidate_topk_blocks, index_block_size, causal
             )

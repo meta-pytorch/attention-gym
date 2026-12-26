@@ -83,8 +83,8 @@ The score for a query/candidate pair is
 Weights may be negative. Without packed offsets, `k` holds `S = T // compress_ratio`
 candidates, each summarizing `compress_ratio` consecutive tokens (a trailing partial window
 forms no candidate). For packed documents, pass paired `cu_seqlens` and `cu_seqlens_k`:
-compression and causal positions restart per document, and output indices are document-local.
-Without `seqused_k`, causal selection lets query `t` consider only candidates
+output indices are document-local. Without `seqused_k`, compression and causal positions
+restart per document; causal selection then lets query `t` consider only candidates
 `s < (t + 1) // compress_ratio`, those whose tokens all lie at positions `<= t`
 (candidates `0..t` with the default ratio of 1);
 rows with fewer than `topk` candidates contain `-1` padding. `compress_ratio != 1` requires
@@ -206,7 +206,7 @@ indices, candidate_indices = lightning_indexer(
 
 `indices` remains the unrestricted position Top-K. Candidate positions (not raw-token offsets or
 page IDs) are grouped into blocks of `index_block_size`; a block scores by its maximum visible
-position, the newest visible block is pinned when `causal=True`, and the best blocks expand to
+score, the newest visible block is pinned when `causal=True`, and the best blocks expand to
 their visible positions in `candidate_indices` (unique, ascending, `-1` padded; `causal=False`
 pins no block). The reference materializes `[B, T, S]` scores and candidate output; use for small
 inputs.
@@ -630,7 +630,8 @@ indices = sparse_lightning_indexer(
 
 `candidate_indices` are document-local when packed and already visibility-filtered by their
 producer; they are a set (duplicates collapse; negative or out-of-range values are ignored).
-Pass the producer's packed offsets. Selection is nondifferentiable; the reference returns valid
-indices ascending with `-1` padding and materializes `[B, T, S]` scores.
+Pass the producer's packed offsets. The consumer does not accept MXFP8 `scales`; `q`, `k`, and
+`weights` must share a floating-point dtype. Selection is nondifferentiable; the reference returns
+valid indices ascending with `-1` padding and materializes `[B, T, S]` scores.
 
 ::: attn_gym.sparse.indexer.sparse_lightning_indexer

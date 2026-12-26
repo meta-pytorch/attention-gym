@@ -150,13 +150,14 @@ def lightning_indexer(
         causal: If True, query t can only select candidates
             ``s < (t + 1) // compress_ratio``, i.e. those whose covered tokens all
             lie at positions <= t (candidates ``0..t`` when ``compress_ratio=1``).
-            With ``seqused_k``, ``t`` is the absolute sequence position.
+            With ``seqused_k``, query row ``i`` of a document with ``n`` rows has
+            absolute position ``seqused_k - n + i``.
 
         compress_ratio: Number of consecutive tokens summarized by each
             candidate, as in DeepSeek compressed sparse attention. A trailing
-            partial window forms no candidate. In packed mode grouping and the
-            causal query position restart at each document boundary: document d has
-            ``(cu_seqlens[d + 1] - cu_seqlens[d]) // compress_ratio`` candidates.
+            partial window forms no candidate. Without ``seqused_k``, packed grouping
+            and the causal query position restart at each document boundary: document
+            d has ``(cu_seqlens[d + 1] - cu_seqlens[d]) // compress_ratio`` candidates.
             Values other than 1 require ``causal=True``.
 
         cu_seqlens: Packed offsets shaped ``[N + 1]`` for batch-one inputs, as
@@ -180,8 +181,12 @@ def lightning_indexer(
             chunks pass their end. Values are caller invariants. Reference only.
 
         candidate_topk_blocks: Optional non-negative candidate-block capacity.
-            When not ``None``, returns ``(indices, candidate_indices)`` with visible
-            positions of selected blocks and -1 padding. Reference only.
+            Blocks are scored by their maximum visible score; the newest visible block
+            is pinned when ``causal=True`` and the best blocks expand to visible
+            positions. ``None`` returns ``indices``; an integer returns
+            ``(indices, candidate_indices)`` with candidate shape
+            ``[B, T, candidate_topk_blocks * index_block_size]`` and ``-1`` padding
+            (``0`` gives an empty candidate output). Reference only.
 
         index_block_size: Positive number of candidate positions per block,
             default 8; candidate output width is ``candidate_topk_blocks * index_block_size``.
@@ -333,6 +338,9 @@ def sparse_lightning_indexer(
         ``-1`` padding; valid reference indices are ascending. Selection is nondifferentiable.
     """
     selected_impl = resolve_impl(impl)
+    _check_argument_types(q, k, weights, topk, True, 1, cu_seqlens, cu_seqlens_k)
+    if not isinstance(candidate_indices, torch.Tensor):
+        raise TypeError(f"candidate_indices must be a torch.Tensor, got {type(candidate_indices).__name__}.")
     check_candidate_indexer(q, k, weights, candidate_indices, topk, cu_seqlens, cu_seqlens_k)
     if selected_impl is not Impl.REFERENCE:
         raise NotImplementedError("sparse_lightning_indexer currently implements only impl='reference'.")
