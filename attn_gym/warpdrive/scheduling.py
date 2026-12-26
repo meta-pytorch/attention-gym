@@ -91,6 +91,7 @@ import inspect
 import itertools
 import re
 from dataclasses import dataclass, field, fields, is_dataclass
+from typing import NamedTuple
 
 import cutlass
 from cutlass import Boolean, Int32, Int64, Uint32, cute
@@ -1001,6 +1002,13 @@ class ClusterLaunchControl(IndexSchedule):
 _KEYED_STREAM_FIELDS = frozenset({"mapping", "schedule", "ready", "scheduler_warp"})
 
 
+class SingleItem(NamedTuple):
+    """One unit's result. Use the mapping's unpacked item only when valid."""
+
+    valid: Boolean
+    item: object
+
+
 @dataclass
 class WorkStream:
     """A kernel's work declaration:
@@ -1157,7 +1165,7 @@ class WorkStream:
 
     # ---- device, inside a raw role ------------------------------------------ #
 
-    def single_item(self):
+    def single_item(self) -> SingleItem:
         """``valid, item = self.work.single_item()``: this CTA's work item, for a raw role that
         takes no ``WorkCursor``.
 
@@ -1306,7 +1314,7 @@ class BoundWork:
 
     # ---- device, in a kernel without roles ---------------------------------- #
 
-    def single_item(self):
+    def single_item(self) -> SingleItem:
         """``valid, item = bound.single_item()``: this CTA's item in a plain ``@cute.kernel``
         that received ``bound``, with the semantics of ``WorkStream.single_item``.
 
@@ -1576,7 +1584,7 @@ def _single_item(stream, problem):
         # The grid holds one CTA per item, so only an empty space's one CTA has no item: a test
         # of the count alone, with no index to compute.
         valid = problem.total > 0
-    return valid, stream.mapping.unpack(words)
+    return SingleItem(valid, stream.mapping.unpack(words))
 
 
 @dataclass
