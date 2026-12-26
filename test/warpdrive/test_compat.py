@@ -15,11 +15,12 @@ from packaging.version import Version
 
 pytest.importorskip("cutlass")
 
+import cutlass
 from cuda.bindings import driver as cuda
-from cutlass import Int32, cute
+from cutlass import Float32, Int32, cute
 
 from attn_gym.warpdrive import Local, WarpSpecialized, compat, role
-from attn_gym.warpdrive.cache import compile_tvm_ffi, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 
 
 @pytest.mark.parametrize(
@@ -86,7 +87,8 @@ def test_import_selects_only_available_api(monkeypatch, installed: str):
     import cutlass.base_dsl
     from cutlass import cute
 
-    arch, divisor, arrive, store = (object() for _ in range(4))
+    arch, divisor, arrive, store, ptx = (object() for _ in range(5))
+    monkeypatch.setattr(cute.arch, "inline_ptx", ptx)  # every version has one; only 4.8's is used
     if Version(installed) >= Version("4.7"):
         monkeypatch.setattr(cutlass.base_dsl, "Arch", arch, raising=False)
         monkeypatch.setattr(cute, "FastDivmodDivisorV2", divisor, raising=False)
@@ -109,6 +111,7 @@ def test_import_selects_only_available_api(monkeypatch, installed: str):
     assert selected.FastDivmodDivisor is divisor
     assert (selected._mbarrier_arrive is arrive) == (Version(installed) >= Version("4.7"))
     assert (selected.store_async_dsmem is store) == modern
+    assert (selected.inline_ptx is ptx) == modern
     assert selected.NATIVE_MULTI_ADVANCE == modern
     assert selected.COMPILE_OPTIONS == ((("divmod", "legacy"),) if divmod_flip else ())
     assert selected.SmemAllocator is smem
@@ -184,3 +187,39 @@ def test_signed_remainder_keeps_c_semantics_without_migration_warning(requires_b
     for a, b in [(-7, 3), (7, -3), (-7, -3), (7, 3), (-6, 3)]:
         compiled(out, a, b)
         assert out.tolist() == [int(math.fmod(a, b)), a // b], (a, b)
+
+
+class PtxOperands(WarpSpecialized):
+    """One thread copies the bits of constant and runtime Float32 operands through inline PTX."""
+
+    @role(warps=0, raw=True)
+    @cute.jit
+    def compute(self, ctx, me: Local):
+        if me.tid == 0:
+            folded = cutlass.select_(ctx.x[0] > 0.0, Float32(1.5), Float32(1.5))
+            for i, operand in enumerate((Float32(0.0), Float32(1.5), 1.5, folded, ctx.x[0], ctx.x[1])):
+                ctx.out[i] = compat.inline_ptx("mov.b32 $0, $1;", write_only_types=[Int32], read_only_args=[operand])
+
+    @cute.kernel
+    def kernel(self, out: cute.Tensor, x: cute.Tensor):
+        self.begin_roles()
+        self.run_roles(SimpleNamespace(out=out, x=x))
+
+    @cute.jit
+    def __call__(self, out: cute.Tensor, x: cute.Tensor, stream: cuda.CUstream):
+        self.kernel(out, x).launch(**self.launch_config(grid=(1, 1, 1)), stream=stream)
+
+
+@jit_cache
+def compile_ptx_operands(op: PtxOperands):
+    out = make_fake_compact_tensor(Int32, (6,), assumed_align=4)
+    return compile_tvm_ffi(op, out, make_fake_compact_tensor(Float32, (2,), assumed_align=4), name="ptx_operands")
+
+
+def test_inline_ptx_reads_constant_floats(requires_blackwell):
+    """CuTeDSL before 4.8 fails to compile inline PTX that reads a constant Float32. The register
+    copy that avoids it keeps every bit, NaN payloads and denormals included."""
+    x = torch.tensor([0x7FA00001, 0x00000001], dtype=torch.int32, device="cuda")
+    out = torch.empty(6, dtype=torch.int32, device="cuda")
+    compile_ptx_operands(PtxOperands())(out, x.view(torch.float32))
+    assert out.tolist() == [0, *[0x3FC00000] * 3, *x.tolist()]

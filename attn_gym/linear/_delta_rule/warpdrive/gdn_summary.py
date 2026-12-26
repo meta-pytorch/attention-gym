@@ -51,7 +51,6 @@ import cutlass
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, cute
-from cutlass.cute.arch import inline_ptx
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from attn_gym._backends.layout import layout_overlaps
@@ -75,6 +74,7 @@ from attn_gym.warpdrive import (
     role,
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_strided_tensor
+from attn_gym.warpdrive.compat import inline_ptx
 from attn_gym.warpdrive.primitives.ragged_tma import (
     RaggedTma,
     make_fake_tma_slots,

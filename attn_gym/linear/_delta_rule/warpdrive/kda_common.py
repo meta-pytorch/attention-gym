@@ -13,10 +13,10 @@ from typing import NamedTuple
 import cutlass
 import torch
 from cutlass import Float32, Int32, Int64, cute
-from cutlass.cute.arch import inline_ptx
 from cutlass.cute.nvgpu import tcgen05
 
 from attn_gym.warpdrive import AFTER_FENCE_COVERED, BEFORE_FENCE_COVERED
+from attn_gym.warpdrive.compat import inline_ptx
 from attn_gym.warpdrive.thread_sync import tcgen05_after_thread_sync, tcgen05_before_thread_sync
 
 from .blockwise_inverse import invert_unit_lower_16x16_fragments, invert_unit_lower_16x16_tf32

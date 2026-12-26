@@ -20,7 +20,8 @@ from dataclasses import dataclass
 import cutlass
 from cutlass import Int32, Int64, cute
 from cutlass._mlir.dialects import llvm, nvvm
-from cutlass.cute.arch import inline_ptx
+
+from attn_gym.warpdrive.compat import inline_ptx
 
 from .ptx import elect_sync
 
