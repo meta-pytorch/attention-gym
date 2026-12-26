@@ -18,28 +18,24 @@ def sparse_lightning_indexer(
     cu_seqlens_k: Tensor | None = None,
     impl: Impl | str = Impl.FUSED,
 ) -> Tensor:
-    """Select the best ``topk`` positions from an explicit candidate set.
+    """Rescore an explicit candidate subset and return its best ``topk`` positions.
 
-    Returns the best ``topk`` positions among ``candidate_indices``, rescoring them
-    with this call's own ``q``, ``k``, and ``weights``. Candidate indices must
-    already be valid for each query and are treated as a set: duplicates collapse
-    and negative or out-of-range entries are ignored. ``q``, ``k``, and ``weights``
-    must be floating-point tensors sharing one dtype; MXFP8 ``scales`` are not accepted.
+    Candidate indices must be valid for each query and form a set: duplicates collapse
+    and negative or out-of-range entries are ignored. ``q``, ``k``, and ``weights`` must
+    share a floating-point dtype; MXFP8 ``scales`` are not accepted.
 
     Args:
         q, k, weights: Query ``[B, T, H, D]``, candidate pool ``[B, S, D]``, and
             per-head weights ``[B, T, H]``.
-        candidate_indices: ``int32`` or ``int64`` ``[B, T, C]`` zero-based
-            candidate positions, ``-1`` padded; document-local when packed.
+        candidate_indices: ``int32`` or ``int64`` ``[B, T, C]`` zero-based positions,
+            ``-1`` padded; document-local when packed.
         topk: Non-negative output width.
         cu_seqlens, cu_seqlens_k: Optional packed offsets matching the producer.
-        impl: ``Impl.FUSED`` (the default) raises ``NotImplementedError``;
-            pass ``"reference"`` to run the reference implementation.
+        impl: ``Impl.FUSED`` (default) raises ``NotImplementedError``; pass ``"reference"``.
 
     Returns:
-        Contiguous ``[B, T, topk]`` INT32 candidate positions (document-local
-        when packed), with ``-1`` padding. The reference returns them ascending;
-        selection is nondifferentiable.
+        Contiguous ``[B, T, topk]`` INT32 positions (document-local when packed), with
+        ``-1`` padding; valid reference indices are ascending. Selection is nondifferentiable.
     """
     selected_impl = resolve_impl(impl)
     check_candidate_indexer(q, k, weights, candidate_indices, topk, cu_seqlens, cu_seqlens_k)

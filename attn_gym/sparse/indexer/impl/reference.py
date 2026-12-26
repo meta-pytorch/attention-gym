@@ -100,7 +100,6 @@ def _visible_bounds(q, k, causal, compress_ratio, cu_seqlens, cu_seqlens_k, sequ
         lengths = cu_seqlens.index_select(0, documents + 1) - cu_seqlens.index_select(0, documents)
         local = local + used - lengths
         capacity = torch.minimum(capacity, (used // compress_ratio).clamp_min(0))
-    starts = torch.where(active, starts, 0)
     capacity = torch.where(active, capacity, 0)
     counts = torch.minimum((local + 1) // compress_ratio, capacity).clamp_min(0) if causal else capacity
     return starts.view(1, queries, 1), counts.view(1, queries, 1)
@@ -124,10 +123,10 @@ def _candidate_indices(masked_scores, starts, visible_counts, candidate_topk_blo
         )
         block_scores = block_scores.masked_fill(pinned, float("inf"))
     top_values, top_indices = block_scores.topk(min(candidate_topk_blocks, num_blocks), dim=-1)
-    sort_key = torch.where(top_values > float("-inf"), top_indices, torch.full_like(top_indices, num_blocks))
-    ordered = sort_key.sort(dim=-1).values
-    blocks = torch.where(ordered < num_blocks, ordered, torch.full_like(ordered, -1))
-    blocks = F.pad(blocks, (0, candidate_topk_blocks - ordered.shape[-1]), value=-1)
+    ordered = torch.where(top_values > float("-inf"), top_indices, num_blocks).sort(dim=-1).values
+    blocks = F.pad(
+        torch.where(ordered < num_blocks, ordered, -1), (0, candidate_topk_blocks - ordered.shape[-1]), value=-1
+    )
     offsets = torch.arange(bs, device=device)
     local = blocks.unsqueeze(-1) * bs + offsets
     valid = (blocks.unsqueeze(-1) >= 0) & (local < visible_counts.unsqueeze(-1))

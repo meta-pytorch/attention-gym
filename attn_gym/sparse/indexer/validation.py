@@ -115,17 +115,32 @@ def validate_candidate_config(candidate_topk_blocks: int | None, index_block_siz
         _check_int_option("candidate_topk_blocks", candidate_topk_blocks, 0)
 
 
-def _check_operands(
+def check_indexer(
     q: Tensor,
     k: Tensor,
     weights: Tensor,
     topk: int,
-    *,
+    causal: bool,
+    compress_ratio: int,
+    backend: str,
+    cu_seqlens: Tensor | None = None,
+    cu_seqlens_k: Tensor | None = None,
     q_scale: Tensor | None = None,
     k_scale: Tensor | None = None,
+    *,
+    fused: bool,
     batch_invariant: bool = False,
-) -> tuple[int, int]:
-    """Check dense q/k/weights metadata shared by both indexer validation entries."""
+    validate_dense_count: bool = True,
+) -> None:
+    """Check ``lightning_indexer`` metadata without synchronizing or reading tensor values.
+
+    ``fused`` adds the fused kernels' limits for a call that will run one.
+    """
+    _check_backend(backend)
+    if compress_ratio < 1:
+        raise ValueError(f"compress_ratio must be positive, got {compress_ratio}.")
+    if compress_ratio != 1 and not causal:
+        raise ValueError("compress_ratio != 1 requires causal selection; pass causal=True.")
     if q.ndim != 4:
         raise ValueError(f"q must have shape [B, T, H, D], got {list(q.shape)}.")
     if k.ndim != 3:
@@ -147,38 +162,6 @@ def _check_operands(
         raise ValueError(f"weights must be on the same device as q, but got {weights.device} and {device}.")
     if topk < 0:
         raise ValueError(f"topk must be non-negative, got {topk}.")
-    return batch, queries
-
-
-def check_indexer(
-    q: Tensor,
-    k: Tensor,
-    weights: Tensor,
-    topk: int,
-    causal: bool,
-    compress_ratio: int,
-    backend: str,
-    cu_seqlens: Tensor | None = None,
-    cu_seqlens_k: Tensor | None = None,
-    q_scale: Tensor | None = None,
-    k_scale: Tensor | None = None,
-    *,
-    fused: bool,
-    batch_invariant: bool = False,
-) -> None:
-    """Check ``lightning_indexer`` metadata without synchronizing or reading tensor values.
-
-    ``fused`` adds the fused kernels' limits for a call that will run one.
-    """
-    _check_backend(backend)
-    if compress_ratio < 1:
-        raise ValueError(f"compress_ratio must be positive, got {compress_ratio}.")
-    if compress_ratio != 1 and not causal:
-        raise ValueError("compress_ratio != 1 requires causal selection; pass causal=True.")
-    batch, queries = _check_operands(
-        q, k, weights, topk, q_scale=q_scale, k_scale=k_scale, batch_invariant=batch_invariant
-    )
-    device = q.device
     # Fused kernels take no packed E4M3FN inputs; the reference takes them unscaled.
     packed = cu_seqlens is not None or cu_seqlens_k is not None
     if packed and (q_scale is not None or fused and q.dtype == torch.float8_e4m3fn):
@@ -186,7 +169,7 @@ def check_indexer(
     validate_cu_seqlens_pair(cu_seqlens, cu_seqlens_k, batch=batch, device=device)
     # Packed pools contain the sum of independently floored document lengths.
     # Their device-resident offsets and per-document counts are caller invariants.
-    if cu_seqlens is None:
+    if cu_seqlens is None and validate_dense_count:
         validate_dense_candidate_count(queries, k.shape[1], compress_ratio)
 
 
@@ -265,6 +248,7 @@ def check_candidate_indexer(
             raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}.")
     if not isinstance(topk, int) or isinstance(topk, bool):
         raise TypeError(f"topk must be a Python int, got {type(topk).__name__}.")
-    batch, _ = _check_operands(q, k, weights, topk)
-    validate_cu_seqlens_pair(cu_seqlens, cu_seqlens_k, batch=batch, device=q.device)
+    check_indexer(
+        q, k, weights, topk, True, 1, "auto", cu_seqlens, cu_seqlens_k, fused=False, validate_dense_count=False
+    )
     validate_candidate_indices(candidate_indices, q)

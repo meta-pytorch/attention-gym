@@ -125,17 +125,8 @@ def lightning_indexer(
                            / sqrt(H * D)
         output[b, t, :]  = topk(score[b, t, :]).indices
 
-    ``seqused_k`` gives packed sequences' raw token count through the end of the
-    current query rows (``[N]`` with ``cu_seqlens`` / ``cu_seqlens_k``). A document
-    with ``n`` query rows is placed at absolute positions ``seqused_k - n + row``
-    (``seqused_k >= n``). In context-parallel varlen calls, a rank owning an interior
-    query chunk passes the token count through the end of its chunk, not the full
-    sequence length, and indexes against an all-gathered candidate pool.
-
-    With ``candidate_topk_blocks`` not ``None``, a plain ``(indices, candidate_indices)``
-    tuple is returned: blocks are scored by max visible score (newest visible block
-    pinned when ``causal``) and expanded to visible positions; ``indices`` remains
-    position Top-K.
+    ``seqused_k`` takes raw token counts through the query rows' chunk end;
+    ``candidate_topk_blocks`` also returns visible candidate positions.
 
     Args:
         q: Query tensor, [B, T, H, D].
@@ -165,10 +156,8 @@ def lightning_indexer(
         cu_seqlens: Packed offsets shaped ``[N + 1]`` for batch-one inputs, as
             contiguous ``int32`` on ``q.device``; they start at zero, never
             decrease, may repeat for empty sequences, and may end before ``T``.
-            Query rows beyond the endpoint return only -1. With ``seqused_k``,
-            a document's query rows are a suffix ending at raw-token position
-            ``seqused_k``. Must be supplied together with cu_seqlens_k. Offset values are
-            caller invariants, not host-validated.
+            Query rows beyond the endpoint return only -1. Must be supplied together with
+            cu_seqlens_k. Offset values are caller invariants, not host-validated.
 
         cu_seqlens_k: Packed candidate offsets shaped ``[N + 1]``, contiguous
             ``int32`` on ``q.device``. They start at zero, never decrease, and end
@@ -179,11 +168,10 @@ def lightning_indexer(
             they index the batch element's pool.
 
         seqused_k: Optional contiguous ``int32`` on ``q.device``, shape ``[N]``;
-            requires packed ``cu_seqlens`` and ``cu_seqlens_k``. Raw token count
-            through the end of each document's current query rows, so a document
-            with ``n`` query rows is placed at ``seqused_k - n + row``
-            (``seqused_k >= n``); an interior context-parallel chunk passes its end,
-            not the full sequence length. Values are caller invariants. Reference only.
+            requires packed ``cu_seqlens`` and ``cu_seqlens_k``. Raw token count through
+            the end of the current query rows; with ``n`` rows, positions are
+            ``seqused_k - n + row`` (``seqused_k >= n``). Interior context-parallel
+            chunks pass their end. Values are caller invariants. Reference only.
 
         candidate_topk_blocks: Optional non-negative candidate-block capacity.
             When not ``None``, returns ``(indices, candidate_indices)`` with visible
@@ -225,10 +213,8 @@ def lightning_indexer(
         indices; topk=0 returns an empty last dimension. Packed selection excludes other
         documents before top-k, not by filtering its result.
 
-        With ``candidate_topk_blocks`` not ``None``, returns a plain tuple
-        ``(indices, candidate_indices)``; candidate indices are contiguous
-        [B, T, candidate_topk_blocks * index_block_size] INT32 visibility-filtered
-        selected positions with -1 padding.
+        With ``candidate_topk_blocks`` not ``None``, returns ``(indices, candidate_indices)``;
+        candidate_indices is contiguous [B, T, candidate_topk_blocks * index_block_size] INT32.
 
     ``seqused_k`` and candidate outputs are reference-only; ``impl="fused"`` raises
     ``NotImplementedError``.
