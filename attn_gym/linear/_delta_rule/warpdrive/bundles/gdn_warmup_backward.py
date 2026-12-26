@@ -38,7 +38,6 @@ from functools import partial
 
 import cuda.bindings.driver as cuda
 import cutlass
-import torch
 from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
@@ -47,19 +46,10 @@ from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
 from .. import gdn_bprop, gdn_recompute, gdn_tinv, work_tables
 from ..common import GDN_B_T as B_T
-from ..common import WORK_ITEM_FIELDS
 from ..contract import (
-    STATE_DTYPES,
     dtype_name,
     floating_tensor_dtype,
     offsets_dtype,
-    validate_cuda_tensors,
-    validate_gdn_bwd_bundle,
-    validate_gdn_tinv,
-    validate_seqlens,
-    validate_state_series,
-    validate_tensor,
-    validate_work_table,
 )
 from .tvm_ffi import (
     make_dynamic_signature_tensor,
@@ -269,149 +259,31 @@ def _compile_warmup_backward(
     )
 
 
-def _validate_launch(
+def build_warmup_backward(
     *,
     q,
     k,
     v,
     do,
-    dq,
-    dk,
-    dv,
     gate,
     beta,
     cu_seqlens,
-    tinv,
-    tinv_rows,
-    tinv_row_count,
     checkpoints,
     state_in,
-    work_items,
-    work_count,
-    item_scratch,
-    chunk_scratch,
-    scheduler_all,
-    scheduler_recompute,
-    scheduler_bwd,
-    dgate,
-    dbeta,
     dstate_in,
     dstate0,
-    tma_slots,
     split,
     n_tiles,
     ideal_chunks,
     num_sm,
-    b_t,
 ):
-    """Check the warmup / uncut backward buffers of one plan (one checkpoint series per
-    sequence)."""
-    if beta.dtype != torch.float32 or dgate.dtype != torch.float32 or dbeta.dtype != torch.float32:
-        raise TypeError("beta, dgate and dbeta must be fp32")
-    tokens, heads_out, num_seqs = validate_gdn_bwd_bundle(
-        q,
-        k,
-        v,
-        do,
-        dq,
-        dk,
-        dv,
-        gate,
-        beta,
-        cu_seqlens,
-        checkpoints,
-        tma_slots,
-        num_pieces=validate_seqlens(cu_seqlens),
-        b_t=b_t,
-        dgate=dgate,
-        dbeta=dbeta,
-    )
-    validate_cuda_tensors(
-        q,
-        tinv=tinv,
-        tinv_rows=tinv_rows,
-        tinv_row_count=tinv_row_count,
-        state_in=state_in,
-        work_items=work_items,
-        work_count=work_count,
-        item_scratch=item_scratch,
-        chunk_scratch=chunk_scratch,
-        scheduler_all=scheduler_all,
-        scheduler_recompute=scheduler_recompute,
-        scheduler_bwd=scheduler_bwd,
-        dstate_in=dstate_in,
-        dstate0=dstate0,
-    )
-    if num_sm <= 0 or n_tiles != num_seqs * heads_out:
-        raise ValueError("num_sm must be positive and n_tiles must equal the number of sequences times output heads")
-    if b_t != B_T:
-        raise ValueError(f"the warpdrive recompute serves {B_T}-token chunks")
-    dim_v, dim_k = v.shape[3], q.shape[3]
-    if state_in is not None:
-        validate_tensor(
-            "state_in",
-            state_in,
-            (None, heads_out, dim_v, dim_k),
-            STATE_DTYPES,
-            min_rows=num_seqs,
-        )
-    for name, state in (("d_initial_state", dstate0), ("d_final_state", dstate_in)):
-        if state is not None:
-            validate_state_series(name, state, num_seqs, heads_out, dim_v, dim_k, STATE_DTYPES)
-    table_rows = n_tiles
-    if split:
-        scan_tokens = gate.shape[1]
-        if ideal_chunks:
-            table_rows = work_tables.max_work_items(scan_tokens, num_seqs, heads_out, ideal_chunks, b_t, num_sm)
-        validate_tensor(
-            "item_scratch",
-            item_scratch,
-            (None, WORK_ITEM_FIELDS),
-            ("int32",),
-            compact=True,
-            min_rows=table_rows,
-        )
-        validate_tensor(
-            "chunk_scratch",
-            chunk_scratch,
-            (None, heads_out),
-            ("float32",),
-            align=4,
-            min_rows=work_tables.chunk_scratch_rows(scan_tokens, num_seqs, b_t),
-        )
-    validate_work_table(work_items, work_count, scheduler_all, min_rows=table_rows)
-    validate_tensor("scheduler_recompute", scheduler_recompute, (None,), ("int32",), align=4, min_rows=1)
-    validate_tensor("scheduler_bwd", scheduler_bwd, (None,), ("int32",), align=4, min_rows=1)
-    validate_gdn_tinv(
-        tinv,
-        tinv_rows,
-        tinv_row_count,
-        tokens,
-        num_seqs,
-        heads_out,
-        dtype_name(q.dtype),
-    )
-
-
-def build_warmup_backward(
-    *,
-    split,
-    n_tiles,
-    ideal_chunks,
-    num_sm,
-    b_t,
-    **buffers,
-):
-    """Compile (cached per static config) the warmup or uncut backward launch over the buffers of one
-    plan; return ``(compiled, facts)`` with ``facts`` the split table's
+    """Compile (cached per static config) the warmup or uncut backward launch over the validated operands
+    and buffers of one plan; return ``(compiled, facts)`` with ``facts`` the split table's
     :class:`~work_tables.SplitTableFacts` (None for the uncut table)."""
-    _validate_launch(**buffers, split=split, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sm=num_sm, b_t=b_t)
-    k, v, gate, beta = buffers["k"], buffers["v"], buffers["gate"], buffers["beta"]
-    cu_seqlens, state_in = buffers["cu_seqlens"], buffers["state_in"]
     facts = None
     if split:
         facts = work_tables.split_table_facts(
-            gate.select(0, 0), cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=b_t
+            gate.select(0, 0), cu_seqlens, n_tiles=n_tiles, ideal_chunks=ideal_chunks, num_sms=num_sm, b_t=B_T
         )
     compiled = _compile_warmup_backward.by_args(
         None if facts is None else facts.static,
@@ -420,24 +292,24 @@ def build_warmup_backward(
         floating_tensor_dtype(beta),
         offsets_dtype(cu_seqlens),
         floating_tensor_dtype(state_in),
-        floating_tensor_dtype(buffers["dstate_in"]),
-        floating_tensor_dtype(buffers["dstate0"]),
+        floating_tensor_dtype(dstate_in),
+        floating_tensor_dtype(dstate0),
         int(num_sm),
         k.shape[3],
         v.shape[3],
         # The checkpoints bound the compact token and piece buffers the driver allocates.
         requires_int64_abi(
-            buffers["q"],
+            q,
             k,
             v,
-            buffers["do"],
+            do,
             gate,
             beta,
             cu_seqlens,
             state_in,
-            buffers["dstate_in"],
-            buffers["dstate0"],
-            buffers["checkpoints"],
+            dstate_in,
+            dstate0,
+            checkpoints,
         ),
     )
     return compiled, facts

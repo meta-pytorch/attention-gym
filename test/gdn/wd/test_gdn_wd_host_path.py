@@ -10,7 +10,6 @@ import torch
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_gdn
-from attn_gym.linear._delta_rule.warpdrive import contract
 from attn_gym.linear._delta_rule.warpdrive.drivers import gdn as gdn_driver
 from attn_gym.testing import make_gdn_test_inputs
 from attn_gym.warpdrive import WarpSpecialized
@@ -45,7 +44,7 @@ def test_warm_gdn_call_validates_and_skips_full_cache_key(monkeypatch):
     lengths = (97, 0, 161)
     _gdn_step(lengths)  # compile or load every launch
     calls = collections.Counter()
-    _count(monkeypatch, calls, contract, "validate_gdn_bwd_operands")
+    _count(monkeypatch, calls, gdn_driver, "validate_gdn_bwd_operands")
     # jit_cache's full argument-key builds, the path a warm launch must skip.
     _count(monkeypatch, calls, WarpSpecialized, "__cute_runtime_key__")
     _count(monkeypatch, calls, cute_cache, "_make_runtime_key")

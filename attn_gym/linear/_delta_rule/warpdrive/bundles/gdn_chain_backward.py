@@ -58,17 +58,10 @@ from .. import (
     piece_chain,
 )
 from ..common import GDN_B_T as B_T
-from ..common import WORK_ITEM_FIELDS
 from ..contract import (
-    STATE_DTYPES,
     dtype_name,
     floating_tensor_dtype,
     offsets_dtype,
-    validate_cuda_tensors,
-    validate_gdn_bwd_bundle,
-    validate_gdn_tinv,
-    validate_seqlens,
-    validate_tensor,
 )
 from .tvm_ffi import (
     make_dynamic_signature_tensor,
@@ -444,7 +437,7 @@ def _compile_chain_backward_tail(
     )
 
 
-def _validate_launch(
+def build_chain_backward(
     *,
     q,
     k,
@@ -453,27 +446,7 @@ def _validate_launch(
     gate,
     beta,
     cu_seqlens,
-    cu_pieces,
-    main_rows,
-    summary_rows,
-    main_count,
-    summary_count,
-    work_items,
-    work_items_summary,
-    scheduler_all,
-    scheduler_series,
-    scheduler_bwd,
-    tinv_rows,
-    tinv_row_count,
     checkpoints,
-    dq,
-    dk,
-    dv,
-    dgate,
-    dbeta,
-    summary_q,
-    summary_do,
-    tinv,
     state_h,
     state_m,
     state_x,
@@ -482,176 +455,54 @@ def _validate_launch(
     seed,
     dseed,
     dstate0,
-    tma_slots,
-    piece_slots,
-    span_budget,
-    heads_out,
-    num_seqs,
-    b_t,
     chain_rows,
     num_sm,
 ):
-    """Check the chain backward buffers of one plan: ``piece_slots`` piece series and piece
-    tables."""
-    if validate_seqlens(cu_seqlens) != num_seqs or gate.ndim != 3 or gate.shape[2] != heads_out:
-        raise ValueError("num_seqs and heads_out must match cu_seqlens and gate")
-    if piece_slots < piece_chain.min_piece_slots(num_seqs, span_budget) or num_sm < 1:
-        raise ValueError("piece_slots must hold the piece table and num_sm must be positive")
-    if b_t != B_T:
-        raise ValueError(f"the GDN chain backward runs b_t={B_T} chunks, got {b_t}")
-    tokens, _heads_out, _num_seqs = validate_gdn_bwd_bundle(
-        q,
-        k,
-        v,
-        do,
-        dq,
-        dk,
-        dv,
-        gate,
-        beta,
-        cu_seqlens,
-        checkpoints,
-        tma_slots,
-        num_pieces=piece_slots,
-        b_t=b_t,
-        dgate=dgate,
-        dbeta=dbeta,
-    )
-    tables = {
-        "cu_pieces": cu_pieces,
-        "main_rows": main_rows,
-        "summary_rows": summary_rows,
-        "main_count": main_count,
-        "summary_count": summary_count,
-        "work_items": work_items,
-        "work_items_summary": work_items_summary,
-        "scheduler_all": scheduler_all,
-        "scheduler_series": scheduler_series,
-        "scheduler_bwd": scheduler_bwd,
-    }
-    states = {
-        "state_h": state_h,
-        "state_m": state_m,
-        "state_x": state_x,
-        "state_g": state_g,
-        "state_dx_end": state_dx_end,
-    }
-    operands = {
-        "tinv": tinv,
-        "tinv_rows": tinv_rows,
-        "tinv_row_count": tinv_row_count,
-        "summary_q": summary_q,
-        "summary_do": summary_do,
-    }
-    validate_cuda_tensors(q, **tables, **states, **operands, seed=seed, dseed=dseed, dstate0=dstate0)
-    dim_v, dim_k = v.shape[3], q.shape[3]
-    warps = piece_chain.CHAIN_WARPS
-    if chain_rows < warps or dim_v % chain_rows or chain_rows % warps:
-        raise ValueError("chain_rows must divide d_v and contain whole chain warp groups")
-    for name, entries in (
-        ("cu_pieces", piece_slots + 1),
-        ("main_rows", num_seqs + 1),
-        ("summary_rows", num_seqs + 1),
-    ):
-        validate_tensor(name, tables[name], (entries,), ("int32",), align=4 if name == "cu_pieces" else 16)
-    for name in ("main_count", "summary_count", *(n for n in tables if n.startswith("sched"))):
-        validate_tensor(name, tables[name], (None,), ("int32",), align=4, min_rows=1)
-    for name in ("work_items", "work_items_summary"):
-        validate_tensor(
-            name,
-            tables[name],
-            (None, WORK_ITEM_FIELDS),
-            ("int32",),
-            compact=True,
-            min_rows=piece_slots * heads_out,
-        )
-    if state_h is None and seed is not None:
-        raise ValueError("a chain backward reading the forward's piece states takes no seed")
-    for name, tensor in states.items():
-        if tensor is None and name == "state_h":
-            continue  # the forward's X and M replace the summary
-        width = dim_k if name == "state_m" else dim_v
-        validate_tensor(
-            name,
-            tensor,
-            (None, heads_out, width, dim_k),
-            STATE_DTYPES,
-            min_rows=piece_slots,
-        )
-    for name, tensor in (("seed", seed), ("dseed", dseed), ("dstate0", dstate0)):
-        if tensor is not None:
-            validate_tensor(
-                name,
-                tensor,
-                (None, heads_out, dim_v, dim_k),
-                STATE_DTYPES,
-                align=16 if name == "dstate0" else 4,
-                min_rows=num_seqs,
-            )
-    io = (dtype_name(q.dtype),)
-    validate_tensor("summary_q", summary_q, (1, None, None, dim_k), io, tma=True)
-    validate_tensor("summary_do", summary_do, (1, None, heads_out, dim_v), io, tma=True)
-    validate_gdn_tinv(tinv, tinv_rows, tinv_row_count, tokens, piece_slots, heads_out, io[0])
-
-
-def build_chain_backward(*, piece_slots, span_budget, heads_out, num_seqs, b_t, chain_rows, num_sm, **buffers):
     """Compile (cached per static config) the head and tail launches of the chain backward over
-    the buffers of one plan; ``span_budget`` is the piece rule (NOTE [Length-aware pieces] in
-    ``piece_chain``), here only to check ``piece_slots``."""
-    _validate_launch(
-        **buffers,
-        piece_slots=piece_slots,
-        span_budget=span_budget,
-        heads_out=heads_out,
-        num_seqs=num_seqs,
-        b_t=b_t,
-        chain_rows=chain_rows,
-        num_sm=num_sm,
-    )
-    q, v, cu_seqlens = buffers["q"], buffers["v"], buffers["cu_seqlens"]
+    the validated operands and buffers of one plan."""
     operand_dtypes = (
         floating_tensor_dtype(q),
-        floating_tensor_dtype(buffers["gate"]),
-        floating_tensor_dtype(buffers["beta"]),
+        floating_tensor_dtype(gate),
+        floating_tensor_dtype(beta),
     )
     # The checkpoints bound the compact token and piece buffers the driver allocates. X and M may be
     # views of the states the forward saved.
     wide = requires_int64_abi(
         q,
-        buffers["k"],
+        k,
         v,
-        buffers["do"],
-        buffers["gate"],
-        buffers["beta"],
+        do,
+        gate,
+        beta,
         cu_seqlens,
-        buffers["checkpoints"],
-        buffers["state_m"],
-        buffers["state_x"],
-        buffers["seed"],
-        buffers["dseed"],
-        buffers["dstate0"],
+        checkpoints,
+        state_m,
+        state_x,
+        seed,
+        dseed,
+        dstate0,
     )
     dims = (int(num_sm), q.shape[3], v.shape[3])
     # Only the forward state chain reads the head's chain_rows; reading the forward's X and M
     # (no H) skips it, so those heads share one compile across chain_rows.
-    head_rows = 0 if buffers["state_h"] is None else int(chain_rows)
+    head_rows = 0 if state_h is None else int(chain_rows)
     head = _compile_chain_backward_head.by_args(
         *operand_dtypes,
         offsets_dtype(cu_seqlens),
-        floating_tensor_dtype(buffers["state_h"]),
-        floating_tensor_dtype(buffers["state_m"]),
-        floating_tensor_dtype(buffers["state_x"]),
-        floating_tensor_dtype(buffers["seed"]),
+        floating_tensor_dtype(state_h),
+        floating_tensor_dtype(state_m),
+        floating_tensor_dtype(state_x),
+        floating_tensor_dtype(seed),
         *dims,
         head_rows,
         wide,
     )
     tail = _compile_chain_backward_tail.by_args(
         *operand_dtypes,
-        floating_tensor_dtype(buffers["state_g"]),
-        floating_tensor_dtype(buffers["state_dx_end"]),
-        floating_tensor_dtype(buffers["dseed"]),
-        floating_tensor_dtype(buffers["dstate0"]),
+        floating_tensor_dtype(state_g),
+        floating_tensor_dtype(state_dx_end),
+        floating_tensor_dtype(dseed),
+        floating_tensor_dtype(dstate0),
         *dims,
         int(chain_rows),
         wide,
