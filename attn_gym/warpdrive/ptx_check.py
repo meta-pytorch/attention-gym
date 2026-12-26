@@ -942,26 +942,29 @@ def check_cluster_arrivals(ptx: str, *, count_only_offsets: Collection[int] = ()
         remote = set()
         for i in arrivals:
             op, addr = instrs[i].opcode, addresses.get(i)
-            handshake = ".relaxed.cluster." in op and _dealloc_handshake(instrs, labels, i, addresses)
-            if ".relaxed.cluster." in op and not handshake:
+            relaxed = ".relaxed.cluster." in op
+            handshake = relaxed and _dealloc_handshake(instrs, labels, i, addresses)
+            if relaxed and not handshake:
                 if not _fenced_by(instrs, entries, i, "fence.release.sync_restrict::shared::cta.cluster"):
                     found[i, "cluster-fence"] = i
             # An expect_tx arm precedes the st.async payload and cannot publish it (PTX §8.8).
-            publishes = ".expect_tx." not in op and (
-                ".shared::cluster." in op or ".multicast" in op or (addr and addr.mapped)
+            publishes = (
+                ".expect_tx." not in op
+                and not handshake
+                and (".shared::cluster." in op or ".multicast" in op or (addr and addr.mapped))
             )
             if addr and addr.family is not None:
                 for j in by_family.get(addr.family, ()):
                     wait = instrs[j].opcode
                     # All RMWs on a restricted handoff must agree, even a local arrival.
-                    if (".relaxed.cluster." in wait and ".relaxed.cluster." not in op) or (
-                        (publishes or ".relaxed.cluster." in op) and (".cluster." in op) != (".cluster." in wait)
+                    if (".relaxed.cluster." in wait and not relaxed) or (
+                        (publishes or relaxed) and (".cluster." in op) != (".cluster." in wait)
                     ):
                         found[i, "cluster-arrive"] = j
                         break
                 if addr.family[1] in count_only_offsets:
                     continue
-            if publishes and not handshake:
+            if publishes:
                 remote.add(i)
         if remote:
             transfer = partial(_cluster_transfer, remote=remote)

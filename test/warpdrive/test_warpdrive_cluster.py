@@ -190,7 +190,7 @@ def test_pair_gemm_declared_graph():
     assert "  work_ring     Ring(2)  work.scheduler, work.relay -> epilogue, load, mma, work.scheduler\n" in text
     assert "scope     CTA-local\n                storage   buffer work_ring\n" in text
     assert "  work_cluster  Ring(2)  work.scheduler -> work.relay\n" in text
-    assert "scope     pair-scoped, remote_scope cluster\n                storage   buffer work_cluster\n" in text
+    assert "scope     pair-scoped, remote_scope cluster, tail\n                storage   buffer work_cluster\n" in text
     work = op._ws_chans["work_ring"].scope
     assert not work.pair and work.full_counts == {0: [32, 32], 1: [32, 32]}
     assert work.empty_counts == {0: [224, 224], 1: [160, 160]}
@@ -522,12 +522,12 @@ class ThreadsToy(WarpSpecialized):
         self.up = Ring(2, Threads, Threads)
         self.down = Ring(2, Threads, Threads)
 
-    get_name, _write, __call__ = ClusterToy.get_name, ClusterToy._write, ClusterToy.__call__
-
-    @cute.kernel
-    def kernel(self, out: cute.Tensor, n: cutlass.Int32):
-        self.begin_roles()
-        self.run_roles(SimpleNamespace(out=out, n=n), exit_release=self.exit_release)
+    get_name, _write, kernel, __call__ = (
+        ClusterToy.get_name,
+        ClusterToy._write,
+        ClusterToy.kernel,
+        ClusterToy.__call__,
+    )
 
     @role(warps=0)
     @cute.jit
@@ -1015,6 +1015,7 @@ def test_cluster_acquire_waits_isolated_for_work_ring_and_tmem_teardown(
     from kernel_ptx import compile_ptx
 
     from attn_gym.warpdrive.examples.persistent_gemm import compile_persistent_gemm
+    from attn_gym.warpdrive.ptx_check import check_cluster_arrivals
 
     op = PersistentGemm(schedule=schedule, cluster=cluster)
     ptx = compile_ptx(tmp_path, compile_persistent_gemm, op)
@@ -1025,8 +1026,9 @@ def test_cluster_acquire_waits_isolated_for_work_ring_and_tmem_teardown(
         assert releases == 0
         relayed = r"tcgen05\.fence::after_thread_sync;\s*tcgen05\.fence::before_thread_sync;"
         arrive = r"[^{}]*?mbarrier\.arrive\.relaxed\.cluster\.shared::cluster"
-        wait = r"[^{}]*?mbarrier\.try_wait\.parity\.acquire\.cluster[^{}]*?tcgen05\.fence::after_thread_sync;"
-        assert re.search(relayed + arrive + wait + r"[^;]*;\s*tcgen05\.dealloc\.cta_group::2", ptx)
+        assert re.search(relayed + arrive, ptx)
+        # Without a restricted fence, the check passes only if it recognizes the whole handshake.
+        assert "fence.release.sync_restrict" not in ptx and not check_cluster_arrivals(ptx)
     else:
         # Only the single peer work.relay warp emits a cluster-scope release; worker roles stay CTA-local.
         assert releases == 1
@@ -1128,7 +1130,7 @@ def test_cluster_relay_leader_only_peers_and_skipping_map(requires_blackwell, ki
 
 
 def test_cta_view_and_relay_tail_and_single_cta_cluster_reservation():
-    """_CtaView projects per-rank roles/warps/endpoints; work_cluster sets scope.tail=False;
+    """_CtaView projects per-rank roles/warps/endpoints; work_cluster tails under exit_release = False;
     single-CTA broadcast streams still reserve the <stream>_cluster attribute and SMEM layout."""
     from attn_gym.warpdrive import (
         AtomicPersistent,
@@ -1152,7 +1154,7 @@ def test_cta_view_and_relay_tail_and_single_cta_cluster_reservation():
     assert [r.name for r in v0.producers(ring)] == ["work.scheduler"]
     assert [r.name for r in v1.producers(ring)] == ["work.relay"]
     assert "mma" in {r.name for r in v0.consumers(ring)} and "mma" not in {r.name for r in v1.consumers(ring)}
-    assert op._ws_chans["work_cluster"].scope.tail is False
+    assert op._ws_chans["work_cluster"].scope.tail is True  # exit_release = False
     with pytest.raises(ValueError, match="outside cluster"):
         op._cta_view(2)
 

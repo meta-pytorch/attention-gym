@@ -137,6 +137,8 @@ SPLIT_P = 3
 
 
 class FlashAttentionForward(WarpSpecialized):
+    exit_release = False  # the only remote accesses are the channels' own
+
     def __init__(
         self,
         kv_stages: int | None = None,
@@ -709,7 +711,7 @@ class FlashAttentionForward(WarpSpecialized):
             n_blocks=mK.shape[0] // self.tile_n,
             seqlen_q=mQ.shape[0],
         )
-        self.run_roles(params, exit_release=False)  # the only remote accesses are the channels' own
+        self.run_roles(params)
 
     @cute.jit
     def __call__(

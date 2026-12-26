@@ -224,6 +224,8 @@ class GroupedGemmParams:
 
 
 class GroupedGemm(WarpSpecialized):
+    exit_release = False  # the only remote accesses are the channels' own
+
     def __init__(
         self,
         schedule=None,
@@ -416,7 +418,7 @@ class GroupedGemm(WarpSpecialized):
             c_ragged=c_ragged,
             sC=sC,
         )
-        self.run_roles(params, exit_release=False)  # the only remote accesses are the channels' own
+        self.run_roles(params)
 
     @cute.jit
     def __call__(

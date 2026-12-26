@@ -82,8 +82,8 @@ Follow the guide's lifecycle, prologue and launch sections. In particular:
   [launch-path spellings](../../../docs/developers/host-overhead.md#write-a-launch-path): `select(0, 0)` views,
   the device guards in `attn_gym/_backends/device.py` and no caching on tensors. A backward launcher
   needs `initialized_cuda_device`.
-- A cluster kernel whose only cross-CTA accesses are its channels' own passes
-  `run_roles(params, exit_release=False)`, which avoids a GPU-wide memory barrier at exit. Keep the
+- A cluster kernel whose only cross-CTA accesses are its channels' own sets
+  `exit_release = False` on its class, which avoids a GPU-wide memory barrier at exit. Keep the
   default for raw remote accesses you have not checked
   ([relax the exit barrier](../../../docs/warpdrive/clusters.md#relax-the-exit-barrier)).
 - For raw synchronization, overrides or opt-outs, explain the exact ordering supplied instead.

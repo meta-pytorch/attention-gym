@@ -1113,9 +1113,9 @@ class WorkStream:
         items = plan.buffer(self._channel_name(self.name, "cluster"), Int32)
         # st.async writes through the generic proxy (PTX ISA 9.5 §9.7.9.12), so unlike a TMA
         # fill it needs no proxy fence after the relay warp's reads.
-        # scope.tail is False: peer relays drain through the terminal sentinel and release
+        # scope.tail is False by default: peer relays drain through the terminal sentinel and release
         # rank 0's EMPTY barrier (Warps, one elected cluster release) before the kernel's
-        # cluster exit barrier, a release (exit_release=False tails it instead). Revisit if a future
+        # cluster exit barrier, a release (exit_release = False sets the tail). Revisit if a future
         # schedule adds a TMA/UMMA consumer or drops the sentinel drain.
         ring = Ring(
             self.schedule.stages,

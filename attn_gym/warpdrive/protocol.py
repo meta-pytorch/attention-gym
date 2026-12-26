@@ -477,7 +477,6 @@ class RoleTrace:
         self.instances = instances  # the instances this trace stands for
         self.channels: frozenset[str] = frozenset()  # the channels the role binds (kernel._dispatch)
         self.raw = False  # a raw role (kernel._dispatch)
-        self.drains = False  # producers of cross-CTA channels drain at role exit (kernel._dispatch)
         # The role issues tcgen05 operations (a Tmem or Umma role): its managed waits and
         # signals take the tcgen05 thread-sync fences (thread_sync.before_sync/after_sync).
         self.tcgen05 = False

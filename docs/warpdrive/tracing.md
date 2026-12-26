@@ -59,7 +59,7 @@ Channels
                 signal    Umma -> Threads
                 full      leader 1 x2, peer 1 x2
                 empty     leader 256 x2
-                scope     pair-scoped, commit_mask 0b11, remote_scope cta
+                scope     pair-scoped, commit_mask 0b11, remote_scope cta, tail
   work_ring     Ring(2)  work.scheduler, work.relay -> epilogue, load, mma, work.scheduler
                 signal    Threads -> Threads
                 full      32 x2
@@ -70,7 +70,7 @@ Channels
                 signal    Tma(16 B) -> Warps
                 full      peer 1 x2, tx 16 B (leader-armed)
                 empty     leader 1 x2
-                scope     pair-scoped, remote_scope cluster
+                scope     pair-scoped, remote_scope cluster, tail
                 storage   buffer work_cluster
   work_clc      Slots(1) work.scheduler -> work.scheduler
                 signal    Tma(16 B) -> Threads
