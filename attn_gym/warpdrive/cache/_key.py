@@ -11,6 +11,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import inspect
+import json
 import os
 import pickle
 import platform
@@ -19,9 +20,11 @@ import sys
 import threading
 import types
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from ._location import atomic_writer, cache_enabled, get_cache_path
 from .target import CompileTarget
 
 CACHE_FORMAT_VERSION = 6
@@ -31,6 +34,10 @@ _PackageRoots = tuple[tuple[str, Path], ...]
 # The top-level package that ships warpdrive.
 _PACKAGE_ROOT = Path(__file__).resolve().parents[__name__.count(".") - 1]
 _WARPDRIVE_ROOTS: _PackageRoots = ((__name__.partition(".")[0], _PACKAGE_ROOT),)
+# Identifies the import scan: this file and the Python whose grammar it reads. Computed at import, so
+# a process that outlives an edit to this file does not store its scans as the new scanner's, and
+# through the loader, which also reads a zipped package.
+_SCANNER_DIGEST = hashlib.sha256(sys.version.encode() + __spec__.loader.get_data(__file__)).digest()
 # String literals shaped like dotted module names count as imports, e.g. import_module("pkg.x").
 _MODULE_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 
@@ -56,9 +63,34 @@ def _imported_names(source: Path, package: str) -> frozenset[str]:
     Relative names in strings (``importlib.import_module(".mod", __package__)``) are not
     followed. That is how host-only code that tracing never runs stays out of the key (see
     "Make source dependencies visible" in docs/warpdrive/cache.md).
+
+    Parsing a kernel's 30 to 40 sources takes about 0.2 s, so the disk cache keeps each file's
+    names under a hash of its content.
     """
+    content = source.read_bytes()
+    if not cache_enabled():
+        return _scan_imports(content, source, package)
+    key = hashlib.sha256(b"\0".join((_SCANNER_DIGEST, package.encode(), content))).hexdigest()
+    entry = get_cache_path() / "imports" / f"{key}.json"
+    names = _load_names(entry)
+    if names is None:
+        names = _scan_imports(content, source, package)
+        with suppress(OSError), atomic_writer(entry) as artifact:  # a failure costs the next process a scan
+            artifact.write(json.dumps(sorted(names)).encode())
+    return names
+
+
+def _load_names(entry: Path) -> frozenset[str] | None:
+    try:
+        names = json.loads(entry.read_bytes())
+    except (OSError, ValueError):  # absent, unreadable or truncated: scan again
+        return None
+    return frozenset(names) if isinstance(names, list) and all(isinstance(n, str) for n in names) else None
+
+
+def _scan_imports(content: bytes, source: Path, package: str) -> frozenset[str]:
     names: set[str] = set()
-    for node in ast.walk(ast.parse(source.read_bytes(), filename=str(source))):
+    for node in ast.walk(ast.parse(content, filename=str(source))):
         match node:
             case ast.Import(names=aliases):
                 names.update(alias.name for alias in aliases)
