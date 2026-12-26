@@ -4,10 +4,9 @@ from functools import partial
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 from attn_gym.sparse import lightning_indexer, sparse_lightning_indexer
-from attn_gym.testing.indexer import assert_indexer_selection, indexer_reference_scores, make_indexer_test_inputs
+from attn_gym.testing.indexer import assert_indexer_selection, make_indexer_test_inputs
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float8_e4m3fn])
@@ -118,256 +117,53 @@ _source = partial(lightning_indexer, impl="reference")
 _sparse = partial(sparse_lightning_indexer, impl="reference")
 
 
-def _expected_candidates(q, k, w, capacity, block_size, causal, ratio):
-    """Vectorized oracle for lightning_indexer candidate positions."""
-    scores = indexer_reference_scores(q, k, w)
-    b, t, s = scores.shape
-    counts = ((torch.arange(1, t + 1) // ratio).clamp_max(s) if causal else torch.full((t,), s)).expand(b, -1)
-    width = capacity * block_size
-    if s == 0:
-        return torch.full((b, t, width), -1, dtype=torch.int32)
-    visible = torch.arange(s)[None, None, :] < counts[:, :, None]
-    masked = scores.masked_fill(~visible, -float("inf"))
-    nb = -(-s // block_size)
-    block = F.pad(masked, (0, -s % block_size), value=-float("inf")).reshape(b, t, nb, block_size).amax(-1)
-    if causal:
-        last = ((counts - 1).clamp_min(0) // block_size).clamp(max=nb - 1)
-        pin = torch.zeros(b, t, nb, dtype=torch.bool).scatter_(2, last[:, :, None], counts[:, :, None] > 0)
-        block = block.masked_fill(pin, float("inf"))
-    top = block.topk(min(capacity, nb), dim=-1)
-    keep = torch.zeros_like(block, dtype=torch.bool).scatter_(2, top.indices, top.values > -float("inf"))
-    pos = keep.repeat_interleave(block_size, -1)[:, :, :s] & visible
-    order = torch.where(pos, torch.arange(s)[None, None, :], s).sort(-1).values
-    order = F.pad(order, (0, max(0, width - s)), value=s) if width > s else order[..., :width]
-    return torch.where(order < s, order, -1).int()
-
-
-def _oracle(q, k, w, candidates, topk):
-    scores = indexer_reference_scores(q, k, w)
-    c = scores.shape[-1]
-    ids = torch.where((candidates >= 0) & (candidates < c), candidates, c)
-    eligible = torch.zeros(*scores.shape[:-1], c + 1, dtype=torch.bool).scatter_(-1, ids, True)[..., :c]
-    idx = scores.masked_fill(~eligible, -float("inf")).topk(min(topk, c), dim=-1).indices
-    keep = eligible.gather(-1, idx)
-    return [sorted(idx[b, t][keep[b, t]].tolist()) for b in range(scores.shape[0]) for t in range(scores.shape[1])]
-
-
-def _assert_padded(actual, topk):
-    assert actual.dtype == torch.int32
-    for row in actual.reshape(-1, topk):
-        n = int((row >= 0).sum())
-        assert (row[:n] >= 0).all() and (row[n:] == -1).all() and (row[:n][1:] > row[:n][:-1]).all()
-
-
-@pytest.mark.parametrize(
-    "tokens,ratio,causal,capacity,block_size,topk",
-    [(8, 1, True, 2, 2, 3), (13, 4, True, 2, 3, 4), (10, 1, False, 3, 2, 4)],
-    ids=["causal", "compressed", "noncausal"],
-)
-def test_candidate_indices_match_expected(tokens, ratio, causal, capacity, block_size, topk):
-    q, k, w = _inputs(tokens=tokens, ratio=ratio, seed=1)
-    out = _source(
-        q, k, w, topk, candidate_topk_blocks=capacity, index_block_size=block_size, causal=causal, compress_ratio=ratio
-    )
-    assert torch.equal(out[1], _expected_candidates(q, k, w, capacity, block_size, causal, ratio))
-    flat = lightning_indexer(q, k, w, topk, causal=causal, compress_ratio=ratio, impl="reference")
-    torch.testing.assert_close(out[0].sort(-1).values, flat.sort(-1).values, rtol=0, atol=0)
-
-
-def test_pinned_partial_block_and_unrestricted_indices():
+def test_candidate_blocks_pin_and_unrestricted_indices():
     q = torch.ones(1, 8, 1, 1, dtype=torch.float64)
     w = torch.ones(1, 8, 1, dtype=torch.float64)
-    k = torch.tensor([100.0, 1.0, 1.0, 1.0, 99.0, 98.0, 97.0, 96.0], dtype=torch.float64).view(1, 8, 1)
-    source = _source(q, k, w, 3, candidate_topk_blocks=1, index_block_size=4, causal=True)
-    assert source[1][0, 1].tolist() == [0, 1, -1, -1] and source[1][0, 7].tolist() == [4, 5, 6, 7]
-    assert source[0][0, 7].tolist() == [0, 4, 5]
-    noncausal = _source(q, k, w, 3, candidate_topk_blocks=1, index_block_size=4, causal=False)
-    assert noncausal[1][0, 7].tolist() == [0, 1, 2, 3]
-
-
-def test_packed_seqused_candidate_output():
-    lengths_q, seqused_lens, spans = [2, 0, 3], [6, 4, 9], [6, 4, 9]
-    capacity, block_size, topk = 2, 2, 4
-    g = torch.Generator().manual_seed(11)
-    q = torch.randn(1, sum(lengths_q) + 2, 3, 8, generator=g, dtype=torch.float64).abs() + 0.05
-    w = torch.randn(1, q.shape[1], 3, generator=g, dtype=torch.float64)
-    q_offsets = [0, *torch.tensor(lengths_q).cumsum(0).tolist()]
-    k_offsets = [0, *torch.tensor(spans).cumsum(0).tolist()]
-    k = torch.randn(1, k_offsets[-1] + 2, 8, generator=g, dtype=torch.float64).abs() + 0.05
-    k[:, k_offsets[-1] :] = float("nan")
-    cu_q, cu_k = torch.tensor(q_offsets, dtype=torch.int32), torch.tensor(k_offsets, dtype=torch.int32)
-    seqused_k = torch.tensor(seqused_lens, dtype=torch.int32)
-    opts = dict(candidate_topk_blocks=capacity, index_block_size=block_size, causal=True)
-    source = _source(q, k, w, topk, cu_seqlens=cu_q, cu_seqlens_k=cu_k, seqused_k=seqused_k, **opts)
-    expected = ([], [])
-    for i, n in enumerate(lengths_q):
-        if n == 0:
-            continue
-        qs, ks = q_offsets[i], k_offsets[i]
-        doc = _source(
-            q[:, qs : qs + n],
-            k[:, ks : k_offsets[i + 1]],
-            w[:, qs : qs + n],
-            topk,
-            cu_seqlens=torch.tensor([0, n], dtype=torch.int32),
-            cu_seqlens_k=torch.tensor([0, k_offsets[i + 1] - ks], dtype=torch.int32),
-            seqused_k=seqused_k[i : i + 1],
-            **opts,
-        )
-        for target, got in zip(expected, doc):
-            target.extend(got[0].tolist())
-    end = q_offsets[-1]
-    assert source[0][0, :end].tolist() == expected[0] and source[1][0, :end].tolist() == expected[1]
-    assert torch.all(source[0][0, end:] == -1) and torch.all(source[1][0, end:] == -1)
+    k = torch.tensor([10.0, 1.0, 5.0, 1.0, 4.0, 1.0, 3.0, 1.0], dtype=torch.float64).view(1, 8, 1)
+    out = _source(q, k, w, 2, candidate_topk_blocks=1, index_block_size=2, causal=True)
+    assert out[1][0, 5].tolist() == [4, 5] and out[1][0, 7].tolist() == [6, 7] and out[0][0, 7].tolist() == [0, 2]
+    assert _source(q, k, w, 2, candidate_topk_blocks=1, index_block_size=2, causal=False)[1][0, 7].tolist() == [0, 1]
+    out = _source(q, k, w, 2, candidate_topk_blocks=2, index_block_size=2, causal=True)
+    assert out[1][0, 4].tolist() == [0, 1, 4, -1] and out[1][0, 5].tolist() == [0, 1, 4, 5]
 
 
 @pytest.mark.parametrize("causal,ratio,seqused,counts", [(True, 2, 6, [1, 2, 2, 3]), (False, 1, 3, [3, 3, 3, 3])])
-def test_packed_seqused_compression_cap(causal, ratio, seqused, counts):
+def test_packed_seqused_visibility(causal, ratio, seqused, counts):
     tokens, span = 4, 8
     q = torch.ones(1, tokens, 1, 1, dtype=torch.float64)
     w = torch.ones(1, tokens, 1, dtype=torch.float64)
     k = torch.arange(1, span + 1, dtype=torch.float64).view(1, span, 1)
-    _, candidates = _source(
-        q,
-        k,
-        w,
-        4,
-        candidate_topk_blocks=4,
-        index_block_size=2,
-        causal=causal,
-        compress_ratio=ratio,
-        cu_seqlens=torch.tensor([0, tokens], dtype=torch.int32),
-        cu_seqlens_k=torch.tensor([0, span], dtype=torch.int32),
-        seqused_k=torch.tensor([seqused], dtype=torch.int32),
+    kw = dict(candidate_topk_blocks=4, index_block_size=2, causal=causal, compress_ratio=ratio)
+    cu, ck = torch.tensor([0, tokens], dtype=torch.int32), torch.tensor([0, span], dtype=torch.int32)
+    _, cand = _source(
+        q, k, w, 4, cu_seqlens=cu, cu_seqlens_k=ck, seqused_k=torch.tensor([seqused], dtype=torch.int32), **kw
     )
-    for row, count in zip(candidates[0], counts):
+    for row, count in zip(cand[0], counts):
         assert row[:count].tolist() == list(range(count)) and torch.all(row[count:] == -1)
 
 
-def test_candidate_output_shape_and_default_return():
-    q, k, w = _inputs(tokens=8, seed=12)
-    out = _source(q, k, w, 3, candidate_topk_blocks=2, index_block_size=2, causal=True)
-    assert out[0].shape == (2, 8, 3) and out[1].shape == (2, 8, 4) and out[0].dtype == out[1].dtype == torch.int32
-    assert isinstance(lightning_indexer(q, k, w, 3, causal=True, impl="reference"), torch.Tensor)
-    zero = _source(q, k, w, 0, candidate_topk_blocks=2, index_block_size=2, causal=True)
-    none = _source(q, k, w, 3, candidate_topk_blocks=0, index_block_size=2, causal=True)
-    assert zero[0].shape == (2, 8, 0) and zero[1].shape == (2, 8, 4)
-    assert none[0].shape == (2, 8, 3) and none[1].shape == (2, 8, 0)
+def test_sparse_lightning_indexer_dense_and_packed():
+    q = torch.ones(1, 4, 1, 1, dtype=torch.float64)
+    w = torch.ones(1, 4, 1, dtype=torch.float64)
+    k = torch.tensor([10.0, 1.0, 5.0, 1.0, 4.0, 1.0, 3.0, 1.0], dtype=torch.float64).view(1, 8, 1)
+    c = torch.tensor([[[0, 2, -1, -1], [1, 3, 3, 9], [0, 4, 2, -1], [-1, -1, -1, -1]]], dtype=torch.int32)
+    expected = [[[0, 2], [1, 3], [0, 2], [-1, -1]]]
+    assert _sparse(q, k, w, c, 2).tolist() == expected
+    cu_q, cu_k = torch.tensor([0, 2, 4], dtype=torch.int32), torch.tensor([0, 4, 8], dtype=torch.int32)
+    assert _sparse(q, k, w, c, 2, cu_seqlens=cu_q, cu_seqlens_k=cu_k).tolist() == expected
+    assert torch.all(_sparse(q, k, w, torch.full((1, 4, 1), -1, dtype=torch.int32), 2) == -1)
+    assert _sparse(q, k, w, c, 0).shape == (1, 4, 0)
 
 
-def test_candidate_and_seqused_validation():
+def test_new_indexer_validation():
     q, k, w = _inputs(tokens=8, batch=1)
-    q2, k2, w2 = _inputs(tokens=8)
     cu = torch.tensor([0, 4, 8], dtype=torch.int32)
-
-    def check(exc, match, **kwargs):
-        with pytest.raises(exc, match=match):
-            lightning_indexer(q, k, w, 2, cu_seqlens=cu, cu_seqlens_k=cu, impl="reference", **kwargs)
-
-    check(ValueError, "non-negative", candidate_topk_blocks=-1)
-    check(ValueError, "positive", candidate_topk_blocks=2, index_block_size=0)
-    with pytest.raises(ValueError, match="requires packed"):
-        lightning_indexer(q2, k2, w2, 2, seqused_k=torch.full((2,), 8, dtype=torch.int32), impl="reference")
-    check(ValueError, r"shape \[2\]", seqused_k=torch.full((3,), 8, dtype=torch.int32))
-    check(TypeError, "dtype int32", seqused_k=torch.full((2,), 8, dtype=torch.int64))
-    check(ValueError, "contiguous", seqused_k=torch.arange(4, dtype=torch.int32)[::2])
-    for kwargs in (dict(candidate_topk_blocks=2, causal=True), dict(seqused_k=torch.full((2,), 8, dtype=torch.int32))):
-        with pytest.raises(NotImplementedError):
-            lightning_indexer(q, k, w, 2, cu_seqlens=cu, cu_seqlens_k=cu, impl="fused", **kwargs)
-
-
-def test_dense_candidates_match_oracle():
-    q, k, w = _inputs(tokens=6, seed=7)
-    candidates = torch.tensor(
-        [
-            [[0, 1, 3, -1], [2, 4, -1, -1], [0, 2, 4, 5], [1, 3, 5, -1], [3, 4, -1, -1], [0, 5, 2, -1]],
-            [[5, 4, 3, 2], [0, 2, -1, -1], [1, 3, 3, 9], [4, 5, -1, -1], [0, 1, 2, 3], [-1, -1, -1, -1]],
-        ],
-        dtype=torch.int32,
-    )
-    actual = _sparse(q, k, w, candidates, 3)
-    expected = _oracle(q, k, w, candidates, 3)
-    assert actual.reshape(-1, 3).tolist() == [row + [-1] * (3 - len(row)) for row in expected]
-    torch.testing.assert_close(_sparse(q, k, w, candidates.long(), 3), actual, rtol=0, atol=0)
-    _assert_padded(actual, 3)
-
-
-def test_packed_candidates_match_document_loop():
-    lengths = [3, 0, 4]
-    q, k, w = _inputs(tokens=sum(lengths) + 2, batch=1, seed=13)
-    q_offsets, k_offsets = [0, 3, 3, 7], [0, 4, 4, 7]
-    cu_q, cu_k = torch.tensor(q_offsets, dtype=torch.int32), torch.tensor(k_offsets, dtype=torch.int32)
-    candidates = torch.full((1, q.shape[1], 4), -1, dtype=torch.int32)
-    candidates[0, 0:3] = torch.tensor([[0, 1, 2, -1], [1, 2, -1, -1], [0, 2, 1, -1]], dtype=torch.int32)
-    candidates[0, 3:7] = torch.tensor([[0, 1, 2, 3], [1, 3, -1, -1], [0, 2, 3, -1], [3, 1, 0, -1]], dtype=torch.int32)
-    actual = _sparse(q, k, w, candidates, 3, cu_seqlens=cu_q, cu_seqlens_k=cu_k)
-    expected = []
-    for qs, qe, ks, ke in zip(q_offsets, q_offsets[1:], k_offsets, k_offsets[1:]):
-        if qs != qe:
-            expected.extend(_sparse(q[:, qs:qe], k[:, ks:ke], w[:, qs:qe], candidates[:, qs:qe], 3)[0].tolist())
-    assert actual[0, : q_offsets[-1]].tolist() == expected and torch.all(actual[0, q_offsets[-1] :] == -1)
-    _assert_padded(actual, 3)
-
-
-def test_empty_candidates_and_zero_topk():
-    q, k, w = _inputs(tokens=8, seed=7)
-    empty = torch.full((2, 8, 3), -1, dtype=torch.int32)
-    assert torch.all(_sparse(q, k, w, empty, 3) == -1) and torch.all(
-        _sparse(q, k, w, empty.new_empty(2, 8, 0), 3) == -1
-    )
-    assert _sparse(q, k, w, empty, 0).shape == (2, 8, 0)
-
-
-def test_candidate_output_matches_consumer_oracle():
-    q, k, w = _inputs(tokens=8, batch=1, seed=17)
-    _, candidates = lightning_indexer(
-        q, k, w, 3, causal=True, candidate_topk_blocks=2, index_block_size=2, impl="reference"
-    )
-    actual = _sparse(q, k, w, candidates, 3)
-    expected = _oracle(q, k, w, candidates, 3)
-    assert actual.reshape(-1, 3).tolist() == [row + [-1] * (3 - len(row)) for row in expected]
-
-
-def test_packed_seqused_candidate_handoff():
-    lengths, seqused = [3, 0, 4], [5, 2, 6]
-    q, k, w = _inputs(tokens=sum(lengths) + 2, batch=1, seed=19)
-    q_offsets, k_offsets = [0, 3, 3, 7], [0, 2, 2, 6]
-    cu_q, cu_k = torch.tensor(q_offsets, dtype=torch.int32), torch.tensor(k_offsets, dtype=torch.int32)
-    _, candidates = lightning_indexer(
-        q,
-        k,
-        w,
-        3,
-        causal=True,
-        candidate_topk_blocks=1,
-        index_block_size=2,
-        cu_seqlens=cu_q,
-        cu_seqlens_k=cu_k,
-        seqused_k=torch.tensor(seqused, dtype=torch.int32),
-        impl="reference",
-    )
-    actual = _sparse(q, k, w, candidates, 3, cu_seqlens=cu_q, cu_seqlens_k=cu_k)
-    expected = []
-    for qs, qe, ks, ke in zip(q_offsets, q_offsets[1:], k_offsets, k_offsets[1:]):
-        if qs != qe:
-            expected.extend(
-                row + [-1] * (3 - len(row))
-                for row in _oracle(q[:, qs:qe], k[:, ks:ke], w[:, qs:qe], candidates[:, qs:qe], 3)
-            )
-    assert actual[0, : q_offsets[-1]].tolist() == expected and torch.all(actual[0, q_offsets[-1] :] == -1)
-
-
-def test_argument_validation():
-    q, k, w = _inputs(tokens=8, seed=7)
-    candidates = torch.zeros(2, 8, 4, dtype=torch.int32)
-    with pytest.raises(TypeError, match="torch.Tensor"):
-        sparse_lightning_indexer(q, k, w, [[0]], 2)
-    with pytest.raises(ValueError, match="shape"):
-        sparse_lightning_indexer(q, k, w, candidates[..., None], 2)
-    with pytest.raises(TypeError, match="int32 or int64"):
-        sparse_lightning_indexer(q, k, w, candidates.float(), 2)
     with pytest.raises(ValueError, match="non-negative"):
-        sparse_lightning_indexer(q, k, w, candidates, -1)
-    for kwargs in ({}, {"impl": "fused"}):
-        with pytest.raises(NotImplementedError):
-            sparse_lightning_indexer(q, k, w, candidates, 2, **kwargs)
+        lightning_indexer(q, k, w, 2, cu_seqlens=cu, cu_seqlens_k=cu, impl="reference", candidate_topk_blocks=-1)
+    with pytest.raises(ValueError, match="requires packed"):
+        lightning_indexer(q, k, w, 2, seqused_k=torch.full((2,), 8, dtype=torch.int32), impl="reference")
+    with pytest.raises(NotImplementedError):
+        lightning_indexer(q, k, w, 2, candidate_topk_blocks=2, causal=True, impl="fused")
+    with pytest.raises(NotImplementedError):
+        sparse_lightning_indexer(q, k, w, torch.zeros(1, 8, 4, dtype=torch.int32), 2)

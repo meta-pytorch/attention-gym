@@ -84,9 +84,8 @@ Weights may be negative. Without packed offsets, `k` holds `S = T // compress_ra
 candidates, each summarizing `compress_ratio` consecutive tokens (a trailing partial window
 forms no candidate). For packed documents, pass paired `cu_seqlens` and `cu_seqlens_k`:
 compression and causal positions restart per document, and output indices are document-local.
-Without `seqused_k`, causal selection lets query `t` consider only candidates
-`s < (t + 1) // compress_ratio`, those whose tokens all lie at positions `<= t`
-(candidates `0..t` with the default ratio of 1);
+With causal selection, query `t` considers only candidates `s < (t + 1) // compress_ratio`, those
+whose tokens all lie at positions `<= t` (candidates `0..t` with the default ratio of 1);
 rows with fewer than `topk` candidates contain `-1` padding. `compress_ratio != 1` requires
 `causal=True`. Mask padding before gathering: a raw PyTorch index of `-1` selects the last
 position rather than an invalid position. `topk=0` returns an empty last dimension.
@@ -191,32 +190,6 @@ Selection with NaN/Inf scores is unspecified and may differ across backends.
 
 ::: attn_gym.sparse.indexer.lightning_indexer
 
-
-## Candidate indices and `seqused_k`
-
-`lightning_indexer` can return visible candidate positions for `sparse_lightning_indexer`:
-
-```python
-indices, candidate_indices = lightning_indexer(
-    q, k, weights, 512, candidate_topk_blocks=2048, index_block_size=8,
-    causal=True, cu_seqlens=cu_seqlens, cu_seqlens_k=cu_seqlens_k, seqused_k=seqused_k,
-    impl="reference",
-)
-```
-
-`indices` remains the unrestricted position Top-K. Candidate positions (not raw-token offsets or
-page IDs) are grouped into blocks of `index_block_size`; a block scores by its maximum visible
-position, the newest visible block is pinned when `causal=True`, and the best blocks expand to
-their visible positions in `candidate_indices` (unique, ascending, `-1` padded; `causal=False`
-pins no block). The reference materializes `[B, T, S]` scores and candidate output; use for small
-inputs.
-
-`seqused_k` (contiguous `int32` `[N]` on `q.device`, packed only) holds each sequence's raw token
-count through the end of the current query rows. With `n` query rows, `seqused_k >= n` and row `i`
-is at position `seqused_k - n + i`; an interior context-parallel chunk passes its chunk end, not
-the full sequence length. Visibility is capped by `seqused_k // compress_ratio` and the candidate
-pool capacity. Values and offsets are caller invariants. Both options are reference-only
-(`impl="fused"` raises `NotImplementedError`).
 
 ## Indexer selection during paged decode
 
@@ -612,25 +585,5 @@ python benchmarks/sparse/paged_sparse_decode_benchmark.py \
 ```
 
 ::: attn_gym.sparse.paged_decode.paged_sparse_decode
-
-## Candidate-restricted indexer
-
-`sparse_lightning_indexer` rescores an explicit candidate set with its own queries, keys, and weights:
-
-```python
-from attn_gym.sparse import sparse_lightning_indexer
-
-indices = sparse_lightning_indexer(
-    q, k, weights, candidate_indices, 512, cu_seqlens=cu_seqlens,
-    cu_seqlens_k=cu_seqlens_k, impl="reference",
-)
-# q: [B, T, H, D], k: [B, S, D], weights: [B, T, H]
-# candidate_indices: [B, T, C] int32/int64, -1 padded; indices: [B, T, 512] int32
-```
-
-`candidate_indices` are document-local when packed and already visibility-filtered by their
-producer; they are a set (duplicates collapse; negative or out-of-range values are ignored).
-Pass the producer's packed offsets. Selection is nondifferentiable; the reference returns valid
-indices ascending with `-1` padding and materializes `[B, T, S]` scores.
 
 ::: attn_gym.sparse.indexer.sparse_lightning_indexer
