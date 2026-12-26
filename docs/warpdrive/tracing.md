@@ -151,8 +151,10 @@ from attn_gym.warpdrive.ptx_check import read_ptx
 print(op.describe(ptx=read_ptx("kernel.ptx"), sass=Path("kernel.sass").read_text()))
 ```
 
-The **PTX checks** section reports synchronization, TMEM handoff, bulk copy and cluster
-arrival findings. These are conservative: `describe()` assumes no count-only exemptions.
+The **PTX checks** section reports synchronization, TMEM handoff, bulk copy, `cp.async` and cluster
+arrival findings. These are conservative: `describe()` assumes no count-only exemptions and no
+barrier that may signal with [newer copies in flight](dropping-down.md#cpasync-copies-before-a-handoff),
+as sparse MLA's do.
 For a barrier known not to publish SMEM, such as FA4 backward's `dp` EMPTY, investigate with
 [`check_cluster_arrivals(ptx, count_only_offsets=...)`](dropping-down.md#raw-signals-across-ctas).
 

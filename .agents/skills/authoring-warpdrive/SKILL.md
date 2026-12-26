@@ -93,7 +93,9 @@ Follow the guide's lifecycle, prologue and launch sections. In particular:
 - Raw waits and signals in a TMEM or MMA role need the tcgen05 thread-sync fences that managed
   ones emit ([dropping down](../../../docs/warpdrive/dropping-down.md#tcgen05-thread-sync-fences-on-raw-synchronization));
   run `ptx_check.check_tcgen05_sync` on the kernel's PTX to find a missing one, and
-  `check_tmem_handoffs` to find a signal before a TMEM load or store completed. Drop a
+  `check_tmem_handoffs` to find a signal before a TMEM load or store completed. Run
+  `check_cp_async_handoffs` on a kernel with `cp.async` copies to find a signal before they landed
+  ([rules and limits](../../../docs/warpdrive/dropping-down.md#cpasync-copies-before-a-handoff)). Drop a
   redundant managed fence only with `skip_fence=..., reason=...`
   ([skip a fence](../../../docs/warpdrive/dropping-down.md#skip-a-redundant-thread-sync-fence)),
   and rerun that check over every configuration the skip depends on.

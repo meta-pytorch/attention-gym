@@ -330,7 +330,8 @@ What the layer supplies, checks and leaves to you:
     intraprocedural PTX path of a compiled kernel for both fences and the teardown drain; it
     counts a guarded instruction as possibly skipped, and rejects calls without a summary.
     [`check_tmem_handoffs`](dropping-down.md#tmem-loads-and-stores-before-a-handoff) checks in-loop TMEM
-    completion before a thread's mbarrier arrives. With `teardown_barrier=TMEM_TEARDOWN_BARRIER_ID` it also
+    completion before a thread's mbarrier arrives, and
+    [`check_cp_async_handoffs`](dropping-down.md#cpasync-copies-before-a-handoff) does so for `cp.async` copies. With `teardown_barrier=TMEM_TEARDOWN_BARRIER_ID` it also
     reports a `copy-drain` finding if a `tcgen05.cp` (SMEM to TMEM) has an issuer path to that
     rendezvous with no identifiable completion handoff. A `tcgen05.commit` by itself is not
     an observation of completion. See [what the PTX check recognizes](dropping-down.md#tmem-copy-completion-at-teardown);

@@ -63,6 +63,12 @@ unfenced SMEM store, even if both sides use CTA scope.
 ``check_tmem_handoffs`` reports ``tmem-drain``, an mbarrier arrive reachable from the same thread's
 ``tcgen05.ld``/``st`` without its completing wait, and ``tmem-waiver``, a waived arrive with nothing to waive.
 
+``check_cp_async_handoffs`` reports ``cp-async``, an mbarrier arrive reachable while one of the same
+thread's ``cp.async`` copies may be in flight, ``cp-async-exit``, a return with one that nothing can wait for, and
+``cp-async-store``, a hardware arrival that would have to publish an ordinary store. It counts copy groups
+along every path: a ``cp.async.wait_group N`` leaves the ``N`` newest groups pending, empty ones included, and
+completes no copy that is not in a group yet.
+
 ``capture_ptx`` dumps the PTX of the CuTeDSL compiles inside a block.
 """
 
@@ -70,7 +76,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -90,6 +96,9 @@ RULES = (
     "cluster-store",
     "tmem-drain",
     "tmem-waiver",
+    "cp-async",
+    "cp-async-exit",
+    "cp-async-store",
 )
 
 _SYNCHRONOUS = tuple(
@@ -159,6 +168,11 @@ class Finding:
             "completion handoff; check the copy's commit and who waits before deallocation",
             "tmem-drain": "mbarrier arrive before this thread's tcgen05.ld/st completed (tcgen05.wait::ld/st)",
             "tmem-waiver": "unchecked('tmem-drain') on an mbarrier arrive with no uncompleted tcgen05.ld/st; remove it",
+            "cp-async": "mbarrier arrive while this thread's cp.async may be in flight (drain its group, or let "
+            "cp.async.mbarrier.arrive signal)",
+            "cp-async-exit": "return with a cp.async that no commit_group or cp.async.mbarrier.arrive follows",
+            "cp-async-store": "cp.async.mbarrier.arrive does not hand over this thread's earlier shared store "
+            "(have the storing thread itself arrive for it first)",
             "cluster-arrive": "arrival and wait have incompatible memory scopes or ordering",
             "cluster-store": "remote arrival after this lane's shared store without a lane fence or cluster release",
             "cluster-fence": "relaxed cluster arrival or wait missing its restricted fence",
@@ -765,16 +779,22 @@ class _BarrierAddress:
     mapped: bool
 
 
+def _sole_definitions(instrs) -> dict[str, _Instr | None]:
+    """The one unguarded instruction that writes each register, or None if there is no such one."""
+    definitions = {}
+    for ins in instrs:
+        for reg in _results(ins):
+            definitions[reg] = None if reg in definitions or ins.guard else ins
+    return definitions
+
+
 def _barrier_addresses(instrs, accesses: dict[int, str], *, across_ctas: bool = False) -> dict[int, _BarrierAddress]:
     """Match direct addresses and the same SMEM ring base + literal offset + 8*stage.
 
     A ring family can identify a *possible* peer handoff, not a matching stage or phase.
     Only look through single-definition registers; don't guess an alias for an unknown index.
     """
-    definitions = {}
-    for ins in instrs:
-        for reg in _results(ins):
-            definitions[reg] = None if reg in definitions or ins.guard else ins
+    definitions = _sole_definitions(instrs)
 
     def parts(reg, seen):
         op = definitions.get(reg)
@@ -791,6 +811,8 @@ def _barrier_addresses(instrs, accesses: dict[int, str], *, across_ctas: bool = 
                 indexed = stage and stage.opcode == "shl.b32" and stage.operands[-1] == "3"
                 if delta is not None or indexed:
                     root, offset, index, mapped = parts(base, seen | {reg})
+                    if delta is None and (constant := _integer(stage.operands[1])) is not None:
+                        delta = 8 * constant
                     if delta is not None:
                         return root, offset + delta, index, mapped
                     if not index:
@@ -802,7 +824,7 @@ def _barrier_addresses(instrs, accesses: dict[int, str], *, across_ctas: bool = 
         address = re.fullmatch(r"\[(%r(?:d)?\d+|\d+)(?:\s*\+\s*(\d+))?\]", operand)
         if address:
             base, offset, stage, mapped = parts(address[1], set())
-            displacement = int(address[2] or 0)
+            displacement = _integer(address[2] or "0")
             # Without reaching definitions a register assigned in two roles is not a common
             # base. Leave other address spellings (e.g. inline-asm locals) unrecognized.
             stable = base not in definitions or definitions[base] is not None
@@ -1214,15 +1236,19 @@ def _bulk_transfer(ins: _Instr, index: int, state: tuple) -> tuple[tuple, list]:
 def check_bulk_copies(ptx: str) -> list[Finding]:
     """``proxy`` and ``exit`` findings of every kernel in the PTX module ``ptx`` (see the module
     docstring), on the paths each of its threads can take. Raises like ``check_tcgen05_sync``."""
-    return _thread_findings(ptx, _bulk_transfer, 3)
+    return _thread_findings(ptx, lambda *_: (_bulk_transfer, 3))
 
 
-def _thread_findings(ptx: str, transfer, flags: int) -> list[Finding]:
-    """The findings of ``transfer`` on the paths each thread of each kernel can take (``_threads``)."""
+def _thread_findings(
+    ptx: str, analysis: Callable[[list[_Instr], dict[str, int]], tuple[Callable, int]]
+) -> list[Finding]:
+    """The findings on the paths each thread of each kernel can take (``_threads``). ``analysis``
+    gives a kernel's transfer function and flag count for ``_may_analysis`` from its instructions and labels."""
     files, findings = _files(ptx), []
     for name, first, body, directives in _kernels(ptx):
         instrs, labels = _parse(body, first, files)
         found: dict = {}
+        transfer, flags = analysis(instrs, labels)
         for decided in _threads(instrs, labels, directives) if instrs else ():
             for key, origin in _may_analysis(instrs, labels, decided, transfer, flags).items():
                 found[key] = min(origin, found.get(key, origin))
@@ -1261,6 +1287,7 @@ def _tmem_access(ins: _Instr) -> str | None:
 
 
 _COMPLETION_FLAGS = 4
+_THREAD_ARRIVE = re.compile(r"mbarrier\.arrive(?:_drop)?\b")
 
 
 def _tmem_completion(ins: _Instr, index: int, state: tuple) -> tuple:
@@ -1294,7 +1321,7 @@ def _handoff_transfer(ins: _Instr, index: int, state: tuple) -> tuple[tuple, lis
     ``tmem-drain``. One that ``unchecked("tmem-drain")`` tagged is recorded as ``tmem-waived`` instead,
     and as ``tmem-waiver`` on a path with nothing to waive."""
     broken = []
-    if re.match(r"mbarrier\.arrive(?:_drop)?\b", ins.opcode):
+    if _THREAD_ARRIVE.match(ins.opcode):
         tagged, origin = ins.operands[0].startswith(TMEM_DRAIN_TAG), _earliest(*state)
         if origin is not None:
             broken.append(("tmem-waived" if tagged else "tmem-drain", origin))
@@ -1313,7 +1340,7 @@ def check_tmem_handoffs(ptx: str) -> list[Finding]:
     thread arrive counts except those ``unchecked("tmem-drain")`` tagged. Named barriers, commits and
     copy completions are not checked. A waiver none of whose arrives a path
     reaches with such an access is a ``tmem-waiver`` finding. Paths and errors as for ``check_bulk_copies``."""
-    found = _thread_findings(ptx, _handoff_transfer, _COMPLETION_FLAGS)
+    found = _thread_findings(ptx, lambda *_: (_handoff_transfer, _COMPLETION_FLAGS))
 
     def waiver(f: Finding) -> tuple[str, str]:  # the compiler may copy a waived arrive: judge them together
         return f.kernel, f.text.split()[1]
@@ -1323,11 +1350,132 @@ def check_tmem_handoffs(ptx: str) -> list[Finding]:
     return [f for f in found if f.rule == "tmem-drain"] + stale
 
 
-def check_all(ptx: str, *, teardown_barrier: int, count_only_offsets: Collection[int] = ()) -> list[Finding]:
-    """Run the synchronization, TMEM handoff, bulk copy and cluster arrival checks."""
+# ---- cp.async copies at thread signals ----
+
+# A copy into shared memory, not a bulk (TMA) copy or a group or barrier operation.
+_CP_ASYNC = re.compile(r"cp\.async\.(?!bulk\.|mbarrier\.|commit_group\b|wait_group\b|wait_all\b)")
+
+
+def _shared_symbol(ptx: str) -> str | None:
+    """The module's shared-memory symbol, which starts at SMEM offset 0, or None unless it declares
+    exactly one: the start of several depends on their layout."""
+    declared = re.findall(r"(?<![\w:])\.shared\s([^;]*);", _strip_comments(ptx, keep_strings=False))
+    only = re.fullmatch(r"[^,]*?([\w$]+)\s*(?:\[\d*\])?\s*", declared[0]) if len(declared) == 1 else None
+    return only and only[1]
+
+
+def _holds(symbol: str | None, source: str, definitions: dict[str, _Instr | None]) -> bool:
+    """Whether ``source`` is ``symbol``'s address, through moves and broadcasts to the warp."""
+    seen = set()
+    while (ins := definitions.get(source)) and source not in seen and ins.opcode.startswith(("mov.", "shfl.sync.idx.")):
+        seen.add(source)
+        source = ins.operands[1]
+    return source == symbol and source not in definitions  # a register can shadow the symbol
+
+
+def _cp_async_transfer(
+    ins: _Instr, index: int, state: tuple, *, allowed: set[int], unordered: set[int]
+) -> tuple[tuple, list]:
+    """``state`` is the earliest shared store that no thread signal followed, then the earliest copy that
+    may be in flight per age, the number of commits since it was issued: 0 is not in a group yet,
+    1 is in the newest group, and the last entry holds every older one. The ages are kept apart
+    because a wait completes only the older groups. The ``allowed`` arrives may leave the newest group
+    pending, and the ``unordered`` ones signal without releasing the thread's stores."""
+    op, stored, copies = ins.opcode, state[0], state[1:]
+    landed, broken = (None,) * len(copies), []
+    if op == "cp.async.commit_group":
+        copies = (None, *copies[:-2], _earliest(*copies[-2:]))
+    elif op == "cp.async.wait_group":
+        pending = _first_int(ins) + 1
+        copies = copies[:pending] + landed[pending:]
+    elif op == "cp.async.wait_all":
+        copies = landed
+    elif op.startswith("cp.async.mbarrier.arrive"):
+        if stored is not None:
+            broken.append(("cp-async-store", stored))
+        copies = landed  # the hardware arrives once every prior copy lands: that barrier hands them over
+    elif _CP_ASYNC.match(op):
+        copies = (_earliest(copies[0], index), *copies[1:])
+    elif _THREAD_ARRIVE.match(op):
+        early = _earliest(copies[0], *copies[2 if index in allowed else 1 :])
+        if early is not None:
+            broken.append(("cp-async", early))
+        stored = stored if index in unordered else None
+    elif _BARRIER_ARRIVE.match(op) or _BARRIER_SYNC.match(op):
+        stored = None
+    elif _SHARED_STORE.match(op):
+        stored = index if stored is None else stored
+    elif op in _RETURNS and copies[0] is not None:
+        broken.append(("cp-async-exit", copies[0]))
+    return (stored, *copies), broken
+
+
+def check_cp_async_handoffs(ptx: str, *, in_flight_offsets: Collection[int] = ()) -> list[Finding]:
+    """The ``cp.async`` copies of each thread of every kernel in ``ptx``:
+
+    - ``cp-async``: a thread mbarrier arrive reachable while one of the thread's own copies may be in
+      flight. Complete them with ``cp.async.wait_all``, or a commit and ``cp.async.wait_group 0``, or let the
+      hardware arrive (``cp.async.mbarrier.arrive[.noinc]``), which takes every prior copy of the thread
+      off this check;
+    - ``cp-async-exit``: a return reachable with a copy in no group and tracked by no hardware arrival, so
+      that nothing can have waited for it, such as one issued after its stage was committed. A group
+      still pending there is not reported;
+    - ``cp-async-store``: a hardware arrival reachable from the thread's own shared store with no arrive or
+      named-barrier signal in between to hand it over (a relaxed arrive does so only behind its
+      restricted release fence). The arrival waits for the copies only: PTX gives it
+      no release semantics for ``st.shared``.
+
+    PTX does not say which copies fill the stage an arrive publishes, so every arrive counts.
+    ``in_flight_offsets`` lists the SMEM byte offsets of barriers whose arrives publish older copies, or
+    none: the newest group may still be pending there, but no older one and no copy outside a group. An
+    offset covers the barrier in this CTA or a peer, and every barrier indexed at run time from it;
+    stages addressed one by one need an entry each. An address that does not trace back to the
+    module's only shared symbol gets no allowance.
+
+    Any ordinary arrive counts as handing over the stores before it, whatever stage they fill, but only for the
+    thread that runs it: the other lanes of a ``Warps`` commit still report ``cp-async-store``.
+
+    Not checked: copies handed over by a named barrier, other threads' copies, whether the hardware
+    arrival names the right barrier, and the proxy fence an MMA reader needs. Paths and errors as for
+    ``check_bulk_copies``."""
+    symbol = _shared_symbol(ptx)
+
+    def analysis(instrs: list[_Instr], labels: dict[str, int]):
+        waits = [_first_int(ins) for ins in instrs if ins.opcode == "cp.async.wait_group"]
+        if any(n is None or n < 0 for n in waits):
+            raise ValueError("cp.async.wait_group needs a non-negative literal group count")
+        arrives = {i: ins.operands[1] for i, ins in enumerate(instrs) if _THREAD_ARRIVE.match(ins.opcode)}
+        definitions = _sole_definitions(instrs)
+        allowed = {
+            i
+            for i, address in _barrier_addresses(instrs, arrives, across_ctas=True).items()
+            if address.family
+            and address.family[1] in in_flight_offsets
+            and _holds(symbol, address.family[0], definitions)
+        }
+        entries, fence = set(labels.values()), "fence.release.sync_restrict::shared::cta.cluster"
+        unordered = {
+            i for i in arrives if ".relaxed." in instrs[i].opcode and not _fenced_by(instrs, entries, i, fence)
+        }
+        # Uncommitted, one age per group that a wait or an arrive may leave pending, and all older ones.
+        ages = 2 + max([1, *waits])
+        return partial(_cp_async_transfer, allowed=allowed, unordered=unordered), 1 + ages
+
+    return _thread_findings(ptx, analysis)
+
+
+def check_all(
+    ptx: str,
+    *,
+    teardown_barrier: int,
+    count_only_offsets: Collection[int] = (),
+    in_flight_offsets: Collection[int] = (),
+) -> list[Finding]:
+    """Run the synchronization, TMEM handoff, bulk copy, ``cp.async`` and cluster arrival checks."""
     findings = check_tcgen05_sync(ptx, teardown_barrier=teardown_barrier)
     findings.extend(check_tmem_handoffs(ptx))
     findings.extend(check_bulk_copies(ptx))
+    findings.extend(check_cp_async_handoffs(ptx, in_flight_offsets=in_flight_offsets))
     findings.extend(check_cluster_arrivals(ptx, count_only_offsets=count_only_offsets))
     return findings
 

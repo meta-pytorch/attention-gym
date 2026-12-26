@@ -222,6 +222,70 @@ or whether that depends on `A` and `B` overlapping. If NVIDIA says it is not, th
 It gives a store before a load none either: the list names that pair, but `wait::ld` is documented only
 for loads.
 
+### `cp.async` copies before a handoff
+
+A `cp.async` copy lands some time after the thread issues it, so an ordinary arrive (a managed
+`commit()` or `mbarrier_arrive`) can publish a stage that is still being filled. Tried in GDN backward, that
+mistake compiled and gave wrong results in every run. Either complete the thread's copies first:
+
+```python
+...  # cp.async copies of this lane
+cute.arch.cp_async_commit_group()
+cute.arch.cp_async_wait_group(0)  # in every lane that copied
+h.commit()
+```
+
+or let the hardware arrive for the thread once its copies land:
+
+```python
+cute.arch.cp_async_mbarrier_arrive_noinc(h.full_barrier)  # one arrival per thread
+h.commit(signal=False)
+```
+
+`ptx_check.check_cp_async_handoffs(ptx)` follows each thread's branches and loops and reports:
+
+- `cp-async`: an `mbarrier.arrive` that a thread can reach while one of its own copies may be in flight.
+  It counts groups ([ISA 9.7.10.28.3](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-cp-async-wait-group-cp-async-wait-all)):
+  `wait_group N` leaves the `N` newest groups pending, an empty group is one of them, and no
+  `wait_group` covers a copy that no `commit_group` followed. `wait_all` covers every copy.
+- `cp-async-exit`: a return with a copy that is in no group and that no hardware arrival tracks. Nothing can
+  have waited for it. A copy issued after the thread's last hardware arrival, for example through a view saved before the
+  commit, ends this way. One that a later arrival or group covers does not.
+- `cp-async-store`: a hardware arrival that a thread can reach from its own shared-memory store without
+  an ordinary signal in between. The arrival waits for the copies only; PTX gives it no release
+  semantics for `st.shared`.
+
+PTX does not say which copies an arrive publishes, so every ordinary arrive counts, and a finding can
+be a **missing proof** rather than a bug. A kernel that publishes the previous stage while the next
+one's copies are in flight names those barriers, where the newest group may still be pending:
+
+```python
+first = op.barrier_offset("v_cpasync")  # a channel ("full" or "empty") or a Barriers
+check_cp_async_handoffs(ptx, in_flight_offsets=range(first, first + 32, 8))
+```
+
+An older pending group, or a copy in no group, is still reported. The offsets count from the start of shared memory
+and `barrier_offset()` from the barrier array, so add what precedes that array when the kernel
+allocates before `begin_roles()`, padding included. An offset also covers every barrier that the kernel indexes at run
+time from it, listed or not, so give a ring that needs an allowance its own `Barriers` or channel. An address
+that does not trace back to the module's only shared symbol gets no allowance.
+
+A `Warps` commit of stored data followed by a hardware arrival is a false `cp-async-store`: only the elected lane
+arrives, and the check does not credit the others. What it cannot see:
+
+- whether an allowed newest group also holds copies of the stage being published;
+- a wait and a copy under two conditions that always agree (the two results of `setp p|q` included):
+  each is taken both ways, a false alarm;
+- another thread's copies: a `Warps` commit passes if the elected lane waited, so run the wait in every
+  lane that copied;
+- a group still pending at a return, and a copy handed over by a named or cluster barrier or by a
+  shared-memory flag;
+- which stage a store or a copy belongs to: an ordinary arrive for another stage hides a store into one
+  that a hardware arrival publishes;
+- a store through a generic address before a hardware arrival;
+- whether the hardware arrival names the barrier of the stage its copies fill;
+- the proxy fence that an MMA reader needs.
+
 ### TMEM copy completion at teardown
 
 Run `ptx_check.check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)` on PTX
