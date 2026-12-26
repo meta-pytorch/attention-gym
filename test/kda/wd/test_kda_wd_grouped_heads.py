@@ -54,7 +54,10 @@ def test_grouped_head_gradients_sum_over_groups(monkeypatch, scheme, heads):
     monkeypatch.setattr(driver.BackwardPlan, "build", lambda *args: driver.BackwardPlan(table, num_sm))
     offsets = cumulative_sequence_offsets(lengths)
     q, k, v, gate, beta, do = _inputs(lengths, *heads, seed=7)
-    grads = driver.kda_backward(q, k, v, gate, beta, do, offsets, scale=DIM**-0.5, split=scheme == "split", **PRECISION)
+    grads = driver.kda_backward(
+        *(t[None] for t in (q, k, v, gate, beta, do)), offsets, scale=DIM**-0.5, split=scheme == "split", **PRECISION
+    )
+    grads = [t[0] for t in grads[:5]]
     for got, t in zip(grads[:3], (q, k, v), strict=True):
         assert got.shape == t.shape and got.dtype == t.dtype
     references = []
