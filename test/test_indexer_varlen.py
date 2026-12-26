@@ -263,7 +263,7 @@ def test_packed_fullgraph_dynamic_metadata(backend):
         _call,
         fullgraph=True,
         dynamic=True,
-        backend="eager" if backend == "reference" else "inductor",
+        backend="inductor",
     )
     for lengths in ([3, 9, 7], [7, 5, 7], [3, 17, 7]):
         inputs = _inputs(lengths, 4, device, capacity=3)
