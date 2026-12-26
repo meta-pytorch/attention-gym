@@ -7,7 +7,7 @@ import torch
 
 from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, cuda_runs_sm100_kernels
 from attn_gym.sparse.indexer import BlockScales
-from attn_gym.sparse.indexer.impl.reference import score_rows
+from attn_gym.sparse.indexer.impl.common import score_rows
 from attn_gym.testing import cumulative_sequence_offsets
 
 # Bound each [B, H, query_tile, S] FP64 temporary, not the logical test shape.

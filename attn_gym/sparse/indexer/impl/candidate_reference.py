@@ -3,8 +3,7 @@
 import torch
 import torch.nn.functional as F
 
-from .candidate_bounds import visible_bounds
-from .reference import score_and_select
+from .common import score_and_select, visible_bounds
 
 
 def _candidate_mask(candidate_indices, starts, ends, candidates):
@@ -31,6 +30,8 @@ def _sort_and_pad(indices, topk, candidates):
 
 def launch(q, k, weights, candidate_indices, topk, cu_seqlens, cu_seqlens_k):
     """Score explicit candidate positions and return document-local Top-K indices."""
-    starts, ends = visible_bounds(q, k, False, 1, cu_seqlens, cu_seqlens_k, None)
+    starts, ends = visible_bounds(
+        q, k, causal=False, compress_ratio=1, cu_seqlens=cu_seqlens, cu_seqlens_k=cu_seqlens_k, seqused_k=None
+    )
     eligible = _candidate_mask(candidate_indices, starts, ends, k.shape[1])
     return _sort_and_pad(score_and_select(q, k, weights, topk, eligible, starts), topk, k.shape[1])

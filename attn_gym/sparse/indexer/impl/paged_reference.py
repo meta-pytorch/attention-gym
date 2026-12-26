@@ -2,7 +2,7 @@
 
 import torch
 
-from .reference import score_and_select
+from .common import score_and_select
 
 
 def launch(
