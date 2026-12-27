@@ -21,3 +21,5 @@ jobs:
       uses: j178/prek-action@5337cb91e0fa35a7ff31b9ca345126d8bbbcdf16 # v2.0.6
     - name: Test repository automation
       run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+    - name: Test Pi GitHub tools
+      run: node --test .github/pi/github-api.test.mjs

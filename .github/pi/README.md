@@ -1,0 +1,43 @@
+# Pi Agent
+
+Maintainers with repository write access can ask Pi a question by commenting
+`@pi <question>` on an issue or pull request. Use **Actions → Pi Agent → Run
+workflow** on `main` to ask a standalone question or select a different
+Bedrock model. The answer to a comment is posted back to that issue or PR;
+manual runs report the answer in the run summary. Mentions are neutralized in posted
+answers; the exact transcript is available
+as a run artifact.
+
+Pi can search/read the source on trusted `main`, inspect issues and discussions,
+read proposed PR patches and review comments, search issues/PRs, and inspect
+commit checks. It does not check out or run PR code, edit files, push, or invoke
+a shell. PR file reads check the requested head immediately before and after
+each page; a changing head is rejected. Very large patches may be truncated
+or unavailable via the GitHub API.
+
+The workflow reuses PyTorch's pinned `.github/actions/pi-agent` action. That
+action disables checkout-based extension, context, and skill discovery and
+enforces the tool allowlist. Explicit extensions are trusted main files.
+Keep GitHub requests read-only and bounded; add mutating operations only as
+separate workflows with an independent authorization and result-validation
+boundary, never by adding arbitrary shell commands or write credentials to
+this review job.
+
+The Bedrock `answer` job uses read-scoped GitHub permissions. The separate
+`publish` job can post text to the triggering issue only and has no AWS
+session. All prompts, model output, and transcripts are public; do not supply
+private data or credentials.
+
+Before enabling, confirm the existing `bedrock` environment permits only
+trusted default-branch jobs, the OIDC role permits this repository and the
+selected model, and organization Actions policy permits the pinned public
+PyTorch action. Once merged, use a small manual question to verify Bedrock
+access and the run artifact. Do not test the workflow from a PR branch.
+
+Offline read-tool tests:
+
+```bash
+node --test .github/pi/github-api.test.mjs
+```
+
+They use fixtures, not live GitHub or Bedrock calls.
