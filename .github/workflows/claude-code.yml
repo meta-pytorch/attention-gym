@@ -8,7 +8,7 @@ on:
 
 jobs:
   claude-code:
-    uses: pytorch/test-infra/.github/workflows/_claude-code.yml@6f37b78f7f4703a08e2deb07a4ab50f9c5f700b4 # main
+    uses: pytorch/test-infra/.github/workflows/_claude-code.yml@3567f15b173c3db0b2bd16d8f1c62b52c69521f8 # main
     permissions:
       contents: read
       pull-requests: write
