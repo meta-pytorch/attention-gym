@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
     inputs:
       prompt:
-        description: "PR review or question about Attention Gym (public data only)"
-        required: true
+        description: "PR review or question (public data only; ignored for 6.3 smoke)"
+        required: false
         type: string
       model:
         description: "Bedrock model"
@@ -15,6 +15,7 @@ on:
         default: global.openai.gpt-6-astra
         options:
           - global.openai.gpt-6-astra
+          - global.openai.gpt-6.3-astra
           - global.openai.gpt-6.1-sol
           - global.anthropic.claude-opus-5
           - global.anthropic.claude-sonnet-5
@@ -54,6 +55,9 @@ jobs:
                   !comment.body.startsWith('@pi ') || !comment.body.slice(4).trim()) {
                 core.setFailed('Expected a non-empty @pi request from the triggering user.');
               }
+            } else if (context.payload.inputs.model !== 'global.openai.gpt-6.3-astra' &&
+                       !context.payload.inputs.prompt?.trim()) {
+              core.setFailed('Provide a question unless running the 6.3 smoke test.');
             }
 
   answer:
@@ -114,11 +118,12 @@ jobs:
           role-duration-seconds: 1800
 
       - name: Run Pi
-        uses: pytorch/pytorch/.github/actions/pi-agent@dc515b271c32e2e143af67e148473f42ed225a8e
+        uses: ./.github/actions/pi-agent
         env:
           GH_TOKEN: ${{ github.token }}
         with:
           model: ${{ inputs.model || 'global.openai.gpt-6-astra' }}
+          smoke-test: ${{ github.event_name == 'workflow_dispatch' && inputs.model == 'global.openai.gpt-6.3-astra' }}
           prompt: ${{ runner.temp }}/pi-question.md
           thinking: medium
           tools: read,grep,find,ls,get_issue,get_issue_comments,get_pr,get_pr_files,get_pr_review_comments,get_commit_checks,search_issues

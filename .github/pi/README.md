@@ -19,8 +19,8 @@ a shell. PR file reads check the requested head immediately before and after
 each page; a changing head is rejected. Very large patches may be truncated
 or unavailable via the GitHub API.
 
-The workflow reuses PyTorch's pinned `.github/actions/pi-agent` action. That
-action disables checkout-based extension, context, and skill discovery and
+The workflow uses our [local Pi composite](../actions/pi-agent/README.md),
+vendored from a pinned PyTorch revision, with lockfile-pinned dependencies. It disables checkout-based extension, context, and skill discovery and
 enforces the tool allowlist. Explicit extensions are trusted main files.
 Keep GitHub requests read-only and bounded; add mutating operations only as
 separate workflows with an independent authorization and result-validation
@@ -34,9 +34,13 @@ private data or credentials.
 
 Before enabling, confirm the existing `bedrock` environment permits only
 trusted default-branch jobs, the OIDC role permits this repository and the
-selected model, and organization Actions policy permits the pinned public
-PyTorch action. Once merged, use a small manual question to verify Bedrock
+selected model. Once merged, use a small manual question to verify Bedrock
 access and the run artifact. Do not test the workflow from a PR branch.
+
+GPT-6 Astra is the default. Select `global.openai.gpt-6.3-astra` on a trusted-main
+manual run to test the newer model; this selection runs only a fixed smoke
+prompt, ignores the question, does not load custom tools, and never posts a comment.
+It remains smoke-only until a successful run verifies Bedrock access.
 
 Offline read-tool tests:
 

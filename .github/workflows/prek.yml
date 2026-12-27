@@ -23,3 +23,9 @@ jobs:
       run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
     - name: Test Pi GitHub tools
       run: node --test .github/pi/github-api.test.mjs
+    - name: Set up Node for Pi action tests
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      with:
+        node-version: "22"
+    - name: Test local Pi action
+      run: python3 -m unittest discover -s .github/actions/pi-agent/tests -v
