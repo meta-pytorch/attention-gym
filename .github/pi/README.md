@@ -1,12 +1,16 @@
 # Pi Agent
 
-Maintainers with repository write access can ask Pi a question by commenting
-`@pi <question>` on an issue or pull request. Use **Actions → Pi Agent → Run
-workflow** on `main` to ask a standalone question or select a different
-Bedrock model. The answer to a comment is posted back to that issue or PR;
-manual runs report the answer in the run summary. Mentions are neutralized in posted
-answers; the exact transcript is available
-as a run artifact.
+Maintainers with repository write access can request a checklist-based review
+by commenting `@pi review` on a pull request. Pi follows the trusted-main
+[REVIEW.md](../../REVIEW.md), loads applicable AGENTS.md files, design guidance,
+and skills, then checks the PR against concrete established patterns.
+Edit REVIEW.md to evolve the checklist without changing the workflow.
+
+`@pi <question>` also works on issues and PRs. Use **Actions → Pi Agent → Run
+workflow** on `main` for a standalone question or review (include the PR number),
+or to select a different Bedrock model. The answer is posted to the triggering
+issue or PR; manual runs report the answer in the run summary. Mentions are
+neutralized in posted answers; the exact transcript is available as a run artifact.
 
 Pi can search/read the source on trusted `main`, inspect issues and discussions,
 read proposed PR patches and review comments, search issues/PRs, and inspect
