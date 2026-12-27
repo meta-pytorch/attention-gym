@@ -12,8 +12,9 @@ on:
       model:
         description: "Bedrock model"
         type: choice
-        default: global.openai.gpt-6.1-sol
+        default: global.openai.gpt-6-astra
         options:
+          - global.openai.gpt-6-astra
           - global.openai.gpt-6.1-sol
           - global.anthropic.claude-opus-5
           - global.anthropic.claude-sonnet-5
@@ -117,7 +118,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          model: ${{ inputs.model || 'global.openai.gpt-6.1-sol' }}
+          model: ${{ inputs.model || 'global.openai.gpt-6-astra' }}
           prompt: ${{ runner.temp }}/pi-question.md
           thinking: medium
           tools: read,grep,find,ls,get_issue,get_issue_comments,get_pr,get_pr_files,get_pr_review_comments,get_commit_checks,search_issues
