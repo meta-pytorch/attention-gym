@@ -10,7 +10,6 @@ import unittest
 from itertools import pairwise
 from pathlib import Path
 
-
 ACTION = Path(__file__).resolve().parents[1]
 MODEL = json.loads((ACTION / "allowed-models.json").read_text())["models"][0]["id"]
 FAKE_PI = r"""
@@ -69,9 +68,7 @@ def events(*, stop: str = "stop", tools: tuple[str, ...] = ("read",)) -> str:
                         "timestamp": 1700000000000,
                         "content": [{"type": "text", "text": "Finished."}],
                         "stopReason": stop,
-                        "errorMessage": "provider unavailable"
-                        if stop == "error"
-                        else None,
+                        "errorMessage": "provider unavailable" if stop == "error" else None,
                         "usage": {
                             "input": 11,
                             "output": 7,
@@ -99,11 +96,7 @@ class TestRun(unittest.TestCase):
         pi.write_text(f"#!{sys.executable}\n" + FAKE_PI)
         pi.chmod(0o755)
         self.env = {
-            **{
-                key: value
-                for key, value in os.environ.items()
-                if not key.startswith("PI_")
-            },
+            **{key: value for key, value in os.environ.items() if not key.startswith("PI_")},
             "RUNNER_TEMP": str(self.root),
             "PI_ACTION_PATH": str(ACTION),
             "PI_OUTPUT_DIR": str(self.out),
@@ -135,6 +128,7 @@ class TestRun(unittest.TestCase):
             text=True,
             capture_output=True,
             timeout=15,
+            check=False,
         )
 
     def assert_failed(self, run: subprocess.CompletedProcess[str], reason: str) -> None:
@@ -206,11 +200,7 @@ class TestRun(unittest.TestCase):
             "type": "tool_execution_end",
             "toolName": "bash",
             "isError": True,
-            "result": {
-                "content": [
-                    {"type": "text", "text": "tool bash is not allowed in this run"}
-                ]
-            },
+            "result": {"content": [{"type": "text", "text": "tool bash is not allowed in this run"}]},
         }
         run = self.run_action(events() + json.dumps(blocked) + "\n")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -226,10 +216,7 @@ class TestRun(unittest.TestCase):
     def test_tool_whitespace_is_normalized_for_pi_and_audit(self) -> None:
         run = self.run_action(events(), PI_TOOLS=" read, grep ,find, ls , ")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        calls = [
-            json.loads(line)
-            for line in (self.root / "calls.jsonl").read_text().splitlines()
-        ]
+        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
         invocation = next(args for args in calls if "--mode" in args)
         self.assertEqual(
             invocation[invocation.index("--tools") + 1],
@@ -242,10 +229,7 @@ class TestRun(unittest.TestCase):
                 Path(self.env["FAKE_CALLS"]).unlink(missing_ok=True)
                 run = self.run_action(events(), PI_APPEND_SYSTEM_PROMPT=text)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-                calls = [
-                    json.loads(line)
-                    for line in Path(self.env["FAKE_CALLS"]).read_text().splitlines()
-                ]
+                calls = [json.loads(line) for line in Path(self.env["FAKE_CALLS"]).read_text().splitlines()]
                 pi_args = next(args for args in calls if "--mode" in args)
                 actual = dict(pairwise(pi_args)).get("--append-system-prompt")
                 self.assertEqual(actual, expected)
@@ -292,9 +276,7 @@ class TestRun(unittest.TestCase):
                 run = self.run_action(stream)
                 self.assert_failed(run, "invalid JSON events")
                 self.assertEqual((self.out / "events.jsonl").read_text(), stream)
-                self.assertIn(
-                    "fake pi diagnostic", (self.out / "stderr.log").read_text()
-                )
+                self.assertIn("fake pi diagnostic", (self.out / "stderr.log").read_text())
 
     def test_allowlisted_missing_model_does_not_refresh_catalog(self) -> None:
         run = self.run_action(events(), FAKE_KNOWN="false")
@@ -325,10 +307,7 @@ class TestRun(unittest.TestCase):
         )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("Reply with exactly PI_BEDROCK_SMOKE_OK", (self.out / "prompt.md").read_text())
-        calls = [
-            json.loads(line)
-            for line in (self.root / "calls.jsonl").read_text().splitlines()
-        ]
+        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
         invocation = next(args for args in calls if "--mode" in args)
         self.assertEqual(invocation[invocation.index("--tools") + 1], "read")
         self.assertNotIn("/ignored.ts", invocation)
@@ -363,6 +342,7 @@ class TestExtensions(unittest.TestCase):
             text=True,
             capture_output=True,
             timeout=15,
+            check=False,
         )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 

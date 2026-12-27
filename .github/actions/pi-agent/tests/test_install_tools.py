@@ -7,7 +7,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 INSTALLER = Path(__file__).resolve().parents[1] / "install-tools.sh"
 
 
@@ -34,6 +33,7 @@ class SearchToolInstallTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 timeout=10,
+                check=False,
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("SHA-256 mismatch", result.stdout)
