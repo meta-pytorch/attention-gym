@@ -81,8 +81,8 @@ def paged_lightning_indexer(
         impl: ``"reference"`` runs eager PyTorch on CPU or CUDA; ``"fused"``
             runs on NVIDIA CUDA devices (SM80+), supporting FP16/BF16,
             heads <= 128 and head_dim <= 256. Arbitrary nonnegative strides
-            are supported for FP16/BF16. The native MXFP8 scorer requires SM100/103,
-            compact H4/D128 inputs and 64-candidate pages. Its selector uses FP32 scores.
+            are supported for FP16/BF16. The native MXFP8 scorer requires an SM100-family GPU (SM107 needs a Rubin-capable CuTeDSL toolchain),
+            compact H in 4..64 (multiple of 4), D=128 inputs and 64-candidate pages. Its selector uses FP32 scores.
         kernel_options: ``backend="cute"`` (default on SM100-family GPUs) uses the
             Warpdrive radix selector, with Warpdrive scoring for eligible decode
             inputs and Triton scoring otherwise. ``"triton"`` uses Triton for both

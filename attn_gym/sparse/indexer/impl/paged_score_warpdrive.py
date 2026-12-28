@@ -22,7 +22,7 @@ Roles and channels of one work item ``(c, row, 0)``::
                   --k: 3 stages, TMA-->
 
 ``q`` carries one epoch per item with tiles and none otherwise; ``k`` and ``acc`` one per
-visited tile. UMMA computes ``K[128, D] @ Q[16, D].T`` with heads zero-filled to N16 by TMA.
+visited tile. UMMA computes ``K[128, D] @ Q[N, D].T`` (``N`` in ``{16, 32, 64}``) with heads zero-filled to ``N`` by TMA.
 """
 
 import math
@@ -69,6 +69,16 @@ from .cute_kernel_base import IndexerScoreKernelBase
 
 _TILE_CANDIDATES = 128  # M128: one candidate per thread in the four-warp TMEM epilogue.
 _HEAD_TILE = 16  # the smallest UMMA N for M128
+_MAX_HEAD_TILE = 64  # supports H <= 64 (Qwen QSA H4, GLM-5 H32, DeepSeek-V3.2/V4 H64)
+
+
+def _head_tile_for(heads: int) -> int:
+    """Smallest supported UMMA N tile in {16, 32, 64} covering ``heads``."""
+    if heads <= 16:
+        return 16
+    if heads <= 32:
+        return 32
+    return 64
 
 
 @dataclass(frozen=True)
@@ -118,7 +128,7 @@ class RowWork:
 
 
 class PagedWarpdriveScore(IndexerScoreKernelBase):
-    """Paged FP16/BF16 scorer with runtime H (4, 8, 12 or 16) in one N16 MMA tile.
+    """Paged FP16/BF16 scorer with runtime H in 4..64 (multiple of 4) in an N16/N32/N64 MMA tile.
 
     Q's TMA descriptor clips its head dimension, and the epilogue zero-pads the weights to
     match. Reuses the dense score kernels' TMEM epilogue helpers; its launch replaces theirs.
@@ -141,7 +151,10 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
         page_size: int,
         explicit_positions: bool,
         use_int64_offsets: bool,
+        head_tile: int = _HEAD_TILE,
     ):
+        if head_tile not in (16, 32, 64):
+            raise ValueError(f"PagedWarpdriveScore requires head_tile in {{16, 32, 64}}, got {head_tile}")
         if head_dim % 64:
             raise ValueError("PagedWarpdriveScore requires D divisible by 64")
         if page_size not in (32, 64, 128):
@@ -149,12 +162,13 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
         self.dtype = cute_utils.cute_dtype(dtype).cute_type
         if self.dtype not in (cutlass.BFloat16, cutlass.Float16):
             raise ValueError(f"PagedWarpdriveScore requires BF16 or FP16, got {dtype}")
+        self.head_tile = head_tile
         self.head_dim = head_dim
         self.page_size = page_size
         self.explicit_positions = explicit_positions
         self.use_int64_offsets = use_int64_offsets
         self.pages_per_tile = _TILE_CANDIDATES // page_size
-        self.mma_tile = (_TILE_CANDIDATES, _HEAD_TILE, head_dim)
+        self.mma_tile = (_TILE_CANDIDATES, head_tile, head_dim)
         operand_bytes = self.dtype.width // 8
         self.smem_plan = SmemPlan()
         k_buffer = self.smem_plan.buffer("K", self.dtype, align=1024)
@@ -165,24 +179,25 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
             Umma,
             buffer=k_buffer,
         )
-        self.q = Ring(self.q_stages, Tma(_HEAD_TILE * head_dim * operand_bytes), Umma, buffer=q_buffer)
+        self.q = Ring(self.q_stages, Tma(head_tile * head_dim * operand_bytes), Umma, buffer=q_buffer)
         # tcgen05.wait::ld before each release, so MMA cannot overwrite a stage still being read.
         self.acc = Ring(self.acc_stages, Umma, Threads, release_fence="tmem_load")
-        self.tmem_plan = TmemPlan().region("acc", _HEAD_TILE, self.acc_stages)
+        self.tmem_plan = TmemPlan().region("acc", head_tile, self.acc_stages)
         self.work = WorkStream(schedule=OneShot())
 
     def resident_ctas(self, device: torch.device) -> int:
-        """CTAs that fit on the device at once: SMEM, about 2 KiB of it for barriers, TMEM
-        address, alignment and the per-CTA reservation, is the binding limit."""
+        """CTAs that fit on the device at once, bounded by SMEM and SM100 512-col TMEM."""
         properties = get_device_properties(device)
         operand_bytes = self.dtype.width // 8
-        cta_bytes = (self.k_stages * _TILE_CANDIDATES + _HEAD_TILE) * self.head_dim * operand_bytes + 2048
-        per_sm = max(1, properties.shared_memory_per_multiprocessor // cta_bytes)
+        cta_bytes = (self.k_stages * _TILE_CANDIDATES + self.head_tile) * self.head_dim * operand_bytes + 2048
+        per_sm_smem = properties.shared_memory_per_multiprocessor // cta_bytes
+        per_sm_tmem = 512 // self.tmem_plan.alloc_cols
+        per_sm = max(1, min(per_sm_smem, per_sm_tmem))
         return properties.multi_processor_count * per_sm
 
     def get_name(self) -> str:
         return (
-            f"{self.name_prefix}_{self.dtype.__name__.lower()}_d{self.head_dim}"
+            f"{self.name_prefix}_{self.dtype.__name__.lower()}_n{self.head_tile}_d{self.head_dim}"
             f"_p{self.page_size}_pos{int(self.explicit_positions)}_i64{int(self.use_int64_offsets)}"
         )
 
@@ -324,7 +339,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
         work: WorkCursor,
         tmem: Tmem,
     ):
-        """Compute [128, D] @ [16, D].T for each tile into a two-stage FP32 TMEM ring."""
+        """Compute [128, D] @ [N, D].T (N in {16, 32, 64}) for each tile into a two-stage FP32 TMEM ring."""
         tiled_mma = params.tiled_mma
         lane = cute.arch.lane_idx()
         accumulator = cute.make_tensor(tmem.ptr("acc"), params.acc_layout)
@@ -369,7 +384,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
         accumulator, tmem_copy, tmem_thread, tile_candidate, logits = self.accumulator_reader(params, tmem, me)
         heads = params.weights.shape[1]
         # A statically shaped weight tensor needs no padded head arithmetic.
-        head_tile = heads if cutlass.const_expr(cute.is_static(heads)) else _HEAD_TILE
+        head_tile = heads if cutlass.const_expr(cute.is_static(heads)) else self.head_tile
         rW = cute.make_rmem_tensor((head_tile,), Float32)
         lane = cute.arch.lane_idx()
         while work.valid:
@@ -380,10 +395,12 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
                 params.bounds[row, 0] = Int32(0)
                 params.bounds[row, 1] = share.visible
             if share.tiles > 0:
-                for head in cutlass.range_constexpr(head_tile):
-                    rW[head] = Float32(0.0)
-                    if head < heads:
-                        rW[head] = Float32(params.weights[share.row, head])
+                for group in cutlass.range_constexpr(head_tile // 4):
+                    for sub in cutlass.range_constexpr(4):
+                        head = group * 4 + sub
+                        rW[head] = Float32(0.0)
+                        if head < heads:
+                            rW[head] = Float32(params.weights[share.row, head])
             for i in cutlass.range(share.tiles, unroll=0):
                 acc_full = acc.wait()
                 cute.copy(
@@ -483,7 +500,7 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
             tcgen05.MmaF16BF16Op(
                 self.dtype,
                 Float32,
-                (_TILE_CANDIDATES, _HEAD_TILE, 16),
+                (_TILE_CANDIDATES, self.head_tile, 16),
                 tcgen05.CtaGroup.ONE,
                 tcgen05.OperandSource.SMEM,
                 OperandMajorMode.K,
@@ -631,8 +648,9 @@ def get_paged_score_runner(
     ``checked`` builds warpdrive's bounds-checked variant, for tests.
     """
     _, heads, head_dim = query.shape
-    if not 0 < heads <= _HEAD_TILE or heads % 4:
-        raise ValueError(f"PagedWarpdriveScore requires H in 4..{_HEAD_TILE}, H % 4 == 0")
+    if not 0 < heads <= _MAX_HEAD_TILE or heads % 4:
+        raise ValueError(f"PagedWarpdriveScore requires H in 4..{_MAX_HEAD_TILE}, H % 4 == 0")
+    head_tile = _head_tile_for(heads)
     capacity = scores.shape[-1]
     slab = scores.view(-1, capacity)
     # B + 1 must fit as a shape, even when the last reachable cu_seqlens offset still fits.
@@ -653,6 +671,7 @@ def get_paged_score_runner(
         key_cache.shape[1],
         query_positions is not None,
         wide,
+        head_tile,
         checked=checked,
     )
     compiled = compile_paged_score(operation)

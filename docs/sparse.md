@@ -293,7 +293,7 @@ scoring intermediates must be finite; the launcher does not read them back to ch
 Each pair of scale factors applies inside its group's dot product, before ReLU. Top-K still
 consumes FP32 scores and returns the same sequence-local ID format as the BF16 path.
 
-The fused MXFP8 implementation targets compact H4/D128 decode with 64-candidate pages on
+The fused MXFP8 implementation targets compact `H` in `4..64` (multiple of 4, covering QSA `H=4`, GLM-5 `H=32`, DeepSeek-V3.2/V4 `H=64`) and `D=128` decode with 64-candidate pages on
 the SM100 family. It requires narrow scorer addressing, 16-byte-aligned payloads, and compact
 scale rows with a 4-byte-aligned base. There is no implicit BF16 conversion or Triton MXFP8
 scorer. Use `impl="reference"` for general scale layouts and head counts, or for unscaled

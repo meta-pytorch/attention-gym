@@ -261,7 +261,8 @@ def test_reference_multiquery_suffix_uses_per_query_scales():
     assert ids[:, 0].tolist() == [i % 2 for i in range(n)]
 
 
-def test_checked_paged_mxfp8_score_ring_wrap(monkeypatch):
+@pytest.mark.parametrize("heads", [4, 32, 64])
+def test_checked_paged_mxfp8_score_ring_wrap(heads, monkeypatch):
     require_mxfp8_cuda()
     from attn_gym.sparse.indexer.impl.paged_score_mxfp8 import (
         PagedMXFP8Score,
@@ -273,7 +274,7 @@ def test_checked_paged_mxfp8_score_ring_wrap(monkeypatch):
     # batch of shuffled physical page IDs on its final, ragged M128 tile.
     monkeypatch.setattr(PagedMXFP8Score, "resident_ctas", lambda self, device: 1)
     counts = (0, 33, 16 * 128 + 1)
-    q, keys, w, table, cu, lengths = make_paged_indexer_test_inputs((1, 1, 1), counts, compress_ratio=1)
+    q, keys, w, table, cu, lengths = make_paged_indexer_test_inputs((1, 1, 1), counts, compress_ratio=1, heads=heads)
     q, keys = q.to(torch.float8_e4m3fn), keys.to(torch.float8_e4m3fn)
     rng = torch.Generator(device=q.device).manual_seed(91)
     qs, ks = random_block_scales(q, rng), random_block_scales(keys, rng)
@@ -308,7 +309,8 @@ def test_checked_paged_mxfp8_score_ring_wrap(monkeypatch):
             )
 
 
-def test_paged_mxfp8_score_handoffs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("heads", [4, 32, 64])
+def test_paged_mxfp8_score_handoffs(heads, tmp_path, monkeypatch):
     require_mxfp8_cuda()
     from cutlass import cute
 
@@ -328,7 +330,7 @@ def test_paged_mxfp8_score_handoffs(tmp_path, monkeypatch):
     )
 
     monkeypatch.setattr(compat, "COMPILE_OPTIONS", (*compat.COMPILE_OPTIONS, cute.GenerateLineInfo(True)))
-    op = PagedMXFP8Score("bfloat16", 4, 128, 64, False)
+    op = PagedMXFP8Score("bfloat16", heads, 128, 64, False)
     with (
         compile_target_scope(detect_compile_target(torch.cuda.current_device())),
         capture_ptx(tmp_path) as out,
@@ -343,9 +345,10 @@ def test_paged_mxfp8_score_handoffs(tmp_path, monkeypatch):
     assert checks.channels["q"].tma == checks.channels["k"].tma == "verified", op.describe()
 
 
-def test_fp64_dequantized_oracle(route):
+@pytest.mark.parametrize("heads", [4, 20, 32, 48, 64])
+def test_fp64_dequantized_oracle(route, heads):
     device, impl = route
-    args = make_paged_indexer_test_inputs((2, 1), (280, 771), tail=1, device=device)
+    args = make_paged_indexer_test_inputs((2, 1), (280, 771), tail=1, heads=heads, device=device)
     q, keys, weights, table, cu, lengths = args
     q, keys = q.to(torch.float8_e4m3fn), keys.to(torch.float8_e4m3fn)
     rng = torch.Generator(device=device).manual_seed(91)

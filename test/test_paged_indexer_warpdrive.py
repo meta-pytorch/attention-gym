@@ -23,6 +23,14 @@ def test_paged_score_dtype_names():
         PagedWarpdriveScore("float32", 128, 64, False, False)
     with pytest.raises(TypeError, match="no CuTeDSL storage type"):
         PagedWarpdriveScore("not-a-dtype", 128, 64, False, False)
+    for head_tile in (16, 32, 64):
+        assert PagedWarpdriveScore("bf16", 128, 64, False, False, head_tile).head_tile == head_tile
+    with pytest.raises(ValueError, match="head_tile"):
+        PagedWarpdriveScore("bf16", 128, 64, False, False, 24)
+    for heads, expected_tile in ((4, 16), (20, 32), (32, 32), (64, 64)):
+        assert PagedMXFP8Score("bf16", heads, 128, 64, False).head_tile == expected_tile
+    with pytest.raises(ValueError, match="H in 4..64"):
+        PagedMXFP8Score("bf16", 68, 128, 64, False)
 
 
 def test_paged_score_handoffs(requires_blackwell, tmp_path):
@@ -331,3 +339,18 @@ def test_triton_scoring_remains_available(route, score_cache, triton_compiles):
     assert_paged_indexer_selection(args, actual, 512)
     assert score_cache.cache_info().currsize == 0
     assert triton_compiles["paged_score_tma_kernel"] + triton_compiles["paged_score_kernel"] > 0
+
+
+@pytest.mark.parametrize(
+    "heads,dtype", [(20, torch.float16), (32, torch.bfloat16), (48, torch.bfloat16), (64, torch.bfloat16)]
+)
+def test_warpdrive_large_head_counts(heads, dtype, score_cache, triton_compiles):
+    args = make_paged_indexer_test_inputs((16,), (4096,), compress_ratio=1, dtype=dtype, heads=heads, head_dim=128)
+    # Isolate the last live head in a padded tile (e.g. head 19 of N32, head 47 of N64).
+    weights = args[2]
+    weights[:, :-1] = 0
+    weights[:, -1] = 1
+    actual = paged_lightning_indexer(*args, topk=128, compress_ratio=1, kernel_options={"backend": "cute"})
+    assert_paged_indexer_selection(args, actual, 128, ratio=1)
+    assert score_cache.cache_info().currsize == 1
+    assert triton_compiles["paged_score_tma_kernel"] == triton_compiles["paged_score_kernel"] == 0
