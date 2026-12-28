@@ -454,7 +454,7 @@ def _signal_description(ch, side: str, mech) -> str:
             return "the layer's scheduler completes the barrier. No TMA copy lands here."
         tx = ch.scope.tx
         total = f"; {tx:,} B expected at the barrier" if tx and tx != mech.tx_bytes else ""
-        return f"the TMA copies land ({mech.tx_bytes:,} B per CTA{total})."
+        return f"the TMA copies land ({mech.tx_bytes:,} B per CTA{total}, unless bytes= says fewer)."
     join = _joins(ch, side)
     if mech is CpAsync:
         note = _sharing_note(ch, side)

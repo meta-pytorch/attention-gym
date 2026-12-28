@@ -102,8 +102,8 @@ from attn_gym.warpdrive.tracing import wait_range
 
 @dataclass(frozen=True)
 class Tma:
-    """Producer side filled by TMA, with ``tx_bytes`` per stage: the bytes landing in each
-    producing CTA's SMEM.
+    """Producer side filled by TMA, with at most ``tx_bytes`` per stage: the bytes landing in each
+    producing CTA's SMEM. A stage arms all of them unless its ``acquire(bytes=n)`` says fewer.
 
     ``multicast``: the cluster modes ("m", "n", or both, as a string or tuple) along which the
     copies are multicast (``Cluster.multicast``). A copy multicast along N lands in every CTA
@@ -759,6 +759,7 @@ class HandleRecord(Lifetime):
     held_in: object = None
     # Closed by a named channel's commit(wait=True), after which its stage stays readable.
     rendezvous: bool = False
+    stage_bytes: int | Int32 | None = None  # acquire(bytes=...); None: the channel's Tma.tx_bytes
 
 
 @dataclass(frozen=True)
@@ -895,6 +896,7 @@ class Handle(_Stage):
         "after the stage's last use, and the raw signal may come later. After a named channel's "
         "commit(wait=True) the stage stays readable, inside the turn when producers take it in turn"
     )
+    _carried = False  # a copy that a reassigning loop or branch made; its stage may be another
 
     def __init__(self, end, index, phase, label, is_producer: bool, opened: bool = True, skip=None):
         self._end = end
@@ -940,6 +942,7 @@ class Handle(_Stage):
             new.index = Int32(values.pop(0))
         if not isinstance(self.phase, int):
             new.phase = Int32(values.pop(0))
+        new._carried = True
         return new
 
     def describe(self) -> str:
@@ -950,7 +953,7 @@ class Handle(_Stage):
         """This stage's full-barrier pointer. On a TMA producer, pass it as ``tma_bar_ptr``: the
         layer checks the copies that complete on it (``tma.py``)."""
         self._end._mbarriers("full_barrier", self if self._is_producer else None)
-        return self._end._handed_full(self.index, self.rec if self._is_producer else None)
+        return self._end._handed_full(self.index, self.rec if self._is_producer else None, self._carried)
 
     barrier = full_barrier
 
@@ -1545,7 +1548,7 @@ class _End:
     def _empty(self, index):
         return self._bars + (self._chan.n + index)
 
-    def _handed_full(self, index, handle_rec=None):
+    def _handed_full(self, index, handle_rec=None, carried: bool = False):
         """A full-barrier pointer handed to user code. On a TMA producer the layer records it
         and, at role exit, checks the TMA copies that complete on it (``tma.py``)."""
         ptr = self._full(index)
@@ -1553,7 +1556,7 @@ class _End:
         if isinstance(self, ProducerEnd) and isinstance(chan.producer, Tma) and not chan.internal:
             site = user_site()
             opted_out = trace.opt_out("tma", f"{chan.name} barrier at {site}")
-            trace.tma_bars.append(TmaUse(chan, ptr.value, site, handle_rec, opted_out))
+            trace.tma_bars.append(TmaUse(chan, ptr.value, site, handle_rec, opted_out, carried))
         return ptr
 
     # Escape hatches: everything the layer derived, for a role that drops to raw
@@ -1960,20 +1963,31 @@ class ProducerEnd(_End):
         hardware-dependent time: it is one probe, not a latency bound."""
         return self._probe(slot, "try_acquire", self._empty)
 
-    def acquire(self, slot=None, *, token=None, skip_fence=None, reason=None) -> Handle:
+    def acquire(
+        self, slot=None, *, bytes: int | Int32 | None = None, token=None, skip_fence=None, reason=None
+    ) -> Handle:
         """Wait until the stage is empty; returns a handle to commit or retire. ``token``: this
         end's ``try_acquire()`` of the same stage; the wait runs only if that probe failed. A
         ``Tma`` producer arms the stage's bytes here either way, once.
+
+        ``bytes`` (``Tma`` producers): what this stage's copies land in each producing CTA's SMEM, at
+        most ``Tma.tx_bytes`` (the default). A Python int is checked against the copies; an ``Int32``,
+        which every lane must agree on, leaves the stage unverified (``tma.py``).
 
         ``skip_fence="after"`` drops the tcgen05 thread-sync fence after the wait,
         ``"before"`` the ones before the handle's arrivals (TMA arming, a named wait, the
         closing commit), ``"both"`` all of them; ``reason`` says why the role needs none there
         (``docs/warpdrive/guarantees.md``, thread-sync)."""
+        if bytes is not None:
+            bytes = self._stage_bytes(bytes)
         skip = fence_skip(skip_fence, reason, f"{self._chan.name}.acquire")
         index, phase, label = self._take(slot, token, "acquire", skip)
         if isinstance(self._chan.producer, Tma):  # never a named channel (Threads only)
-            self._arm(self._full(index), skip)
-        return Handle(self, index, phase, label, True, skip=skip)
+            scope = self._chan.scope
+            self._arm(self._full(index), scope.tx if bytes is None else bytes * scope.tx_ctas, skip)
+        handle = Handle(self, index, phase, label, True, skip=skip)
+        handle.rec.stage_bytes = bytes
+        return handle
 
     produce = acquire  # ``with end.produce(...) as h:`` reads better for nested scopes
 
@@ -1984,15 +1998,32 @@ class ProducerEnd(_End):
         ``acquire``."""
         return self._span(slot, "acquire", fence_skip(skip_fence, reason, f"{self._chan.name}.span"))
 
-    def _arm(self, full, skip=None):
-        """Expect the stage's transaction bytes on every waited full barrier. In a cross-CTA
-        channel one CTA arms each barrier, once, with the bytes of every CTA's copies that
-        complete there, as CUTLASS's ``PipelineTmaUmma`` does."""
+    def _stage_bytes(self, nbytes) -> int | Int32:
+        """Validate ``acquire(bytes=...)`` before it changes the end."""
+        chan, where = self._chan, f"{self._trace.role_name}: {self._chan.name}.acquire(bytes=...) at {user_site()}"
+        if not isinstance(chan.producer, Tma):
+            raise ProtocolError(f"{where} needs a Tma producer: no other mechanism counts bytes")
+        if "tx" in (chan.override or {}):
+            raise ProtocolError(f"{where}: the channel's tx override already sets the bytes of every stage")
+        if type(nbytes) is int:
+            if not 0 < nbytes <= chan.producer.tx_bytes:
+                raise ProtocolError(f"{where}: {nbytes} is outside 1..{chan.producer.tx_bytes}, the Tma maximum")
+            return nbytes
+        if isinstance(nbytes, ir.Value) and nbytes.type == Int32.mlir_type:
+            return Int32(nbytes)  # cutlass.select_ returns the bare IR value
+        if not isinstance(nbytes, Int32):
+            raise ProtocolError(f"{where} takes a Python int or an Int32, got {type(nbytes).__name__}")
+        return nbytes
+
+    def _arm(self, full, tx: int | Int32, skip=None):
+        """Expect ``tx`` bytes on every waited full barrier. In a cross-CTA channel one CTA arms each
+        barrier, once, with the bytes of every CTA's copies that complete there, as CUTLASS's
+        ``PipelineTmaUmma`` does."""
         scope = self._chan.scope
         before_sync(self._trace, skip)  # arming is an arrival
         if not scope.pair:
             with cute.arch.elect_one():
-                cute.arch.mbarrier_arrive_and_expect_tx(full, scope.tx)
+                cute.arch.mbarrier_arrive_and_expect_tx(full, tx)
             return
         arms = {r: cs for r, cs in self.targets.items() if cs}
         if all(cs == (r,) for r, cs in arms.items()):
@@ -2001,9 +2032,9 @@ class ProducerEnd(_End):
             ((rank, targets),) = arms.items()
             targets = tuple(None if c == rank else c for c in targets)
         if len(arms) == len(self.ctas):
-            _arm_targets(full, scope.tx, targets)
+            _arm_targets(full, tx, targets)
         else:
-            _arm_if(full, scope.tx, targets, tuple(arms), self._chan.cluster.size)
+            _arm_if(full, tx, targets, tuple(arms), self._chan.cluster.size)
 
     def tail(self, *, skip_fence=None, reason=None):
         """Wait until every stage this end filled has been released. The layer emits this at
@@ -2267,7 +2298,7 @@ def cluster_rank():
     return cute.arch.block_idx_in_cluster()
 
 
-def _arm_targets(full, tx: int, targets):
+def _arm_targets(full, tx: int | Int32, targets):
     """Arm each target: None (this CTA) or a rank."""
     with cute.arch.elect_one():
         for cta in targets:
@@ -2280,7 +2311,7 @@ def _arm_targets(full, tx: int, targets):
 @cute.jit
 def _arm_if(
     full,
-    tx: cutlass.Constexpr,
+    tx: int | Int32,
     targets: cutlass.Constexpr,
     ctas: cutlass.Constexpr,
     size: cutlass.Constexpr,

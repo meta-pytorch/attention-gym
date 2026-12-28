@@ -311,7 +311,7 @@ class Scope:
     ``full_ctas``: the CTAs with a consumer, which wait on full barriers. ``empty_ctas``: the CTAs
     with a producer. Both are empty for a local channel.
     ``full_counts``/``empty_counts``: arrival counts per CTA rank, per slot.
-    ``tx``: bytes a TMA-like producer arms on each full barrier. The barrier completes once the
+    ``tx``: bytes a TMA-like producer arms on each full barrier, unless ``acquire(bytes=)`` says fewer. The barrier completes once the
     copies of ``tx_ctas`` CTAs land (2 in an MMA pair, where the leader arms for both CTAs).
     ``full_targets``/``empty_targets``: for each rank where that side signals, the ranks whose
     full/empty barrier the signal reaches; for a TMA producer, the full barriers it arms.
