@@ -236,6 +236,39 @@ def test_every_lane_must_wait():
     assert _rules(lane, "\t@%p1 " + COPY.strip(), "\t@!%p1 " + ARRIVE.strip(), block=".reqntid 32, 1, 1") == []
 
 
+SYNC = "\tbar.warp.sync -1;"
+ELECT = "\telect.sync %r7|%p5, -1;\n\tnot.pred %p6, %p5;"
+COMMIT_UMMA = "\ttcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r2];"
+
+
+def _elected(*lines: str) -> tuple:
+    return (ELECT, "\t@%p6 bra $L_skip;", *lines, "$L_skip:")
+
+
+@pytest.mark.parametrize(
+    "lines, found",
+    [
+        ((STORE, SYNC, *_elected(ARRIVE), COPY, HARDWARE), []),
+        ((STORE, *_elected(ARRIVE), COPY, HARDWARE), ["cp-async-store"]),
+        ((SYNC, STORE, *_elected(ARRIVE), COPY, HARDWARE), ["cp-async-store"]),
+        ((STORE, SYNC, COPY, HARDWARE), ["cp-async-store"]),
+        ((STORE, SYNC, *_elected(COMMIT_UMMA), COPY, HARDWARE), ["cp-async-store"]),
+        ((STORE, SYNC, *_elected(RELAXED), COPY, HARDWARE), ["cp-async-store"]),
+        ((STORE, SYNC.replace("-1", "1"), *_elected(ARRIVE), COPY, HARDWARE), ["cp-async-store"]),
+        ((COPY, COMMIT, WAIT0, SYNC, *_elected(ARRIVE)), []),
+    ],
+    ids=["commit", "no-sync", "store-after-sync", "no-arrive", "umma-commit", "relaxed", "partial-sync", "drained"],
+)
+def test_a_warps_commit_hands_over_every_lanes_stores(lines, found):
+    assert _rules(*lines, block=".reqntid 32, 1, 1") == found
+
+
+def test_an_early_warps_commit_is_reported_once_at_its_arrive():
+    ptx = _ptx(COPY, COMMIT, SYNC, *_elected(ARRIVE), WAIT_ALL, block=".reqntid 32, 1, 1")
+    (finding,) = check_cp_async_handoffs(ptx)
+    assert finding.rule == "cp-async" and finding.text.startswith("mbarrier.arrive")
+
+
 @pytest.mark.parametrize("count", ["%r3", "-1"])
 def test_group_count_must_be_a_non_negative_literal(count):
     with pytest.raises(ValueError, match="non-negative literal group count"):

@@ -168,6 +168,12 @@ def test_an_ordinary_commit_does_not_wait_for_the_copies(tmp_path):
     assert "cp-async" in {f.rule for f in check_cp_async_handoffs(ptx)}
 
 
+@pytest.mark.parametrize("producer", [Threads, Warps])
+def test_a_stored_stage_may_precede_a_copied_one(tmp_path, producer):
+    """GDN's gate warp in small: a role commits stores, then copies. Either ordinary commit hands them over."""
+    assert not check_cp_async_handoffs(compile_ptx(tmp_path, compile_probe, StoreThenCopy(producer)))
+
+
 def test_stage_takes_no_annotated_store():
     with pytest.raises(ProtocolError, match="write by threads annotated on ring.*cp.async copies only"):
         compile_toy.__wrapped__(CopyToy(annotate=True))
@@ -379,3 +385,40 @@ def test_hardware_arrival_still_rules_out_the_reverse_order():
     compile_probe(LateOverwrite(Threads, alias_check="strict"))
     with pytest.raises(ProtocolError, match="no channel path orders them"):
         compile_probe(LateOverwrite(CpAsync, alias_check="strict"))
+
+
+class StoreThenCopy(WarpSpecialized):
+    def __init__(self, producer):
+        self.smem_plan = SmemPlan()
+        self.stored = Ring(2, producer, Threads, buffer=self.smem_plan.buffer("Stored", cutlass.Int32))
+        self.copied = Ring(2, CpAsync, Threads, buffer=self.smem_plan.buffer("Copied", cutlass.Int32))
+
+    @role(warps=0)
+    @cute.jit
+    def load(self, ctx, *, stored: Producer, copied: Producer, me: Local):
+        atom = cute.make_copy_atom(cute.nvgpu.cpasync.CopyG2SOp(), cutlass.Int32, num_bits_per_copy=32)
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with stored.produce() as h:
+                h.view(write=True)[me.lane] = me.lane
+            with copied.produce() as h:
+                cute.copy(atom, cute.local_tile(ctx.src, (1,), (0,)), cute.local_tile(h.data, (1,), (me.lane,)))
+        return stored, copied
+
+    @role(warps=1)
+    @cute.jit
+    def read(self, ctx, *, stored: Consumer, copied: Consumer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with stored.consume():
+                pass
+            with copied.consume():
+                pass
+        return stored, copied
+
+    @cute.jit
+    def __call__(self, src: cute.Tensor, n: cutlass.Int32, stream: cuda.CUstream):
+        self.kernel(src, n).launch(**self.launch_config(grid=(1, 1, 1)), stream=stream)
+
+    @cute.kernel
+    def kernel(self, src: cute.Tensor, n: cutlass.Int32):
+        self.begin_roles(layouts={name: cute.make_layout((32, 2)) for name in ("Stored", "Copied")})
+        self.run_roles(SimpleNamespace(src=src, n=n))

@@ -1373,14 +1373,34 @@ def _holds(symbol: str | None, source: str, definitions: dict[str, _Instr | None
     return source == symbol and source not in definitions  # a register can shadow the symbol
 
 
+def _warp_releases(instrs, entries: set[int], unordered: set[int]) -> set[int]:
+    """The elections of ``Warps`` commits: a full-warp sync directly precedes one, and an arrive outside
+    ``unordered`` is the next synchronization after it. The sync orders every lane's memory accesses before
+    that arrive (PTX ISA, bar.warp.sync), so it hands over the stores of all 32."""
+    if any(_first_int(x) not in (-1, 0xFFFFFFFF) for x in instrs if x.opcode == "bar.warp.sync"):
+        return set()
+    found = set()
+    for i, ins in enumerate(instrs):
+        if ins.opcode == "elect.sync" and _fenced_by(instrs, entries, i, "bar.warp.sync"):
+            j = i + 1
+            while j < len(instrs) and (
+                instrs[j].opcode.startswith(("bra", "fence.")) or not _RELEASE_BOUNDARY.match(instrs[j].opcode)
+            ):
+                j += 1
+            if j < len(instrs) and _THREAD_ARRIVE.match(instrs[j].opcode) and j not in unordered:
+                found.add(i)
+    return found
+
+
 def _cp_async_transfer(
-    ins: _Instr, index: int, state: tuple, *, allowed: set[int], unordered: set[int]
+    ins: _Instr, index: int, state: tuple, *, allowed: set[int], unordered: set[int], warp_releases: set[int]
 ) -> tuple[tuple, list]:
     """``state`` is the earliest shared store that no thread signal followed, then the earliest copy that
     may be in flight per age, the number of commits since it was issued: 0 is not in a group yet,
     1 is in the newest group, and the last entry holds every older one. The ages are kept apart
     because a wait completes only the older groups. The ``allowed`` arrives may leave the newest group
-    pending, and the ``unordered`` ones signal without releasing the thread's stores."""
+    pending, and the ``unordered`` ones signal without releasing the thread's stores. The elections
+    in ``warp_releases`` hand over the stores of the lanes that do not arrive."""
     op, stored, copies = ins.opcode, state[0], state[1:]
     landed, broken = (None,) * len(copies), []
     if op == "cp.async.commit_group":
@@ -1396,6 +1416,8 @@ def _cp_async_transfer(
         copies = landed  # the hardware arrives once every prior copy lands: that barrier hands them over
     elif _CP_ASYNC.match(op):
         copies = (_earliest(copies[0], index), *copies[1:])
+    elif index in warp_releases:
+        stored = None
     elif _THREAD_ARRIVE.match(op):
         early = _earliest(copies[0], *copies[2 if index in allowed else 1 :])
         if early is not None:
@@ -1432,8 +1454,8 @@ def check_cp_async_handoffs(ptx: str, *, in_flight_offsets: Collection[int] = ()
     stages addressed one by one need an entry each. An address that does not trace back to the
     module's only shared symbol gets no allowance.
 
-    Any ordinary arrive counts as handing over the stores before it, whatever stage they fill, but only for the
-    thread that runs it: the other lanes of a ``Warps`` commit still report ``cp-async-store``.
+    Any ordinary arrive counts as handing over the stores before it, whatever stage they fill. A ``Warps``
+    commit hands over the stores of all its lanes.
 
     Not checked: copies handed over by a named barrier, other threads' copies, whether the hardware
     arrival names the right barrier, and the proxy fence an MMA reader needs. Paths and errors as for
@@ -1459,7 +1481,8 @@ def check_cp_async_handoffs(ptx: str, *, in_flight_offsets: Collection[int] = ()
         }
         # Uncommitted, one age per group that a wait or an arrive may leave pending, and all older ones.
         ages = 2 + max([1, *waits])
-        return partial(_cp_async_transfer, allowed=allowed, unordered=unordered), 1 + ages
+        warp_releases = _warp_releases(instrs, entries, unordered)
+        return partial(_cp_async_transfer, allowed=allowed, unordered=unordered, warp_releases=warp_releases), 1 + ages
 
     return _thread_findings(ptx, analysis)
 

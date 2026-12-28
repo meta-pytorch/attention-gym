@@ -267,8 +267,8 @@ allocates before `begin_roles()`, padding included. An offset also covers every 
 time from it, listed or not, so give a ring that needs an allowance its own `Barriers` or channel. An address
 that does not trace back to the module's only shared symbol gets no allowance.
 
-A `Warps` commit of stored data followed by a hardware arrival is a false `cp-async-store`: only the elected lane
-arrives, and the check does not credit the others. What it cannot see:
+A `Warps` commit (a full `bar.warp.sync`, then one elected lane arrives) hands over the stores
+of every lane: the sync orders them before the arrive. What it cannot see:
 
 - whether an allowed newest group also holds copies of the stage being published;
 - a wait and a copy under two conditions that always agree (the two results of `setp p|q` included):
