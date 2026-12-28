@@ -26,6 +26,7 @@ from ..bundles.gdn_chain_forward import build_chain_forward, run_chain_forward
 from ..bundles.gdn_warmup_backward import build_warmup_backward, run_warmup_backward
 from ..bundles.gdn_warmup_forward import build_warmup_forward, scratch_specs
 from ..common import GDN_B_T, chunk_series_rows
+from ..contract import validate_gdn_bwd_operands
 from ..piece_chain import chain_rows_per_cta
 from ..scratch import Spec, carve
 from .forward import capture_device_plan, chain_launch, run_warmup_forward, warmup_scratch
@@ -423,6 +424,9 @@ def gdn_backward(
     q, k, v, gate, beta, d_output, cu_seqlens = kernel_operands(q, k, v, gate, beta, d_output, cu_seqlens)
     initial_state = untracked(initial_state)
     d_final_state = untracked(d_final_state)
+    validate_gdn_bwd_operands(
+        q, k, v, d_output, gate, beta, cu_seqlens, initial_state=initial_state, d_final_state=d_final_state
+    )
     _, tokens, key_heads, dim_k = q.shape
     dim_v = v.shape[-1]
     heads_out = gate.shape[2]
@@ -477,31 +481,22 @@ def gdn_backward(
         # The forward's states already carry the seed.
         seed = None if saved else initial_state
         launch = build_chain_backward(
-            **chain,
             q=q,
             k=k,
             v=v,
+            do=d_output,
             gate=gate,
             beta=beta,
             cu_seqlens=cu_seqlens,
             checkpoints=checkpoints,
-            tma_slots=slots,
-            do=d_output,
-            dq=dq_ho,
-            dk=dk_ho,
-            dv=dv,
-            dgate=dgate,
-            dbeta=dbeta,
-            summary_q=q,
-            summary_do=d_output,
+            state_h=chain["state_h"],
+            state_m=chain["state_m"],
+            state_x=chain["state_x"],
+            state_g=chain["state_g"],
+            state_dx_end=chain["state_dx_end"],
             seed=seed,
             dseed=d_final_state,
             dstate0=d_initial_state,
-            piece_slots=num_pieces,
-            span_budget=plan.chain.span_budget,
-            heads_out=heads_out,
-            num_seqs=num_seqs,
-            b_t=B_T,
             chain_rows=chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, plan.num_sm),
             num_sm=plan.num_sm,
         )
@@ -544,32 +539,17 @@ def gdn_backward(
         tinv = dict(zip(tinv, tinv_views, strict=True))
         scheduler_recompute, scheduler_bwd = schedulers[:2], schedulers[2:4]
         compiled, facts = build_warmup_backward(
-            **tinv,
+            q=q,
             k=k,
             v=v,
+            do=d_output,
             gate=gate,
             beta=beta,
             cu_seqlens=cu_seqlens,
             checkpoints=checkpoints,
-            tma_slots=slots,
             state_in=initial_state,
-            dgate=dgate,
-            dbeta=dbeta,
             dstate_in=d_final_state,
             dstate0=d_initial_state,
-            work_items=work_items,
-            work_count=work_count,
-            item_scratch=item_scratch,
-            chunk_scratch=chunk_scratch,
-            scheduler_all=schedulers,
-            scheduler_recompute=scheduler_recompute,
-            scheduler_bwd=scheduler_bwd,
-            q=q,
-            do=d_output,
-            dq=dq_ho,
-            dk=dk_ho,
-            dv=dv,
-            b_t=B_T,
             split=split,
             n_tiles=num_seqs * heads_out,
             ideal_chunks=ideal,

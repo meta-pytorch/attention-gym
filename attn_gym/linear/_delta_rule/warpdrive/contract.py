@@ -5,8 +5,8 @@
 
 """Host-side launch contract of the warpdrive GDN and KDA launch bundles.
 
-Dtype mapping and the operand checks the bundles run on tensor metadata before selecting a
-compiled ABI, so an invalid plan fails with a ``ValueError`` instead of compiling a kernel whose
+Dtype mapping and the operand checks the drivers and bundles run on tensor metadata before selecting
+a compiled ABI, so an invalid launch fails with a ``ValueError`` instead of compiling a kernel whose
 TMA descriptors cannot work. Nothing here traces or launches a kernel.
 """
 
@@ -21,11 +21,8 @@ from attn_gym._backends.cute.utils import (
     tensor_supports_contiguous_dim,
     validate_tma_tensor,
 )
-from attn_gym.warpdrive.primitives.ragged_tma import (
-    DESCRIPTOR_WORDS,
-)
 
-from .common import CUTE_NAMES, GDN_B_T, WORK_ITEM_FIELDS, chunk_series_rows
+from .common import CUTE_NAMES
 
 IO_DTYPES = ("bfloat16", "float16")
 SCALAR_DTYPES = ("float32", "bfloat16", "float16")
@@ -140,25 +137,6 @@ def validate_tensor(
         raise ValueError(f"{name} must be compact")
 
 
-def validate_work_table(work_items, work_count, scheduler_counter, *, min_rows: int) -> None:
-    """Check the ``[rows, WORK_ITEM_FIELDS]`` item table, its count cell and the ticket counter."""
-    validate_tensor(
-        "work_items",
-        work_items,
-        (None, WORK_ITEM_FIELDS),
-        ("int32",),
-        compact=True,
-        min_rows=min_rows,
-    )
-    validate_tensor("work_count", work_count, (None,), ("int32",), align=4, min_rows=1)
-    validate_tensor("scheduler_counter", scheduler_counter, (None,), ("int32",), align=4, min_rows=1)
-
-
-def validate_state_series(name, tensor, rows, heads_out, dim_v, dim_k, dtypes, *, align=16):
-    """Check a ``[rows, HO, V, K]`` state or checkpoint series with at least ``rows`` rows."""
-    validate_tensor(name, tensor, (None, heads_out, dim_v, dim_k), dtypes, align=align, tma=True, min_rows=rows)
-
-
 # ---- KDA forward -----------------------------------------------------------------------------
 
 
@@ -207,38 +185,15 @@ def validate_kda_forward_states(q, v, heads_out, num_seqs, **states):
 # ---- GDN backward ----------------------------------------------------------------------------
 
 
-def validate_gdn_bwd_operands(
-    q,
-    k,
-    v,
-    do,
-    gate,
-    beta,
-    cu_seqlens,
-    *,
-    dq=None,
-    dk=None,
-    dv=None,
-    dgate=None,
-    dbeta=None,
-):
-    """Check the packed GDN backward operands shared by the standalone and bundled hosts (every
-    ``None`` optional is skipped); return ``(tokens, heads_out, num_seqs)``."""
-    validate_cuda_tensors(
-        q,
-        k=k,
-        v=v,
-        do=do,
-        gate=gate,
-        beta=beta,
-        cu_seqlens=cu_seqlens,
-        dq=dq,
-        dk=dk,
-        dv=dv,
-        dgate=dgate,
-        dbeta=dbeta,
-    )
-    num_seqs = validate_seqlens(cu_seqlens)
+def validate_gdn_bwd_operands(q, k, v, do, gate, beta, cu_seqlens, *, initial_state, d_final_state) -> None:
+    """Check the caller's tensors of a packed GDN backward: ``[1, T, H, D]`` q/k/v/do, ``[1, T, HO]``
+    gate and fp32 beta, and the optional ``[rows, HO, V, K]`` states with at least one row per sequence of the
+    validated ``cu_seqlens``. The launch's other buffers are the driver's own: ``test/gdn/wd_launch_checks.py``
+    checks them on every plan."""
+    if beta.dtype != torch.float32:
+        raise TypeError("beta must be fp32")
+    states = {"initial_state": initial_state, "d_final_state": d_final_state}
+    validate_cuda_tensors(q, k=k, v=v, do=do, gate=gate, beta=beta, **states)
     if q.ndim != 4 or v.ndim != 4 or gate.ndim != 3:
         raise ValueError("q, k, v, do must be packed [1, T, H, D] and gate, beta [1, T, HO]")
     tokens, dim_k, dim_v, heads_out = q.shape[1], q.shape[3], v.shape[3], gate.shape[2]
@@ -248,91 +203,16 @@ def validate_gdn_bwd_operands(
     for name, tensor, shape in (
         ("q", q, (1, tokens, None, dim_k)),
         ("k", k, (1, tokens, None, dim_k)),
-        ("v", v, (1, tokens, None, dim_v)),
+        ("v", v, (1, tokens, heads_out, dim_v)),
         ("do", do, (1, tokens, heads_out, dim_v)),
-        ("dq", dq, (1, tokens, heads_out, dim_k)),
-        ("dk", dk, (1, tokens, heads_out, dim_k)),
-        ("dv", dv, (1, tokens, heads_out, dim_v)),
     ):
-        if tensor is not None or name in ("q", "k", "v"):
-            validate_tensor(name, tensor, shape, io, tma=True)
-    for name, heads in (("q", q.shape[2]), ("k", k.shape[2]), ("v", v.shape[2])):
+        validate_tensor(name, tensor, shape, io, tma=True)
+    for name, heads in (("q", q.shape[2]), ("k", k.shape[2]), ("v", heads_out)):
         if heads <= 0 or heads_out % heads:
             raise ValueError(f"{name} heads ({heads}) must divide the output heads ({heads_out})")
     validate_tensor("gate", gate, (1, tokens, heads_out), SCALAR_DTYPES)
-    validate_tensor("beta", beta, (1, tokens, heads_out), ("float32", *io))
-    if dgate is not None:
-        validate_tensor("dgate", dgate, (1, tokens, heads_out), ("float32",))
-    if dbeta is not None:
-        validate_tensor("dbeta", dbeta, (1, tokens, heads_out), (dtype_name(beta.dtype),))
-    return tokens, heads_out, num_seqs
-
-
-def validate_gdn_bwd_bundle(
-    q,
-    k,
-    v,
-    do,
-    dq,
-    dk,
-    dv,
-    gate,
-    beta,
-    cu_seqlens,
-    checkpoints,
-    tma_slots,
-    *,
-    num_pieces,
-    b_t,
-    dgate=None,
-    dbeta=None,
-):
-    """Check the operands every bundled GDN backward host (warmup/uncut and chain) shares: the
-    bprop's ``num_pieces`` checkpoint series (one per sequence, or per chain piece); return
-    ``(tokens, heads_out, num_seqs)``."""
-    if b_t != GDN_B_T or num_pieces < 1:
-        raise ValueError(f"bundled backward hosts need b_t={GDN_B_T} and a positive piece count")
-    tokens, heads_out, num_seqs = validate_gdn_bwd_operands(
-        q,
-        k,
-        v,
-        do,
-        gate,
-        beta,
-        cu_seqlens,
-        dq=dq,
-        dk=dk,
-        dv=dv,
-        dgate=dgate,
-        dbeta=dbeta,
-    )
-    validate_cuda_tensors(q, checkpoints=checkpoints, tma_slots=tma_slots)
-    validate_tensor("tma_slots", tma_slots, (None, DESCRIPTOR_WORDS), ("int64",), align=128, compact=True)
-    io = dtype_name(q.dtype)
-    validate_state_series(
-        "checkpoints",
-        checkpoints,
-        chunk_series_rows(tokens, num_pieces, b_t),
-        heads_out,
-        v.shape[3],
-        q.shape[3],
-        (io,),
-    )
-    return tokens, heads_out, num_seqs
-
-
-def validate_gdn_tinv(tinv, row_table, row_count, tokens, num_seqs, heads_out, io_dtype):
-    """Check the GDN chunk-factor tiles (one row per chunk plus one per sequence) and the row
-    table the recompute and bprop summary read."""
-    rows = chunk_series_rows(tokens, num_seqs, GDN_B_T)
-    validate_tensor(
-        "tinv",
-        tinv,
-        (None, heads_out, GDN_B_T, GDN_B_T),
-        (io_dtype,),
-        align=128,
-        tma=True,
-        min_rows=rows,
-    )
-    validate_tensor("tinv_rows", row_table, (None, 4), ("int32",), compact=True, min_rows=rows)
-    validate_tensor("tinv_row_count", row_count, (None,), ("int32",), align=4, min_rows=1)
+    validate_tensor("beta", beta, (1, tokens, heads_out), ("float32",))
+    num_seqs = cu_seqlens.numel() - 1
+    for name, state in states.items():
+        if state is not None:
+            validate_tensor(name, state, (None, heads_out, dim_v, dim_k), STATE_DTYPES, tma=True, min_rows=num_seqs)
