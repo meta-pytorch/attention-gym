@@ -14,6 +14,7 @@ from cutlass.cute.runtime import from_dlpack
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear._delta_rule.warpdrive import ptx, umma
+from attn_gym.warpdrive import tcgen05_after_thread_sync, tcgen05_before_thread_sync
 from attn_gym.warpdrive.compat import SmemAllocator
 
 pytestmark = pytest.mark.skipif(
@@ -25,7 +26,9 @@ M, N, K = 128, 64, 128
 
 
 @cute.kernel
-def gemm_kernel(a: cute.Tensor, b: cute.Tensor, d: cute.Tensor, ts: cutlass.Constexpr[bool]):
+def gemm_kernel(
+    a: cute.Tensor, b: cute.Tensor, d: cute.Tensor, ts: cutlass.Constexpr[bool], nvvm: cutlass.Constexpr[bool]
+):
     dtype = a.element_type
     tid = Int32(cute.arch.thread_idx()[0])
     warp = tid // 32
@@ -48,6 +51,7 @@ def gemm_kernel(a: cute.Tensor, b: cute.Tensor, d: cute.Tensor, ts: cutlass.Cons
     if warp == 0:
         cute.arch.alloc_tmem(256, slot.iterator)
     cute.arch.barrier()
+    tcgen05_after_thread_sync()
     tmem = slot[0]
     acc = tmem  # columns [0, N)
     a_tmem = tmem + 128  # TS form: A as 16-bit pairs, K / 2 columns
@@ -65,10 +69,19 @@ def gemm_kernel(a: cute.Tensor, b: cute.Tensor, d: cute.Tensor, ts: cutlass.Cons
         for blk in cutlass.range_constexpr(K // 2 // 8):
             ptx.tmem_st("32x32b", a_tmem + ((32 * warp) << 16) + blk * 8, words[blk * 8 : blk * 8 + 8])
         cute.arch.fence_view_async_tmem_store()
+        tcgen05_before_thread_sync()
         cute.arch.barrier()
+        tcgen05_after_thread_sync()
     if warp == 0:
         b_desc = umma.desc_opaque(umma.smem_desc(sB.iterator.toint(), 16, 8 * 128, umma.SWIZZLE_128B))
-        if cutlass.const_expr(ts):
+        if cutlass.const_expr(nvvm):
+            issue = ptx.elect_sync()
+            if cutlass.const_expr(ts):
+                umma.mma_ts_all_op(desc, a_tmem, b_desc, acc, False, issue)
+            else:
+                a_desc = umma.desc_opaque(umma.smem_desc(sA.iterator.toint(), 16, 8 * 128, umma.SWIZZLE_128B))
+                umma.mma_ss_op(desc, a_desc, b_desc, acc, False, issue)
+        elif cutlass.const_expr(ts):
             for sub in cutlass.range_constexpr(desc.num_subtiles):
                 for k in cutlass.range_constexpr(desc.steps_per_subtile):
                     umma.mma_ts_step(
@@ -85,28 +98,39 @@ def gemm_kernel(a: cute.Tensor, b: cute.Tensor, d: cute.Tensor, ts: cutlass.Cons
         with cute.arch.elect_one():
             cute.nvgpu.tcgen05.commit(bar.iterator)
     cute.arch.mbarrier_wait(bar.iterator, 0)
+    tcgen05_after_thread_sync()
     vals = ptx.tmem_ld("32x32b", N, tmem + ((32 * warp) << 16))
     cute.arch.fence_view_async_tmem_load()
     for c in cutlass.range_constexpr(N):
         d[tid, c] = vals[c]
+    tcgen05_before_thread_sync()
     cute.arch.barrier()
     if warp == 0:
+        tcgen05_after_thread_sync()
         cute.arch.relinquish_tmem_alloc_permit()
         cute.arch.dealloc_tmem(cute.make_ptr(cutlass.Float32, tmem, cute.AddressSpace.tmem), 256)
 
 
 @cute.jit
-def launch(a: cute.Tensor, b: cute.Tensor, d: cute.Tensor, ts: cutlass.Constexpr[bool]):
-    gemm_kernel(a, b, d, ts).launch(grid=(1, 1, 1), block=(128, 1, 1), smem=64 * 1024)
+def launch(a: cute.Tensor, b: cute.Tensor, d: cute.Tensor, ts: cutlass.Constexpr[bool], nvvm: cutlass.Constexpr[bool]):
+    gemm_kernel(a, b, d, ts, nvvm).launch(grid=(1, 1, 1), block=(128, 1, 1), smem=64 * 1024)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("ts", [False, True], ids=["ss", "ts"])
-def test_umma_gemm_matches_torch(dtype, ts):
+def test_umma_gemm_matches_torch(dtype, ts, monkeypatch, traced_compiles):
     gen = torch.Generator(device="cuda").manual_seed(0)
     a = torch.randn(M, K, device="cuda", generator=gen).to(dtype)
     b = torch.randn(N, K, device="cuda", generator=gen).to(dtype)
     d = torch.zeros(M, N, device="cuda")
-    fn = cute.compile(launch, from_dlpack(a), from_dlpack(b), from_dlpack(d), ts)
-    fn(from_dlpack(a), from_dlpack(b), from_dlpack(d))
+    # KDA's NVVM issue path, including the dynamic descriptor advances on Rubin, must
+    # accumulate the same K steps in the same order as the straight-line PTX path.
+    # Exercise the rolled schedule on Blackwell CI without changing the compilation target.
+    monkeypatch.setattr(umma, "compact_bprop", lambda rows, width: True)
+    nvvm_out = torch.full_like(d, float("nan"))
+    for nvvm, out in ((False, d), (True, nvvm_out)):
+        args = from_dlpack(a), from_dlpack(b), from_dlpack(out)
+        fn = cute.compile(launch, *args, ts, nvvm)
+        fn(*args)
     torch.testing.assert_close(d, a.float() @ b.float().T, atol=1e-3, rtol=1e-3)
+    assert torch.equal(nvvm_out, d)

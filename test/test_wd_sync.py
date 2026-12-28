@@ -802,6 +802,21 @@ def test_kernel_ptx_and_reports(requires_blackwell, tmp_path, case):
         assert fastmath or ".ftz" not in ptx
 
 
+@pytest.mark.parametrize("family", ["gdn", "kda"])
+def test_compact_bprop_ptx(requires_blackwell, traced_compiles, tmp_path, monkeypatch, family):
+    """Trace the rolled state loops even on Blackwell CI, without caching a forced schedule."""
+    from attn_gym.linear._delta_rule.warpdrive import gdn_bprop, kda_bprop, umma
+
+    if family == "gdn":
+        op = gdn_bprop.GdnBprop("bf16", 128, False, False, False, gate_dtype_name="fp32")
+        build, policy = gdn_bprop.compile_gdn_bprop, gdn_bprop
+    else:
+        op = kda_bprop.KdaBprop("bf16", "fp32", 128, 128, False, False, False, 152, beta_dtype="fp32", **TF32_BF16)
+        build, policy = kda_bprop.compile_kda_bprop, umma
+    monkeypatch.setattr(policy, "compact_bprop", lambda rows, width: rows == width == 128)
+    _check(tmp_path, build, op)
+
+
 def test_kda_bprop_summary_tf32_state_term_handoffs(requires_blackwell):
     """The TF32 solve stages dO between the state and output terms; check their distinct trip handles."""
     from attn_gym.linear._delta_rule.warpdrive.kda_bprop_summary import KdaBpropSummary, compile_kda_bprop_summary

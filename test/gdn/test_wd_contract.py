@@ -11,6 +11,7 @@ pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeD
 
 import cutlass
 
+from attn_gym._backends.arch import cutedsl_targets_rubin
 from attn_gym.linear._delta_rule.warpdrive import (
     common,
     contract,
@@ -18,14 +19,27 @@ from attn_gym.linear._delta_rule.warpdrive import (
     gdn_recompute,
     gdn_summary,
     gdn_tinv,
+    umma,
     work_tables,
 )
+from attn_gym.warpdrive.compat import Arch
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA tensors")
 
 
 def reached_compiler(*args, **kwargs):
     raise RuntimeError("reached the compiler")
+
+
+@pytest.mark.parametrize(("minor", "compact"), [(0, False), (3, False), (7, True)])
+def test_compact_bprop_targets_only_long_rubin_loops(monkeypatch, minor, compact):
+    if minor == 7 and not cutedsl_targets_rubin():
+        pytest.skip("SM107 requires CuTeDSL 4.8+")
+    arch = getattr(Arch, f"sm_10{minor}a")
+    monkeypatch.setattr(umma.CuTeDSL._get_dsl(), "get_arch_enum", lambda: arch)
+    assert umma.compact_bprop(128, 128) is compact
+    for rows, width in ((64, 64), (64, 128), (128, 64), (128, 16)):
+        assert not umma.compact_bprop(rows, width)
 
 
 def test_dtype_names_are_exact():

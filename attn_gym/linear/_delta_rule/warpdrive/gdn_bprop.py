@@ -159,7 +159,7 @@ from .ptx import (
 from .ragged import make_ragged_tmas
 from .raw_signals import RawSignals
 from .tmem_tiles import lane_half, load_tmem, store_operand, store_tmem, tmem_tile
-from .umma import SWIZZLE_128B, MmaDesc, instr_desc, mma_ss, mma_ts, smem_desc
+from .umma import SWIZZLE_128B, MmaDesc, compact_bprop, instr_desc, mma_ss, mma_ts, smem_desc
 from .work_item import WorkItem
 
 SQ = B_T * B_T  # elements of a 64 x 64 tile
@@ -1361,9 +1361,7 @@ class GdnBprop(WarpSpecialized):
                     frag = lane_half(state, 0)
                     store_tmem(frag, scale_pairs(load_tmem(frag), cumprod_top))
                 else:
-                    for i in cutlass.range_constexpr(d // 32):
-                        frag = cute.local_tile(state, (32, 32), (i, 0))
-                        store_tmem(frag, scale_pairs(load_tmem(frag), cumprod_top))
+                    self._for_dstate_block(self._scale_dstate_block, (state, cumprod_top))
                 cute.arch.fence_view_async_tmem_store()
                 SIG.before_sync_and_arrive(sig, "dstate_scaled")
             # ---- V and dO fragments ------------------------------------------------------
@@ -1667,19 +1665,43 @@ class GdnBprop(WarpSpecialized):
         return (tid // 32) * 16 + (tid % 32) % 16, (tid % 32) < 16
 
     @cute.jit
+    def _for_dstate_block(self, op: cutlass.Constexpr, args):
+        """Visit each 32-column dS block in order, leaving fences to the caller."""
+        if cutlass.const_expr(compact_bprop(self.d, self.d)):
+            for i in cutlass.range(self.d // 32, unroll=1):
+                op(i, *args)
+        else:
+            for i in cutlass.range_constexpr(self.d // 32):
+                op(i, *args)
+
+    @cute.jit
+    def _scale_dstate_block(self, i, state, cumprod_top):
+        frag = cute.local_tile(state, (32, 32), (i, 0))
+        store_tmem(frag, scale_pairs(load_tmem(frag), cumprod_top))
+
+    @cute.jit
+    def _store_dstate_block(self, i, state, base, row, row_valid):
+        io, d = self.io_dtype, self.d
+        vec = load_tmem(cute.local_tile(state, (32, 32), (i, 0)))
+        for g in cutlass.range_constexpr(4):
+            pack = [fp32_to_fp16(vec[g * 8 + 2 * t], vec[g * 8 + 2 * t + 1], dtype=io) for t in range(4)]
+            col = i * 32 + g * 8
+            box, in_box = col // BOX, col % BOX
+            off = box * d * BOX + row * BOX + swizzle_xor_128b(row, in_box)
+            if row_valid:
+                st_shared_v4(base + off * 2, pack)
+
+    @cute.jit
+    def _pack_dstate_block(self, i, state, state_in):
+        io = self.io_dtype
+        vec = load_tmem(cute.local_tile(state, (32, 32), (i, 0)))
+        store_operand(cute.local_tile(state_in, (16, 32), (i, 0)), vec, io)
+
+    @cute.jit
     def _dstate_to_smem(self, state, row, row_valid):
         """fp16 ``dS^T`` rows from TMEM into sDstate (``[v, k]`` in 64-column swizzled boxes)."""
-        io, d = self.io_dtype, self.d
         base = self._addr(self.buffer("Dstate"))
-        for i in cutlass.range_constexpr(d // 32):
-            vec = load_tmem(cute.local_tile(state, (32, 32), (i, 0)))
-            for g in cutlass.range_constexpr(4):
-                pack = [fp32_to_fp16(vec[g * 8 + 2 * t], vec[g * 8 + 2 * t + 1], dtype=io) for t in range(4)]
-                col = i * 32 + g * 8
-                box, in_box = col // BOX, col % BOX
-                off = box * d * BOX + row * BOX + swizzle_xor_128b(row, in_box)
-                if row_valid:
-                    st_shared_v4(base + off * 2, pack)
+        self._for_dstate_block(self._store_dstate_block, (state, base, row, row_valid))
         # Before dstate_smem_full lets cg1 rescale these dS columns in place.
         cute.arch.fence_view_async_tmem_load()
         cute.arch.fence_proxy("async.shared", space="cta")
@@ -1858,9 +1880,7 @@ class GdnBprop(WarpSpecialized):
             if chunk >= it.write_start + 1:
                 ph = SIG.wait(sig, ph, "dstate_full", fence=False)
                 ph = SIG.wait(sig, ph, "dstate_in_free")
-                for i in cutlass.range_constexpr(d // 32):
-                    vec = load_tmem(cute.local_tile(state, (32, 32), (i, 0)))
-                    store_operand(cute.local_tile(state_in, (16, 32), (i, 0)), vec, io)
+                self._for_dstate_block(self._pack_dstate_block, (state, state_in))
                 cute.arch.fence_view_async_tmem_store()
                 SIG.before_sync_and_arrive(sig, "dstate_in_full")
                 ph = SIG.wait(sig, ph, "state_dot_done")
