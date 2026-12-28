@@ -70,6 +70,29 @@ def score_and_select(
     return torch.where(selected, indices.int() - start, -1)
 
 
+def _visible_bounds(q, k, causal, compress_ratio, cu_seqlens, cu_seqlens_k, seqused_k):
+    """Return visible candidate start and end offsets for each query, [T, 1]."""
+    device = q.device
+    positions = torch.arange(q.shape[1], device=device, dtype=torch.int32)
+    if cu_seqlens is None:
+        starts = torch.zeros_like(positions)
+        counts = (positions + 1) // compress_ratio if causal else torch.full_like(positions, k.shape[1])
+        counts = counts.clamp_max(k.shape[1])
+        return starts[:, None], (starts + counts)[:, None]
+    documents = torch.searchsorted(cu_seqlens[1:], positions, right=True)
+    starts = cu_seqlens_k.index_select(0, documents)
+    ends = cu_seqlens_k.index_select(0, (documents + 1).clamp_max(cu_seqlens_k.shape[0] - 1))
+    capacity = (ends.clamp_max(k.shape[1]) - starts).clamp_min(0)
+    local = positions - cu_seqlens.index_select(0, documents)
+    if seqused_k is not None:
+        documents = documents.clamp_max(cu_seqlens.shape[0] - 2)
+        used = seqused_k.index_select(0, documents)
+        local += used - (cu_seqlens.index_select(0, documents + 1) - cu_seqlens.index_select(0, documents))
+        capacity = torch.minimum(capacity, (used // compress_ratio).clamp_min(0))
+    counts = torch.minimum((local + 1) // compress_ratio, capacity).clamp_min(0) if causal else capacity
+    return starts[:, None], (starts + counts)[:, None]
+
+
 def launch(
     q: Tensor,
     k: Tensor,
@@ -81,6 +104,7 @@ def launch(
     cu_seqlens_k: Tensor | None = None,
     q_scale: Tensor | None = None,
     k_scale: Tensor | None = None,
+    seqused_k: Tensor | None = None,
 ) -> Tensor:
     """Multi-head weighted ReLU Top-K, reference implementation.
 
@@ -101,6 +125,7 @@ def launch(
         cu_seqlens_k: Packed candidate offsets, [N + 1].
         q_scale: Optional E8M0 per-32-element scales, [B, T, H, D/32].
         k_scale: Optional E8M0 per-32-element scales, [B, S, D/32].
+        seqused_k: Optional raw token counts including the current queries.
 
     Returns:
         [B, T, topk] INT32 tensor of selected candidate indices.
@@ -109,22 +134,7 @@ def launch(
     candidates = k.shape[1]
     if topk == 0 or candidates == 0:
         return torch.full((batch, queries, topk), -1, dtype=torch.int32, device=q.device)
-    starts = torch.zeros((queries, 1), dtype=torch.int32, device=q.device)
-    if cu_seqlens is not None:
-        positions = torch.arange(queries, device=q.device, dtype=torch.int32)
-        # Empty documents are skipped; capacity tails receive an empty interval.
-        documents = torch.searchsorted(cu_seqlens[1:], positions, right=True)
-        starts = cu_seqlens_k.index_select(0, documents)
-        ends = cu_seqlens_k.index_select(0, (documents + 1).clamp(max=cu_seqlens_k.shape[0] - 1))
-        if causal:
-            local_positions = positions - cu_seqlens.index_select(0, documents)
-            ends = torch.minimum(ends, starts + (local_positions + 1) // compress_ratio)
-        starts = starts[:, None]
-        ends = ends[:, None]
-    elif causal:
-        ends = (torch.arange(1, queries + 1, device=q.device) // compress_ratio)[:, None]
-    else:
-        ends = torch.full_like(starts, candidates)
+    starts, ends = _visible_bounds(q, k, causal, compress_ratio, cu_seqlens, cu_seqlens_k, seqused_k)
     key_positions = torch.arange(candidates, device=q.device)[None, :]
     # Budget 64 MiB for the score tile, allowing one row when it exceeds the target.
     dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
