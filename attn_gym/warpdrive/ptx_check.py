@@ -1384,7 +1384,9 @@ def _warp_releases(instrs, entries: set[int], unordered: set[int]) -> set[int]:
         if ins.opcode == "elect.sync" and _fenced_by(instrs, entries, i, "bar.warp.sync"):
             j = i + 1
             while j < len(instrs) and (
-                instrs[j].opcode.startswith(("bra", "fence.")) or not _RELEASE_BOUNDARY.match(instrs[j].opcode)
+                instrs[j].opcode.startswith("fence.")
+                or (instrs[j].opcode.startswith("bra") and instrs[j].guard)  # the lanes that are not elected skip
+                or not _RELEASE_BOUNDARY.match(instrs[j].opcode)
             ):
                 j += 1
             if j < len(instrs) and _THREAD_ARRIVE.match(instrs[j].opcode) and j not in unordered:

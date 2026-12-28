@@ -252,12 +252,23 @@ def _elected(*lines: str) -> tuple:
         ((STORE, *_elected(ARRIVE), COPY, HARDWARE), ["cp-async-store"]),
         ((SYNC, STORE, *_elected(ARRIVE), COPY, HARDWARE), ["cp-async-store"]),
         ((STORE, SYNC, COPY, HARDWARE), ["cp-async-store"]),
+        ((STORE, SYNC, ELECT, "\tbra $L_skip;", ARRIVE, "$L_skip:", COPY, HARDWARE), ["cp-async-store"]),
         ((STORE, SYNC, *_elected(COMMIT_UMMA), COPY, HARDWARE), ["cp-async-store"]),
         ((STORE, SYNC, *_elected(RELAXED), COPY, HARDWARE), ["cp-async-store"]),
         ((STORE, SYNC.replace("-1", "1"), *_elected(ARRIVE), COPY, HARDWARE), ["cp-async-store"]),
         ((COPY, COMMIT, WAIT0, SYNC, *_elected(ARRIVE)), []),
     ],
-    ids=["commit", "no-sync", "store-after-sync", "no-arrive", "umma-commit", "relaxed", "partial-sync", "drained"],
+    ids=[
+        "commit",
+        "no-sync",
+        "store-after-sync",
+        "no-arrive",
+        "arrive-skipped",
+        "umma-commit",
+        "relaxed",
+        "partial-sync",
+        "drained",
+    ],
 )
 def test_a_warps_commit_hands_over_every_lanes_stores(lines, found):
     assert _rules(*lines, block=".reqntid 32, 1, 1") == found
