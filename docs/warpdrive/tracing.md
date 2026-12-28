@@ -523,6 +523,8 @@ Pass `h.barrier` as `tma_bar_ptr=` for tensor loads or `mbar_ptr=` for bulk
 `CopyBulkG2SOp` / `CopyBulkG2SMulticastOp` loads. Use `Cluster.multicast` for masks so the
 checker can relate the copy to the channel declaration. The report names copy sites,
 CTA groups and counted bytes per stage per CTA; bulk copies appear as `cp.async.bulk`.
+The `tx` on a channel's `full` line is what it arms by default; a stage taken with
+[`bytes=`](channels.md#variable-bytes) arms its own count.
 
 An `unverified` channel means the checker could not prove the copy total or scope, not that
 it found a mismatch. Inspect `op.checks().channels[name].tma` for the verdict and

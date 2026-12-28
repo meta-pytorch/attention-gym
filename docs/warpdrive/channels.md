@@ -83,18 +83,57 @@ The mechanisms choose what completes the handoff:
 
 | Mechanism | Signal/completion |
 |---|---|
-| `Tma(tx_bytes)` | Acquire arms the full barrier's expected bytes; TMA copies complete it. Commit adds no arrival. |
+| `Tma(tx_bytes)` | Acquire arms the full barrier's expected bytes, `tx_bytes` or this stage's [`bytes=`](#variable-bytes); TMA copies complete it. Commit adds no arrival. |
 | `Umma` | An elected `tcgen05.commit` signals completion of the issuing thread's prior MMAs. With a declared fence, every lane fences and the warp syncs first. |
 | `Threads` | Every thread of every bound role arrives. |
 | `Warps` | All bound threads participate; each warp syncs, then one elected lane arrives. |
 | `CpAsync` | Every thread of every bound role commits; the hardware arrives for it once its `cp.async` copies land. See [`cp.async` producers](#cpasync-producers). |
 
-`Tma` and `CpAsync` are producer-only. `tx_bytes` is the bytes per stage landing in each destination CTA's
+`Tma` and `CpAsync` are producer-only. `tx_bytes` is the most bytes per stage landing in each destination CTA's
 SMEM, whichever CTA issues the copies. See [multicast](clusters.md#multicast) for
 `Tma(tx_bytes, multicast="n")`.
 
 A single-mechanism TMA or UMMA side binds to one single-warp role: one active instance per
 epoch for round-robin, or one owner per epoch for [exclusive consumers](#exclusive-consumers).
+
+### Variable bytes
+
+A stage that loads less than `tx_bytes` says how much when it takes the stage:
+
+```python
+boxes = cutlass.max(0, cutlass.min(rows_left, 4))
+with ab.produce(bytes=boxes * box_bytes) as h:  # or ab.acquire(bytes=...)
+    for j in cutlass.range_constexpr(4):
+        if j < boxes:
+            ...  # copy box j on h.barrier
+```
+
+`bytes=` is a Python int from 1 to `tx_bytes`, or an `Int32` from 0 to `tx_bytes` that every lane agrees on.
+It counts what lands in each destination CTA, like `tx_bytes`: with multicast, include the boxes the other
+CTAs send here. When both CTAs of a pair complete the leader's barrier, the leader arms twice its own value,
+so both must load that much. Without `bytes=`, the stage arms `tx_bytes`.
+
+Too many bytes hang the reader; too few can release it before the data lands, or hang it. The
+[TMA check](guarantees.md#tma) covers this only in part:
+
+| `bytes=` | Copies | Result |
+|---|---|---|
+| Python int | Countable: outside branches and inner loops, with static sizes | `verified`, or an error on a mismatch |
+| Python int | Behind a branch or inner loop, or otherwise not countable | `unverified` |
+| `Int32` | Any | `unverified` |
+
+A wrong CTA group, undeclared multicast, or bulk copies outside `elect_one()` that provably exceed the
+maximum raise in every row. A handle that a branch or loop reassigns is not countable. Neither are
+multicast or pair-scoped stages when any acquire of the channel is conditional. One `unverified` filled stage makes the whole channel `unverified`. For those stages, correctness is yours:
+
+- Compute the count once and use it for both `bytes=` and the branches around the copies.
+- Clamp it with `cutlass.min`/`max`. Nothing checks on the device that it stays within `tx_bytes`, and the
+  reader's storage is no larger.
+- When several CTAs fill one barrier, they must take the same stages in the same order, even an empty one.
+- Test both ends of the range on the GPU: an empty stage, a full one, and the first ragged one.
+
+The bytes a stage skips keep what an earlier stage left there, so the reader must not use them.
+`bytes=` cannot be combined with a `tx` override.
 
 ## `cp.async` producers
 

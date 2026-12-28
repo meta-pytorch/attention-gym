@@ -350,7 +350,8 @@ Let `W` be all written CTAs (the union of `W(p)`), and `F` the consumer CTAs.
 | Otherwise, pairs exist and `F` contains only pair leaders | Each destination's pair leader, which must be in `F` | TWO |
 | Any other shape, or a consumer with no completing copy | Rejected | — |
 
-Exactly one CTA arms each FULL barrier: its own CTA. It arms `k * Tma.tx_bytes`, where `k` is the number of CTAs completing there
+Exactly one CTA arms each FULL barrier: its own CTA. It arms `k * Tma.tx_bytes`
+(`k * n` for a stage taken with [`bytes=n`](channels.md#variable-bytes)), where `k` is the number of CTAs completing there
 (2 for group TWO, otherwise 1). Each FULL barrier expects **one arrival**.
 
 Consumer `c` releases every producer `p` whose `W(p)` intersects either:
@@ -364,7 +365,7 @@ Examples and limits:
 - Same-placement TMA: each CTA arms its own barrier with unscaled bytes.
 - All/all requires group ONE. With pairs, leader/leader accepts either group in the channel
   check; descriptor legality remains yours.
-- `Tma.tx_bytes` always means bytes landing in **each CTA's SMEM per stage**. A copy delivers
+- `Tma.tx_bytes` and `bytes=` count bytes landing in **each CTA's SMEM per stage**. A copy delivers
   its box to every CTA in its mask. The declaration derives releases; it does not issue copies.
 - The internal scheduler is separate: rank 0 explicitly fills each target's work buffer and
   arms unscaled work-item bytes, not ordinary multicast TMA.

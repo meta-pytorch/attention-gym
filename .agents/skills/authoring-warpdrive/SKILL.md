@@ -103,6 +103,10 @@ Follow the guide's lifecycle, prologue and launch sections. In particular:
   redundant managed fence only with `skip_fence=..., reason=...`
   ([skip a fence](../../../docs/warpdrive/dropping-down.md#skip-a-redundant-thread-sync-fence)),
   and rerun that check over every configuration the skip depends on.
+- A stage whose copies vary (ragged edges, an operand loaded once) takes `produce(bytes=n)`. Compute the
+  count once, clamp it, and use it for both `bytes=` and the branches. The TMA check reports a runtime
+  count as `unverified`, so test empty, partial and full stages on the GPU
+  ([variable bytes](../../../docs/warpdrive/channels.md#variable-bytes)).
 - A role that TMA-stores shared memory it wrote needs the proxy fence before the store and a
   commit and wait before it returns
   ([hand-written TMA stores](../../../docs/warpdrive/dropping-down.md#hand-written-tma-stores));

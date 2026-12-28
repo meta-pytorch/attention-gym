@@ -91,6 +91,8 @@ class _TmaToy(WarpSpecialized):
             if cutlass.const_expr(self.mode == "token"):
                 token = ld.try_acquire()
                 h = ld.acquire(token=token)
+            elif cutlass.const_expr(self.mode == "tile_bytes"):  # less than the channel's maximum
+                h = ld.acquire(bytes=TILE_BYTES)
             else:
                 h = ld.acquire()
             if cutlass.const_expr(self.mode == "opaque"):
@@ -320,19 +322,21 @@ def run_tma_toy(op, n=7, tiles=3, delay=0):
 
 
 @pytest.mark.parametrize(
-    "cluster, consumer_cta, group, mode, verified",
+    "cluster, consumer_cta, group, tx, mode, verified",
     [
-        (SingleCta(), "all", "ONE", "plain", "CtaGroup.ONE"),
-        (CtaPair(), "leader", "TWO", "plain", "CtaGroup.TWO"),
-        (CtaPair(), "all", "ONE", "plain", "CtaGroup.ONE"),
+        (SingleCta(), "all", "ONE", TILE_BYTES, "plain", "CtaGroup.ONE"),
+        (CtaPair(), "leader", "TWO", TILE_BYTES, "plain", "CtaGroup.TWO"),
+        # The leader arms both CTAs' ``acquire(bytes=)``, not the channel's maximum.
+        (CtaPair(), "leader", "TWO", 2 * TILE_BYTES, "tile_bytes", "CtaGroup.TWO"),
+        (CtaPair(), "all", "ONE", TILE_BYTES, "plain", "CtaGroup.ONE"),
         # A cp.async.bulk load (mbar_ptr=) inside elect_one() is counted like a tensor TMA
         # load: its bytes complete on the issuing CTA's barrier.
-        (SingleCta(), "all", "ONE", "bulk", "cp.async.bulk"),
+        (SingleCta(), "all", "ONE", TILE_BYTES, "bulk", "cp.async.bulk"),
     ],
-    ids=["single", "pair_scoped", "pair_local", "bulk"],
+    ids=["single", "pair_scoped", "pair_stage_bytes", "pair_local", "bulk"],
 )
-def test_tma_check_accepts_matching_atoms(requires_blackwell, cluster, consumer_cta, group, mode, verified):
-    op = make_tma_toy(cluster, consumer_cta, group, mode=mode)
+def test_tma_check_accepts_matching_atoms(requires_blackwell, cluster, consumer_cta, group, tx, mode, verified):
+    op = make_tma_toy(cluster, consumer_cta, group, tx, mode)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         run_tma_toy(op)
