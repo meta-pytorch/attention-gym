@@ -90,6 +90,9 @@ DV_SPLIT_TILES = 2
 # min_piece_slots = num_seqs + num_sm // heads_out slots, the most its pieces fill. Both directions
 # take the same plan and build the same table from the lengths, so the forward hands its backward
 # its chain's X and M (``saved_states``), never uncut-forward entry states.
+# KDA's forward takes it below ``CHAIN_MIN_PIECES`` SMs per head only under ``exact_recompute``: a
+# share of two cuts only a sequence that fills the pack, and summarizing one half before the
+# prefill of the other takes as long as the uncut scan. Any other pack pays the fixed cost for nothing.
 #
 # Paired. At slots == 2 the backward may chain two pieces but the forward does not, so a training
 # step can pair an uncut forward with a backward that rebuilds the summaries and forward state
