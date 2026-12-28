@@ -248,7 +248,7 @@ def declaration_cases(seed: int) -> list[DeclarationCase]:
         lambda: TmemPlan().region("a", 32).alias("b", of="a", offset=31, cols=2),
         "exceeds",
     )
-    add("TMEM capacity", "E52", lambda: TmemPlan().region("a", 513).alloc_cols, "513 > 512")
+    add("TMEM capacity", "E52", lambda: TmemPlan().region("a", 577).alloc_cols, "needs 577 > ")
     reject("missing TMEM", "E28", lambda: collect_one(("tmem", Tmem)), "no tmem_plan")
     work = ("work", WorkCursor)
     reject("missing WorkCursor", "E68/G7", lambda: collect_one(work), "no WorkStream named")

@@ -18,7 +18,8 @@ from attn_gym.warpdrive.examples.gemm import Gemm
 from attn_gym.warpdrive.storage import allocate, project, stage_extent
 
 
-def test_nested_tmem_aliases_and_capacity():
+def test_nested_tmem_aliases_and_capacity(compile_for):
+    compile_for("sm_100a")
     rng = Random(503)
     for used in range(1, 514):
         slots = rng.randint(1, min(used, 8))

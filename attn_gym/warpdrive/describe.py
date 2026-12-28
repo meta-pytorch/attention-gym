@@ -538,7 +538,10 @@ def _tmem(kernel) -> str:
     plan = kernel.tmem_plan
     if plan is None:
         return ""
-    head = f"TMEM: {plan.used_cols} columns used, {plan.alloc_cols} allocated"
+    if not any(r.uses_tmem for r in kernel._ws_roles):
+        return f"TMEM: unused (no Tmem roles)\n{plan.describe()}"
+    allocated = kernel._ws_results.tmem_cols or plan.alloc_cols  # before a compile: on this process's target
+    head = f"TMEM: {plan.used_cols} columns used, {allocated} allocated"
     return f"{head}\n{plan.describe()}"
 
 

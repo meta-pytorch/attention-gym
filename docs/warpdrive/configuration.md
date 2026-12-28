@@ -99,8 +99,8 @@ The decode exposes tile sizes and ring depths, but keeps FA4's two-softmax-group
 | `tile_k` (64) | 16, 32 or 64: 32–128-byte K-major rows. K and Vᵀ tiles have equal bytes |
 | `s_stages`, `p_stages` (4, 4) | Even, at least 2; half the stages per softmax warpgroup |
 | `head_dim` (128, from tensors) | Positive multiple of `tile_k`; sizes Q and QK K steps |
-| `head_dim_v` (128, from tensors) | Positive multiple of 128; adds O tiles subject to `S + L + O <= 512` TMEM columns. 256 fits every `tile_hq` with the default S ring |
-| `kv_stages` | FA4's total capacity split about 7:5 between K and V; with `shared_kv`, one ring uses their sum |
+| `head_dim_v` (128, from tensors) | Positive multiple of 128; adds O tiles subject to `S + L + O <= 512` TMEM columns (576 on SM107). 256 fits every `tile_hq` with the default S ring |
+| `kv_stages` | FA4's total capacity, within 227 KiB of SMEM on every target, split about 7:5 between K and V; with `shared_kv`, one ring uses their sum |
 | `roles=` | Computed defaults: 64 / 120 / 208 for 32-head tiles, no adjustment otherwise |
 
 `fa4_decode` / `decode_partials` default to split K/V rings. `shared_kv=True` selects
@@ -135,26 +135,25 @@ This port fixes FA4's single-CTA, head-dimension-128 tiling (`FlashAttentionBack
 | Constructor choice | Range / purpose |
 |---|---|
 | `causal` | Also selects FA4's causal register split |
-| `dq_stages` (2) | 1 or 2 dQ buffers for TMA reduce-add; more does not fit SMEM |
+| `dq_stages` (2) | 1 or 2 dQ buffers for TMA reduce-add; more does not fit SMEM on SM100/103 |
 | `roles=` | Overrides reduce 0–3, compute 4–11, MMA 12, load 13. Budgets: 152 / 136 / 88, or 136 / 144 / 88 for causal |
 
 Fixed choices:
 
 - `TILE_M=TILE_N=HEAD_DIM=128`: the 512-column TMEM map (S, dV, dP, dK) is full.
 - `Q_STAGE=2`: `S[t+1]` reads `Q[t+1]` before `dK[t]` releases `Q[t]`. One stage deadlocks;
-  three do not fit SMEM.
+  three do not fit SMEM on SM100/103.
 - dO/K/V stages `(1,1,1)`, LSE/dPsum `(2,1)`: FA4's counts. With two dQ buffers, usage is
-  231 of 232 KB SMEM.
+  231 of SM100's 232 KB SMEM.
 - `DQ_COLS=32`, `EPI_COLS=64`: FA4's dQ reduce width (postprocess depends on tile order)
   and the 128-byte TMA-store box.
 - `OneShot()`, `Raster()`: retiring the last S acquire and staging epilogue tiles over Q/dO
   require one item per CTA.
 
-A non-fitting configuration fails at the relevant boundary: construction for the TMEM plan
-or default K/V stage budget (`ValueError`), first collection for role checks
-(`ProtocolError` / `ValueError`), or compilation for excessive explicit SMEM staging.
-SMEM is not fully budgeted at construction; explicit `kv_stages`, `ab_stages` or `c_stages`
-can still exceed capacity at compile time.
+A non-fitting configuration fails at the relevant boundary: construction for the default K/V
+stage budget or a decode TMEM plan no target fits (`ValueError`), first collection for role
+checks (`ProtocolError` / `ValueError`), or compilation for a TMEM plan or explicit SMEM staging
+beyond the [target's limit](storage.md#capacity) (`ValueError`).
 
 ## The layer
 
@@ -196,7 +195,7 @@ one role's pressure cause spills in another. See
 | Mechanisms and ordering | `Tma(bytes, multicast=)`, `Umma`, `Threads`, `Warps`, `CpAsync`, `commit_fence=`, `release_fence=`: declared per channel |
 | Round-robin depth | An mbarrier round-robin ring needs a stage count divisible by its instance count, so each instance sees the previous epoch of stages it waits on |
 | Exclusive consumers | `consumer_sharing=Sharing.EXCLUSIVE`: CTA-local mbarrier `Ring`, one producer, equal consumer contributions. The author supplies any rendezvous needed after more than a ring lap of skips ([exclusive consumers](channels.md#exclusive-consumers)) |
-| TMEM allocation | Plan columns round up to a power of two, minimum 32: hardware `tcgen05.alloc` granularity |
+| TMEM allocation | Plan columns round up to a power of two, minimum 32: hardware `tcgen05.alloc` granularity. Up to 512 columns, or 576 on SM107, where more than 512 allocates all 576 [exclusively](channels.md#tmem) |
 
 Named barrier IDs are allocation details, not tuning knobs:
 

@@ -154,6 +154,8 @@ def test_relaxed_arrival_is_allowed_only_for_the_pair_dealloc():
 
     assert not rules(before, peer, arrive, wait, after, free)
     assert not rules(before, peer, arrive, peeled, after, free)
+    # CuTeDSL's spelling for SM107's 576 columns.
+    assert not rules(before, peer, arrive, wait, after, free.replace("dealloc.", "dealloc.exclusive."))
     for broken in (
         (peer, arrive, wait, after, free),
         (before, peer, arrive, after, free),

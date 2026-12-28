@@ -393,6 +393,9 @@ S uses 256 columns, O another 256, and P uses no additional allocation.
 - Nonaliases occupy declaration-order intervals of `cols * slots`; each alias stays inside
   its parent entry. Allocation rounds up to a power of two, 32–512 columns. Capacity,
   duplicate names and alias bounds are checked.
+- Rubin (SM107) has 576 columns. A plan of 513–576 columns allocates all 576 with
+  `tcgen05.alloc.exclusive`, which waits until no other CTA on the SM holds TMEM. SM100 and
+  SM103 reject such a plan.
 
 **Every TMEM-using role, including raw roles, must take `tmem: Tmem`.** All declared users
 join an unaligned teardown barrier before free. With no annotated users, nothing allocates.
