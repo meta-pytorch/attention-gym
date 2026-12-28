@@ -6,6 +6,19 @@ from attn_gym.testing import cumulative_sequence_offsets
 from attn_gym.testing.gather_attn import gather_attn_oracle, make_gather_attn_test_inputs
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_repeated_key_gradients_accumulate_before_rounding(dtype):
+    # Every query gives its only value unit weight. Adding ones in the input
+    # dtype would stop changing the sum at 2048 (fp16) or 256 (bf16).
+    tokens = 4096
+    query = torch.zeros(1, 1, tokens, 1, dtype=dtype)
+    sparse_kv = torch.ones(1, 1, 1, 1, dtype=dtype, requires_grad=True)
+    indices = torch.zeros(1, tokens, 1, dtype=torch.int32)
+    output = gather_attn(query, None, sparse_kv, indices, sliding_window_size=0, impl=Impl.REFERENCE)
+    (gradient,) = torch.autograd.grad(output, sparse_kv, torch.ones_like(output))
+    torch.testing.assert_close(gradient, torch.full_like(sparse_kv, tokens), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("share_kv", [False, True])
 @pytest.mark.parametrize("num_topk_blocks", [0, 1, 3])
 def test_batch_invariance(share_kv, num_topk_blocks):
