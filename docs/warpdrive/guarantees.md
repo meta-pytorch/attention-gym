@@ -124,6 +124,9 @@ What the layer supplies, checks and leaves to you:
     copies are unverified. It counts constant-trip loops inside the stage, not iterations
     of the loop that acquires it. Empty loops contribute nothing; unknown per-stage trip
     counts and lane-dependent control flow do not establish an over-issue.
+    For a stage taken with [`bytes=n`](channels.md#variable-bytes), a Python int `n` replaces the declared bytes in
+    these checks. An `Int32` leaves a filled stage unverified: the check does not relate it to the copies, and
+    nothing checks on the device that it stays within the declared maximum.
     Unknown atoms, masks, pointers or incomplete totals leave uses unverified. `verified` covers recognized uses only; some
     barriers may be opted out. `no copies` is not validation.
 

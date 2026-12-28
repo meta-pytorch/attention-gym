@@ -108,7 +108,8 @@ self.work = WorkStream(schedule=OneShot())
 - `a` and `b` are buffers declared in `SmemPlan`. They hold the A/B tiles; the channel
   separately owns barrier state that controls publication and reuse.
 - `stage_bytes` counts TMA's A and B writes for **one stage**. At the default tile size it is
-  `(128 + 256) * 64 * 2` bytes for BF16. Do not multiply by ring depth.
+  `(128 + 256) * 64 * 2` bytes for BF16. Do not multiply by ring depth. It is the most a stage
+  holds; [stages that load less](#load-less-than-a-full-stage) say so when they take the stage.
 - `self.acc` controls the accumulator lifetime; `TmemPlan` allocates its TMEM columns.
 - Parameter names connect roles: `ab: Producer` and `ab: Consumer` both bind to `self.ab`.
 
@@ -165,6 +166,28 @@ for the lanes you excluded.
 To run code on one warp, prefer `if me.warp == 0:` to `if me.tid < 32:`: `me.warp` is warp-uniform by
 construction. Where ptxas takes a TMA or MMA operand as lane-varying, it wraps the instruction in a
 loop over lanes. In the kernel's SASS (`nvdisasm -c`), such a loop ends in `BRA.U.ANY`.
+
+### Load less than a full stage
+
+Pass `bytes=` when a stage's copies vary. An operand that stays in shared memory for the whole kernel can
+travel with the first stages, so it needs no barrier of its own:
+
+```python
+for step in cutlass.range(steps, unroll=1):
+    for k in cutlass.range(num_k_tiles, unroll=1):
+        with ab.produce(bytes=cutlass.select_(step == 0, bytes_a + bytes_b, bytes_b)) as h:
+            if step == 0:  # tAsA is a separate buffer with a place for every k, loaded once
+                cute.copy(tma_a, tAgA[None, k], tAsA[None, k], tma_bar_ptr=h.barrier)
+            cute.copy(tma_b, tBgB[None, step, k], h.view("B"), tma_bar_ptr=h.barrier)
+```
+
+The reader may use A's tile `k` once it has waited for the stage that step 0 produced for `k`. The ring
+protects only its own stages: nothing may write A's buffer later. At the edge of a ragged input, skip the
+boxes that hold no data instead. The check reports such runtime counts as `unverified`, so
+[variable bytes](channels.md#variable-bytes) lists what to keep true yourself.
+
+Assign a conditional expression to a variable first, or use `cutlass.select_`: CuTeDSL cannot
+trace `with ab.produce(bytes=a if c else b)`.
 
 Follow the [lifetime rule](guarantees.md#lifetimes). Use explicit
 [`acquire/wait/commit/release`](channels.md#overlapping-handles) for non-nested lifetimes,
