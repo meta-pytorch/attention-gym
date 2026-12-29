@@ -479,7 +479,7 @@ Each blocking item from the first review below, by number. All five are closed; 
 
 Also: `test_contract_axioms` covers every control, and controls reach `retire`, both arms of a branch and a bulk wait.
 
-After the sign-off, and not re-reviewed: `Protects.fenced` holds of synchronous accesses only, and `pairRequires` covers
+After the sign-off (accepted on independent SpecReview re-review at `b15ee2fc`): `Protects.fenced` holds of synchronous accesses only, and `pairRequires` covers
 copies to the async proxy ([non-bulk copies](#non-bulk-copies)). Both make `RaceFree` stronger. The checker is unchanged.
 
 ## Review record
