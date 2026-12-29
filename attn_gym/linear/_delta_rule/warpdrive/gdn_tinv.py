@@ -160,7 +160,7 @@ def tile_block(params: TinvParams, unit):
 @cute.jit
 def pair_members(params: TinvParams, t0, end):
     """Row-table rows and heads of the pair at tile ``t0`` of a block ending at ``end``, and
-    whether member 1 exists. A missing member 1 aliases member 0, so its loads stay in bounds."""
+    whether member 1 exists. Alias a missing member to keep gate_pair's reads in bounds."""
     r0 = t0 // params.heads
     h0 = t0 - r0 * params.heads
     have_m1 = t0 + 1 < end
@@ -204,12 +204,10 @@ class GdnTinv(WarpSpecialized):
         k_buf = self.smem_plan.buffer("K", self.io_dtype, align=1024)
         kb_buf = self.smem_plan.buffer("KB", self.io_dtype, align=1024, overlaps=k_buf)
         tile_buf = self.smem_plan.buffer("Tile", self.io_dtype, align=1024)
-        k_bytes = 2 * B_T * d_k * (self.io_dtype.width // 8)
+        self.k_member_bytes = B_T * d_k * (self.io_dtype.width // 8)
         rr = Sharing.ROUND_ROBIN
-        # load_pair issues 2 members x d_k / 64 boxes of 64 x 64 per stage: exactly k_bytes. The
-        # TMA check reports this ring unverified: it cannot follow copies through the
-        # sequence-offset (domain_offset) views.
-        self.k = Ring(K_STAGES, Tma(k_bytes), Umma, buffer={"K": k_buf, "KB": kb_buf})
+        # Each live member loads d_k / 64 boxes of 64 x 64, including TMA zero fill.
+        self.k = Ring(K_STAGES, Tma(2 * self.k_member_bytes), Umma, buffer={"K": k_buf, "KB": kb_buf})
         self.acc = Ring(ACC_STAGES, Umma, Warps, consumer_sharing=rr, release_fence="tmem_load")
         self.gate = Ring(GATE_STAGES, Threads, Threads, consumer_sharing=rr, buffer=gate_buf)
         self.tile = Ring(
@@ -261,39 +259,43 @@ class GdnTinv(WarpSpecialized):
 
     @cute.jit
     def load_pair(self, params: TinvParams, k, t0, end, cache=None):
-        """TMA both members' K tiles into one ``k`` stage. With ``cache`` (returned updated) a
+        """TMA the live members' K tiles into one ``k`` stage. With ``cache`` (returned updated) a
         member may be a chunk of a sequence ending inside the tensor's first chunk: this CTA's
         first tile of such a row writes the row's descriptor, keyed by that tile's head (only
         this CTA owns the tile, so only this warp writes the slot), and its later tiles of the
         row reuse it. Without, members issue through the shared descriptor."""
-        r0, h0, r1, h1, _have_m1 = pair_members(params, t0, end)
-        with k.produce() as h:
+        r0, h0, r1, h1, have_m1 = pair_members(params, t0, end)
+        # All lanes use the same CTA block bounds and pair index. Only the last pair can be short.
+        nbytes = cutlass.select_(have_m1, 2 * self.k_member_bytes, self.k_member_bytes)
+        with k.produce(bytes=nbytes) as h:
             h.access("K", write=True, by="tma")
-            stage = params.sK.iterator.toint() + h.index * (2 * B_T * self.d_k * 2)
+            stage = params.sK.iterator.toint() + h.index * (2 * self.k_member_bytes)
             for member in cutlass.range_constexpr(2):
-                r = r0 if member == 0 else r1
-                head = h0 if member == 0 else h1
-                token = params.rows[r, 2] + params.rows[r, 0] * B_T
-                valid = cutlass.min(params.rows[r, 3] - token, B_T)
-                key_head = head // params.key_group
-                desc = None
-                if cutlass.const_expr(cache is not None):
-                    cached_end, cached_addr = cache
-                    if token + valid != cached_end:
-                        (row_desc,) = segment_descriptors((params.k_load,), token + valid, head)
-                        cached_end, cached_addr = token + valid, row_desc.toint()
-                    cache = (cached_end, cached_addr)
-                    desc = descriptor_at(cached_addr)
-                # Each column box interleaves the two members' K tiles.
-                boxes = [
-                    smem_box(
-                        self.io_dtype,
-                        stage + (2 * kb + member) * TILE_ELEMS * 2,
-                        params.box_layout,
-                    )
-                    for kb in range(self.d_k // 64)
-                ]
-                ragged_load_boxes(params.k_load, boxes, (token, valid), (key_head,), h.barrier, desc)
+                live = cutlass.Boolean(True) if member == 0 else have_m1
+                if live:
+                    r = r0 if member == 0 else r1
+                    head = h0 if member == 0 else h1
+                    token = params.rows[r, 2] + params.rows[r, 0] * B_T
+                    valid = cutlass.min(params.rows[r, 3] - token, B_T)
+                    key_head = head // params.key_group
+                    desc = None
+                    if cutlass.const_expr(cache is not None):
+                        cached_end, cached_addr = cache
+                        if token + valid != cached_end:
+                            (row_desc,) = segment_descriptors((params.k_load,), token + valid, head)
+                            cached_end, cached_addr = token + valid, row_desc.toint()
+                        cache = (cached_end, cached_addr)
+                        desc = descriptor_at(cached_addr)
+                    # Each column box interleaves the two members' K tiles.
+                    boxes = [
+                        smem_box(
+                            self.io_dtype,
+                            stage + (2 * kb + member) * TILE_ELEMS * 2,
+                            params.box_layout,
+                        )
+                        for kb in range(self.d_k // 64)
+                    ]
+                    ragged_load_boxes(params.k_load, boxes, (token, valid), (key_head,), h.barrier, desc)
         if cutlass.const_expr(cache is None):
             return k
         return k, cache
@@ -448,7 +450,8 @@ class GdnTinv(WarpSpecialized):
         tile1 = tile0 + TILE_ELEMS * 2
         kk_tile = tile1 if pair_half == 1 else tile0
 
-        # Warps without a member (2-3 of a lone last tile) load and drop member 0's columns.
+        # With no K1, only the top-left K0 @ K0.T block is valid. Warps 2-3 load the lower-left
+        # block (possibly NaN) but do_kk drops it before any write to the inverse tiles.
         ah = acc.wait()
         tmem.access("acc", 0, read=True, by="threads")
         pair = cute.local_tile(accumulators, (2 * B_T, 32), (ah.index, 0))

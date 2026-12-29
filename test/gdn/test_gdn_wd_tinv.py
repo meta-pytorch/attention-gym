@@ -66,13 +66,15 @@ def _assert_valid_tiles_match(tinv, reference):
         # Partial, exact and one-past chunks; GQA 2.
         ((1, 63, 64, 65, 128, 129), 4, 2, 128, torch.bfloat16, torch.float32),
         ((300, 77), 8, 2, 64, torch.float16, torch.float16),
-        # More than 32 sequences (row-table warp scan carries) and an odd tile count (a lone
-        # last pair member).
-        ((7,) * 40 + (200,), 3, 1, 128, torch.bfloat16, torch.bfloat16),
+        # Just one tile, through the clipped descriptor at the head of the tensor.
+        ((31,), 1, 1, 64, torch.bfloat16, torch.float32),
+        # Row-table scan carry and mixed full/short pairs: 396 tiles give two or three per
+        # CTA on 148-160 SMs, including short pairs reusing a clipped row descriptor.
+        ((7,) * 40 + (200,), 9, 1, 128, torch.bfloat16, torch.bfloat16),
         # Many pairs per CTA: every channel ring wraps its stages and phases.
         ((16384, 3000), 16, 4, 64, torch.bfloat16, torch.float32),
     ],
-    ids=["boundaries-gqa2", "fp16-dk64-gqa4", "many-seqs-odd-tiles", "ring-wrap"],
+    ids=["boundaries-gqa2", "fp16-dk64-gqa4", "single-tile", "many-seqs-mixed-blocks", "ring-wrap"],
 )
 def test_gdn_tinv_matches_reference(lens, heads, key_heads, d_k, dtype, beta_dtype):
     k, gate, beta, cu = _inputs(lens, heads, key_heads, d_k, dtype, beta_dtype)
