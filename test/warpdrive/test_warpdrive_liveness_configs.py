@@ -16,6 +16,7 @@ COUNTS = "liveness: unverified (loop counts on "
 EPOCHS = "liveness: unverified (unknown epoch correspondence on "
 BRANCH = "liveness: unverified (runtime branch or unknown region: "
 SCHEDULER = "liveness: unverified (scheduler channel "
+BYTES = "liveness: unverified (TMA copies of "  # produce(bytes=) with a runtime count
 
 # Import each example when its test runs: the FA4 group has optional dependencies.
 PGEMM = ("persistent_gemm", "PersistentGemm", "compile_persistent_gemm")
@@ -72,7 +73,7 @@ def example(name: str, kernel: tuple[str, str, str], expected: str, **kwargs):
         example("ex_decode_perseq", DECODE, EPOCHS, tile_hq=8, per_sequence=True),
         example("ex_decode_shared", SHARED_DECODE, EPOCHS, tile_hq=8),
         example("ex_decode_shared_tiny", SHARED_DECODE, EPOCHS, tile_hq=8, kv_stages=(1, 1)),
-        example("ex_grouped_gemm", ("grouped_gemm", "GroupedGemm", "compile_grouped_gemm"), FOUND),
+        example("ex_grouped_gemm", ("grouped_gemm", "GroupedGemm", "compile_grouped_gemm"), BYTES),
         example(
             "ex_qwen_megakernel",
             ("qwen_megakernel.core", "QwenDecodeMegakernel", "compile_megakernel"),
