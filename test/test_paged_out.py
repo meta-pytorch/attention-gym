@@ -86,8 +86,8 @@ def test_out_slice_matches_returned_output(family, checkpoint_backend, pack, gap
 
         driver = gdn_driver if family == "gdn" else kda_driver
         chained = bool(driver.ForwardPlan.build(tokens, len(lengths), HEADS, DIM, "cuda").chain)
-        run_chain = driver.run_chain_forward
-        monkeypatch.setattr(driver, "run_chain_forward", lambda *a, **kw: chains.append(1) or run_chain(*a, **kw))
+        bind_chain = driver.chain_launch
+        monkeypatch.setattr(driver, "chain_launch", lambda *a, **kw: chains.append(1) or bind_chain(*a, **kw))
     result = paged(*inputs, pool, routes, cu_seqlens=cu, kernel_options=opts, out=out)
     assert result is out
     assert len(chains) == chained

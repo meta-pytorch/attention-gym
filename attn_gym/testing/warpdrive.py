@@ -39,6 +39,32 @@ def record_work_counts(monkeypatch: pytest.MonkeyPatch, driver) -> list[torch.Te
     return counts
 
 
+def poison_chain_scratch(monkeypatch: pytest.MonkeyPatch, driver) -> list[tuple[str, set[str]]]:
+    """Fill every buffer a chain forward or backward of a GDN or KDA ``driver`` module must write before it reads
+    with 0xFF bytes (NaN, -1). Returns a record of each chain the driver sets up: its direction, and which piece states
+    the forward keeps for its backward, or the backward reads from its forward (these stay intact)."""
+    bind, allocate, chains = driver.chain_launch, driver.chain_buffers, []
+
+    def forward(compiled, table, scratch, *args, **kwargs):
+        kept = {name: kwargs[name] for name in ("state_m", "state_x") if name in kwargs}
+        for buffer in (scratch, *kept.values()):
+            buffer.view(torch.uint8).fill_(0xFF)
+        chains.append(("forward", set(kept)))
+        return bind(compiled, table, scratch, *args, **kwargs)
+
+    def backward(*args, **kwargs):
+        buffers, saved = allocate(*args, **kwargs), {"state_m", "state_x"} & kwargs.keys()
+        for name, buffer in buffers.items():
+            if buffer is not None and name not in saved:
+                buffer.view(torch.uint8).fill_(0xFF)
+        chains.append(("backward", saved))
+        return buffers
+
+    monkeypatch.setattr(driver, "chain_launch", forward)
+    monkeypatch.setattr(driver, "chain_buffers", backward)
+    return chains
+
+
 def raises_protocol(match: str, fn: Callable[[], object]) -> None:
     with pytest.raises(Exception, match=match) as info:
         fn()

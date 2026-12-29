@@ -1,10 +1,9 @@
-"""Launch contracts of the warpdrive KDA backend: op geometry and the chain forward bundle's plan
-buffers, rejected before anything compiles. Runs on the ``[linear]`` CuTeDSL floor."""
+"""Op geometry the warpdrive KDA backend rejects before anything compiles. Runs on the ``[linear]`` CuTeDSL
+floor."""
 
 from __future__ import annotations
 
 import pytest
-import torch
 
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
@@ -17,23 +16,9 @@ from attn_gym.linear._delta_rule.warpdrive import (
     kda_recompute,
     kda_summary,
 )
-from attn_gym.linear._delta_rule.warpdrive.bundles import (
-    kda_chain_forward,
-)
-from attn_gym.linear._delta_rule.warpdrive.drivers import kda
 from attn_gym.linear._delta_rule.warpdrive.kda_common import OperandDtypes
 
-needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA tensors")
-HEADS, DIM = 2, 128
-
-
-def reached_compiler(*args, **kwargs):
-    raise RuntimeError("reached the compiler")
-
-
-# The builders select warm launches through jit_cache.by_args before compiling.
-reached_compiler.by_args = reached_compiler
-
+DIM = 128
 PRECISION = {"precision": OperandDtypes("tf32", "tf32")}
 OPS = {
     "prefill": lambda io, gate, d: kda_prefill.KdaPrefill(io, gate, d, d, 1, True, True, 0, 148, **PRECISION),
@@ -65,38 +50,3 @@ def test_kda_bprop_summary_rejects_unsupported_geometry():
 
     with pytest.raises(ValueError):
         kda_bprop_summary.bundle_hook(cutlass.BFloat16, cutlass.Float32, 96, 96)
-
-
-def packed(*shape, dtype=torch.bfloat16):
-    return torch.zeros(*shape, dtype=dtype, device="cuda")
-
-
-def run_kda_forward(tokens):
-    q, k, v = (packed(1, tokens, HEADS, DIM) for _ in range(3))
-    gate = packed(1, tokens, HEADS, DIM, dtype=torch.float32)
-    beta = packed(1, tokens, HEADS, dtype=torch.float32)
-    cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
-    kda.kda_forward(q, k, v, gate, beta, cu, scale=DIM**-0.5, intra_chunk_dtypes="tf32")
-
-
-@needs_cuda
-@pytest.mark.parametrize("invalid", [None, "chain_rows", "state_rows"])
-def test_kda_chain_forward_rejects_invalid_plan_buffers(monkeypatch, invalid):
-    """The real chain plan reaches the compiler; corrupting one of its buffers fails before
-    compiling."""
-    monkeypatch.setattr(kda_chain_forward, "_compile_chain_forward", reached_compiler)
-    cost = kda.CHAIN_COST_FWD[128]
-    monkeypatch.setitem(kda.CHAIN_COST_FWD, 128, cost._replace(overhead_tokens=0))
-    build = kda.build_chain_forward
-
-    def corrupt(**kwargs):
-        assert kwargs["piece_slots"] > 1
-        if invalid == "chain_rows":
-            kwargs["chain_rows"] = 3
-        elif invalid == "state_rows":
-            kwargs["state_m"] = kwargs["state_m"][:1]
-        return build(**kwargs)
-
-    monkeypatch.setattr(kda, "build_chain_forward", corrupt)
-    with pytest.raises(RuntimeError if invalid is None else ValueError):
-        run_kda_forward(16384)

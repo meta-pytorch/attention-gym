@@ -9,7 +9,9 @@ them wherever both walk the chain the same way, and it reads nothing else for th
 
 from __future__ import annotations
 
+import importlib
 import itertools
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,13 +19,14 @@ import torch
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
-from attn_gym.linear import chunk_gdn, chunk_kda
+from attn_gym.linear import StateCheckpoints, chunk_gdn, chunk_kda, paged_chunk_gdn, paged_chunk_kda
 from attn_gym.testing import assert_bitwise
 from attn_gym.testing.kda import (
     clone_kda_inputs,
     cumulative_sequence_offsets,
     make_gaussian_kda_inputs,
 )
+from attn_gym.testing.warpdrive import poison_chain_scratch
 
 pytestmark = pytest.mark.skipif(not cuda_runs_sm100_kernels(), reason="the warpdrive path requires an SM100-family GPU")
 
@@ -189,11 +192,9 @@ def _function(op: str):
 
 
 @pytest.mark.parametrize("op", ["kda", "gdn"])
-def test_chain_reads_no_unwritten_table_word(op, monkeypatch) -> None:
-    """Chain buffers leave the piece table and schedulers uninitialized: poisoning them changes no
-    bit of a length-aware chained training step, whose table pads its piece offsets."""
-    from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
-
+def test_chain_reads_no_unwritten_scratch(op, monkeypatch) -> None:
+    """Chain scratch starts uninitialized: poisoning it changes no bit of a length-aware chained training
+    step, whose table pads its piece offsets."""
     lengths, heads, _ = _shape(op, "length_aware", monkeypatch)
     operands, _, _, d_output, cu = _inputs(op, lengths, heads)
     options = {"backend": "warpdrive", "autotune": False}
@@ -204,20 +205,9 @@ def test_chain_reads_no_unwritten_table_word(op, monkeypatch) -> None:
         return output, *torch.autograd.grad(output, leaves, d_output)
 
     expected = step()
-    driver = kda if op == "kda" else gdn
-    allocate = driver.chain_buffers
-    directions = []
-
-    def poison(*args, backward, **kwargs):
-        buffers = allocate(*args, backward=backward, **kwargs)
-        directions.append(backward)
-        for name in ("cu_pieces", "main_rows", "summary_rows", "main_count", "summary_count", "scheduler_all"):
-            buffers[name].fill_(-7)
-        return buffers
-
-    monkeypatch.setattr(driver, "chain_buffers", poison)
-    assert_bitwise(step(), expected, "poisoned chain buffers")
-    assert directions == [False, True]
+    chains = poison_chain_scratch(monkeypatch, _driver(op))
+    assert_bitwise(step(), expected, "poisoned chain scratch")
+    assert [direction for direction, _ in chains] == ["forward", "backward"]
 
 
 @pytest.mark.parametrize("op", ["kda", "gdn"])
@@ -392,3 +382,36 @@ def test_gdn_forward_saves_states_only_on_the_plain_chain(schedule) -> None:
     split, invariant = schedule == "split", schedule == "batch_invariant"
     with pytest.raises(ValueError, match="saves its chain states"):
         chunk_gdn_warpdrive_packed_fwd_op(*operands, None, cu, SCALE, split, invariant, False, rows)
+
+
+@pytest.mark.parametrize("paged", [False, True], ids=["training", "paged"])
+@pytest.mark.parametrize("op", ["kda", "gdn"])
+def test_int64_chain_forward_matches_int32(op, paged, monkeypatch) -> None:
+    """Scratch past int32 selects the wide build of the chain launch, which no pack small enough to
+    test needs: force it over a chain that keeps its piece states for the backward, and a paged one."""
+    lengths, heads, _ = _shape(op, "single")
+    operands, state, d_final, d_output, cu = _inputs(op, lengths, heads)
+    options = {"backend": "warpdrive"}
+
+    def run():
+        if paged:
+            pool = torch.cat((torch.zeros_like(state), state, torch.zeros_like(state)))
+            slots = cu.new_ones(1)
+            checkpoints = StateCheckpoints(pool, slots * 1024, slots * 2)
+            chunk = paged_chunk_kda if op == "kda" else paged_chunk_gdn
+            output = chunk(*operands, pool, slots, cu_seqlens=cu, state_checkpoints=checkpoints, kernel_options=options)
+            return output, pool
+        chunk = chunk_kda if op == "kda" else chunk_gdn
+        leaves = [tensor.clone().requires_grad_() for tensor in (*operands, state)]
+        output, final = chunk(*leaves[:5], leaves[5], cu_seqlens=cu, output_final_state=True, kernel_options=options)
+        return output, final, *torch.autograd.grad((output, final), leaves, (d_output, d_final))
+
+    driver, keys = _driver(op), []
+    bundle = importlib.import_module(driver.build_chain_forward.__module__)
+    compile_chain = bundle._compile_chain_forward
+    record = SimpleNamespace(by_args=lambda *key: keys.append(key) or compile_chain.by_args(*key))
+    monkeypatch.setattr(bundle, "_compile_chain_forward", record)
+    expected, size = run(), driver.chain_scratch
+    monkeypatch.setattr(driver, "chain_scratch", lambda *args: size(*args)._replace(int64=True))
+    assert_bitwise(run(), expected, "the int64 launch")
+    assert [pair for pair in zip(*keys, strict=True) if pair[0] != pair[1]] == [(False, True)]

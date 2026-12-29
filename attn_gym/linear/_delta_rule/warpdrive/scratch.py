@@ -17,7 +17,7 @@ from cutlass import Int32, Int64, cute
 
 from attn_gym.warpdrive.primitives.ragged_tma import DESCRIPTOR_WORDS, tma_slot_rows
 
-from .common import WORK_ITEM_FIELDS
+from .common import GDN_B_T, WORK_ITEM_FIELDS, chunk_series_rows
 from .work_tables import chunk_scratch_rows
 
 # A scratch buffer's ``(shape, dtype)``.
@@ -103,3 +103,59 @@ def warmup_specs(
         "chunk_scratch": chunks if split else None,
         "tma_slots": ((tma_slot_rows(slot_tensors, b_t, heads_out * tiles_per_head), DESCRIPTOR_WORDS), torch.int64),
     }
+
+
+def chain_specs(
+    num_seqs,
+    piece_slots,
+    heads_out,
+    dim_v: int,
+    dim_k: int,
+    *,
+    b_t: int,
+    slot_tensors: int,
+    schedulers: int,
+    saved: bool,
+) -> dict[str, Spec | None]:
+    """The scratch every chain forward uses, for host or launch sizes: the piece table and its two work
+    tables (layouts in ``piece_chain``), two counter cells per scheduler, the FP32 piece states and the
+    TMA descriptor slots. ``saved`` leaves ``M`` and ``X`` to buffers the caller keeps for a backward."""
+    rows = (num_seqs + 1,), torch.int32
+    items = (piece_slots * heads_out, WORK_ITEM_FIELDS), torch.int32
+    state = (piece_slots, heads_out, dim_v, dim_k), torch.float32
+    return {
+        "main_rows": rows,
+        "summary_rows": rows,
+        "cu_pieces": ((piece_slots + 1,), torch.int32),
+        "work_items": items,
+        "work_items_summary": items,
+        "schedulers": ((2 * schedulers,), torch.int32),
+        "state_h": state,
+        "state_m": None if saved else ((piece_slots, heads_out, dim_k, dim_k), torch.float32),
+        "state_x": None if saved else state,
+        "tma_slots": ((tma_slot_rows(slot_tensors, b_t, heads_out), DESCRIPTOR_WORDS), torch.int64),
+    }
+
+
+def tinv_specs(tokens, num_pieces, heads_out, io_dtype: torch.dtype) -> dict[str, Spec]:
+    """GDN's chunk-inverse (T^-1) tiles, shared by the chain and the backward stages, and their row table."""
+    rows = chunk_series_rows(tokens, num_pieces, GDN_B_T)
+    return {
+        "tinv": ((rows, heads_out, GDN_B_T, GDN_B_T), io_dtype),
+        "tinv_rows": ((rows, 4), torch.int32),
+        "tinv_row_count": ((1,), torch.int32),
+    }
+
+
+def dynamic_rows(view: cute.Tensor) -> cute.Tensor:
+    """``view`` with runtime extents and strides, inside a ``@cute.jit`` host. KDA's kernels and the state
+    chain address piece states faster through these than through the static inner extents of ``cute_views``,
+    which cost 1-2 us per kernel (GB200, BF16, 1 x 16384 tokens, 16 heads)."""
+    *strides, inner = view.stride
+    shape = tuple(Int32(size) if isinstance(size, int) else size for size in view.shape)
+    return cute.make_tensor(view.iterator, cute.make_layout(shape, stride=(*map(Int64, strides), inner)))
+
+
+def cells(table: cute.Tensor, start, count: int) -> cute.Tensor:
+    """``count`` cells of a compact vector from ``start``, inside a ``@cute.jit`` host."""
+    return cute.make_tensor(table.iterator + start, cute.make_layout(count))

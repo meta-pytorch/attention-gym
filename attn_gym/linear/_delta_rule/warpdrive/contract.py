@@ -87,17 +87,6 @@ def validate_cuda_tensors(reference: torch.Tensor, **tensors: torch.Tensor | Non
             raise ValueError(f"{name} must be on {reference.device}")
 
 
-def validate_seqlens(cu_seqlens: torch.Tensor) -> int:
-    """Check the ``[B + 1]`` int32/int64 cumulative-length vector; return ``B``."""
-    if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2 or not cu_seqlens.is_contiguous():
-        raise ValueError("cu_seqlens must be a compact vector with at least two entries")
-    if cu_seqlens.dtype not in (torch.int32, torch.int64):
-        raise ValueError(f"cu_seqlens must have dtype int32 or int64, got {cu_seqlens.dtype}")
-    if cu_seqlens.data_ptr() % cu_seqlens.element_size():
-        raise ValueError("cu_seqlens data pointer must be element aligned")
-    return cu_seqlens.numel() - 1
-
-
 def validate_tensor(
     name: str,
     tensor: torch.Tensor | None,
@@ -137,49 +126,10 @@ def validate_tensor(
         raise ValueError(f"{name} must be compact")
 
 
-# ---- KDA forward -----------------------------------------------------------------------------
-
-
-def validate_kda_forward_operands(q, k, v, gate, beta, o, cu_seqlens):
-    """Check the packed KDA forward operands: ``[T, H, D]`` q/k/v, ``[T, HO, DV]`` output, the
-    ``[T, HO, DK]`` channel gate and ``[T, HO]`` beta (fp32 or the io dtype)."""
-    validate_cuda_tensors(q, k=k, v=v, gate=gate, beta=beta, o=o, cu_seqlens=cu_seqlens)
-    validate_seqlens(cu_seqlens)
-    if q.ndim != 3 or v.ndim != 3 or gate.ndim != 3:
-        raise ValueError("q, k, v and o must be packed [T, H, D] and gate [T, HO, DK]")
-    tokens, dim_k, dim_v, heads_out = q.shape[0], q.shape[2], v.shape[2], gate.shape[1]
-    io = (dtype_name(q.dtype),)
-    if io[0] not in IO_DTYPES:
-        raise ValueError(f"q must have dtype in {IO_DTYPES}, got {q.dtype}")
-    for name, tensor, shape in (
-        ("q", q, (tokens, None, dim_k)),
-        ("k", k, (tokens, None, dim_k)),
-        ("v", v, (tokens, None, dim_v)),
-        ("o", o, (tokens, heads_out, dim_v)),
-    ):
-        validate_tensor(name, tensor, shape, io, tma=True)
-    for name, heads in (("q", q.shape[1]), ("k", k.shape[1]), ("v", v.shape[1])):
-        if heads <= 0 or heads_out % heads:
-            raise ValueError(f"{name} heads ({heads}) must divide the output heads ({heads_out})")
-    validate_tensor("gate", gate, (tokens, heads_out, dim_k), ("float32", *io), tma=True)
-    validate_tensor("beta", beta, (tokens, heads_out), ("float32", *io))
-
-
 def paged_state_align(pool: torch.Tensor) -> int:
     """The state row alignment a paged prefill compiles for: 16 bytes, or the element size for a
     pool whose rows are not all 16-byte aligned (NOTE [Unaligned state rows] in kda_common)."""
     return 16 if tensor_supports_contiguous_dim(pool, alignment_bytes=16) else pool.element_size()
-
-
-def validate_kda_forward_states(q, v, heads_out, num_seqs, **states):
-    """Check optional ``[rows, HO, V, K]`` states with at least ``num_seqs`` rows and 16-byte aligned
-    bases."""
-    validate_cuda_tensors(q, **states)
-    for name, state in states.items():
-        if state is not None:
-            validate_tensor(
-                name, state, (None, heads_out, v.shape[2], q.shape[2]), STATE_DTYPES, align=16, min_rows=num_seqs
-            )
 
 
 # ---- GDN backward ----------------------------------------------------------------------------

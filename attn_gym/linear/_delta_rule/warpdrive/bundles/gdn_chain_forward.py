@@ -28,26 +28,45 @@
 chain and prefill issued from a single host, so the Python side crosses into the DSL once per call
 instead of five times. Every kernel is a warpdrive kernel (``piece_chain``, ``gdn_tinv``,
 ``gdn_summary``, ``gdn_prefill``) addressing every piece through ``ragged_tma``
-descriptors. A buffer that two kernels read through different signature types (the summary's
-``state_out`` is the state chain's ``H``) is passed twice, once per type."""
+descriptors. The host views its scratch in one allocation (``chain_scratch_specs``)."""
 
 from functools import partial
 
 import cuda.bindings.driver as cuda
 import cutlass
+import cutlass.torch
+import torch
 from cutlass import cute
 
 from attn_gym._backends.cute.utils import requires_int64_abi
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
-from attn_gym.warpdrive.primitives.ragged_tma import make_fake_tma_slots
 
 from .. import gdn_prefill, gdn_summary, gdn_tinv, piece_chain
 from ..common import GDN_B_T as B_T
 from ..contract import floating_tensor_dtype, get_dtype
+from ..scratch import cells, chain_specs, cute_views, dynamic_rows, tinv_specs
 from ..state_checkpoints import CheckpointTensors, make_checkpoint_signature
-from .tvm_ffi import make_counter_signature, make_dynamic_signature_tensor, work_items_signature
+from .tvm_ffi import (
+    make_counter_signature,
+    make_dynamic_signature_tensor,
+    make_packed_operand_signature,
+    scratch_signature,
+    token_rows,
+)
 
 OPT_LEVEL = 2
+
+
+def chain_scratch_specs(
+    tokens, num_seqs, piece_slots, heads_out, dim_v: int, dim_k: int, saved: bool, io_dtype: torch.dtype
+):
+    """The launch's scratch: the driver allocates it, the launch views it. Adds the T^-1 tiles, one per
+    chunk of a piece, and their row table."""
+    specs = chain_specs(
+        num_seqs, piece_slots, heads_out, dim_v, dim_k, b_t=B_T, slot_tensors=4, schedulers=1, saved=saved
+    )
+    specs.update(tinv_specs(tokens, piece_slots, heads_out, io_dtype))
+    return specs
 
 
 @cute.jit
@@ -58,10 +77,11 @@ def chain_forward_host(
     dim_v: cutlass.Constexpr[int],
     dim_k: cutlass.Constexpr[int],
     chain_rows: cutlass.Constexpr[int],
+    saved_states: cutlass.Constexpr[bool],
+    use_int64_offsets: cutlass.Constexpr[bool],
+    io_dtype: cutlass.Constexpr,
     piece_slots: cutlass.Int32,
     span_budget: cutlass.Int32,
-    heads_out: cutlass.Int32,
-    num_seqs: cutlass.Int32,
     scale: cutlass.Float32,
     q: cute.Tensor,
     k: cute.Tensor,
@@ -70,31 +90,37 @@ def chain_forward_host(
     beta: cute.Tensor,
     o: cute.Tensor,
     cu_seqlens: cute.Tensor,
-    cu_pieces: cute.Tensor,
-    main_rows: cute.Tensor,
-    summary_rows: cute.Tensor,
-    main_count: cute.Tensor,
-    summary_count: cute.Tensor,
-    work_items: cute.Tensor,
-    work_items_summary: cute.Tensor,
-    scheduler_all: cute.Tensor,
-    scheduler_prefill: cute.Tensor,
-    tinv_rows: cute.Tensor,
-    tinv_row_count: cute.Tensor,
-    tinv: cute.Tensor,
-    state_h_summary: cute.Tensor,
-    state_m_summary: cute.Tensor,
-    state_h_chain: cute.Tensor,
-    state_m_chain: cute.Tensor,
-    state_x_chain: cute.Tensor,
+    scratch: cute.Tensor,
+    state_m: cute.Tensor | None,
+    state_x: cute.Tensor | None,
     seed: cute.Tensor | None,
-    state_x_prefill: cute.Tensor,
     final_state: cute.Tensor | None,
-    tma_slots: cute.Tensor,
     checkpoints: CheckpointTensors | None,
     checkpoint_routes: cute.Tensor | None,
     stream: cuda.CUstream,
 ) -> None:
+    """``scratch`` holds the ``chain_scratch_specs`` buffers. With ``saved_states`` the piece states M and X
+    are the caller's ``state_m`` and ``state_x`` instead."""
+    q, k, v, gate, beta, o = (token_rows(operand) for operand in (q, k, v, gate, beta, o))
+    heads_out = cutlass.Int32(gate.shape[1])
+    num_seqs = cutlass.Int32(cu_seqlens.shape[0]) - 1
+    specs = chain_scratch_specs(
+        cutlass.Int64(gate.shape[0]),
+        cutlass.Int64(num_seqs),
+        cutlass.Int64(piece_slots),
+        cutlass.Int64(heads_out),
+        dim_v,
+        dim_k,
+        saved_states,
+        io_dtype,
+    )
+    views = cute_views(scratch, specs, use_int64_offsets)
+    main_rows, summary_rows = views["main_rows"], views["summary_rows"]
+    # The last entry of each row table is its work table's row count.
+    main_count, summary_count = cells(main_rows, num_seqs, 1), cells(summary_rows, num_seqs, 1)
+    state_h = views["state_h"]
+    if cutlass.const_expr(not saved_states):
+        state_m, state_x = views["state_m"], views["state_x"]
     prefill_op, prefill_sms = prefill_cfg
     piece_chain.launch_chain_tables(
         B_T,
@@ -103,17 +129,17 @@ def chain_forward_host(
         heads_out,
         cutlass.Int32(gate.shape[0]),
         cu_seqlens,
-        cu_pieces,
+        views["cu_pieces"],
         main_rows,
         summary_rows,
         main_count,
         summary_count,
-        work_items,
-        work_items_summary,
-        scheduler_all,
+        views["work_items"],
+        views["work_items_summary"],
+        views["schedulers"],
         stream,
-        rows=tinv_rows,
-        row_count=tinv_row_count,
+        rows=views["tinv_rows"],
+        row_count=views["tinv_row_count"],
         rows_b_t=B_T,
         # The prefill runs a CTA per SM and each summary a CTA per row: up to one row per SM,
         # order cannot shorten the critical path, so the tables skip the sort.
@@ -124,11 +150,11 @@ def chain_forward_host(
         k,
         gate,
         beta,
-        cu_pieces,
-        tinv,
-        tinv_rows,
-        tinv_row_count,
-        tma_slots,
+        views["cu_pieces"],
+        views["tinv"],
+        views["tinv_rows"],
+        views["tinv_row_count"],
+        views["tma_slots"],
         cutlass.Int32(tinv_sms),
         stream,
         emit_row_table=False,
@@ -137,12 +163,12 @@ def chain_forward_host(
         k,
         v,
         gate,
-        tinv,
-        state_h_summary,
-        state_m_summary,
-        work_items_summary,
+        views["tinv"],
+        state_h,
+        state_m,
+        views["work_items_summary"],
         summary_count,
-        tma_slots,
+        views["tma_slots"],
         stream,
     )
     piece_chain.launch_state_chain(
@@ -152,9 +178,7 @@ def chain_forward_host(
         False,
         heads_out,
         num_seqs,
-        state_h_chain,
-        state_m_chain,
-        state_x_chain,
+        *map(dynamic_rows, (state_h, state_m, state_x)),
         seed,
         main_rows,
         None,
@@ -167,15 +191,15 @@ def chain_forward_host(
         gate,
         None,
         o,
-        state_x_prefill,
+        state_x,
         final_state,
         checkpoint_routes,
         None,
-        tinv,
-        work_items,
+        views["tinv"],
+        views["work_items"],
         main_count,
-        scheduler_prefill,
-        tma_slots,
+        views["schedulers"],
+        views["tma_slots"],
         scale,
         cutlass.Int32(prefill_sms),
         stream,
@@ -187,7 +211,6 @@ def chain_forward_host(
 @jit_cache
 def _compile_chain_forward(
     io_dtype,
-    state_dtype,
     final_dtype,
     gate_dtype,
     beta_dtype,
@@ -198,18 +221,18 @@ def _compile_chain_forward(
     chain_rows,
     use_int64_offsets,
     checkpoint_dtype=None,
+    saved_states: bool = False,
     commit_boundary: bool = False,
 ):
     """Compile the chain forward launch for one static configuration (dtypes, heads-independent
     state presence, dims, chain rows, ``commit_boundary``, device target); every extent is symbolic.
     ``use_int64_offsets`` widens the extents for tensors past the int32 ABI (strides are always
     int64, as upstream traced them). ``checkpoint_dtype`` is the dtype of the optional checkpoint
-    pool."""
+    pool. ``saved_states`` takes the piece states M and X from the caller, which keeps them for a backward."""
     extent = cute.sym_int64 if use_int64_offsets else cute.sym_int
     tensor = partial(make_dynamic_signature_tensor, use_int64_offsets=use_int64_offsets)
-
-    def int_vector(align: int = 4):
-        return make_fake_compact_tensor(cutlass.Int32, (extent(),), assumed_align=align)
+    operand = partial(make_packed_operand_signature, use_int64_offsets=use_int64_offsets)
+    state_dtype = cutlass.Float32
 
     def summary_state():
         # The summary and prefill vector accesses need a compact, divisible inner mode.
@@ -230,11 +253,13 @@ def _compile_chain_forward(
         d_v=d_v,
     )
     flags = (num_sm, d_k, d_v, chain_rows, use_int64_offsets)
-    dtypes = (io_dtype, state_dtype, final_dtype, gate_dtype, beta_dtype, seed_dtype)
+    dtypes = (io_dtype, final_dtype, gate_dtype, beta_dtype, seed_dtype)
     name = "gdn_chain_forward_" + "_".join(str(int(flag)) for flag in flags)
     name += "_" + "_".join("none" if dtype is None else dtype.__name__.lower() for dtype in dtypes)
     if checkpoint_dtype is not None:
         name += f"_ckpt_{checkpoint_dtype.__name__.lower()}"
+    if saved_states:
+        name += "_states"
     if commit_boundary:
         name += "_commit"
     return compile_tvm_ffi(
@@ -245,32 +270,20 @@ def _compile_chain_forward(
         d_v,
         d_k,
         chain_rows,
-        *(cutlass.Int32(0) for _ in range(4)),
-        cutlass.Float32(0),
-        *(tensor(io_dtype, 3) for _ in range(3)),  # q, k, v
-        tensor(gate_dtype, 2),
-        tensor(beta_dtype, 2),
-        tensor(io_dtype, 3),  # o
-        int_vector(),  # cu_seqlens
-        int_vector(),  # cu_pieces
-        int_vector(align=16),  # main_rows
-        int_vector(align=16),  # summary_rows
-        int_vector(),  # main_count
-        int_vector(),  # summary_count
-        work_items_signature(extent()),
-        work_items_signature(extent()),  # work_items_summary
-        int_vector(),  # scheduler_all
-        int_vector(),  # scheduler_prefill
-        tensor(cutlass.Int32, 2),  # tinv_rows
-        int_vector(),  # tinv_row_count
-        tensor(io_dtype, 4, assumed_align=128),  # tinv
-        summary_state(),  # state_h_summary
-        summary_state(),  # state_m_summary
-        *(tensor(state_dtype, 4) for _ in range(3)),  # state_h/m/x_chain
+        saved_states,
+        use_int64_offsets,
+        cutlass.torch.dtype(io_dtype),
+        *(cutlass.Int32(0) for _ in range(2)),  # piece_slots, span_budget
+        cutlass.Float32(0),  # scale
+        *(operand(io_dtype, 4) for _ in range(3)),  # q, k, v
+        operand(gate_dtype, 3),
+        operand(beta_dtype, 3),
+        operand(io_dtype, 4),  # o
+        make_counter_signature(extent()),  # cu_seqlens
+        scratch_signature(),
+        *(summary_state() if saved_states else None for _ in range(2)),  # state_m, state_x
         tensor(seed_dtype, 4, assumed_align=4),
-        summary_state(),  # state_x_prefill
         tensor(final_dtype, 4),
-        make_fake_tma_slots(extent()),
         make_checkpoint_signature(checkpoint_dtype, use_int64_offsets),
         make_counter_signature(cute.sym_int()) if checkpoint_dtype is not None else None,
         name=name,
@@ -286,122 +299,37 @@ def build_chain_forward(
     gate,
     beta,
     o,
-    tinv,
-    state_h,
-    state_m,
-    state_x,
     seed,
     final_state,
-    b_t,
     chain_rows,
     num_sm,
+    int64_scratch,
     checkpoints=None,
+    saved_states=False,
     commit_boundary=False,
 ):
-    """Return the compiled chain forward launch over the buffers of one plan: compiled (and
+    """Return the compiled chain forward launch over ``[1, T, ...]`` operands: compiled (and
     persisted) once per static configuration (dtypes, dims, seed and final-state presence,
-    chain rows, device, the checkpoint pool's dtype and ``commit_boundary``). With validated
+    chain rows, device, the checkpoint pool's dtype, ``saved_states`` and ``commit_boundary``).
+    ``int64_scratch`` marks scratch past the int32 ABI. With validated
     ``checkpoints``, the piece that reaches an active route's selected prefix publishes it."""
     # The prefill fences its final TMEM state loads only when it stores the final state.
     if checkpoints is not None and final_state is None:
         raise ValueError("chain checkpoints require a final state")
     pool = None if checkpoints is None else checkpoints.state_pool
-    if b_t != B_T:
-        raise ValueError(f"the GDN chain runs b_t={B_T} chunks, got {b_t}")
-    if state_h.dtype != state_x.dtype or state_h.dtype != state_m.dtype:
-        raise TypeError("the chain states must share one dtype")
-    # Every tensor the launch addresses; bounded int32 tables and counters excepted.
-    use_int64_offsets = requires_int64_abi(
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        o,
-        tinv,
-        state_h,
-        state_m,
-        state_x,
-        seed,
-        final_state,
-        pool,
-    )
     return _compile_chain_forward.by_args(
         get_dtype(q.dtype),
-        get_dtype(state_x.dtype),
         floating_tensor_dtype(final_state),
         get_dtype(gate.dtype),
         get_dtype(beta.dtype),
         floating_tensor_dtype(seed),
         int(num_sm),
-        int(q.shape[2]),
-        int(v.shape[2]),
+        int(q.shape[3]),
+        int(v.shape[3]),
         int(chain_rows),
-        use_int64_offsets,
+        # Every tensor the launch addresses; bounded int32 offsets and routes excepted.
+        int64_scratch or requires_int64_abi(q, k, v, gate, beta, o, seed, final_state, pool),
         floating_tensor_dtype(pool),
+        saved_states,
         commit_boundary,
-    )
-
-
-def run_chain_forward(
-    compiled,
-    q,
-    k,
-    v,
-    gate,
-    beta,
-    o,
-    cu_seqlens,
-    chain,
-    seed,
-    final_state,
-    tma_slots,
-    *,
-    piece_slots: int,
-    span_budget: int,
-    heads_out: int,
-    num_seqs: int,
-    scale: float,
-    checkpoints=None,
-    checkpoint_routes=None,
-) -> None:
-    """Replay the five chain-forward launches in one call on the current stream. Pass the
-    build's ``checkpoints`` with the per-sequence ``checkpoint_routes`` (null routes never publish)."""
-    state_h, state_m, state_x = chain["state_h"], chain["state_m"], chain["state_x"]
-    compiled(
-        piece_slots,
-        span_budget,
-        heads_out,
-        num_seqs,
-        scale,
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        o,
-        cu_seqlens,
-        chain["cu_pieces"],
-        chain["main_rows"],
-        chain["summary_rows"],
-        chain["main_count"],
-        chain["summary_count"],
-        chain["work_items"],
-        chain["work_items_summary"],
-        chain["scheduler_all"],
-        chain["scheduler_prefill"],
-        chain["tinv_rows"],
-        chain["tinv_row_count"],
-        chain["tinv"],
-        state_h,
-        state_m,
-        state_h,
-        state_m,
-        state_x,
-        seed,
-        state_x,
-        final_state,
-        tma_slots,
-        checkpoints,
-        checkpoint_routes,
     )
