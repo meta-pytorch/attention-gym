@@ -14,6 +14,7 @@ from cutlass import cute
 from kernel_ptx import compile_ptx
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from attn_gym.testing.kda import assert_low_precision_accuracy
 from attn_gym.warpdrive import (
     Consumer,
     CtaPair,
@@ -194,7 +195,7 @@ def test_wide_tmem_and_oversized_smem_run(requires_rubin, cluster, ab_stages, sm
     a = torch.randn(3000, 1536, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(1536, 1536, device="cuda", dtype=torch.bfloat16)
     ref = torch.nn.functional.linear(a.float(), b.float())
-    limit = 2 * (torch.nn.functional.linear(a, b).float() - ref).abs().max().item()
+    low = torch.nn.functional.linear(a, b)
     for max_ctas in (8, None):  # None: the resident capacity
         out = persistent_gemm(a, b, max_ctas=max_ctas, **config)
-        assert (out.float() - ref).abs().max().item() <= limit
+        assert_low_precision_accuracy(out, ref, low, f"wide GEMM, max_ctas={max_ctas}")
