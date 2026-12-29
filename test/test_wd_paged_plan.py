@@ -1,6 +1,7 @@
 """Planned paged GDN and KDA calls (``paged_chunk_<family>_plan``) match the validated path.
 
-Both operations run one ``PagedChunkPlan``, so its layout, aliasing and write checks run on KDA alone."""
+Both operations run one ``PagedChunkPlan``, so its layout, aliasing and write checks run on KDA alone.
+``test_wd_device_plan.py`` covers plans built with ``device_plan``."""
 
 from __future__ import annotations
 
@@ -340,7 +341,6 @@ INELIGIBLE = [
         lambda call: {"gate": torch.stack((call.inputs[3],) * 2, -1)[..., 0]},
     ),
     (ValueError, "needs cu_seqlens", _dense),
-    (ValueError, "excludes device_plan", _options(device_plan=True)),
     (ValueError, "needs the warpdrive backend", _options(backend="fused")),
     (ValueError, "split schedules are not supported by paged_chunk_{family}_plan", _options(split_forward=True)),
 ]

@@ -240,9 +240,11 @@ opt-in and capture-only:
   without `cu_seqlens` keep the default plan: dense rows have equal input lengths and active rows
   differ only by their replayed suffixes (at most 63 tokens). Other shapes and every eager call
   run the default plan: eager calls accept and ignore the option.
-- An eager warmup therefore cannot compile the plans the graph selects on device, so the first
-  capture compiles any that the on-disk compile cache does not hold yet. CUDA allows loading
-  modules during capture; expect a slower first capture on a cold cache.
+- An ordinary eager warmup cannot compile the plans the graph selects on device. A
+  [caller-owned paged plan](#caller-owned-paged-plans-gdn-and-kda) builds both launches up front
+  when needed. The first capture may still compile the deciding work table and the paged chain
+  gather and scatter. CUDA allows loading modules during capture; expect a slower first capture
+  on a cold cache.
 - Output, final-state, checkpoint and updated-slot bits equal those of the plan picked, run with
   that plan forced. An uncut pick is bit-identical to the call without the option; a chain pick
   rounds differently, within the usual reference bounds. The option leaves the backward and the
@@ -265,9 +267,10 @@ opt-in and capture-only:
   IF node. At D=128 the chain must clear a margin for dispatch cost and model error. For
   example, with 32 value heads and two sequences, the host leaves an 8192-token pack uncut
   even if one sequence is empty. The estimate can miss a faster chain on other splits.
-- The graph allocates the chain's scratch (as the chain plan would) in addition to the uncut
-  scan's. Conditional nodes need the `cuda-bindings` package (13 or newer) from the `linear`
-  extra, and so a CUDA 13 driver, which the extra's CuTeDSL `cu13` build already requires.
+- A graph with both schedules needs the chain's scratch in addition to the uncut scan's. A
+  caller-owned plan supplies both; otherwise the graph allocates them. Conditional nodes need the
+  `cuda-bindings` package (13 or newer) from the `linear` extra, and so a CUDA 13 driver, which the
+  extra's CuTeDSL `cu13` build already requires.
 
 #### Scalar gate numerical range
 
@@ -431,16 +434,18 @@ advancing the pool. Each call reads the current tensors. The output, updated sta
 the same bits as an ordinary call with the same options.
 
 ```python
-options = {"backend": "warpdrive"}
+options = {"backend": "warpdrive", "device_plan": True}
 plan = paged_chunk_gdn_plan(q, k, v, gate, beta, pool, slots, cu_seqlens=cu, out=out, kernel_options=options)
 for layer in layers:  # each layer refills q, k, v, gate and beta
     paged_chunk_gdn(q, k, v, gate, beta, layer.pool, slots, cu_seqlens=cu, out=out, plan=plan)
 ```
 
 For KDA, use `paged_chunk_kda_plan` and `paged_chunk_kda` with a per-channel gate. The plan fixes
-`kernel_options` and, for GDN, `scale`. Pass them only at construction. The builders exclude
-`device_plan`, which picks a launch on every graph replay. CUDA graph replay already skips host
-setup, so a plan saves CPU time on calls that stay eager.
+`kernel_options` and, for GDN, `scale`. Pass them only at construction. With [device plan choice](#device-plan-choice)
+enabled as above, the plan reserves both schedules' scratch up front on shapes that can use either.
+Eager calls still run the host schedule. Capture the same call with `torch.cuda.graph` and each replay
+chooses on the GPU from the current `cu_seqlens`. CUDA graph replay already skips host setup, so a
+plan saves CPU time on calls that stay eager.
 
 - **Inputs:** use packed `cu_seqlens`, no `replay_state`, FP16 or BF16 Q/K/V and FP32 gate and beta.
   The warpdrive kernels must be able to use the token tensors without casting or copying. Plans take

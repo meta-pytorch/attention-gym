@@ -126,6 +126,7 @@ class ForwardLaunch(_ForwardLaunch):
         *,
         commit_boundary: bool = False,
         saved: dict[str, torch.Tensor] | None = None,
+        uncut_scratch: torch.Tensor | None = None,
     ) -> None:
         super().__init__(setup, commit_boundary, saved)
         plan = setup.plan
@@ -137,6 +138,7 @@ class ForwardLaunch(_ForwardLaunch):
                 scratch_specs,
                 build_warmup_forward,
                 B_T,
+                uncut_scratch=uncut_scratch,
                 seed_indices=operands.state_indices,
                 paged_state=operands.state_indices is not None,
             )

@@ -214,7 +214,8 @@ class DevicePlanOptions(TypedDict, total=False):
     checkpoints, and updated cache slots match the chosen schedule bit for bit, so they may
     round differently from ``device_plan=False``; backward is unaffected. ``chunk_kda`` with
     ``exact_recompute=True`` (the default when autograd records it) also keeps a single plan.
-    Captures that branch on device allocate scratch for both schedules. Requires explicit
+    Graphs that branch on device need scratch for both schedules. A caller-owned paged plan
+    takes this option once at construction and reserves that scratch before capture. Requires explicit
     ``"backend": "warpdrive"`` and excludes ``batch_invariant`` and ``split_forward``.
     See "Device plan choice" in ``docs/linear.md``."""
 
