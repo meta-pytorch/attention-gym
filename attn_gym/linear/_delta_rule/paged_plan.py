@@ -92,7 +92,8 @@ class PagedChunkPlan:
     Build with :func:`~attn_gym.linear.paged_chunk_gdn_plan` or :func:`~attn_gym.linear.paged_chunk_kda_plan`
     and pass as ``plan=`` to the matching operation. The plan owns scratch, not the tensors it was built
     with. It fixes kernel options and GDN's scale, but each call reads the current tensors, including
-    lengths, routes and checkpoint requests.
+    lengths, routes and checkpoint requests. With ``device_plan=True``, eligible layouts keep scratch
+    for both schedules so CUDA graph replays can choose between them from the current lengths.
 
     Use packed FP16 or BF16 Q/K/V with FP32 gate and beta and no replay state. Plans run eagerly, outside
     ``torch.compile`` and dispatch modes. Each tensor must keep its type, shape, strides, dtype and device,
@@ -154,8 +155,6 @@ def build_paged_plan(
     op = f"paged_chunk_{family.lower()}_plan"
     if backend != "warpdrive":
         raise ValueError(f"{op} needs the warpdrive backend; this call resolves to {backend}")
-    if device_plan:
-        raise ValueError(f"{op} excludes device_plan")
     q, k, v, gate, beta, pool, routes, cu, resumed, checkpoints, out = args
     require_inference_only((q, k, v, gate, beta, pool), _INFERENCE_ONLY)
     if cu is None:
@@ -187,6 +186,17 @@ def build_paged_plan(
         if not supported:
             raise ValueError(f"a planned call cannot read {name} in place: it needs {layout}")
     launch = launcher.ForwardLaunch.paged(
-        q, k, v, gate, beta, rows, cu, state, scale=scale, batch_invariant=batch_invariant, **options
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        rows,
+        cu,
+        state,
+        scale=scale,
+        batch_invariant=batch_invariant,
+        device_plan=device_plan,
+        **options,
     )
     return PagedChunkPlan(family, launch, args)

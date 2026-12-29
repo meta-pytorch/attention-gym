@@ -353,7 +353,8 @@ def paged_chunk_gdn_plan(
 
     Pass the call's tensors, including ``cu_seqlens``, without ``replay_state``. The plan fixes
     ``scale`` and ``kernel_options``; pass them here, not when calling ``paged_chunk_gdn(..., plan=plan)``.
-    It excludes ``device_plan``. See :class:`PagedChunkPlan` for layout, stream and lifetime rules.
+    Set ``device_plan`` here to allow CUDA graph replays to choose the schedule from the current
+    lengths. See :class:`PagedChunkPlan` for layout, stream and lifetime rules.
     """
     args = PagedChunkArgs(
         q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out

@@ -10,7 +10,7 @@ import torch
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
-from attn_gym.linear import StateCheckpoints
+from attn_gym.linear import StateCheckpoints, paged_chunk_gdn_plan, paged_chunk_kda_plan
 from attn_gym.linear._delta_rule.warpdrive import work_tables
 from attn_gym.linear._delta_rule.warpdrive.bundles import (
     gdn_chain_forward,
@@ -37,6 +37,7 @@ pytestmark = pytest.mark.skipif(not cuda_runs_sm100_kernels(), reason="warpdrive
 WARPDRIVE = {"backend": "warpdrive"}
 DEVICE_PLAN = {"backend": "warpdrive", "device_plan": True}
 FAMILIES = {"gdn": gdn, "kda": kda}
+PLANNERS = {"gdn": paged_chunk_gdn_plan, "kda": paged_chunk_kda_plan}
 HEADS, TOKENS = 8, 12288
 # Eight sequences of eight heads: two SMs per sequence and head on 148- and 152-SM GPUs. The rule
 # chains the skewed pack (with an empty sequence) and leaves the balanced one uncut.
@@ -202,6 +203,64 @@ def test_paged_replays(family, dim, pool_dtype, with_replay_state) -> None:
         return out, pool, checkpoints.state_pool
 
     check_flips(family, cu, call, dim=dim)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@torch.inference_mode()
+def test_reusable_paged_plan(family) -> None:
+    """One plan built outside capture runs the host choice eagerly, then chooses on every replay."""
+    require_flip(family)
+    paged, _ = paged_operations(family)
+    inputs, cu = make_inputs(family), cumulative_sequence_offsets(SKEWED)
+    n = len(SKEWED)
+    routes = torch.arange(1, n + 1, dtype=torch.int32, device="cuda")
+    initial = torch.randn(2 * n + 1, HEADS, 128, 128, device="cuda") * 0.05
+    positions, slots = torch.diff(cu).clamp(max=64), routes + n
+    slots[1] = 0  # no checkpoint for the row that can be empty
+
+    def call(options=None, *, plan=None):
+        pool = initial.clone()
+        checkpoints = StateCheckpoints(pool, positions, slots)
+
+        # Back-to-back layers share the plan scratch. The second must wait for both arms of the IF.
+        def layer(values):
+            q, k, _, gate, beta = inputs
+            return paged(
+                q,
+                k,
+                values,
+                gate,
+                beta,
+                pool,
+                routes,
+                cu_seqlens=cu,
+                state_checkpoints=checkpoints,
+                kernel_options=options,
+                plan=plan,
+            )
+
+        first = layer(inputs[2])
+        return first, layer(first), pool
+
+    options = DEVICE_PLAN.copy()
+    plan = PLANNERS[family](
+        *inputs,
+        initial,
+        routes,
+        cu_seqlens=cu,
+        state_checkpoints=StateCheckpoints(initial, positions, slots),
+        kernel_options=options,
+    )
+    options.clear()  # The caller's mapping no longer controls this plan.
+    assert_bitwise(call(plan=plan), call(WARPDRIVE), "eager")
+    graph, outputs = capture(lambda: call(plan=plan))
+
+    def replay():
+        graph.replay()
+        return outputs
+
+    check_flips(family, cu, call, replay)
+    assert_bitwise(call(plan=plan), call(WARPDRIVE), "eager after capture")
 
 
 @pytest.mark.parametrize("family", FAMILIES)
@@ -461,7 +520,8 @@ def test_rejects_invalid_device_plan(family, options, error, match) -> None:
     inputs = small_inputs(family)
     pool, routes = torch.zeros(2, 2, 128, 128, device="cuda"), torch.ones(1, dtype=torch.int32, device="cuda")
     for call in (chunk, lambda *args, **kwargs: chunk(*args, impl="reference", **kwargs),
-                 lambda *args, **kwargs: paged(*args, pool, routes, **kwargs)):  # fmt: skip
+                 lambda *args, **kwargs: paged(*args, pool, routes, **kwargs),
+                 lambda *args, **kwargs: PLANNERS[family](*args, pool, routes, **kwargs)):  # fmt: skip
         with pytest.raises(error, match=match):
             call(*inputs, kernel_options=options)
 

@@ -12,7 +12,7 @@ from typing import NamedTuple
 
 import torch
 
-from attn_gym._backends.cuda_graph_if import GraphIf
+from attn_gym._backends.cuda_graph_if import GraphIf, is_capturing
 from attn_gym._backends.cute.utils import untracked
 from attn_gym._backends.device import on_tensor_device
 from attn_gym.linear._delta_rule.paged_state import PagedState
@@ -168,11 +168,9 @@ def capture_device_plan(
     Every buffer of both plans is allocated before the work table launches: ``GraphIf.fork`` takes
     the stream's last node as the decision, and the body may not allocate. Uncut leaves the final
     state's empty rows at their initial value, and the chain overwrites every row, so both share
-    the final-state buffer. Eager calls never reach this path, so the first capture compiles both
-    plans and the deciding work table unless the on-disk cache holds them.
+    the final-state buffer. The first capture can compile the deciding table and, without a
+    caller-owned plan, both launches unless the on-disk cache holds them.
     """
-    # TODO: revisit if users hit slow or failing first captures; an eager call with
-    # device_plan could compile them without launching.
     rule = plan.device_chain.rule
     tokens, heads_out = gate.shape[:2]
     views = dict(zip(specs, torch_views(scratch, tuple(specs.values())), strict=True))
@@ -382,6 +380,7 @@ class ForwardLaunch:
         build: Callable,
         b_t: int,
         *static,
+        uncut_scratch: torch.Tensor | None,
         extra: tuple = (),
         **options,
     ) -> None:
@@ -400,7 +399,11 @@ class ForwardLaunch:
             setup.split,
             *static,
         )
-        self.scratch = torch.empty(self.warmup.nbytes, dtype=torch.uint8, device=setup.device)
+        self.scratch = (
+            torch.empty(self.warmup.nbytes, dtype=torch.uint8, device=setup.device)
+            if uncut_scratch is None
+            else uncut_scratch
+        )
         self.compiled, self.facts = build(
             q=x.q,
             k=x.k,
@@ -439,10 +442,11 @@ class ForwardLaunch:
         *,
         scale: float,
         batch_invariant: bool,
+        device_plan: bool,
         **options,
     ) -> Callable[..., None]:
-        """Build a reusable launch from validated operands, without moving state. The layout fixes
-        the work plan, not the contents or addresses of the tensors."""
+        """Build the launches for one layout, not the contents or addresses of its tensors.
+        A plan built eagerly can serve both eager calls and graph captures."""
 
         def operands(q, k, value, gate, beta, out, cu_seqlens, state: PagedState) -> ForwardOperands:
             # The kernels never differentiate.
@@ -452,13 +456,20 @@ class ForwardLaunch:
             )
 
         with on_tensor_device(q):
-            setup = cls.select(q, value, cu_seqlens, batch_invariant=batch_invariant)
+            setup = cls.select(q, value, cu_seqlens, batch_invariant=batch_invariant, device_plan=device_plan)
             inputs = operands(q, k, value, gate, beta, out, cu_seqlens, state)
             forward = cls(setup, inputs, **options)
+            # The captured uncut bundle reads a table built by the graph's decision kernel. Eager
+            # calls need the ordinary bundle that builds its own table in the same scratch.
+            eager = None
+            if setup.plan.device_chain is not None:
+                host = setup._replace(plan=replace(setup.plan, device_chain=None))
+                eager = cls(host, inputs, uncut_scratch=forward.scratch, **options)
 
         def launch(q, *rest) -> None:
             with on_tensor_device(q):
-                forward(operands(q, *rest), scale)
+                run = forward if eager is None or is_capturing(q.device) else eager
+                run(operands(q, *rest), scale)
 
         return launch
 
