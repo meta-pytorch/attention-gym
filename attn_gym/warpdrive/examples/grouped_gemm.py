@@ -6,7 +6,9 @@ The host knows only G, total_M, N and K. ``GroupedTiles`` decodes
 ``(group, row0, rows, n_tile)`` work items on the device.
 
 A uses row offsets into one descriptor, and B the group coordinate of an ``(N, K, G)`` view.
-Ragged A loads can read the next group's rows, but only into accumulator rows never stored.
+TMA loads only 32-row boxes of A that intersect the group. A partial box can read the
+next group's rows, and skipped boxes can hold stale NaNs. MMA reduces over K, never M,
+so these affect only accumulator rows that the ragged output store discards.
 Roles and channels follow ``persistent_gemm.py``.
 
 TMA clips at tensor edges, not group boundaries, so the output stores through a ragged TMA
@@ -26,6 +28,7 @@ import torch
 from cuda.bindings import driver as cuda
 from cutlass import Int32, Int64, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
 from attn_gym.warpdrive import (
     Consumer,
@@ -71,8 +74,10 @@ from attn_gym.warpdrive.primitives.ragged_tma import (
     tail_rows,
     tma_slot_rows,
 )
-from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
+from attn_gym.warpdrive.primitives.tma_tiles import swizzled_box, tma_load, tma_partition_tiles
 
+A_BOX = (32, TILE_K)
+A_BOXES_PER_CTA = CTA_TILE_M // A_BOX[0]
 INT32_MAX = 2**31 - 1
 MAX_TILE_M = 2 * CTA_TILE_M  # a CTA pair's MMA tile
 EDGE_ROWS = CTA_TILE_M  # rows of an output store box: the ragged output view's clipping edge
@@ -205,9 +210,8 @@ class GroupedGemmParams:
     tma_a: cute.CopyAtom
     tma_b: cute.CopyAtom
     mA: cute.Tensor  # TMA coordinate tensor of A (total_M, K)
-    sA: cute.Tensor  # the A stages, for the per-item TMA partition
-    tAsA: StageView  # TMA partitions of the A and B stages: (TMA, stage)
-    tBsB: StageView
+    sA: StageView  # this CTA's A rows: (M, K, stage)
+    tBsB: StageView  # TMA partition of the B stages: (TMA, stage)
     tBgB: cute.Tensor  # whole-problem B tiles: (TMA, n_tiles, k_tiles, G)
     tCrA: StageView  # MMA fragments over the SMEM stages: (MMA, MMA_M, MMA_K, stage)
     tCrB: StageView
@@ -267,7 +271,7 @@ class GroupedGemm(WarpSpecialized):
         self.cta_tile_shape_mnk = cta_tile
         self.c_layout = LayoutEnum.ROW_MAJOR
         self.acc_stages = acc_stages
-        stage_bytes = (cta_tile[0] + cta_tile[1] // cs) * cta_tile[2] * 2  # this CTA's copies
+        stage_bytes = self._stage_bytes(cs * A_BOXES_PER_CTA)
         if ab_stages is None:  # fill ~192 KB of SMEM
             ab_stages = 192 * 1024 // stage_bytes
         self.smem_plan = SmemPlan()
@@ -286,6 +290,10 @@ class GroupedGemm(WarpSpecialized):
         self.work = WorkStream(mapping=GroupedTiles(tile_m=self.mma_tile[0]), schedule=schedule or StaticPersistent())
         self.trace_protocol = trace
 
+    def _stage_bytes(self, a_boxes: int | Int32) -> int | Int32:
+        # The leader arms pair_size times this count, covering all A boxes and all of B.
+        return (a_boxes * A_BOX[0] + self.tile_n) * (TILE_K * 2 // self.cluster.pair_size)
+
     def get_name(self) -> str:
         return (
             f"warpdrive_ggemm_{self.cluster.get_key()}_n{self.tile_n}_ab{self.ab.n}_"
@@ -296,24 +304,22 @@ class GroupedGemm(WarpSpecialized):
     @role(warps=4, regs=40)
     @cute.jit
     def load(self, params: GroupedGemmParams, *, ab: Producer, work: WorkCursor):
-        ab = ab.views(A=params.tAsA, B=params.tBsB)
-        thr_mma = params.tiled_mma.get_slice(self.cluster.coords(self.cluster.rank())[0])
+        ab = ab.views(A=params.sA, B=params.tBsB)
+        first_box = self.cluster.rank() * A_BOXES_PER_CTA
         while work.valid:
-            g, row0, _, nt = work.item
-            # This item's rows of A, tiled along K: (TM, TK, k_tiles) -> (TMA, k_tiles).
-            gA = cute.local_tile(
-                cute.domain_offset((row0, 0), params.mA),
-                self.mma_tile,
-                (0, None, None),
-                proj=(1, None, 1),
-            )
-            _, tAgA = tma_partition_tiles(params.tma_a, params.sA, thr_mma.partition_A(gA))
+            g, row0, rows, nt = work.item
+            # GroupedTiles already clips rows to the MMA tile. Count even a partial box in full.
+            a_boxes = cute.ceil_div(rows, A_BOX[0])
+            gA = cute.domain_offset((row0, 0), params.mA)
             tBgB = params.tBgB[None, nt, None, g]
             for k in cutlass.range(params.num_k_tiles, unroll=1):
-                with ab.produce() as s:
+                with ab.produce(bytes=self._stage_bytes(a_boxes)) as s:
                     a, b = s.view("A"), s.view("B")
-                    cute.copy(params.tma_a, tAgA[None, k], a, tma_bar_ptr=s.barrier)
                     cute.copy(params.tma_b, tBgB[None, k], b, tma_bar_ptr=s.barrier)
+                    for j in cutlass.range_constexpr(A_BOXES_PER_CTA):
+                        if first_box + j < a_boxes:
+                            src = cute.local_tile(gA, A_BOX, (first_box + j, k))
+                            tma_load(params.tma_a, src, cute.local_tile(a, A_BOX, (j, 0)), s.barrier)
             work.advance()
         return ab, work
 
@@ -396,8 +402,6 @@ class GroupedGemm(WarpSpecialized):
         thr_mma = tiled_mma.get_slice(mma_rank)
         # Whole-problem B tiles (BN, BK, n_tiles, k_tiles, G); A tiles are built per item.
         gB = cute.local_tile(mB, self.mma_tile[1:], (None, None, None))
-        gA0 = cute.local_tile(mA, self.mma_tile, (0, None, None), proj=(1, None, 1))
-        tAsA, _ = tma_partition_tiles(tma_a, sA, thr_mma.partition_A(gA0))
         tBsB, tBgB = tma_partition_tiles(tma_b, sB, thr_mma.partition_B(gB))
         acc_shape = tiled_mma.partition_shape_C(self.mma_tile[:2])
         acc_staged = tiled_mma.make_fragment_C(cute.append(acc_shape, self.acc_stages))
@@ -406,8 +410,7 @@ class GroupedGemm(WarpSpecialized):
             tma_a=tma_a,
             tma_b=tma_b,
             mA=mA,
-            sA=sA,
-            tAsA=StageView(tAsA, axis=1),
+            sA=StageView(transform_partitioned_tensor_layout(sA), axis=2),
             tBsB=StageView(tBsB, axis=1),
             tBgB=tBgB,
             tCrA=StageView(tiled_mma.make_fragment_A(sA), axis=3),
@@ -447,9 +450,7 @@ class GroupedGemm(WarpSpecialized):
         b_layout = sm100_utils.make_smem_layout_b(tiled_mma, tile, self.dtype, self.ab.n)
         tma_op = cpasync.CopyBulkTensorTileG2SOp(group)
         vmnk = self.cluster.layout_vmnk().shape
-        tma_a, mA = cute.nvgpu.make_tiled_tma_atom_A(
-            tma_op, a, cute.select(a_layout, mode=[0, 1, 2]), tile, tiled_mma, vmnk
-        )
+        tma_a, mA = cpasync.make_tiled_tma_atom(tma_op, a, swizzled_box(self.dtype, *A_BOX), A_BOX)
         # B as (N, K, G): the group is the batch coordinate of one descriptor.
         b_nkg = cute.make_tensor(b.iterator, cute.select(b.layout, mode=[1, 2, 0]))
         tma_b, mB = cute.nvgpu.make_tiled_tma_atom_B(

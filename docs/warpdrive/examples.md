@@ -209,7 +209,7 @@ One compiled kernel handles dynamic `G`, `total_M`, `N`, `K` and routing. Option
 `max_ctas`, `tile_n`, `ab_stages`, `acc_stages`, `c_stages`, `epi_tile_n` and `roles`.
 
 <details markdown="1">
-<summary>How grouped work and ragged stores are handled</summary>
+<summary>How grouped work, loads and stores are handled</summary>
 
 **Finding work.** At most `active = min(total_M, G)` groups can be nonempty. The first tile
 of each needs one row; each additional tile needs `tile_m` more. The host therefore reserves
@@ -220,8 +220,16 @@ loading one group end per warp lane on a miss. A warp prefix sum of the 32 tile 
 and a ballot identify the group that owns the requested tile. Consecutive real-tile indices
 keep dropped entries from unbalancing static units' strided sequences.
 
-**Stopping stores at a group boundary.** A uses one descriptor plus `cute.domain_offset`;
-B is `(N, K, G)`, with group as a TMA coordinate. The output stores through a
+**Skipping empty A boxes.** A uses one descriptor plus `cute.domain_offset`. For each K tile,
+load only the 32-row boxes intersecting the group. A partial box counts in full. B is
+`(N, K, G)`, with group as a TMA coordinate. Both CTAs in a pair load their half of B even
+when the peer has no A rows. They pass the same [byte count](channels.md#variable-bytes) to
+`produce`: half the pair's combined A and B bytes. For 129 rows, for example, the leader loads
+four A boxes and the peer one. The runtime count leaves the TMA check `unverified`.
+
+**Stopping stores at a group boundary.** MMA reduces over K, not across rows. A skipped row
+can hold a stale NaN, and the last loaded box can include rows of the next group. Neither can
+affect a result in a different row. The output stores through a
 [ragged TMA](dropping-down.md#ragged-tma-clip-at-segment-ends) descriptor based at the
 output, which clips a store box at the group's end. Each item of a group ending before row
 128 (one store box) stores through its own copy of the descriptor, clipped at the group's end,

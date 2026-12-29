@@ -123,9 +123,24 @@ def test_grouped_gemm_schedules(requires_blackwell, schedule):
 
 
 @pytest.mark.parametrize("schedule", [AtomicPersistent(), StaticPersistent()], ids=lambda s: s.get_key())
-def test_grouped_gemm_cta_pair(requires_blackwell, schedule):
-    """256-row MMA tiles: the peer CTA's half of a ragged tile can hold no valid rows at all."""
-    _check([1000, 24, 0, 129, 128, 1, 256, 300, 5], 520, 136, schedule=schedule, cluster=CtaPair())
+@pytest.mark.parametrize("cluster", [None, CtaPair()], ids=["cta", "pair"])
+def test_grouped_gemm_ragged_loads(requires_blackwell, cluster, schedule):
+    """Wrap the input ring across empty groups and every number of 32-row A boxes."""
+    sizes = [1000, 24, 0, 1, 5, 31, 32, 33, 65, 127, 128, 129, 161, 193, 255, 256, 257, 300]
+    _check(sizes, 520, 136, schedule=schedule, cluster=cluster, max_ctas=4)
+
+
+@pytest.mark.parametrize("cluster", [None, CtaPair()], ids=["cta", "pair"])
+def test_grouped_gemm_stale_rows(requires_blackwell, cluster):
+    """Fill every A stage with NaNs, skip boxes in the next group, then need them again."""
+    # One work unit and one N tile force stage reuse across group boundaries.
+    a, b, offsets = _inputs([256, 1, 129, 256], 256, 384)
+    a[:256].fill_(float("nan"))
+    a.round_()  # Small integer products sum exactly in fp32.
+    b.round_()
+    out = grouped_gemm(a, b, offsets, cluster=cluster, max_ctas=2 if cluster else 1)
+    ref = grouped_gemm_reference(a, b, offsets).bfloat16()
+    torch.testing.assert_close(out, ref, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.parametrize("cluster", [None, CtaPair()], ids=["cta", "pair"])
@@ -137,6 +152,7 @@ def test_grouped_gemm_checked_groups_inside_the_first_store_box(requires_blackwe
     tensor's. The output view starts at the output, so no bounds check is opted out."""
     for sizes, rows_after in (([5, 5], 0), ([10], 16), ([1, 0, 126, 1, 200], 0)):
         _check(sizes, 264, 72, rows_after, cluster=cluster, checked=True)
+    _check([1, 32, 33, 128, 129, 256], 264, 456, cluster=cluster, checked=True, max_ctas=2)
     # The instance grouped_gemm launched: it builds with schedule=None explicitly.
     op = GroupedGemm.get_or_build(schedule=None, cluster=cluster, checked=True)
     assert "domain_offset @" not in op.describe()
