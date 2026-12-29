@@ -477,11 +477,10 @@ class GdnTinv(WarpSpecialized):
                     stmatrix(kk_tile + off * 2, pack[c * 4 : c * 4 + 4])
 
         # ---- pair inverse: warps 0-1 own member 0, warps 2-3 member 1 ----------
-        inv_tile = tile1 if (have_m1 and warp >= 2) else tile0
         do_inv = have_m1 or warp < 2
         t0 = flat_smem_tile(self.io_dtype, tile0, B_T)
         t1 = flat_smem_tile(self.io_dtype, tile1, B_T)
-        ti = flat_smem_tile(self.io_dtype, inv_tile, B_T)
+        ti = flat_smem_tile(self.io_dtype, tile1 if warp >= 2 else tile0, B_T)
         barrier.sync(aligned=True)
         if do_inv:
             invert_diagonal_8x8(ti, (inverse_local_warp * 32 + lane) // 8, tid, B_T, dtype)
@@ -493,6 +492,8 @@ class GdnTinv(WarpSpecialized):
         if do_inv:
             blockwise_16x16_to_32x32(ti, inverse_local_warp * 32, lane, B_T, dtype)
         barrier.sync(aligned=True)
+        # All warps must reach the correction's barrier. Even without member 1, warps 2-3
+        # work on the discarded tile1, not on tile0 where they would race warps 0-1.
         blockwise_32x32_to_64x64(ti, inverse_local_warp, lane, barrier, B_T, dtype)
         barrier.sync(aligned=True)
 
