@@ -167,6 +167,7 @@ def fixture_trace(events=(), peer_events=None, tma_verdict="verified", **changes
         consumers=[(peer, None)],
         fixed=False,
         named=False,
+        empty=True,
         internal=False,
         mechanism=lambda *args: Threads,
         sharing=lambda *args: Sharing.JOIN,

@@ -591,19 +591,21 @@ def beta_residual(v_word, beta0, beta1, ks0, ks1, dtype: cutlass.Constexpr):
 
 
 @cute.jit
-def stage_y(dst, y_lo, y_hi, two: cutlass.Constexpr[bool], dtype: cutlass.Constexpr, ready):
-    """Round the FP32 residual Y to the solve dtype, store it to the warp's ``solve_tile`` ``dst``
-    (both 16-row halves when ``two``) and publish it to the MMA warp."""
+def stage_y(dst, y_lo, y_hi, two: cutlass.Constexpr[bool], dtype: cutlass.Constexpr):
+    """Round Y to the solve dtype and stage it for the caller's publication."""
     for half, y in enumerate((y_lo, y_hi) if two else (y_lo,)):
         store_solve_operand(lane_half(dst, half), y, dtype)
-    cute.arch.fence_view_async_tmem_store()
-    warp_arrive(ready)
 
 
 @cute.jit
-def stage_u16(src: cute.Tensor, dst: cute.Tensor, dtype: cutlass.Constexpr, ready):
-    """Publish the FP32 U tile ``src`` in the input dtype (``dst``) for the state update."""
+def stage_u16(src: cute.Tensor, dst: cute.Tensor, dtype: cutlass.Constexpr):
+    """Stage the FP32 U tile in the input dtype for the caller's publication."""
     store_tmem(dst, pack_operand(load_tmem(src), dtype))
+
+
+@cute.jit
+def publish_tmem(ready):
+    """Publish a staged operand where the arriving role varies by epoch."""
     cute.arch.fence_view_async_tmem_store()
     warp_arrive(ready)
 

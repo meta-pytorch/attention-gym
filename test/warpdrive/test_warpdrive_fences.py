@@ -355,6 +355,38 @@ def test_commit_fence_against_an_async_reader(consumer, fence, expected, renamed
     assert verdict(op, "ring", "commit_fence") == expected, op.describe()
 
 
+class IndependentStore(StoresForAsyncReader):
+    """Publish a shared tile, with an unrelated TMEM write while holding the handle."""
+
+    def __init__(self):
+        super().__init__(Threads, "smem_async")
+        self.tmem_plan = TmemPlan().region("P", 64)
+
+    @role(warps=0)
+    @cute.jit
+    def write(self, ctx, *, ring: Producer, tmem: Tmem):
+        with ring.produce() as h:
+            h.access(write=True)
+            tmem.access("P", write=True)
+        return ring
+
+
+class PossibleTmemPeer(IndependentStore):
+    @role(warps=1)
+    @cute.jit
+    def read(self, ctx, *, ring: Consumer, tmem: Tmem):
+        with ring.consume() as h:
+            h.access(read=True, by="tma")
+        return ring
+
+
+@pytest.mark.parametrize("model, expected", [(IndependentStore, "covered"), (PossibleTmemPeer, "unverified")])
+def test_only_tmem_peers_need_a_tmem_access_annotation(model, expected):
+    op = model()
+    trace(op)
+    assert verdict(op, "ring", "commit_fence") == expected, op.describe()
+
+
 class StoresOverAccumulator(Model):
     """Threads load S and overwrite it with P before MMA reads P and overwrites S.
 

@@ -182,11 +182,10 @@ def _modes(access: alias.Access) -> list[Access]:
 
 
 def event_fences(ev: Event) -> tuple[str, ...]:
-    """The fence kinds event ``ev`` runs: a hand fence, or a fenced managed signal's
-    channel fences (managed signals record them on their close, not as fence events)."""
+    """A hand fence or the fences on a managed close, including a one-way local release."""
     if ev.kind == "fence":
         return (ev.data["kind"],)
-    if ev.kind == "close" and ev.data["signal"] and ev.data["fenced"]:
+    if ev.kind == "close" and ev.data["fenced"]:
         rec = ev.data["handle"]
         return rec.chan.fences("producer" if rec.producer else "consumer", rec.role)
     return ()
@@ -243,7 +242,9 @@ def _counterparts(kernel, roles, s: alias.Access, rec, other: str, theirs, pairs
             )
             if any(alias._overlap(a, b) for _, _, a in s.parts for _, _, b in other_parts):
                 matches.append((default, None))
-        elif not same_storage and not (s.storage[0] == "tmem" and default.agent == "tma"):
+        elif not same_storage and not (s.storage[0] == "tmem" and (default.agent == "tma" or not ri.uses_tmem)):
+            # A peer without a Tmem parameter cannot be the reader of unrelated TMEM
+            # touched while the signalling role holds, for example, an output SMEM stage.
             res.unverified.append(f"{s.describe()}: no annotated {other} access by {ri.name}")
     return matches
 
@@ -395,7 +396,8 @@ def check(view: alias.AccessView) -> FenceReport:
             for chan in view.kernel._ws_chans.values()
             if not chan.internal
             for side, key in SIDE_FENCES.items()
-            if getattr(chan, f"{key}_overridden") and chan.external != side
+            # A one-way local close has no peer. Its fences still count at later publications.
+            if (side == "producer" or chan.empty) and getattr(chan, f"{key}_overridden") and chan.external != side
         ]
     )
 

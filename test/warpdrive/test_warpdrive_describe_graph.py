@@ -435,6 +435,35 @@ def test_html_inspector_names_each_end_and_what_completes_each_barrier():
     assert [c["here"] for c in load["ctas"]] == [True, True]
 
 
+class OneWay(WarpSpecialized):
+    def __init__(self):
+        self.data = Ring(2, Umma, Threads, empty=False, release_fence="tmem_load")
+        self.ready = Slots(2, empty=False)
+
+    @role(warps=0)
+    @cute.jit
+    def src(self, data: Producer, ready: Producer):
+        pass
+
+    @role(warps=1)
+    @cute.jit
+    def dst(self, data: Consumer, ready: Consumer):
+        pass
+
+
+def test_html_one_way_channels_publish_without_a_return_signal():
+    g = Page(OneWay().describe(format="html"))
+    for name in ("data", "ready"):
+        chip = g.details[g.by_title(name)]
+        assert "FULL when" in chip["guide"] and "EMPTY when" not in chip["guide"]
+        assert "empty" not in chip["handshake"]
+        fills = handoff(g, "src", name, "fills")
+        reads = handoff(g, "dst", name, "reads")
+        assert fills["waits"] is None and reads["signals"] is None
+        assert fills["signals"]["word"] == reads["waits"]["word"] == "FULL"
+    assert "TMEM reads" in g.details[g.by_title("data")]["guide"]["Before release"]
+
+
 def test_html_inspector_follows_sharing_named_barriers_and_per_role_mechanisms():
     """The page says only what the declarations support: a named barrier needs both sides, a
     round-robin side has one owner per epoch, author-set counts are not credited to the
@@ -614,7 +643,7 @@ def test_every_example_draws_well_formed_graphs(make):
         ch = op._ws_chans[chip["title"].split(", ")[0]]
         for side, ends, verb in (
             ("producer", "writers", "fills"),
-            ("consumer", "readers", "frees"),
+            ("consumer", "readers", "frees" if ch.empty else "reads"),
         ):
             if ch.external == side:
                 continue
@@ -626,7 +655,7 @@ def test_every_example_draws_well_formed_graphs(make):
                 assert handoff(g, name, chip["title"], verb)["slots"] == slots
             rows += len(bound)
     html = op.describe(format="html")
-    assert html.count('class="use fills') + html.count('class="use frees') == rows
+    assert sum(html.count(f'class="use {verb}') for verb in ("fills", "frees", "reads")) == rows
     titles = {d["title"] for d in g.details.values()}
     assert {r.name for r in op._ws_roles} <= titles
     chips = [g.details[n]["title"] for n, node in g.nodes.items() if node[0] == "chip"]

@@ -37,9 +37,9 @@ padding) and their handoffs::
     cg1         --o_smem: 2 x O-->                  epilogue (15): TMA store
 
 The TMEM state recurrence between the MMA warp and compute groups 0 and 2 (b16 state operand,
-KS accumulator, Y operand, state-update completion) uses the upstream signal-only barriers
-(``tstate``, ``TSTATE``): every stage they guard is reused only after a later handoff of the
-same recurrence, so a channel's reuse wait would only lengthen the per-chunk critical path.
+KS accumulator, Y operand, state-update completion) uses one-way rings (``empty=False``, the
+upstream signal-only barriers): every stage they guard is reused only after a later handoff of
+the same recurrence, so a reuse wait would only lengthen the per-chunk critical path.
 """
 
 from dataclasses import dataclass
@@ -55,7 +55,6 @@ from attn_gym.warpdrive import (
     AFTER_FENCE_COVERED,
     BEFORE_FENCE_COVERED,
     BOTH_FENCES_COVERED,
-    Barriers,
     Consumer,
     Local,
     OneShot,
@@ -63,6 +62,7 @@ from attn_gym.warpdrive import (
     Producer,
     Ring,
     SmemPlan,
+    Threads,
     Tma,
     Tmem,
     TmemPlan,
@@ -118,6 +118,7 @@ from .kda_common import (
     next_tile,
     opaque_i32,
     operand_dtypes,
+    publish_tmem,
     solve_mma,
     solve_mma_desc,
     solve_smem_layout,
@@ -125,7 +126,6 @@ from .kda_common import (
     solve_tile_bytes,
     solve_tile_desc,
     solve_type,
-    spin_wait,
     stage_address,
     state_align_suffix,
     store_solve_operand,
@@ -133,7 +133,6 @@ from .kda_common import (
     umma_commit,
     uncut_work,
     value_residual,
-    warp_arrive,
 )
 from .ptx import (
     elect_sync,
@@ -156,25 +155,26 @@ SCHED_STAGES = 8
 O_STAGES = 2
 QS_STAGES = 2
 
-# TMEM state handoffs (``tstate`` barriers, upstream counts), each completing once per epoch:
-#   SIN_L  left key half of the b16 state operand: CG0 (chunks after an item's first), CG2 (the
-#          seed); MMA waits before KS k-steps [0, n/2). Reuse: rewritten after SACC_L.
-#   SIN_R  right half, CG2; MMA waits before the rest of KS.
-#   KS     KS accumulator, MMA commit; CG2 reads. KS(c+1) follows the UIN(c) wait that CG2
+# TMEM state handoffs: one-way rings (upstream counts), each published once per epoch and
+# never released. What orders a stage's reuse:
+#   sin_l  left key half of the b16 state operand. Its producer varies by epoch, CG0 (chunks
+#          after an item's first) or CG2 (the seed), so both arrive raw (4 warps); MMA waits
+#          before KS k-steps [0, n/2). Reuse: rewritten after sacc_l.
+#   sin_r  right half, CG2; MMA waits before the rest of KS.
+#   ks     KS accumulator, MMA commit; CG2 reads. KS(c+1) follows the uin(c) wait that CG2
 #          signals after reading KS(c).
-#   UIN    Y operand (CG2) and the left-half state decay (CG0): 4 + 4 arrivals; MMA waits
+#   uin    Y operand (CG2) and the left-half state decay (CG0): 4 + 4 arrivals; MMA waits
 #          before the state update. Rewritten after the O GEMM reads it: KS(c+1) completion
-#          (CG2 waits it) or, at an item's first unseeded chunk, ODONE.
-#   SACC_L / SACC_R (4 stages)  left / right state update committed; CG0 / CG2 read the state.
-#   ODONE  the last O GEMM read Y. MMA commits and CG2 waits once per nonempty item, before
+#          (CG2 waits it) or, at an item's first unseeded chunk, odone.
+#   sacc_l / sacc_r (4 stages)  left / right state update committed; CG0 / CG2 read the state.
+#          CG0 waits for a chunk's update at the CTA's next chunk, so the last one is unread.
+#   odone  the last O GEMM read Y. MMA commits and CG2 waits once per nonempty item, before
 #          the next item may rewrite Y without a KS wait. A commit per chunk would reuse the
 #          barrier without a successful wait on each phase.
-#   Y32    tf32 Y operand of the O GEMM (CG2, ``tf32_solve`` only), published after UIN so its
-#          store stays off the state update's path; MMA waits before the O GEMM. Rewritten when
-#          the io Y operand is.
-SIN_L, SIN_R, KS, UIN, SACC_L, SACC_R, ODONE, Y32 = 0, 1, 2, 3, 4, 8, 12, 13
-TSTATE_COUNTS = (4, 4, 1, 8, *(1,) * 8, 1)
-Y32_COUNT = 4
+#   y32    tf32 Y operand of the O GEMM (CG2; unused without ``tf32_solve``), published after
+#          uin so its store stays off the state update's path; MMA waits before the O GEMM.
+#          Rewritten when the io Y operand is.
+SACC_STAGES = 4
 
 
 @dataclass(frozen=True)
@@ -288,8 +288,15 @@ class KdaPrepPrefill(WarpSpecialized):
         self.o_smem = Ring(O_STAGES, Warps, Warps, commit_fence="smem_async", buffer=buf["O"])
         # The O drain issues no TMEM store: its release waits for the loads (tcgen05.wait::ld).
         self.o_acc = Ring(QS_STAGES, Umma, Warps, release_fence="tmem_load")
-        counts = [*TSTATE_COUNTS, *((Y32_COUNT,) if self.tf32_solve else ())]
-        self.tstate = Barriers(len(counts), counts=counts)
+        # The state recurrence (see SACC_STAGES); its waits spin, as upstream's do.
+        self.sin_l = Ring(1, consumer=Umma, external="producer", override={"full_counts": 4}, wait="spin", empty=False)
+        self.sin_r = Ring(1, Warps, Umma, commit_fence="tmem_store", wait="spin", empty=False)
+        self.ks = Ring(1, Umma, Threads, wait="spin", empty=False)
+        self.uin = Ring(1, Warps, Umma, wait="spin", empty=False)
+        self.sacc_l = Ring(SACC_STAGES, Umma, Threads, wait="spin", empty=False)
+        self.sacc_r = Ring(SACC_STAGES, Umma, Threads, wait="spin", empty=False)
+        self.odone = Ring(1, Umma, Threads, wait="spin", empty=False)
+        self.y32 = Ring(1, Warps, Umma, wait="spin", empty=False)
         self.tmem_plan = (
             TmemPlan()
             .region("state", d_k)
@@ -304,6 +311,7 @@ class KdaPrepPrefill(WarpSpecialized):
         # MMA geometry: KS/QS (TMEM state operand x k_decay/q_decay), O (TMEM Y x the 16 x 16
         # A tile), the state update (TMEM Y x MN-major T), split in two key halves at d_k = 128.
         self.n_update = d_k // 2 if d_k // 2 >= 64 else d_k
+        self.sin_right = range(d_k // 4, d_k // 2)  # TMEM columns of the b16 operand's right key half
         f32 = Float32
         acc_idesc = instr_desc(f32, io_t, io_t, m=D_V, n=B_T)
         self.ks_desc = MmaDesc(M=D_V, N=B_T, K=d_k, bpe_a=2, bpe_b=2, idesc=acc_idesc)
@@ -470,9 +478,10 @@ class KdaPrepPrefill(WarpSpecialized):
         params: KdaPrepPrefillParams,
         *,
         raw: Consumer,
+        uin: Producer,
+        sacc_l: Consumer,
         sched: Consumer,
         work: WorkCursor,
-        tstate: Barriers,
         tmem: Tmem,
         me: Local,
     ):
@@ -504,16 +513,14 @@ class KdaPrepPrefill(WarpSpecialized):
                     rh.access("Diag", read=True, by="threads")
                     s_diag = params.s_diag + rh.index * (d_k * 4)
                     if cum > 0:  # the previous chunk's left update has landed
-                        with self.trace_region("sacc_l.wait"):
-                            spin_wait(tstate + SACC_L + ((cum - 1) & 3), ((cum - 1) >> 2) & 1)
+                        sacc_l.wait().release()
                     if local > 0:
                         boundary = (compute_start + local) * B_T
                         store_checkpoint(checkpoint, boundary, state, lane < 16, 0, d_k // 2)
                         store_checkpoint(commit, boundary, state, lane < 16, 0, d_k // 2)
                         vals = load_tmem(left)
                         store_operand(left_in, vals, io)
-                        cute.arch.fence_view_async_tmem_store()
-                        warp_arrive(tstate + SIN_L)
+                        publish_tmem(self.barrier_ptr("sin_l"))
                         scaled = []
                         for m in cutlass.range_constexpr(d_k // 16):
                             f = ld_shared_f32(s_diag + 4 * (8 * m + pack_col), 2)
@@ -521,12 +528,12 @@ class KdaPrepPrefill(WarpSpecialized):
                             scaled += fmul2(vals[4 * m + 2], vals[4 * m + 3], f[0], f[1])
                         store_tmem(left, scaled)
                         cute.arch.fence_view_async_tmem_store()
-                    warp_arrive(tstate + UIN)  # the left half is decayed (with CG2's Y operand)
+                    uin.acquire().commit()  # the left half is decayed (with CG2's Y operand)
                     rh.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
                     cum += 1
                 sched, tile = next_tile(sched, skip_fence="before")
             work.advance()
-        return raw, sched, work
+        return raw, uin, sacc_l, sched, work
 
     # ---- compute group 1 (warps 4-7): O drain ------------------------------------------------
 
@@ -587,9 +594,14 @@ class KdaPrepPrefill(WarpSpecialized):
         params: KdaPrepPrefillParams,
         *,
         raw: Consumer,
+        sin_r: Producer,
+        ks: Consumer,
+        uin: Producer,
+        y32: Producer,
+        sacc_r: Consumer,
+        odone: Consumer,
         sched: Consumer,
         work: WorkCursor,
-        tstate: Barriers,
         tmem: Tmem,
         me: Local,
     ):
@@ -610,11 +622,8 @@ class KdaPrepPrefill(WarpSpecialized):
         ov = box128(ov_row, warp * 16 + ov_col)
         pack_col = opaque_i32(2 * (lane % 4))
         value_dim = warp * 16 + lane % 16  # value row of the state
-        geo = (lane, ov, pack_col, value_dim, tiles)
-        # Completed waits on the KS accumulator and the right-half state updates.
-        n_ks = Int32(0)
-        n_upd = Int32(0)
-        odone_phase = Int32(0)
+        geo = (lane, ov, pack_col, value_dim, tiles, tmem)
+        chain = (sin_r, ks, uin, y32)  # the ends every chunk advances
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
@@ -641,11 +650,10 @@ class KdaPrepPrefill(WarpSpecialized):
                 if cutlass.const_expr(self.paged_state > 0):
                     seed_row = slot
                 if n_local > 0:
-                    raw, n_ks = self.cg2_first(
+                    raw, chain = self.cg2_first(
                         params,
                         raw,
-                        tstate,
-                        n_ks,
+                        chain,
                         geo,
                         (state, sin),
                         seed,
@@ -657,12 +665,11 @@ class KdaPrepPrefill(WarpSpecialized):
                         seqlen,
                     )
                 for local in cutlass.range(1, n_local, 1, unroll=1):
-                    raw, n_ks, n_upd = self.cg2_chunk(
+                    raw, chain, sacc_r = self.cg2_chunk(
                         params,
                         raw,
-                        tstate,
-                        n_ks,
-                        n_upd,
+                        chain,
+                        sacc_r,
                         geo,
                         (compute_start + local) * B_T,
                         seqlen,
@@ -670,14 +677,13 @@ class KdaPrepPrefill(WarpSpecialized):
                         commit,
                     )
                 if n_local > 0:
-                    with self.trace_region("sacc_r.wait"):
-                        # The last update; the ODONE wait's fence orders the final state loads.
-                        spin_wait(tstate + SACC_R + (n_upd & 3), (n_upd >> 2) & 1, fence=False)
-                    n_upd += 1
-                    with self.trace_region("odone.wait"):  # the last O GEMM read the Y operand
-                        # Paged calls store final state, so checkpoint reads also retain this fence.
-                        spin_wait(tstate + ODONE, odone_phase, fence=self.store_final_state)
-                    odone_phase ^= 1
+                    # The last update; the odone wait's fence orders the final state loads.
+                    sacc_r.wait(skip_fence="after", reason=AFTER_FENCE_COVERED).release()
+                    # The last O GEMM read the Y operand. Without a final state the role's next
+                    # tcgen05 op is the next item's; paged calls store final state, so checkpoint
+                    # reads also retain this fence.
+                    final_loads = self.store_final_state
+                    odone.wait(skip_fence=None if final_loads else "after", reason=AFTER_FENCE_COVERED).release()
                     store_checkpoint(checkpoint, write_end * B_T, tiles["state"], lane < 16, 0, self.d_k)
                 if cutlass.const_expr(self.store_final_state):
                     self.final_state(
@@ -697,15 +703,14 @@ class KdaPrepPrefill(WarpSpecialized):
                     cute.arch.fence_view_async_tmem_load()
                 sched, tile = next_tile(sched)
             work.advance()
-        return raw, sched, work
+        return raw, *chain, sacc_r, odone, sched, work
 
     @cute.jit
     def cg2_first(
         self,
         params,
         raw,
-        tstate,
-        n_ks,
+        chain,
         geo,
         seed_tiles,
         seed,
@@ -718,7 +723,8 @@ class KdaPrepPrefill(WarpSpecialized):
     ):
         """An item's first chunk: optional seed of both state halves, then Y (V, or V - KS
         of the seeded state)."""
-        lane, ov, _pc, value_dim, tiles = geo
+        sin_r, ks, uin, y32 = chain
+        lane, ov, _pc, value_dim, tiles, tmem = geo
         io = self.io_dtype
         rh = raw.wait()
         rh.access("V", read=True, by="threads")
@@ -726,12 +732,14 @@ class KdaPrepPrefill(WarpSpecialized):
         if cutlass.const_expr(self.use_initial_state):  # noqa: SIM102 (static, then dynamic)
             if seed:
                 s_diag = params.s_diag + rh.index * (self.d_k * 4)
+                rsh = sin_r.acquire()  # seed_kda commits it
+                tmem.access("sin", write=True, cols=self.sin_right)
                 seed_kda(
                     params.state_in[seed_row, head_o, None, None],
                     value_dim + v_offset,
                     load_initial,
                     seed_tiles,
-                    (tstate + SIN_L, tstate + SIN_R),
+                    (self.barrier_ptr("sin_l"), rsh),
                     lambda col: s_diag + 4 * col,
                     io,
                     D_V,
@@ -742,73 +750,74 @@ class KdaPrepPrefill(WarpSpecialized):
         for r in cutlass.range_constexpr(4):
             y += f16x2_to_f32(v[r], dtype=io)
         if seed:
-            with self.trace_region("ks.wait"):
-                spin_wait(tstate + KS, n_ks & 1)
-            n_ks += 1
-            ks = load_tmem(lane_half(tiles["ks"], 0))
+            kh = ks.wait()
+            ks_acc = load_tmem(lane_half(tiles["ks"], 0))
+            kh.release()
             for r in cutlass.range_constexpr(4):
-                y[2 * r], y[2 * r + 1] = value_residual(v[r], ks[2 * r], ks[2 * r + 1], io)
-        self.stage_y(tstate, tiles, y)
+                y[2 * r], y[2 * r + 1] = value_residual(v[r], ks_acc[2 * r], ks_acc[2 * r + 1], io)
+        uin, y32 = self.stage_y(uin, y32, tiles, y)
         rh.release(skip_fence="before", reason=BEFORE_FENCE_COVERED)
-        return raw, n_ks
+        return raw, (sin_r, ks, uin, y32)
 
     @cute.jit
-    def stage_y(self, tstate, tiles, y):
+    def stage_y(self, uin, y32, tiles, y):
         """Publish Y in the input dtype for the state update, then in TF32 for the output
         product if the solve uses TF32."""
+        uh = uin.acquire()
         store_tmem(lane_half(tiles["uin"], 0), pack_operand(y, self.io_dtype))
         cute.arch.fence_view_async_tmem_store()
-        warp_arrive(tstate + UIN)
+        uh.commit()
         if cutlass.const_expr(self.tf32_solve):
+            yh = y32.acquire()
             store_solve_operand(lane_half(tiles["y32"], 0), y, Float32)
             cute.arch.fence_view_async_tmem_store()
-            warp_arrive(tstate + Y32)
+            yh.commit()
+        return uin, y32
 
     @cute.jit
-    def cg2_chunk(self, params, raw, tstate, n_ks, n_upd, geo, chunk_start, seqlen, checkpoint, commit):
+    def cg2_chunk(self, params, raw, chain, sacc_r, geo, chunk_start, seqlen, checkpoint, commit):
         """A chunk after the first: right state half (b16 operand, diag decay), then Y."""
-        lane, ov, pack_col, _vd, tiles = geo
+        sin_r, ks, uin, y32 = chain
+        lane, ov, pack_col, _vd, tiles, tmem = geo
         io = self.io_dtype
         d_k = self.d_k
         rh = raw.wait(skip_fence="both", reason=BOTH_FENCES_COVERED)
         rh.access("V", read=True, by="threads")
         rh.access("Diag", read=True, by="threads")
         s_diag = params.s_diag + rh.index * (d_k * 4)
-        with self.trace_region("sacc_r.wait"):
-            spin_wait(tstate + SACC_R + (n_upd & 3), (n_upd >> 2) & 1)
-        n_upd += 1
+        sacc_r.wait().release()
         store_checkpoint(checkpoint, chunk_start, tiles["state"], lane < 16, d_k // 2, d_k // 2)
         store_checkpoint(commit, chunk_start, tiles["state"], lane < 16, d_k // 2, d_k // 2)
         # The right key half of this warp's 16 value rows.
         right = cute.local_tile(tiles["state"], (d_k // 2, 16), (1, 0))
         vals = load_tmem(right)
+        rsh = sin_r.acquire()
+        tmem.access("sin", write=True, cols=self.sin_right)
         store_operand(cute.local_tile(tiles["sin"], (d_k // 4, 16), (1, 0)), vals, io)
         scaled = []
         for m in cutlass.range_constexpr(d_k // 16):
             f = ld_shared_f32(s_diag + 4 * (d_k // 2 + 8 * m + pack_col), 2)
             scaled += fmul2(vals[4 * m], vals[4 * m + 1], f[0], f[1])
             scaled += fmul2(vals[4 * m + 2], vals[4 * m + 3], f[0], f[1])
-        cute.arch.fence_view_async_tmem_store()
-        warp_arrive(tstate + SIN_R)
+        rsh.commit()
         store_tmem(right, scaled)
         # ---- Y = V - k_decay S ----------------------------------------------------------------
         v, _ = load_v(params.s_v, rh.index, ov, None, lane, chunk_start, seqlen, D_V)
-        with self.trace_region("ks.wait"):
-            spin_wait(tstate + KS, n_ks & 1)
-        n_ks += 1
-        ks = load_tmem(lane_half(tiles["ks"], 0))
+        kh = ks.wait()
+        ks_acc = load_tmem(lane_half(tiles["ks"], 0))
+        kh.release()
         y = []
         for r in cutlass.range_constexpr(4):
-            y += value_residual(v[r], ks[2 * r], ks[2 * r + 1], io)
-        self.stage_y(tstate, tiles, y)
+            y += value_residual(v[r], ks_acc[2 * r], ks_acc[2 * r + 1], io)
+        uin, y32 = self.stage_y(uin, y32, tiles, y)
         rh.release()
-        return raw, n_ks, n_upd
+        return raw, (sin_r, ks, uin, y32), sacc_r
 
     @cute.jit
     def final_state(self, params, geo, batch, head_o, v_offset, seqlen, final_dst, slot, active, clear_empty):
         """TMEM state -> ``state_out``; empty items copy the initial state or write zeros (paged:
         fresh empty routes clear their slot)."""
-        lane, _ov, _pc, value_dim, tiles = geo
+        lane, _ov, _pc, value_dim, tiles, _tmem = geo
         row_valid = lane < 16  # 64 value rows: lanes 16-31 of each subpartition hold no state
         out = params.state_out
         owns = final_dst >= 0
@@ -896,9 +905,16 @@ class KdaPrepPrefill(WarpSpecialized):
         *,
         rec: Consumer,
         o_acc: Producer,
+        sin_l: Consumer,
+        sin_r: Consumer,
+        ks: Producer,
+        uin: Consumer,
+        sacc_l: Producer,
+        sacc_r: Producer,
+        odone: Producer,
+        y32: Consumer,
         sched: Consumer,
         work: WorkCursor,
-        tstate: Barriers,
         tmem: Tmem,
     ):
         elect = elect_sync()
@@ -915,8 +931,6 @@ class KdaPrepPrefill(WarpSpecialized):
         b_seg = ksd.smem_subtile_B >> 4
         half_steps = ksd.num_k_steps // 2
         split = self.n_update < self.d_k
-        n_sin = Int32(0)  # completed waits on the two state-operand halves
-        cum = Int32(0)
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
@@ -942,12 +956,12 @@ class KdaPrepPrefill(WarpSpecialized):
                     qs = qs_col + oh.index * B_T
                     if have_state:
                         # ---- KS = S k_decay^T: the left half of S lands first --------------
-                        with self.trace_region("sin_l.wait"):
-                            spin_wait(tstate + SIN_L, n_sin & 1)
+                        ksh = ks.acquire()
+                        slh = sin_l.wait()
                         for f in cutlass.range_constexpr(ksd.num_k_steps):
                             if cutlass.const_expr(f == half_steps):
-                                with self.trace_region("sin_r.wait"):
-                                    spin_wait(tstate + SIN_R, n_sin & 1)
+                                srh = sin_r.wait()
+                                tmem.access("sin", read=True, by="umma", cols=self.sin_right)
                             sb = f // ksd.sps_B
                             mma_ts_op(
                                 ksd,
@@ -958,8 +972,7 @@ class KdaPrepPrefill(WarpSpecialized):
                                 cutlass.Boolean(f > 0),
                                 elect,
                             )
-                        n_sin += 1
-                        umma_commit(tstate + KS, elect)
+                        ksh.commit()
                         # ---- QS = S q_decay^T into the O accumulator ------------------------
                         for sb in cutlass.range_constexpr(ksd.num_k_steps // ksd.sps_B):
                             for k in cutlass.range_constexpr(ksd.sps_B):
@@ -972,41 +985,41 @@ class KdaPrepPrefill(WarpSpecialized):
                                     cutlass.Boolean(sb + k > 0),
                                     elect,
                                 )
+                        slh.release()
+                        srh.release()
                     # ---- S += T^T Y, left then right key half -------------------------------
                     desc_t = desc_opaque(smem_desc(stage_address(params.s_t, kh.index), B_T * 128, 1024, SWIZZLE_128B))
-                    with self.trace_region("uin.wait"):
-                        spin_wait(tstate + UIN, cum & 1)
-                    mma_ts_op(td, uin_col, desc_t, state_col, 0, have_state, elect)
-                    umma_commit(tstate + SACC_L + (cum & 3), elect)
-                    if cutlass.const_expr(split):
-                        mma_ts_op(
-                            td,
-                            uin_col,
-                            desc_t + ((B_T * 128) >> 4),
-                            state_col + self.n_update,
-                            0,
-                            have_state,
-                            elect,
-                        )
-                    umma_commit(tstate + SACC_R + (cum & 3), elect)
+                    uh = uin.wait()
+                    with sacc_l.produce():
+                        mma_ts_op(td, uin_col, desc_t, state_col, 0, have_state, elect)
+                    with sacc_r.produce():
+                        if cutlass.const_expr(split):
+                            mma_ts_op(
+                                td,
+                                uin_col,
+                                desc_t + ((B_T * 128) >> 4),
+                                state_col + self.n_update,
+                                0,
+                                have_state,
+                                elect,
+                            )
                     # ---- O += Y A -----------------------------------------------------------
                     desc_a = solve_tile_desc(kh.view("A", read=True, by="umma"))
                     if cutlass.const_expr(self.tf32_solve):  # Y's tf32 copy
-                        with self.trace_region("y32.wait"):
-                            spin_wait(tstate + Y32, cum & 1)
-                        solve_mma(ad, y32_col, desc_a, qs, have_state, elect)
+                        with y32.consume():
+                            solve_mma(ad, y32_col, desc_a, qs, have_state, elect)
                     else:
                         mma_ts_op(ad, uin_col, desc_a, qs, 0, have_state, elect)
+                    uh.release()
                     oh.commit(signal=False)
                     umma_commit(oh.full_barrier, elect)
                     kh.release(signal=False)  # the role's elected lane commits
                     umma_commit(kh.empty_barrier, elect)
-                    cum += 1
                 if n_local > 0:
-                    umma_commit(tstate + ODONE, elect)
+                    odone.acquire().commit()  # the item's last O GEMM
                 sched, tile = next_tile(sched)
             work.advance()
-        return rec, o_acc, sched, work
+        return rec, o_acc, sin_l, sin_r, ks, uin, sacc_l, sacc_r, odone, y32, sched, work
 
     # ---- kernel and entry point ---------------------------------------------------------
 

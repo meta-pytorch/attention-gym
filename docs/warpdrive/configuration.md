@@ -228,6 +228,6 @@ Setup order is an implementation choice. Teardown has hardware requirements: all
 readers finish before `tcgen05.dealloc`, and remote arrivals land before a CTA exits.
 
 Mbarrier waits retry `mbarrier.try_wait.parity`, by default with CuTeDSL's 10 ms suspend hint;
-`wait="spin"` channels and producer tails omit it ([wait mode](channels.md#wait-mode)).
+`wait="spin"`, `wait="spin_loop"` and producer tails omit it ([wait mode](channels.md#wait-mode)).
 Named channels use unaligned `bar.sync` / `bar.arrive`. A role can choose a per-wait initial
 probe with [try tokens](channels.md#try-tokens).

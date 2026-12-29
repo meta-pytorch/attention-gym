@@ -353,6 +353,8 @@ def _masks(targets: dict) -> int | dict:
 
 def derive_scope(chan, cluster) -> Scope:
     """Derive ``chan``'s scope from the placement of its bound role instances."""
+    if not chan.empty and cluster.size != 1:
+        raise ProtocolError(f"channel {chan.name}: empty=False requires a single CTA")
     internal = chan.internal
     from attn_gym.warpdrive.channels import THREAD_SIDES, CpAsync, Tma, Umma, arrivals
 
@@ -433,7 +435,7 @@ def derive_scope(chan, cluster) -> Scope:
             full = chan.slot_counts("producer")
             empty = chan.slot_counts("consumer")
             full_map = {c: full for c in ranks}
-            empty_map = {c: empty for c in ranks}
+            empty_map = {c: empty if chan.empty else [] for c in ranks}
 
         def local_mask(side, signalers):
             commits = [ri for ri, _ in signalers if chan.mechanism(side, ri.role) is Umma]
@@ -457,7 +459,7 @@ def derive_scope(chan, cluster) -> Scope:
             full_mask=local_mask("producer", chan.producers),
             empty_mask=local_mask("consumer", chan.consumers),
             full_targets=self_targets,
-            empty_targets=dict(self_targets),
+            empty_targets=dict(self_targets) if chan.empty else {},
         )
 
     if chan.per_role:
