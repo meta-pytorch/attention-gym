@@ -24,7 +24,13 @@ import torch
 from attn_gym._backends.autotune import should_autotune
 from attn_gym.backends import dispatch_fused, get_device_backend
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
-from attn_gym.linear._delta_rule.paged_call import validate_paged_chunk_call
+from attn_gym.linear._delta_rule.paged_call import PagedChunkArgs, validate_paged_chunk_call
+from attn_gym.linear._delta_rule.paged_plan import (
+    PagedChunkPlan,
+    build_paged_plan,
+    require_plannable,
+    run_paged_plan,
+)
 from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.replay import copy_replay_tails
@@ -41,10 +47,12 @@ from attn_gym.linear.kda.impl.warpdrive import chunk_forward as _warpdrive_chunk
 from attn_gym.linear.kda.impl.warpdrive import (
     paged_chunk_forward as _warpdrive_paged_chunk_forward,
 )
+from attn_gym.linear.kda.impl.warpdrive_ops import validate_warpdrive_available
 from attn_gym.linear.kda.naive import naive_chunk_kda, naive_recurrent_kda
 from attn_gym.linear.kda.ops import recurrent_decode_forward as _fused_recurrent_decode_forward
 from attn_gym.linear.kda.ops import recurrent_forward as _fused_recurrent_forward
 from attn_gym.linear.kda.validation import (
+    ResolvedKernelOptions,
     kernel_dtype,
     reject_unsupported_options,
     resolve_intra_chunk_dtypes,
@@ -318,6 +326,7 @@ def paged_chunk_kda(
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
+    plan: PagedChunkPlan | None = None,
 ) -> torch.Tensor:
     """Apply inference-only chunk KDA while advancing a paged state cache in place.
 
@@ -382,51 +391,23 @@ def paged_chunk_kda(
             their rows. Replay (either backend) stores into ``out`` directly, as warpdrive without
             replay does when Q/K/V are FP16 or BF16; other paths copy their result into it.
 
+        plan: Optional :class:`PagedChunkPlan` from :func:`paged_chunk_kda_plan`. The plan fixes
+            ``kernel_options`` and excludes ``replay_state``. Pass only the tensors with the same
+            layout on subsequent calls. Aliasing and output storage are checked on every call.
+            Reuse saves host setup time without changing the output, state or checkpoint bits.
+
     Returns:
         The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
     """
-    options = resolve_kernel_options(kernel_options, op_name="paged_chunk_kda")
-    if options.split_backward or options.split_forward:
-        raise ValueError("split schedules are not supported by paged_chunk_kda")
-    backend = resolve_chunk_backend(options.backend, q)
-    if options.exact_recompute is not None:
-        raise ValueError(
-            f"paged_chunk_kda has no backward on any backend (this call runs on {backend!r}), so it cannot honor "
-            f"kernel_options['exact_recompute']={options.exact_recompute!r}. Omit it"
-        )
-    reject_unsupported_options(options, backend, op_name="paged_chunk_kda")
-    warpdrive_operator = backend == "warpdrive" and replay_state is None
-    validate_kda_inputs(
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        None,
-        cu_seqlens,
-        op_name="paged_chunk_kda",
-        gate_name="gate",
-        warpdrive_operator=warpdrive_operator,
+    args = PagedChunkArgs(
+        q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out
     )
-    replay_state = validate_paged_chunk_call(
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        state_cache,
-        state_indices,
-        cu_seqlens=cu_seqlens,
-        has_initial_state=has_initial_state,
-        state_checkpoints=state_checkpoints,
-        replay_state=replay_state,
-        out=out,
-        warpdrive_operator=warpdrive_operator,
-    )
-    # Replay runs Q/K/V in BF16, so FP16 replay calls resolve the option as their BF16 cast.
-    compute_dtype = kernel_dtype(q, k, v) if replay_state is None else torch.bfloat16
-    intra_chunk_dtypes = resolve_intra_chunk_dtypes(
-        options.intra_chunk_dtypes, compute_dtype, op_name="paged_chunk_kda"
+    if plan is not None:
+        if kernel_options is not None or replay_state is not None:
+            raise ValueError("a planned paged_chunk_kda call takes no kernel_options or replay_state")
+        return run_paged_plan(plan, "KDA", args)
+    options, backend, intra_chunk_dtypes, replay_state = _validate_paged_call(
+        "paged_chunk_kda", args, kernel_options, replay_state
     )
     if backend == "warpdrive":
         return _warpdrive_paged_chunk_forward(
@@ -463,6 +444,83 @@ def paged_chunk_kda(
         state_checkpoints=state_checkpoints,
         out=out,
     )
+
+
+def paged_chunk_kda_plan(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    kernel_options: KernelOptions | None = None,
+    state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
+) -> PagedChunkPlan:
+    """Build a reusable warpdrive launch for :func:`paged_chunk_kda` calls with the same layout.
+
+    Pass the call's tensors, including ``cu_seqlens``, without ``replay_state``. The plan fixes
+    ``kernel_options``; pass it here, not when calling ``paged_chunk_kda(..., plan=plan)``.
+    It excludes ``device_plan``. See :class:`PagedChunkPlan` for layout, stream and lifetime rules.
+    """
+    args = PagedChunkArgs(
+        q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out
+    )
+    require_plannable(args)
+    options, backend, intra_chunk_dtypes, _ = _validate_paged_call("paged_chunk_kda_plan", args, kernel_options, None)
+    return build_paged_plan(
+        "KDA",
+        args,
+        backend,
+        validate_warpdrive_available,
+        scale=resolve_scale(None, q.shape[-1]),
+        batch_invariant=options.batch_invariant,
+        device_plan=options.device_plan,
+        intra_chunk_dtypes=intra_chunk_dtypes,
+    )
+
+
+def _validate_paged_call(
+    op_name: str,
+    args: PagedChunkArgs,
+    kernel_options: KernelOptions | None,
+    replay_state: ReplayState | None,
+) -> tuple[ResolvedKernelOptions, str, str, ReplayState | None]:
+    """Run the public paged checks for a one-shot call or a reusable plan."""
+    q, k, v, gate, beta = args.q, args.k, args.v, args.gate, args.beta
+    cu_seqlens = args.cu_seqlens
+    options = resolve_kernel_options(kernel_options, op_name=op_name)
+    if options.split_backward or options.split_forward:
+        raise ValueError(f"split schedules are not supported by {op_name}")
+    backend = resolve_chunk_backend(options.backend, q)
+    if options.exact_recompute is not None:
+        raise ValueError(
+            f"{op_name} has no backward on any backend (this call runs on {backend!r}), so it cannot honor "
+            f"kernel_options['exact_recompute']={options.exact_recompute!r}. Omit it"
+        )
+    reject_unsupported_options(options, backend, op_name=op_name)
+    warpdrive_operator = backend == "warpdrive" and replay_state is None
+    validate_kda_inputs(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        None,
+        cu_seqlens,
+        op_name=op_name,
+        gate_name="gate",
+        warpdrive_operator=warpdrive_operator,
+    )
+    replay_state = validate_paged_chunk_call(args, replay_state, warpdrive_operator=warpdrive_operator)
+    # Replay runs Q/K/V in BF16, so FP16 replay calls resolve the option as their BF16 cast.
+    compute_dtype = kernel_dtype(q, k, v) if replay_state is None else torch.bfloat16
+    intra_chunk_dtypes = resolve_intra_chunk_dtypes(options.intra_chunk_dtypes, compute_dtype, op_name=op_name)
+    return options, backend, intra_chunk_dtypes, replay_state
 
 
 def recurrent_kda(
@@ -722,6 +780,7 @@ __all__ = [
     "chunk_kda",
     "copy_replay_tails",
     "paged_chunk_kda",
+    "paged_chunk_kda_plan",
     "recurrent_kda",
     "recurrent_kda_decode",
 ]

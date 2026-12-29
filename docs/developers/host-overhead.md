@@ -60,7 +60,9 @@ A launch path is Python that runs on every call, so its small costs add up: spel
   strides or full shape, to save host time: the entries keep memory alive, go stale and grow without
   bound. Make the uncached path cheap. Compiled kernels stay cached under the static keys of
   [kernel specialization](kernel-specialization.md), and the scratch-size memo above is the one
-  shape-keyed exception: it is bounded and holds only integers.
+  shape-keyed exception: it is bounded and holds only integers. A plan that the caller builds, passes
+  and drops (`PagedChunkPlan`) is not a cache: it holds its own scratch and no operand, and a call
+  that differs from it raises.
 
 These spellings matter only on launch paths. Tests, examples, tuning and first-call compilation should
 use whatever reads best.

@@ -406,12 +406,14 @@ def test_int64_chain_forward_matches_int32(op, paged, monkeypatch) -> None:
         output, final = chunk(*leaves[:5], leaves[5], cu_seqlens=cu, output_final_state=True, kernel_options=options)
         return output, final, *torch.autograd.grad((output, final), leaves, (d_output, d_final))
 
+    from attn_gym.linear._delta_rule.warpdrive.drivers import forward
+
     driver, keys = _driver(op), []
     bundle = importlib.import_module(driver.build_chain_forward.__module__)
     compile_chain = bundle._compile_chain_forward
     record = SimpleNamespace(by_args=lambda *key: keys.append(key) or compile_chain.by_args(*key))
     monkeypatch.setattr(bundle, "_compile_chain_forward", record)
-    expected, size = run(), driver.chain_scratch
-    monkeypatch.setattr(driver, "chain_scratch", lambda *args: size(*args)._replace(int64=True))
+    expected, size = run(), forward.chain_scratch
+    monkeypatch.setattr(forward, "chain_scratch", lambda *args: size(*args)._replace(int64=True))
     assert_bitwise(run(), expected, "the int64 launch")
     assert [pair for pair in zip(*keys, strict=True) if pair[0] != pair[1]] == [(False, True)]

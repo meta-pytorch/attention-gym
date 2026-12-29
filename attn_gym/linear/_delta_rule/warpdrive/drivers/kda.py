@@ -11,7 +11,6 @@ allocation (``scratch.py``).
 from __future__ import annotations
 
 from dataclasses import replace
-from functools import partial
 
 import torch
 
@@ -30,14 +29,8 @@ from ..kda_common import a_record_words, operand_dtypes
 from ..kda_recompute import checkpoint_rows
 from ..piece_chain import CHAIN_MIN_PIECES, chain_rows_per_cta
 from ..scratch import carve
-from .forward import (
-    capture_device_plan,
-    chain_launch,
-    chain_scratch,
-    chain_seeds,
-    run_warmup_forward,
-    warmup_scratch,
-)
+from .forward import ForwardLaunch as _ForwardLaunch
+from .forward import ForwardOperands, ForwardSetup
 from .plan import BackwardPlan as _BackwardPlan
 from .plan import (
     ChainCost,
@@ -110,6 +103,63 @@ class ForwardPlan(_ForwardPlan):
         return plan
 
 
+class ForwardLaunch(_ForwardLaunch):
+    plan_type = ForwardPlan
+
+    def __init__(
+        self,
+        setup: ForwardSetup,
+        operands: ForwardOperands,
+        *,
+        commit_boundary: bool = False,
+        saved: dict[str, torch.Tensor] | None = None,
+        intra_chunk_dtypes: str,
+        fastmath: bool = True,
+        pieces: int = 0,
+    ) -> None:
+        super().__init__(setup, commit_boundary, saved)
+        plan = setup.plan
+        if self.table:
+            self._build_chain(
+                operands,
+                chain_scratch_specs,
+                build_chain_forward,
+                cu_seqlens=operands.cu_seqlens,
+                intra_chunk_dtypes=intra_chunk_dtypes,
+                fastmath=fastmath,
+                # Only a final-state cotangent makes the backward read the last piece's transition.
+                save_transitions=bool(saved) and operands.state_out is not None,
+            )
+            if plan.chain:
+                return
+        # The shared prep rounds differently from per-tile prep, and the pack selects it.
+        q = operands.q
+        share_prep = not setup.batch_invariant and not setup.with_entries
+        prep = (
+            share_prep
+            and plan.tiles_per_head > 1
+            and setup.num_seqs * setup.heads <= int(PREP_TILE_FRACTION * plan.num_sm)
+        )
+        prep_static = None
+        if prep:
+            a_words = a_record_words(operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes))
+            prep_static = PrepStatic(q.dtype, setup.dim_k, a_words)
+        entries = self.saved.get("state_x")
+        self._build_warmup(
+            operands,
+            scratch_specs,
+            build_warmup_forward,
+            B_T,
+            prep_static,
+            extra=(pieces, entries),
+            state_indices=operands.state_indices,
+            entry_states=entries,
+            prep=prep,
+            intra_chunk_dtypes=intra_chunk_dtypes,
+            fastmath=fastmath,
+        )
+
+
 def kda_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -179,18 +229,18 @@ def kda_forward(
         if commit_boundary:
             raise ValueError("commit_boundary requires paged state_indices")
         initial_state = None if initial_state is None else align_tensor_base(untracked(initial_state))
-    _, tokens, heads_out, dim_k = q.shape
-    dim_v = v.shape[-1]
-    num_seqs = cu_seqlens.shape[0] - 1
-    device = q.device
-    if batch_invariant:
-        plan = ForwardPlan.invariant(num_seqs, heads_out, dim_v, device)
-    else:
-        # Exact recomputation needs the host forward's piece boundaries and saved entry layout.
-        decide = device_plan and not exact_recompute and is_capturing(device)
-        plan = ForwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, exact_recompute, decide)
-    if split:
-        plan = replace(plan, chain=None, tiles_per_head=1)
+    # Exact recomputation needs the host forward's piece boundaries and saved entry layout.
+    setup = ForwardLaunch.select(
+        q,
+        v,
+        cu_seqlens,
+        batch_invariant=batch_invariant,
+        with_entries=exact_recompute,
+        split=split,
+        device_plan=device_plan and not exact_recompute and is_capturing(q.device),
+    )
+    plan, tokens, num_seqs = setup.plan, setup.tokens, setup.num_seqs
+    heads_out, dim_v, dim_k, device = setup.heads, setup.dim_v, setup.dim_k, setup.device
     # A fresh output keeps the layout of v's rows, which the operator's fake implementation reports.
     o = torch.empty_like(v.select(0, 0)).unsqueeze(0) if out is None else out
     final_state = None
@@ -208,123 +258,14 @@ def kda_forward(
             final_state = initial_state.clone()
     if entry_states is not None and (paged or split or batch_invariant or not exact_recompute):
         raise ValueError("only an exact-recompute, unsplit, unpaged forward stores entry states")
-    backward = None
-    saved = {}
+    saved, pieces = {}, 0
     if entry_states is not None:
         # The guard above leaves ``plan`` this shape's built plan.
         backward = BackwardPlan.build(tokens, num_seqs, heads_out, dim_v, device, True)
         saved = saved_state_views(entry_states, plan, backward, heads_out, dim_v, dim_k, device, entries=True)
-    table = plan.chain or (plan.device_chain and plan.device_chain.table)
-    if table:
-        sized = chain_scratch(
-            chain_scratch_specs,
-            tokens,
-            num_seqs,
-            table.slots,
-            heads_out,
-            dim_v,
-            dim_k,
-            bool(saved),
-            paged,
-        )
-        chain = torch.empty(sized.nbytes, dtype=torch.uint8, device=device)
-        seed = chain_seeds(chain, sized) if paged else initial_state
-        chain_final = seed if paged else final_state
-        launch = build_chain_forward(
-            q=q,
-            k=k,
-            v=v,
-            gate=gate,
-            beta=beta,
-            o=o,
-            cu_seqlens=cu_seqlens,
-            seed=seed,
-            final_state=chain_final,
-            chain_rows=chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, plan.num_sm),
-            num_sm=plan.num_sm,
-            int64_scratch=sized.int64,
-            intra_chunk_dtypes=intra_chunk_dtypes,
-            fastmath=fastmath,
-            checkpoints=state_checkpoints,
-            saved_states=bool(saved),
-            # Only a final-state cotangent makes the backward read the last piece's transition.
-            save_transitions=bool(saved) and output_final_state,
-            commit_boundary=commit_boundary,
-        )
-        run_chain = chain_launch(
-            launch,
-            table,
-            chain,
-            q,
-            k,
-            v,
-            gate,
-            beta,
-            o,
-            cu_seqlens,
-            seed,
-            chain_final,
-            scale=scale,
-            pool=initial_state if paged else None,
-            checkpoints=state_checkpoints,
-            state_indices=state_indices,
-            has_initial_state=has_initial_state,
-            commit_boundary=commit_boundary,
-            **saved,
-        )
-        if plan.chain:
-            run_chain()
-            return o, final_state
-    # The shared prep rounds differently from per-tile prep, and the pack selects it.
-    prep = (
-        plan.tiles_per_head > 1
-        and not batch_invariant
-        and not exact_recompute
-        and num_seqs * heads_out <= int(PREP_TILE_FRACTION * plan.num_sm)
-    )
-    prep_static = None
-    if prep:
-        a_words = a_record_words(operand_dtypes(TORCH_NAMES[q.dtype], intra_chunk_dtypes))
-        prep_static = PrepStatic(q.dtype, dim_k, a_words)
-    warmup = warmup_scratch(
-        scratch_specs, tokens, num_seqs, heads_out, plan.tiles_per_head, plan.num_sm, B_T, split, prep_static
-    )
-    scratch = torch.empty(warmup.nbytes, dtype=torch.uint8, device=device)
-    # Entry states of the backward's shared-wave pieces, num_seqs * pieces slots.
-    entry_states = saved.get("state_x")
-    pieces = backward.chain.slots // max(1, num_seqs) if saved else 0
-    state_out = initial_state if paged else final_state
-    compiled, facts = build_warmup_forward(
-        q=q,
-        k=k,
-        v=v,
-        gate=gate,
-        beta=beta,
-        o=o,
-        cu_seqlens=cu_seqlens,
-        state_in=initial_state,
-        state_out=state_out,
-        checkpoints=state_checkpoints,
-        state_indices=state_indices,
-        has_initial_state=has_initial_state,
-        int64_scratch=warmup.int64,
-        entry_states=entry_states,
-        split=split,
-        tiles_per_head=plan.tiles_per_head,
-        prep=prep,
-        n_tiles=warmup.n_tiles,
-        ideal_chunks=warmup.ideal_chunks,
-        num_sm=plan.num_sm,
-        b_t=B_T,
-        intra_chunk_dtypes=intra_chunk_dtypes,
-        fastmath=fastmath,
-        work_table=plan.device_chain is None,
-        commit_boundary=commit_boundary,
-    )
-    prefill = (
-        compiled,
-        facts,
-        scale,
+        if saved:
+            pieces = backward.chain.slots // max(1, num_seqs)
+    operands = ForwardOperands(
         q,
         k,
         v,
@@ -333,29 +274,21 @@ def kda_forward(
         o,
         cu_seqlens,
         initial_state,
-        state_out,
+        initial_state if paged else final_state,
         state_indices,
         has_initial_state,
-        scratch,
-        warmup.item_rows,
-        pieces,
-        entry_states,
         state_checkpoints,
     )
-    if plan.device_chain is None:
-        run_warmup_forward(*prefill)
-    else:
-        capture_device_plan(
-            plan,
-            gate.select(0, 0),
-            cu_seqlens,
-            scratch,
-            warmup.specs,
-            state_indices,
-            has_initial_state,
-            partial(run_warmup_forward, *prefill),
-            run_chain,
-        )
+    launch = ForwardLaunch(
+        setup,
+        operands,
+        intra_chunk_dtypes=intra_chunk_dtypes,
+        fastmath=fastmath,
+        commit_boundary=commit_boundary,
+        saved=saved,
+        pieces=pieces,
+    )
+    launch(operands, scale)
     return o, final_state
 
 

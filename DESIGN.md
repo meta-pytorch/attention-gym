@@ -495,6 +495,8 @@ implementation validates options without using them.
 
 Internal plans are not options. A GDN or KDA plan depends on the packed shape, so a saved one stops fitting when the
 sequence count changes; improve the selector, or add a literal for a fact the caller knows and the host cannot see.
+`PagedChunkPlan` keeps the launch the selector picks for a paged GDN or KDA call layout. Reuse with another
+operation or layout raises.
 Option names and literal values are public. Typed config fields are experimental.
 
 ### Variable-length inputs

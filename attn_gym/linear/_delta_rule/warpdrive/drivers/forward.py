@@ -7,15 +7,20 @@ from __future__ import annotations
 import functools
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from typing import NamedTuple
 
 import torch
 
 from attn_gym._backends.cuda_graph_if import GraphIf
+from attn_gym._backends.cute.utils import untracked
+from attn_gym._backends.device import on_tensor_device
+from attn_gym.linear._delta_rule.paged_state import PagedState
 from attn_gym.linear._delta_rule.triton.paged_state import gather_paged_states, scatter_paged_states
 from attn_gym.linear.types import StateCheckpoints
 
 from .. import work_tables
+from ..piece_chain import chain_rows_per_cta
 from ..scratch import Spec, host_layout, torch_views
 from .plan import ForwardPlan, PieceTable, split_scratch, work_table
 
@@ -257,3 +262,268 @@ def chain_launch(
             scatter_paged_states(final_state, rows, cu_seqlens, state_indices, pool, has_initial_state, commit_boundary)
 
     return run
+
+
+class ForwardOperands(NamedTuple):
+    """The tensors of one packed forward, as its kernels read and write them. A paged call's pool is
+    both ``state_in`` and ``state_out``."""
+
+    q: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor
+    gate: torch.Tensor
+    beta: torch.Tensor
+    o: torch.Tensor
+    cu_seqlens: torch.Tensor
+    state_in: torch.Tensor | None
+    state_out: torch.Tensor | None
+    state_indices: torch.Tensor | None
+    has_initial_state: torch.Tensor | None
+    checkpoints: StateCheckpoints | None
+
+
+class ForwardSetup(NamedTuple):
+    """One scheduling decision and the geometry used to size both the output and the launch."""
+
+    plan: ForwardPlan
+    tokens: int
+    num_seqs: int
+    heads: int
+    dim_v: int
+    dim_k: int
+    device: torch.device
+    batch_invariant: bool
+    with_entries: bool
+    split: bool
+
+
+class ForwardLaunch:
+    """Compiled bundles and scratch for one packed layout. The GDN and KDA drivers supply their
+    builders and static options. Both the one-shot driver and a caller-owned paged plan use the same
+    launch; only the latter reuses its scratch, and it retains no operands between calls."""
+
+    plan_type: type[ForwardPlan]
+
+    @classmethod
+    def select(
+        cls,
+        q: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        *,
+        batch_invariant: bool,
+        with_entries: bool = False,
+        split: bool = False,
+        device_plan: bool = False,
+    ) -> ForwardSetup:
+        """Select once from the layout. Grouped GDN schedules the value heads, not the key heads."""
+        _, tokens, heads, dim_v = v.shape
+        num_seqs, device = cu_seqlens.shape[0] - 1, q.device
+        if batch_invariant:
+            plan = cls.plan_type.invariant(num_seqs, heads, dim_v, device)
+        else:
+            plan = cls.plan_type.build(tokens, num_seqs, heads, dim_v, device, with_entries, device_plan)
+        if split:
+            # The approximate forgetting-horizon split replaces the exact schemes.
+            plan = replace(plan, chain=None, tiles_per_head=1)
+        return ForwardSetup(
+            plan, tokens, num_seqs, heads, dim_v, q.shape[-1], device, batch_invariant, with_entries, split
+        )
+
+    def __init__(self, setup: ForwardSetup, commit_boundary: bool, saved: dict[str, torch.Tensor] | None):
+        self.setup = setup
+        plan = setup.plan
+        self.commit_boundary = commit_boundary
+        self.saved = saved or {}
+        self.table = plan.chain or (plan.device_chain and plan.device_chain.table)
+
+    def _build_chain(self, x: ForwardOperands, specs: Callable, build: Callable, *static, **options) -> None:
+        """Build the chain when the host chose it or the captured work table may choose it."""
+        setup = self.setup
+        plan = setup.plan
+        paged = x.state_indices is not None
+        sized = chain_scratch(
+            specs,
+            setup.tokens,
+            setup.num_seqs,
+            self.table.slots,
+            setup.heads,
+            setup.dim_v,
+            setup.dim_k,
+            bool(self.saved),
+            paged,
+            *static,
+        )
+        self.chain = torch.empty(sized.nbytes, dtype=torch.uint8, device=setup.device)
+        # Each paged call gathers its own pool into these seeds (NOTE [Paged piece chain]).
+        self.seeds = chain_seeds(self.chain, sized) if paged else None
+        self.compiled_chain = build(
+            q=x.q,
+            k=x.k,
+            v=x.v,
+            gate=x.gate,
+            beta=x.beta,
+            o=x.o,
+            seed=self.seeds if paged else x.state_in,
+            final_state=self.seeds if paged else x.state_out,
+            chain_rows=chain_rows_per_cta(setup.dim_v, setup.dim_k, setup.num_seqs, setup.heads, plan.num_sm),
+            num_sm=plan.num_sm,
+            int64_scratch=sized.int64,
+            checkpoints=x.checkpoints,
+            saved_states=bool(self.saved),
+            commit_boundary=self.commit_boundary,
+            **options,
+        )
+
+    def _build_warmup(
+        self,
+        x: ForwardOperands,
+        specs: Callable,
+        build: Callable,
+        b_t: int,
+        *static,
+        extra: tuple = (),
+        **options,
+    ) -> None:
+        """Build the uncut or split bundle. Only KDA has extra launch arguments for saved entries."""
+        setup = self.setup
+        plan = setup.plan
+        self.extra = extra
+        self.warmup = warmup_scratch(
+            specs,
+            setup.tokens,
+            setup.num_seqs,
+            setup.heads,
+            plan.tiles_per_head,
+            plan.num_sm,
+            b_t,
+            setup.split,
+            *static,
+        )
+        self.scratch = torch.empty(self.warmup.nbytes, dtype=torch.uint8, device=setup.device)
+        self.compiled, self.facts = build(
+            q=x.q,
+            k=x.k,
+            v=x.v,
+            gate=x.gate,
+            beta=x.beta,
+            o=x.o,
+            cu_seqlens=x.cu_seqlens,
+            state_in=x.state_in,
+            state_out=x.state_out,
+            checkpoints=x.checkpoints,
+            has_initial_state=x.has_initial_state,
+            int64_scratch=self.warmup.int64,
+            split=setup.split,
+            tiles_per_head=plan.tiles_per_head,
+            n_tiles=self.warmup.n_tiles,
+            ideal_chunks=self.warmup.ideal_chunks,
+            num_sm=plan.num_sm,
+            b_t=b_t,
+            work_table=plan.device_chain is None,
+            commit_boundary=self.commit_boundary,
+            **options,
+        )
+
+    @classmethod
+    def paged(
+        cls,
+        q,
+        k,
+        value,
+        gate,
+        beta,
+        out,
+        cu_seqlens,
+        state: PagedState,
+        *,
+        scale: float,
+        batch_invariant: bool,
+        **options,
+    ) -> Callable[..., None]:
+        """Build a reusable launch from validated operands, without moving state. The layout fixes
+        the work plan, not the contents or addresses of the tensors."""
+
+        def operands(q, k, value, gate, beta, out, cu_seqlens, state: PagedState) -> ForwardOperands:
+            # The kernels never differentiate.
+            q, k, value, gate, beta, pool = map(untracked, (q, k, value, gate, beta, state.cache))
+            return ForwardOperands(
+                q, k, value, gate, beta, out, cu_seqlens, pool, pool, state.indices, state.byte_mask, state.checkpoints
+            )
+
+        with on_tensor_device(q):
+            setup = cls.select(q, value, cu_seqlens, batch_invariant=batch_invariant)
+            inputs = operands(q, k, value, gate, beta, out, cu_seqlens, state)
+            forward = cls(setup, inputs, **options)
+
+        def launch(q, *rest) -> None:
+            with on_tensor_device(q):
+                forward(operands(q, *rest), scale)
+
+        return launch
+
+    def __call__(self, operands: ForwardOperands, scale: float) -> None:
+        """Write the output and final states of ``operands`` on the current stream."""
+        q, k, v, gate, beta, o, cu_seqlens, state_in, state_out, state_indices, has_initial_state, checkpoints = (
+            operands
+        )
+        if self.table:
+            paged = state_indices is not None
+            run_chain = chain_launch(
+                self.compiled_chain,
+                self.table,
+                self.chain,
+                q,
+                k,
+                v,
+                gate,
+                beta,
+                o,
+                cu_seqlens,
+                self.seeds if paged else state_in,
+                self.seeds if paged else state_out,
+                scale=scale,
+                pool=state_in if paged else None,
+                checkpoints=checkpoints,
+                state_indices=state_indices,
+                has_initial_state=has_initial_state,
+                commit_boundary=self.commit_boundary,
+                **self.saved,
+            )
+            if self.setup.plan.chain:
+                run_chain()
+                return
+        prefill = (
+            self.compiled,
+            self.facts,
+            scale,
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            o,
+            cu_seqlens,
+            state_in,
+            state_out,
+            state_indices,
+            has_initial_state,
+            self.scratch,
+            self.warmup.item_rows,
+            *self.extra,
+            checkpoints,
+        )
+        if self.setup.plan.device_chain is None:
+            run_warmup_forward(*prefill)
+            return
+        capture_device_plan(
+            self.setup.plan,
+            gate.select(0, 0),
+            cu_seqlens,
+            self.scratch,
+            self.warmup.specs,
+            state_indices,
+            has_initial_state,
+            functools.partial(run_warmup_forward, *prefill),
+            run_chain,
+        )

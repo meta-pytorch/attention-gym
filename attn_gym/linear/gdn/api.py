@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Any
 
 import torch
 
 from attn_gym._backends.autotune import should_autotune
 from attn_gym.backends import dispatch_fused, get_device_backend
-from attn_gym.linear._delta_rule.paged_call import validate_paged_chunk_call
+from attn_gym.linear._delta_rule.paged_call import PagedChunkArgs, validate_paged_chunk_call
+from attn_gym.linear._delta_rule.paged_plan import (
+    PagedChunkPlan,
+    build_paged_plan,
+    require_plannable,
+    run_paged_plan,
+)
 from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_mode
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.replay import copy_replay_tails
@@ -23,6 +30,7 @@ from attn_gym.linear._delta_rule.validation import (
 from attn_gym.linear.gdn.impl.reference import chunk_forward, recurrent_forward
 from attn_gym.linear.gdn.impl.warpdrive import chunk_forward as warpdrive_chunk_forward
 from attn_gym.linear.gdn.impl.warpdrive import paged_chunk_forward as warpdrive_paged_chunk_forward
+from attn_gym.linear.gdn.impl.warpdrive_ops import validate_warpdrive_available
 from attn_gym.linear.gdn.ops import chunk_forward as fused_chunk_forward
 from attn_gym.linear.gdn.ops import paged_chunk_forward as fused_paged_chunk_forward
 from attn_gym.linear.gdn.ops import recurrent_decode_forward
@@ -221,6 +229,7 @@ def paged_chunk_gdn(
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     out: torch.Tensor | None = None,
+    plan: PagedChunkPlan | None = None,
 ) -> torch.Tensor:
     """Apply inference-only chunk GDN while advancing a paged state cache in place.
 
@@ -270,30 +279,22 @@ def paged_chunk_gdn(
             their rows. Warpdrive and replay (either backend) store into ``out`` directly; the
             fused backend without replay copies its result into it.
 
+        plan: Optional :class:`PagedChunkPlan` from :func:`paged_chunk_gdn_plan`. The plan fixes
+            ``scale`` and ``kernel_options`` and excludes ``replay_state``. Pass only the tensors with the same
+            layout on subsequent calls. Aliasing and output storage are checked on every call.
+            Reuse saves host setup time without changing the output, state or checkpoint bits.
+
     Returns:
         The output in ``q.dtype`` (``out`` when given). ``state_cache`` is advanced in place.
     """
-    options = resolve_chunk_kernel_options(kernel_options, GDN_KERNEL_OPTION_SPEC, op_name="paged_chunk_gdn")
-    if options["split_backward"] or options["split_forward"]:
-        raise ValueError("split schedules are not supported by paged_chunk_gdn")
-    backend = resolve_chunk_backend(options["backend"], q)
-    warpdrive_operator = backend == "warpdrive" and replay_state is None
-    validate_gdn_inputs(q, k, v, gate, beta, None, cu_seqlens, warpdrive_operator=warpdrive_operator)
-    replay_state = validate_paged_chunk_call(
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        state_cache,
-        state_indices,
-        cu_seqlens=cu_seqlens,
-        has_initial_state=has_initial_state,
-        state_checkpoints=state_checkpoints,
-        replay_state=replay_state,
-        out=out,
-        warpdrive_operator=warpdrive_operator,
+    args = PagedChunkArgs(
+        q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out
     )
+    if plan is not None:
+        if scale is not None or kernel_options is not None or replay_state is not None:
+            raise ValueError("a planned paged_chunk_gdn call takes no scale, kernel_options or replay_state")
+        return run_paged_plan(plan, "GDN", args)
+    options, backend, replay_state = _validate_paged_call("paged_chunk_gdn", args, kernel_options, replay_state)
     scale = resolve_scale(scale, q.shape[-1])
     gate, beta, _ = cast_to_kernel_dtypes(gate, beta, None)
     if backend == "warpdrive":
@@ -330,6 +331,63 @@ def paged_chunk_gdn(
         state_checkpoints=state_checkpoints,
         out=out,
     )
+
+
+def paged_chunk_gdn_plan(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    scale: float | None = None,
+    kernel_options: KernelOptions | None = None,
+    state_checkpoints: StateCheckpoints | None = None,
+    out: torch.Tensor | None = None,
+) -> PagedChunkPlan:
+    """Build a reusable warpdrive launch for :func:`paged_chunk_gdn` calls with the same layout.
+
+    Pass the call's tensors, including ``cu_seqlens``, without ``replay_state``. The plan fixes
+    ``scale`` and ``kernel_options``; pass them here, not when calling ``paged_chunk_gdn(..., plan=plan)``.
+    It excludes ``device_plan``. See :class:`PagedChunkPlan` for layout, stream and lifetime rules.
+    """
+    args = PagedChunkArgs(
+        q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out
+    )
+    require_plannable(args)
+    options, backend, _ = _validate_paged_call("paged_chunk_gdn_plan", args, kernel_options, None)
+    return build_paged_plan(
+        "GDN",
+        args,
+        backend,
+        validate_warpdrive_available,
+        scale=resolve_scale(scale, q.shape[-1]),
+        batch_invariant=options["batch_invariant"],
+        device_plan=options["device_plan"],
+    )
+
+
+def _validate_paged_call(
+    op_name: str,
+    args: PagedChunkArgs,
+    kernel_options: KernelOptions | None,
+    replay_state: ReplayState | None,
+) -> tuple[dict[str, Any], str, ReplayState | None]:
+    """Run the public paged checks for a one-shot call or a reusable plan."""
+    q, k, v, gate, beta = args.q, args.k, args.v, args.gate, args.beta
+    cu_seqlens = args.cu_seqlens
+    options = resolve_chunk_kernel_options(kernel_options, GDN_KERNEL_OPTION_SPEC, op_name=op_name)
+    if options["split_backward"] or options["split_forward"]:
+        raise ValueError(f"split schedules are not supported by {op_name}")
+    backend = resolve_chunk_backend(options["backend"], q)
+    warpdrive_operator = backend == "warpdrive" and replay_state is None
+    validate_gdn_inputs(q, k, v, gate, beta, None, cu_seqlens, warpdrive_operator=warpdrive_operator)
+    replay_state = validate_paged_chunk_call(args, replay_state, warpdrive_operator=warpdrive_operator)
+    return options, backend, replay_state
 
 
 def recurrent_gdn(
@@ -576,6 +634,7 @@ __all__ = [
     "chunk_gdn",
     "copy_replay_tails",
     "paged_chunk_gdn",
+    "paged_chunk_gdn_plan",
     "recurrent_gdn",
     "recurrent_gdn_decode",
 ]

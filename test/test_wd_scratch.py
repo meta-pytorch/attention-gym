@@ -21,7 +21,7 @@ from attn_gym.linear._delta_rule.warpdrive import scratch
 from attn_gym.linear._delta_rule.warpdrive.bundles import gdn_chain_forward
 from attn_gym.linear._delta_rule.warpdrive.bundles.kda_warmup_forward import PrepStatic, scratch_specs
 from attn_gym.linear._delta_rule.warpdrive.bundles.tvm_ffi import scratch_signature
-from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda, plan
+from attn_gym.linear._delta_rule.warpdrive.drivers import forward, gdn, kda, plan
 from attn_gym.linear._delta_rule.warpdrive.drivers.forward import chain_scratch, chain_seeds, warmup_scratch
 from attn_gym.linear._delta_rule.warpdrive.piece_chain import CHAIN_WARPS, chain_rows_per_cta, min_piece_slots
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache
@@ -133,7 +133,7 @@ def test_chain_scratch_past_int32_selects_the_int64_launch(tokens, int64, monkey
     monkeypatch.setattr(
         gdn_chain_forward, "_compile_chain_forward", SimpleNamespace(by_args=lambda *key: keys.append(key))
     )
-    monkeypatch.setattr(gdn, "chain_launch", lambda *args, **kwargs: lambda: None)
+    monkeypatch.setattr(forward, "chain_launch", lambda *args, **kwargs: lambda: None)
     q, k, v, o = (torch.empty(1, tokens, 16, 64, dtype=torch.bfloat16, device="meta") for _ in range(4))
     gate, beta = (torch.empty(1, tokens, 16, device="meta") for _ in range(2))
     cu = torch.empty(2, dtype=torch.int32, device="meta")

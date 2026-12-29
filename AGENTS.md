@@ -87,7 +87,8 @@ Launch paths run every step and under CUDA Graph capture:
   caller drops, no device context or `detach` that changes nothing.
   [Write a launch path](docs/developers/host-overhead.md#write-a-launch-path) has the costs and helpers.
 - Never cache on tensors to save host time: hold no tensor, and key nothing by its identity, pointer,
-  strides or full shape (the bounded scratch-size memo is the one exception).
+  strides or full shape. The exceptions are the bounded scratch-size memo and a plan the caller builds and
+  owns (`PagedChunkPlan`), which holds only its own scratch.
 - Read sizes from host shape metadata. Never allocate a temporary or launch a kernel to recover
   a size.
 - Choose the backend first, then build only the metadata it consumes (the warpdrive path builds

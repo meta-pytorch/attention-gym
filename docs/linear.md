@@ -322,6 +322,8 @@ layer loop.
 
 ::: attn_gym.linear.paged_chunk_gdn
 
+::: attn_gym.linear.paged_chunk_gdn_plan
+
 ::: attn_gym.linear.recurrent_gdn
 
 ::: attn_gym.linear.recurrent_gdn_decode
@@ -419,6 +421,45 @@ autograd version, so a graph that saved it raises on backward (CUDA Graph replay
 Warpdrive GDN and KDA without replay store into `out` directly (KDA when Q/K/V are FP16 or
 BF16), and replay (both families and backends) scatters the new tokens' rows into `out` directly.
 Without replay, the fused backend and FP32-input KDA copy their result into `out` once.
+
+### Caller-owned paged plans (GDN and KDA)
+
+A serving engine often runs the same paged operation once per layer with different tensors of the same
+layout. Build a `PagedChunkPlan` once with `paged_chunk_gdn_plan` or `paged_chunk_kda_plan` and pass
+it to the matching operation with `plan=`. Building validates the call and prepares the launch without
+advancing the pool. Each call reads the current tensors. The output, updated state and checkpoints have
+the same bits as an ordinary call with the same options.
+
+```python
+options = {"backend": "warpdrive"}
+plan = paged_chunk_gdn_plan(q, k, v, gate, beta, pool, slots, cu_seqlens=cu, out=out, kernel_options=options)
+for layer in layers:  # each layer refills q, k, v, gate and beta
+    paged_chunk_gdn(q, k, v, gate, beta, layer.pool, slots, cu_seqlens=cu, out=out, plan=plan)
+```
+
+For KDA, use `paged_chunk_kda_plan` and `paged_chunk_kda` with a per-channel gate. The plan fixes
+`kernel_options` and, for GDN, `scale`. Pass them only at construction. The builders exclude
+`device_plan`, which picks a launch on every graph replay. CUDA graph replay already skips host
+setup, so a plan saves CPU time on calls that stay eager.
+
+- **Inputs:** use packed `cu_seqlens`, no `replay_state`, FP16 or BF16 Q/K/V and FP32 gate and beta.
+  The warpdrive kernels must be able to use the token tensors without casting or copying. Plans take
+  strided `torch.Tensor` and `nn.Parameter` inputs with materialized values at element-aligned bases.
+- **Reuse:** keep the same optional arguments and each tensor's class, shape, strides, dtype and device.
+  A floating-point tensor's base must be 16-byte aligned if and only if the planned one was, except
+  for KDA beta. KDA beta, offsets, routes, masks and checkpoint vectors can start at any element. A mismatch raises `ValueError` naming
+  the argument. Each call still checks pool aliasing and `out` storage before moving state.
+
+The plan owns its scratch, allocated on the stream that built it. Calls of one plan must be
+stream-ordered, counting CUDA graph replays; use one plan per concurrent stream. Before a first
+call on another stream, make that stream wait on the building stream. Keep the plan alive until
+its last call's work completes, and as long as any graph that captured a call. A plan is not thread-safe.
+Plans run eagerly, outside `torch.compile`, `torch.func` transforms and dispatch modes, and operator profilers do not see them.
+
+A different token or sequence count is a different layout. Each plan holds its scratch until you drop it
+(tens of MiB for a long sequence), so bound any map of plans that you keep per layout.
+
+::: attn_gym.linear.PagedChunkPlan
 
 ## Gate Transforms
 
@@ -1064,6 +1105,8 @@ Paged chunk and replay execution use `True`.
 ::: attn_gym.linear.chunk_kda
 
 ::: attn_gym.linear.paged_chunk_kda
+
+::: attn_gym.linear.paged_chunk_kda_plan
 
 ::: attn_gym.linear.recurrent_kda
 

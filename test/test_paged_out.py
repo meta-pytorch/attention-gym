@@ -81,13 +81,14 @@ def test_out_slice_matches_returned_output(family, checkpoint_backend, pack, gap
     if checkpoint_backend == "warpdrive":
         # Where the planner chains the pack (the long one on a full SM100 grid), the driver
         # must run the chain into ``out``.
+        from attn_gym.linear._delta_rule.warpdrive.drivers import forward
         from attn_gym.linear._delta_rule.warpdrive.drivers import gdn as gdn_driver
         from attn_gym.linear._delta_rule.warpdrive.drivers import kda as kda_driver
 
         driver = gdn_driver if family == "gdn" else kda_driver
         chained = bool(driver.ForwardPlan.build(tokens, len(lengths), HEADS, DIM, "cuda").chain)
-        bind_chain = driver.chain_launch
-        monkeypatch.setattr(driver, "chain_launch", lambda *a, **kw: chains.append(1) or bind_chain(*a, **kw))
+        bind_chain = forward.chain_launch
+        monkeypatch.setattr(forward, "chain_launch", lambda *a, **kw: chains.append(1) or bind_chain(*a, **kw))
     result = paged(*inputs, pool, routes, cu_seqlens=cu, kernel_options=opts, out=out)
     assert result is out
     assert len(chains) == chained

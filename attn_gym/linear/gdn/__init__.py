@@ -7,6 +7,7 @@ from attn_gym.linear.gdn.api import (
     chunk_gdn,
     copy_replay_tails,
     paged_chunk_gdn,
+    paged_chunk_gdn_plan,
     recurrent_gdn,
     recurrent_gdn_decode,
 )
@@ -30,6 +31,7 @@ __all__ = sorted(  # noqa: PLE0605 -- backend exports resolve lazily
         "chunk_gdn",
         "copy_replay_tails",
         "paged_chunk_gdn",
+        "paged_chunk_gdn_plan",
         "recurrent_gdn",
         "recurrent_gdn_decode",
         *_BACKEND_EXPORTS,

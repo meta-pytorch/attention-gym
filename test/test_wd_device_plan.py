@@ -18,6 +18,7 @@ from attn_gym.linear._delta_rule.warpdrive.bundles import (
     kda_chain_forward,
     kda_warmup_forward,
 )
+from attn_gym.linear._delta_rule.warpdrive.drivers import forward as forward_driver
 from attn_gym.linear._delta_rule.warpdrive.drivers import gdn, kda
 from attn_gym.linear._delta_rule.warpdrive.drivers.plan import PieceTable, PlanRule, dead_zone
 from attn_gym.linear._delta_rule.warpdrive.piece_chain import min_piece_slots
@@ -365,7 +366,7 @@ def test_calls_that_keep_the_host_plan(monkeypatch, family) -> None:
         raise AssertionError("captured both plans")
 
     require_flip(family)
-    monkeypatch.setattr(FAMILIES[family], "capture_device_plan", fail)
+    monkeypatch.setattr(forward_driver, "capture_device_plan", fail)
     paged, chunk = paged_operations(family)
     _, call = dense_call(family)
     expected = call(WARPDRIVE)
