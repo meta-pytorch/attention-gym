@@ -18,6 +18,7 @@ from __future__ import annotations
 import importlib
 from numbers import Real
 from sys import float_info
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -156,7 +157,31 @@ def _validate_gate_inputs(raw_gate: torch.Tensor, A_log: torch.Tensor, dt_bias: 
             f"dt_bias must be float32 with shape {bias_shape}, got {tuple(dt_bias.shape)} and {dt_bias.dtype}"
         )
     if not all(tensor.device == raw_gate.device for tensor in (A_log, dt_bias)):
-        raise ValueError("gate_transform inputs must be on the same device")
+        raise ValueError("raw_gate, A_log and dt_bias must be on the same device")
+
+
+class RawInputs(NamedTuple):
+    """Internal gate parameters passed to warpdrive raw-input paged chunk kernels."""
+
+    A_log: torch.Tensor
+    dt_bias: torch.Tensor
+    lower_bound: float | None = None
+
+
+def check_raw_inputs(
+    kind: GateTransform,
+    gate: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    lower_bound: float | None,
+) -> RawInputs | None:
+    """Check a forward operator's gate parameters from their metadata; None when it has none."""
+    if A_log is None and dt_bias is None and lower_bound is None:
+        return None
+    if A_log is None or dt_bias is None:
+        raise ValueError("raw inputs need both A_log and dt_bias")
+    _validate_gate_inputs(gate, A_log, dt_bias)
+    return RawInputs(A_log, dt_bias, _validate_lower_bound(kind, lower_bound))
 
 
 def _gate_transform_reference(

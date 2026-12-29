@@ -19,6 +19,7 @@ from attn_gym.linear.kda import (
     mask_inactive_token_gradients,
     mask_inactive_tokens,
     paged_chunk_kda,
+    paged_kda_prefill,
     recurrent_kda,
     recurrent_kda_decode,
 )
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
 KDA_OPS = [
     "chunk_kda",
     "paged_chunk_kda",
+    "paged_kda_prefill",
     "recurrent_kda",
     "recurrent_kda_decode",
 ]
