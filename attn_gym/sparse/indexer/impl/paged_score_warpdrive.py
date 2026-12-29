@@ -14,7 +14,8 @@ up to ``128 // page_size`` physical pages. TMA loads only pages with visible can
 including the entire last such page. Skipped slots may contain stale data, even NaNs:
 UMMA computes each candidate row independently and the epilogue reduces heads and stores
 only for visible rows. Bounds depend only on metadata. The grid depends only on host shapes;
-CTAs past the visible prefix exit after the prologue. Rows with ``visible <= topk`` write only their bounds.
+CTAs past the visible prefix exit after the prologue. Rows with ``visible <= topk`` write only
+their bounds.
 
 Roles and channels of one work item ``(c, row, 0)``::
 

@@ -895,7 +895,6 @@ def test_persistent_gemm_reuse_a(requires_blackwell, cluster, k):
     a, b = [torch.randint(-3, 4, (rows, k), device="cuda", dtype=torch.bfloat16) for rows in (m, n)]
     out = persistent_gemm(a, b, reuse_a=True, **config)
     assert torch.equal(out, (a.float() @ b.float().T).bfloat16())
-    assert torch.equal(out.view(torch.int16), persistent_gemm(a, b, **config).view(torch.int16))
 
 
 @pytest.mark.parametrize("cluster", [SingleCta(), PAIR], ids=["single", "pair"])

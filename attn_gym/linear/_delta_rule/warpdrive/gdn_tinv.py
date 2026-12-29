@@ -496,7 +496,8 @@ class GdnTinv(WarpSpecialized):
             blockwise_16x16_to_32x32(ti, inverse_local_warp * 32, lane, B_T, dtype)
         barrier.sync(aligned=True)
         # All warps must reach the correction's barrier. Even without member 1, warps 2-3
-        # work on the discarded tile1, not on tile0 where they would race warps 0-1.
+        # work on the discarded tile1, not on tile0 where they would race warps 0-1. ``ti`` spells
+        # out ``kk_tile``: reusing that value made 65536 tokens 8-9% slower (GB200, 2026-12-28).
         blockwise_32x32_to_64x64(ti, inverse_local_warp, lane, barrier, B_T, dtype)
         barrier.sync(aligned=True)
 

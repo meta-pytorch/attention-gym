@@ -386,8 +386,8 @@ class PersistentGemm(WarpSpecialized):
                 # If a whole ring lap separates reads of A[k], acquire has already waited
                 # for its last MMA release by the time we overwrite it. Otherwise drain
                 # all readers on a row change, including other multicast destinations.
-                if (prev_m >= 0) & (m != prev_m) & (params.num_k_tiles < self.ab.n):
-                    ab.tail()
+                if (m != prev_m) & (params.num_k_tiles < self.ab.n):
+                    ab.tail()  # returns at once before the first item
                 prev_m = m
             else:
                 tx = None
