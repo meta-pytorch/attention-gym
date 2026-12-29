@@ -71,12 +71,14 @@ def gather_attn(
         # A sentinel row keeps even a zero-capacity pool indexable without reading invalid KV.
         kv = torch.cat((kv, kv.new_zeros((batch, kv_heads, 1, kv.shape[-1]))), dim=2)
         safe_indices = torch.where(valid[:, 0, :, :, 0], indices, kv.shape[2] - 1)
-        slots = kv[
+        # Index backward adds all contributions to each source row in the
+        # pool's dtype. Promote before gathering so repeated hits sum in FP32.
+        slots = kv.to(accumulation_dtype)[
             torch.arange(batch, device=query.device)[:, None, None, None],
             torch.arange(kv_heads, device=query.device)[None, :, None, None],
             safe_indices[:, None],
         ]
-        return torch.where(valid, slots, 0).to(accumulation_dtype)
+        return torch.where(valid, slots, 0)
 
     def grouped_q(tensor: Tensor) -> Tensor:
         return (
