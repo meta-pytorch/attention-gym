@@ -10,16 +10,30 @@ from attn_gym.linear import recurrent_gdn_decode, recurrent_kda_decode
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="fused decode requires CUDA")
 
 
-@pytest.mark.parametrize("gate_transform", ["bounded", "softplus", pytest.param(None, id="grouped-gdn")])
+@pytest.mark.parametrize(
+    "gate_transform,backend",
+    [
+        pytest.param("bounded", "fused", id="kda-bounded-fused"),
+        pytest.param("bounded", "auto", id="kda-bounded-auto"),
+        pytest.param("softplus", "fused", id="kda-softplus-fused"),
+        pytest.param("softplus", "auto", id="kda-softplus-auto"),
+        pytest.param(None, "fused", id="gdn-fused"),
+        pytest.param(None, "auto", id="gdn-auto"),
+    ],
+)
 @pytest.mark.parametrize(
     "dtype,heads,dim,batch",
     [
         (torch.float32, 4, 97, 5),  # Padded K/V, generic two-warp to one-warp crossover.
+        (torch.bfloat16, 8, 96, 17),  # Padded multiple-of-32 K routed to warpdrive under auto.
+        (torch.bfloat16, 8, 256, 17),  # Wide K = 256 routed to warpdrive under auto.
         (torch.bfloat16, 32, 128, 5),  # B200/GB200 BF16 GDN: BV16 with two warps.
         (torch.bfloat16, 32, 128, 33),  # Blackwell can change BV, warp count, value tiles, or register cap.
     ],
 )
-def test_decode_batch_invariant(gate_transform: str | None, dtype: torch.dtype, heads: int, dim: int, batch: int):
+def test_decode_batch_invariant(
+    gate_transform: str | None, backend: str | None, dtype: torch.dtype, heads: int, dim: int, batch: int
+):
     """Move a live sequence from a singleton launch into the middle of a different batch."""
     torch.manual_seed(0)
     key_heads = heads if gate_transform else heads // 2
@@ -37,7 +51,7 @@ def test_decode_batch_invariant(gate_transform: str | None, dtype: torch.dtype, 
 
     def run(rows: slice) -> torch.Tensor:
         args = qkv[rows], gate[:, rows], beta[:, rows], a_log, bias, pool, slots[rows]
-        options = {"batch_invariant": True}
+        options = {"batch_invariant": True, "backend": backend}
         if gate_transform is None:
             return recurrent_gdn_decode(*args, kernel_options=options)
         return recurrent_kda_decode(*args, gate_transform=gate_transform, kernel_options=options)

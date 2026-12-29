@@ -13,7 +13,6 @@ Use ``impl`` to select fused kernels or the eager reference where available.
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Mapping
 from functools import partial
 from numbers import Real
@@ -29,10 +28,10 @@ from attn_gym.linear._delta_rule.recurrent_ops import validate_recurrent_state_m
 from attn_gym.linear._delta_rule.reference import reference_delta_rule
 from attn_gym.linear._delta_rule.replay import copy_replay_tails
 from attn_gym.linear._delta_rule.validation import (
+    allocate_decode_out,
     resolve_chunk_backend,
-    resolve_decode_out,
+    resolve_decode_scale,
     resolve_scale,
-    validate_decode_inputs,
 )
 from attn_gym.linear.kda.constants import LOG2_E
 from attn_gym.linear.kda.impl.fused import chunk_forward as _fused_chunk_forward
@@ -52,15 +51,18 @@ from attn_gym.linear.kda.validation import (
     validate_kda_inputs,
 )
 from attn_gym.linear.types import (
+    DECODE_OPTION_SPEC,
     RECURRENT_OPTION_SPEC,
+    DecodeKernelOptions,
     Impl,
     KernelOptions,
     RecurrentKernelOptions,
     ReplayState,
+    SpecDecodeCheckpoints,
     StateCheckpoints,
     resolve_impl,
 )
-from attn_gym.types import BATCH_INVARIANT_OPTION_SPEC, BatchInvariantOptions, validate_kernel_options
+from attn_gym.types import validate_kernel_options
 
 _DECODE_GATE_TRANSFORMS = {
     "bounded": True,
@@ -145,7 +147,7 @@ def chunk_kda(
             Registered device handlers receive these options unchanged. For the built-in CUDA
             options, see :class:`attn_gym.linear.types.KernelOptions`. The default backend,
             ``"auto"``, uses warpdrive for FP16 and BF16 on supported SM100-family GPUs with
-            CuTeDSL installed; other CUDA devices use Triton (see "Chunk backend selection" in
+            CuTeDSL and TVM-FFI installed; other CUDA devices use Triton (see "Chunk backend selection" in
             ``docs/linear.md``). ``"autotune"`` (default ``True``) tunes Triton
             configurations. Warpdrive chooses a plan without benchmarking.
             ``"intra_chunk_dtypes"`` sets warpdrive operand precision in forward and backward.
@@ -609,20 +611,22 @@ def recurrent_kda_decode(
     state_indices: torch.Tensor,
     *,
     has_initial_state: torch.Tensor | None = None,
+    spec_decode: SpecDecodeCheckpoints | None = None,
     gate_transform: Literal["bounded", "softplus"] = "bounded",
     lower_bound: float = -5.0,
     scale: float | None = None,
     out: torch.Tensor | None = None,
-    kernel_options: BatchInvariantOptions | None = None,
+    kernel_options: DecodeKernelOptions | None = None,
 ) -> torch.Tensor:
-    """Run one-token paged KDA decode with preprocessing fused into the recurrence.
+    """Run ordinary or speculative paged KDA decode with fused preprocessing.
 
     Args:
-        packed_qkv: Post-convolution QKV shaped ``[B, H * (2 * K + V)]``. Each
-            token stores ``[Q for all heads | K for all heads | V for all heads]``;
+        packed_qkv: Post-convolution QKV shaped ``[T, H * (2 * K + V)]``. ``T`` is
+            the batch size for ordinary decode and the packed token count for speculative
+            decode. Each token stores ``[Q for all heads | K for all heads | V for all heads]``;
             within each section, head rows are contiguous.
-        raw_gate: Unactivated gate shaped ``[1, B, H, K]``.
-        raw_beta: Unactivated write gate shaped ``[1, B, H]``.
+        raw_gate: Unactivated gate shaped ``[1, T, H, K]``.
+        raw_beta: Unactivated write gate shaped ``[1, T, H]``.
         A_log: FP32 per-head log decay parameter shaped ``[H]``.
         dt_bias: FP32 per-head/channel gate bias shaped ``[H, K]``.
         state_cache: FP32 or BF16 paged state pool shaped ``[num_slots, H, V, K]``.
@@ -631,72 +635,55 @@ def recurrent_kda_decode(
             ``K`` must be at most 256.
             Paged chunk and recurrent prefill use the same ``[H, V, K]`` slot layout, so the
             cache can transition directly from prefill to decode without a layout conversion.
-        state_indices: Contiguous int32 slot indices shaped ``[B]``. Non-positive
-            indices are padding/null entries: they produce zero output and leave the
-            cache untouched. Each positive index must be in ``[1, num_slots)`` and
-            unique among active rows because duplicate in-place updates race. These
-            value constraints are caller responsibilities and are not host-validated.
+        state_indices: Int32 slot indices (possibly strided), one per sequence: ``[B]`` for
+            ordinary decode, ``[N]`` read slots for speculative decode. Non-positive indices
+            are padding/null entries: they produce zero output and leave the cache
+            untouched. Every positive index must be in ``[1, num_slots)``. Positive slots
+            used by different sequences must not alias when either sequence may write the
+            slot, because those updates execute concurrently. These value constraints are
+            caller responsibilities and are not host-validated.
         has_initial_state: Optional contiguous boolean mask, one per sequence. False
             entries mark freshly assigned slots whose contents are garbage: the step
-            starts from the zero state and overwrites the slot.
+            starts from the zero state and overwrites the slot. Ordinary decode only.
+        spec_decode: Optional :class:`SpecDecodeCheckpoints` selecting speculative decode:
+            ``packed_qkv`` holds ``N`` ragged verify rows packed by ``cu_seqlens``, row
+            ``i`` starts from ``state_indices[i]``, and the state after its token ``t`` is
+            written to ``checkpoint_slots[i, t]``. Output rows outside
+            ``[cu_seqlens[0], cu_seqlens[-1])``, such as CUDA Graph padding, are zero.
+            Monotone ``cu_seqlens`` and in-range slots are caller responsibilities and are
+            not host-validated.
         gate_transform: Pointwise gate transform. ``"bounded"`` computes
             ``lower_bound * sigmoid(exp(A_log) * (raw_gate + dt_bias))``;
             ``"softplus"`` computes
             ``-exp(A_log) * softplus(raw_gate + dt_bias)``.
         lower_bound: Finite nonpositive bound used only by the ``"bounded"`` transform.
         scale: Query scale. Defaults to ``1 / sqrt(K)``.
-        out: Optional caller-owned contiguous output buffer shaped ``[1, B, H, V]``
+        out: Optional caller-owned contiguous output buffer shaped ``[1, T, H, V]``
             in ``packed_qkv.dtype`` on the same device. When supplied, the kernel
             writes into and returns this exact tensor. It must not alias any input.
-        kernel_options: Set ``{"batch_invariant": True}`` to keep output and updated state bits
-            independent of batch size and neighbors. This does not match chunked KDA arithmetic.
+        kernel_options: ``"backend": "auto"`` uses warpdrive on SM100-family GPUs with
+            CuTeDSL and TVM-FFI when ``K >= 64`` and ``K % 8 == 0`` (any ``V >= 1``),
+            Triton otherwise. Set ``"warpdrive"`` (any ``1 <= K <= 256``, NVIDIA SM80+)
+            or ``"fused"`` (Triton) to require that backend. On either backend, set
+            ``"batch_invariant": True`` to keep output and checkpoint bits independent
+            of batch size and neighbors, not to match another backend or chunked KDA.
 
     Returns:
-        Decode output shaped ``[1, B, H, V]`` in ``packed_qkv.dtype``. This is
-        ``out`` itself when a buffer is supplied.
-
-    Q/K L2 normalization, gate activation, beta sigmoid, the recurrent update, and
-    the output projection from recurrent state are performed in one Triton kernel.
-    The operation is inference-only and advances ``state_cache`` in place.
+        Decode output shaped ``[1, T, H, V]`` in ``packed_qkv.dtype``, where ``T`` is
+        the number of packed input tokens (equal to ``B`` for ordinary decode). This is
+        ``out`` itself when supplied. The operation is inference-only and advances
+        ``state_cache`` in place, retaining speculative prefix checkpoints.
     """
-    options = validate_kernel_options(kernel_options, BATCH_INVARIANT_OPTION_SPEC, op_name="recurrent_kda_decode")
-    batch, heads, value_dim, key_dim = validate_decode_inputs(
-        packed_qkv,
-        raw_gate,
-        raw_beta,
-        A_log,
-        dt_bias,
-        state_cache,
-        state_indices,
-        has_initial_state,
-        op_name="recurrent_kda_decode",
-    )
-    expected_channels = heads * (2 * key_dim + value_dim)
-    if packed_qkv.shape[1] != expected_channels:
-        raise ValueError(f"packed_qkv must have shape ({batch}, {expected_channels}), got {tuple(packed_qkv.shape)}")
-    if raw_gate.shape != (1, batch, heads, key_dim) or raw_gate.stride()[2:] != (key_dim, 1):
-        raise ValueError(f"raw_gate must have shape {(1, batch, heads, key_dim)} and dense [H, K] rows")
-    if raw_beta.shape != (1, batch, heads) or raw_beta.stride(2) != 1:
-        raise ValueError(f"raw_beta must have shape {(1, batch, heads)} with contiguous heads")
-    if dt_bias.shape != (heads, key_dim) or dt_bias.dtype != torch.float32 or not dt_bias.is_contiguous():
-        raise ValueError(f"dt_bias must be contiguous float32 with shape ({heads}, {key_dim})")
-
+    options = validate_kernel_options(kernel_options, DECODE_OPTION_SPEC, op_name="recurrent_kda_decode")
     use_lower_bound = _resolve_decode_gate_transform(gate_transform)
     if use_lower_bound:
         if not isinstance(lower_bound, Real) or isinstance(lower_bound, bool):
             raise TypeError("lower_bound must be a real scalar")
         lower_bound = float(lower_bound)
-        if (
-            lower_bound != lower_bound  # noqa: PLR0124 - compile-safe NaN check
-            or lower_bound < -sys.float_info.max
-            or lower_bound > 0
-        ):
-            raise ValueError(f"lower_bound must be finite and nonpositive, got {lower_bound}")
     else:
         lower_bound = 0.0
-    scale = resolve_scale(scale, key_dim)
-
-    out = resolve_decode_out(packed_qkv, out, (1, batch, heads, value_dim))
+    scale = resolve_decode_scale(scale, state_cache)
+    out = allocate_decode_out(packed_qkv, state_cache, out)
 
     return _fused_recurrent_decode_forward(
         packed_qkv,
@@ -707,11 +694,13 @@ def recurrent_kda_decode(
         state_cache,
         state_indices,
         has_initial_state,
+        spec_decode,
         out,
         lower_bound,
         use_lower_bound,
         scale,
         options["batch_invariant"],
+        options["backend"],
     )
 
 

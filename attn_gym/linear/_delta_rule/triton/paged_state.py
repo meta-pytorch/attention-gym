@@ -23,13 +23,14 @@ def resolve_paged_state(
     has_initial_state,
     USE_STATE_INDICES: tl.constexpr,
     USE_HAS_INITIAL_STATE: tl.constexpr,
+    slot_stride=1,
 ):
     """Return the effective slot and active/load predicates for one sequence."""
     slot = sequence
     active = True
     load_initial = True
     if USE_STATE_INDICES:
-        route = tl.load(state_indices + sequence).to(tl.int64)
+        route = tl.load(state_indices + sequence * slot_stride).to(tl.int64)
         active = route > 0
         slot = tl.where(active, route, 0)
         load_initial = active

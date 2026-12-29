@@ -71,8 +71,11 @@ def emulate_device_dispatch(capability: tuple[int, int], max_shared_mem: int) ->
 
     # Clear cached device facts before and after emulation to keep them from leaking across modes.
     def clear_device_caches() -> None:
+        from attn_gym.linear._delta_rule.decode_dispatch import device_runs_decode_warpdrive
+
         get_device_properties.cache_clear()
         device_runs_sm100_kernels.cache_clear()
+        device_runs_decode_warpdrive.cache_clear()
         device_identity.cache_clear()
 
     clear_device_caches()

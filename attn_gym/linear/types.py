@@ -53,7 +53,7 @@ class StateCheckpoints(NamedTuple):
 
 
 class SpecDecodeCheckpoints(NamedTuple):
-    """Select speculative decode in ``recurrent_gdn_decode`` or ``causal_conv1d_decode`` and
+    """Select speculative decode in ``recurrent_gdn_decode``, ``recurrent_kda_decode``, or ``causal_conv1d_decode`` and
     name its checkpoint slots.
 
     ``packed_qkv`` holds ``N`` ragged verify rows (a token and its drafts) packed by the int32
@@ -166,11 +166,23 @@ class ReplayState(NamedTuple):
         )
 
 
+Backend = Literal["auto", "fused", "warpdrive"]
+
+
+class DecodeKernelOptions(BatchInvariantOptions, total=False):
+    """Backend and batch invariance for ordinary and speculative GDN and KDA decode."""
+
+    backend: Backend
+    """Use warpdrive automatically on SM100-family GPUs for ``K >= 64``, ``K % 8 == 0`` (any ``V``),
+    or request ``"warpdrive"`` (any ``1 <= K <= 256``, NVIDIA SM80+) or ``"fused"`` (Triton) explicitly.
+    Changes rounding."""
+
+
 class BackendOptions(TuningOptions, total=False):
     """Backend selection and tuning shared by optimized linear-attention operations."""
 
-    backend: Literal["auto", "fused", "warpdrive"]
-    """Choose the optimized chunk backend. With CuTeDSL installed, ``"auto"`` prefers warpdrive on
+    backend: Backend
+    """Choose the optimized chunk backend. With CuTeDSL and TVM-FFI installed, ``"auto"`` prefers warpdrive on
     SM100 and SM103, and on SM107 with CuTeDSL 4.8+.
     Set ``"warpdrive"`` or ``"fused"`` (Triton) to require that backend.
     See "Chunk backend selection" in ``docs/linear.md``."""
@@ -293,9 +305,13 @@ class RecurrentKernelOptions(TuningOptions, total=False):
 
 
 # Accepted values and defaults of the option dicts above; see ``KernelOptionSpec``.
+DECODE_OPTION_SPEC: KernelOptionSpec = {
+    **BATCH_INVARIANT_OPTION_SPEC,
+    "backend": (get_args(Backend), "auto"),
+}
 SPLIT_OPTION_SPEC: KernelOptionSpec = {
     **TUNING_OPTION_SPEC,
-    "backend": (("auto", "fused", "warpdrive"), "auto"),
+    "backend": (get_args(Backend), "auto"),
     "split_backward": (bool, False),
     "split_forward": (bool, False),
     **BATCH_INVARIANT_OPTION_SPEC,
@@ -337,6 +353,7 @@ def resolve_gate_transform(kind: GateTransform | str) -> GateTransform:
 
 __all__ = [
     "BackendOptions",
+    "DecodeKernelOptions",
     "GDNKernelOptions",
     "GateTransform",
     "Impl",
