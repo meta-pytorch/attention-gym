@@ -88,6 +88,18 @@ def _check_backend(backend: str) -> None:
         raise ValueError(f"unknown indexer backend {backend!r}")
 
 
+def _check_int_option(name: str, value: object, minimum: int) -> None:
+    if type(value) is not int:
+        raise TypeError(f"{name} must be a Python int, got {type(value).__name__}.")
+    if value < minimum:
+        raise ValueError(f"{name} must be {'positive' if minimum else 'non-negative'}, got {value}.")
+
+
+def validate_candidate_config(candidate_topk_blocks: int, index_block_size: int) -> None:
+    _check_int_option("index_block_size", index_block_size, 1)
+    _check_int_option("candidate_topk_blocks", candidate_topk_blocks, 0)
+
+
 def check_indexer(
     q: Tensor,
     k: Tensor,
@@ -103,6 +115,7 @@ def check_indexer(
     *,
     fused: bool,
     batch_invariant: bool = False,
+    validate_dense_count: bool = True,
 ) -> None:
     """Check ``lightning_indexer`` metadata without synchronizing or reading tensor values.
 
@@ -141,7 +154,7 @@ def check_indexer(
     validate_cu_seqlens_pair(cu_seqlens, cu_seqlens_k, batch=batch, device=device)
     # Packed pools contain the sum of independently floored document lengths.
     # Their device-resident offsets and per-document counts are caller invariants.
-    if cu_seqlens is None:
+    if cu_seqlens is None and validate_dense_count:
         validate_dense_candidate_count(queries, k.shape[1], compress_ratio)
 
 
@@ -190,3 +203,30 @@ def check_paged_indexer(
             raise ValueError("query_positions must be contiguous.")
         if query_positions.device != device:
             raise ValueError("query_positions must be on query.device.")
+
+
+def validate_candidate_indices(candidate_indices: Tensor, q: Tensor) -> None:
+    if candidate_indices.ndim != 3 or candidate_indices.shape[:2] != q.shape[:2]:
+        raise ValueError(
+            f"candidate_indices must have shape [B={q.shape[0]}, T={q.shape[1]}, C], got {list(candidate_indices.shape)}."
+        )
+    if candidate_indices.dtype not in (torch.int32, torch.int64):
+        raise TypeError(f"candidate_indices must be an int32 or int64 tensor, got {candidate_indices.dtype}.")
+    if candidate_indices.device != q.device:
+        raise ValueError(f"candidate_indices must be on {q.device}, got {candidate_indices.device}.")
+
+
+def check_candidate_indexer(
+    q: Tensor,
+    k: Tensor,
+    weights: Tensor,
+    candidate_indices: Tensor,
+    topk: int,
+    cu_seqlens: Tensor | None = None,
+    cu_seqlens_k: Tensor | None = None,
+) -> None:
+    """Check the candidate-restricted consumer's metadata without reading values."""
+    check_indexer(
+        q, k, weights, topk, True, 1, "auto", cu_seqlens, cu_seqlens_k, fused=False, validate_dense_count=False
+    )
+    validate_candidate_indices(candidate_indices, q)
