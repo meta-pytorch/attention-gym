@@ -543,8 +543,8 @@ structure Names where
   locals : List (String × Nat) := []
   /-- The parameters of the entry. -/
   params : List String := []
-  /-- Entry register files with 16-bit elements. -/
-  short : List String := []
+  /-- The entry's register files, and the bits of a register in each. -/
+  widths : List (String × Nat) := []
 
 /-- The digits a name ends in. -/
 def digits (s : String) : String := s.takeRightWhile Char.isDigit
@@ -571,6 +571,11 @@ def Names.ranged (n : Names) (s : String) : Bool :=
 
 def Names.reg (n : Names) : Operand → Option Nat
   | .atom s => n.find s
+  | _ => none
+
+/-- The declared bits of a register of the entry. Those of a nested block's registers are not kept. -/
+def Names.bits (n : Names) : Operand → Option Nat
+  | .atom s => do guard (n.locals.lookup s).isNone; n.widths.lookup (s.dropRight (digits s).length)
   | _ => none
 
 /-- Predicates, and any register of a nested block. -/
@@ -643,6 +648,12 @@ def exact (n : Names) (op : String) (args : List Operand) : Option (List Instr) 
   let un (f : Alu) (w : Nat) (d a : Operand) := do return [Instr.alu (← n.reg d) f [← n.src w a]]
   let bin (f : Alu) (w : Nat) (d a b : Operand) (v := w) := do
     return [Instr.alu (← n.reg d) f [← n.src w a, ← n.src v b]]
+  -- A signed `cvt` extends the sign of its result to the declared width of `d`, which may exceed the result's (PTX ISA 9.5
+  -- §9.7.10.24, §9.4.1). Without that width the value is unknown. An unsigned one leaves zeros there, as `mov` does.
+  let signed (src res : Nat) (d a : Operand) := do
+    let w ← n.bits d
+    guard (res ≤ w)
+    un (.sext (min src res) w) src d a
   let ty := (op.splitOn ".").getLast?.getD ""
   let integer := ["b16", "u16", "s16", "b32", "u32", "s32", "b64", "u64", "s64"].contains ty
   match op.splitOn ".", args with
@@ -690,14 +701,10 @@ def exact (n : Names) (op : String) (args : List Operand) : Option (List Instr) 
   | ["cvt", "u64", "u32"], [d, a] => un (.mov 32) 32 d a
   | ["cvt", "u16", "u32"], [d, a] => un (.mov 16) 32 d a
   | ["cvt", "u32", "u16"], [d, a] => un (.mov 16) 16 d a
-  | ["cvt", "s8", "s32"], [d, a] =>
-    -- A signed result narrower than its register is sign extended.
-    let .atom name := d | none
-    guard ((n.locals.lookup name).isNone && n.short.contains (name.dropRight (digits name).length))
-    un (.sext 8 16) 32 d a
-  | ["cvt", "s16", "s8"], [d, a] => un (.sext 8 16) 8 d a
-  | ["cvt", "s32", "s8"], [d, a] => un (.sext 8 32) 8 d a
-  | ["cvt", "s32", "s16"], [d, a] => un (.sext 16 32) 16 d a
+  | ["cvt", "s8", "s32"], [d, a] => signed 32 8 d a
+  | ["cvt", "s16", "s8"], [d, a] => signed 8 16 d a
+  | ["cvt", "s32", "s8"], [d, a] => signed 8 32 d a
+  | ["cvt", "s32", "s16"], [d, a] => signed 16 32 d a
   | ["mul", "wide", "s16"], [d, a, b] => bin (.mulWide 16) 16 d a b
   | ["shfl", "sync", "idx", "b32"], [d, a, .atom "0", .atom clamp, .atom "-1"] =>
     guard (clamp == "31" || clamp == "0"); return [.cast (← n.reg d) (← n.reg a)]
@@ -909,9 +916,9 @@ structure Body where
   blocks : List (Nat × List (String × Nat)) := []
   opened : Nat := 0
   params : List String
-  short : List String := []
+  widths : List (String × Nat) := []
 
-def Body.names (b : Body) : Names := ⟨b.blocks.flatMap (·.2), b.params, b.short⟩
+def Body.names (b : Body) : Names := ⟨b.blocks.flatMap (·.2), b.params, b.widths⟩
 
 def Body.label (b : Body) (l : String) : String :=
   if l.startsWith "$" then l else s!"{(b.blocks.head?.map (·.1)).getD 0}/{l}"
@@ -982,8 +989,8 @@ def Body.step (b : Body) (l : Line) : Except String Body := do
   | .close => return { b with blocks := b.blocks.tail }
   | .reg ty ds =>
     let b ← b.declare l.line ds
-    if b.blocks.isEmpty && bits ty == some 16 then return { b with short := ds.map (·.name) ++ b.short }
-    return b
+    let some w := bits ty | return b
+    return if b.blocks.isEmpty then { b with widths := ds.map (·.name, w) ++ b.widths } else b
   | .param p =>
     if !b.vacant p.name then .error s!"line {l.line}: no variable for a call may be declared here as {p.name}"
     return b

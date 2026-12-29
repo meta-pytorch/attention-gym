@@ -52,10 +52,11 @@ def Channel.fences (c : Channel) : Side → Mech → List Kind
 def Channel.emits (c : Channel) (side : Side) (m : Mech) : Bool :=
   (c.fences side m).contains .smemAsync
 
-/-- A generic access followed by a conflicting async-proxy access of the same SMEM.
+/-- A generic access, or a non-bulk copy's write, followed by a conflicting async-proxy access of the same SMEM.
 `RULES` lists no UMMA write of SMEM: `tcgen05.mma` reads its SMEM operands. -/
 def Crosses (m t : Access) : Prop :=
-  m.agent = .threads ∧ (t.agent = .umma ∨ t.agent = .tma) ∧ (m.write = true ∨ t.write = true) ∧ t ≠ ⟨.umma, true⟩
+  (m.agent = .threads ∨ m = ⟨.cpAsync, true⟩) ∧ (t.agent = .umma ∨ t.agent = .tma) ∧
+    (m.write = true ∨ t.write = true) ∧ t ≠ ⟨.umma, true⟩
 
 instance (m t : Access) : Decidable (Crosses m t) := by unfold Crosses; infer_instance
 

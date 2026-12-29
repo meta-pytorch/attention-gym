@@ -343,7 +343,8 @@ structure Protects (P : Policy) (V : View) (tr : List Event) (r : Nat) (su : Sid
     Prop where
   ordered : HB P V (eu.generic || ev.generic) tr u v
   published : ∀ seat ∈ V.chan.seats su, seat.role = u.who.role → publishes seat.mech eu = true
-  fenced : ∀ k, pairRequires eu.storage k eu.access ev.access = true →
+  /-- A fence completes what its lane did before it, and no asynchronous effect is part of that. -/
+  fenced : ∀ k, pairRequires eu.storage k eu.access ev.access = true → u.async = false ∧
     ∃ f ∈ tr, Fenced P tr k u f ∧ HB P V (eu.generic || ev.generic) tr f v
   drained : eu.isBulkRead = true → ∃ f ∈ tr, Drained tr u f ∧ HB P V (eu.generic || ev.generic) tr f v
   /-- A fill is complete only on the word counting the bytes of the copy `v` touches. -/

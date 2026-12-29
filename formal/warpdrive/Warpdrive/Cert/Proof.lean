@@ -383,14 +383,34 @@ structure Seated (P : Policy) (V : View) : Prop where
   same : ∀ s, ∀ x ∈ V.chan.seats s, ∀ y ∈ V.chan.seats s, x.role = y.role → x = y
   phase : ∀ s, ∀ x ∈ V.chan.seats s, 0 < x.stride ∧ x.first < x.stride
   elect : ∀ s, ∀ x ∈ V.chan.seats s, x.mech = .warps → P.electedLane = true
+  copies : ∀ s, ∀ x ∈ V.chan.seats s, x.mech = .cpasync →
+    s = .producer ∧ (∀ y ∈ V.chan.producers, y.mech = .cpasync) ∧ ∀ e ∈ V.chan.reads, e.access.agent = .threads
+
+theorem copies {V : View} (c : V.copySides = true) : ∀ s, ∀ x ∈ V.chan.seats s, x.mech = .cpasync →
+    s = .producer ∧ (∀ y ∈ V.chan.producers, y.mech = .cpasync) ∧ ∀ e ∈ V.chan.reads, e.access.agent = .threads := by
+  intro s x m h
+  unfold View.copySides at c
+  split at c
+  · rename_i none
+    simp only [Bool.not_eq_true', List.any_eq_false, beq_iff_eq] at none
+    simp only [List.all_eq_true, bne_iff_ne] at c
+    cases s
+    · exact absurd h (none x m)
+    · exact absurd h (c x m)
+  · simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq, Bool.or_eq_true] at c
+    refine ⟨?_, c.1.1.1, fun e m => (c.1.2 e m).2⟩
+    cases s
+    · rfl
+    · have := c.1.1.2 x m; simp [h] at this
 
 theorem seated {V : View} (c : V.seated P = true) : Seated P V := by
+  have cs := copies (by simp only [View.seated, Bool.and_eq_true] at c; exact c.1.1)
   simp only [View.seated, sides, List.all_cons, List.all_nil, Bool.and_eq_true, decide_eq_true_eq,
     List.all_eq_true, Bool.and_true, Bool.or_eq_true, bne_iff_ne] at c
   exact ⟨c.1.2, fun | .producer => distinct_eq c.2.1.1 | .consumer => distinct_eq c.2.2.1,
     fun | .producer => fun x m => (c.2.1.2 x m).1 | .consumer => fun x m => (c.2.2.2 x m).1,
     fun | .producer => fun x m w => (c.2.1.2 x m).2.resolve_right (· w)
-        | .consumer => fun x m w => (c.2.2.2 x m).2.resolve_right (· w)⟩
+        | .consumer => fun x m w => (c.2.2.2 x m).2.resolve_right (· w), cs⟩
 
 theorem init {V : View} (ok : V.check P = true) : Inv P V V.init := by
   refine ⟨by simp [View.init], by simp [View.init], by simp [View.init], by simp [View.init], by simp [View.init],
@@ -986,16 +1006,39 @@ theorem clash_iff {e f : Effect} : clash e f = true ↔ Clash e f := by
 theorem mem_all {c : Chan} {s e} (h : e ∈ c.effects s) : e ∈ c.all := by
   cases s <;> simp_all [Chan.effects, Chan.all]
 
-theorem asks_threads {s k m t} (h : pairRequires s k m t = true) : m.agent = .threads := by
+theorem asks_agents {s k m t} (h : pairRequires s k m t = true) :
+    m.agent = .threads ∨ m.agent = .cpAsync ∧ t.agent ≠ .threads ∧ t.agent ≠ .cpAsync := by
   rcases m with ⟨a, w⟩; rcases t with ⟨b, x⟩
   revert h; cases s <;> cases k <;> cases a <;> cases w <;> cases b <;> cases x <;> decide
+
+/-- Whoever accesses the stage has a seat, whose signal publishes the access. -/
+theorem use_seat {V s} (i : Inv P V s) {u : Event} {su eu} (um : u ∈ s.tr) (ua : u.act = .use su eu) :
+    eu ∈ V.chan.effects su ∧ ∃ x ∈ V.chan.seats su, publishes x.mech eu = true := by
+  obtain ⟨ad, ⟨t, tm, ta, tw, _⟩, _⟩ := i.uses u um _ _ ua
+  simp only [Chan.admits, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, bne_iff_ne, List.contains_iff_mem] at ad
+  obtain ⟨_, x, xm, xr, _⟩ := (i.takes t tm _ ta).1
+  exact ⟨ad.1, x, xm, (ad.2 x xm).resolve_left (absurd (xr.trans (by rw [tw])))⟩
+
+/-- In a checked channel only accesses of threads need a fence: one with non-bulk copies has no async-proxy access. -/
+theorem asks_threads {V s} (S : Seated P V) (i : Inv P V s) {u v : Event} {su sv eu ev k} (um : u ∈ s.tr) (vm : v ∈ s.tr)
+    (ua : u.act = .use su eu) (va : v.act = .use sv ev) (h : pairRequires eu.storage k eu.access ev.access = true) :
+    eu.access.agent = .threads := by
+  refine (asks_agents h).resolve_right fun ⟨cp, nt, nc⟩ => ?_
+  obtain ⟨_, x, xm, xp⟩ := use_seat i um ua
+  obtain ⟨evm, y, ym, yp⟩ := use_seat i vm va
+  have xc : x.mech = .cpasync := by simp only [publishes, cp] at xp; simp_all
+  obtain ⟨_, all, reads⟩ := S.copies su x xm xc
+  cases sv
+  · simp only [publishes, all y ym] at yp
+    revert yp nt nc; cases ev.access.agent <;> simp
+  · exact nt (reads ev evm)
 
 theorem Fenced.act {tr k u f} (h : Fenced P tr k u f) : ∀ s x, f.act ≠ .use s x := by
   rcases h.2 with ⟨a, _⟩ | ⟨_, _, a, _⟩ <;> simp [a]
 
 /-- The return of an access's own lease completes it and precedes whatever follows. -/
 theorem protect {V s} (S : Seated P V) (i : Inv P V s) {u v x : Event} {r su sv eu ev} (um : u ∈ s.tr)
-    (ua : u.act = .use su eu) (adv : V.chan.admits v.who.role sv ev = true) (cl : Clash eu ev) (xm : x ∈ s.tr)
+    (ua : u.act = .use su eu) (vm : v ∈ s.tr) (va : v.act = .use sv ev) (cl : Clash eu ev) (xm : x ∈ s.tr)
     (xa : x.act = .close su) (xw : x.who = u.who) (xe : x.epoch = u.epoch)
     (xv : HB P V (eu.generic || ev.generic) s.tr x v)
     (landed : eu.isFill = true → ∃ t ∈ s.tr, t.act = .take .consumer ∧ t.epoch = u.epoch ∧
@@ -1004,7 +1047,7 @@ theorem protect {V s} (S : Seated P V) (i : Inv P V s) {u v x : Event} {r su sv 
   obtain ⟨ad, ⟨tu, tum, tua, tuw, _⟩, w⟩ := i.uses u um su eu ua
   obtain ⟨lt, fence, drain⟩ := w x xm xa xw xe
   simp only [Chan.admits, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, bne_iff_ne,
-    List.contains_iff_mem] at ad adv
+    List.contains_iff_mem] at ad
   have published : ∀ y ∈ V.chan.seats su, y.role = u.who.role → publishes y.mech eu = true :=
     fun y ym yr => (ad.2 y ym).resolve_left (absurd yr)
   -- how the lane's own signal is delivered
@@ -1034,9 +1077,11 @@ theorem protect {V s} (S : Seated P V) (i : Inv P V s) {u v x : Event} {r su sv 
         revert pub b h; cases st <;> cases ag <;> cases wr <;> cases y.mech <;> decide
   · have : V.chan.asks eu k = true := by
       simp only [Chan.asks, List.any_eq_true, Bool.and_eq_true]
-      exact ⟨ev, mem_all adv.1, clash_iff.mpr cl, rk⟩
+      exact ⟨ev, mem_all (use_seat i vm va).1, clash_iff.mpr cl, rk⟩
     obtain ⟨f, fm, fu, fx⟩ := fence k this
-    exact ⟨f, fm, fu, after fm fu.1 fx fu.act (by rcases fu.2 with ⟨a, _⟩ | ⟨_, _, a, _⟩ <;> simp [a]) (.inl (asks_threads rk))⟩
+    have ag := asks_threads S i um vm ua va rk
+    exact ⟨by simp [Event.async, ua, ag], f, fm, fu,
+      after fm fu.1 fx fu.act (by rcases fu.2 with ⟨a, _⟩ | ⟨_, _, a, _⟩ <;> simp [a]) (.inl ag)⟩
   · obtain ⟨f, fm, fu, fx⟩ := drain b
     exact ⟨f, fm, fu, after fm fu.1 fx (by obtain ⟨_, _, n, a, _⟩ := fu; simp [a]) (by obtain ⟨_, _, n, a, _⟩ := fu; simp [a]) (.inr b)⟩
 
@@ -1048,14 +1093,14 @@ theorem opposite {V s} (S : Seated P V) (i : Inv P V s) {u v : Event} {r su eu e
     beq_iff_eq] at L
   obtain ⟨mma, C, lands⟩ := L
   obtain ⟨_, ⟨tu, tum, tua, tuw, tue, _⟩, _⟩ := i.uses u um _ _ ua
-  obtain ⟨adv, ⟨t, tm, ta, tw, te, tt⟩, _⟩ := i.uses v vm _ _ va
+  obtain ⟨_, ⟨t, tm, ta, tw, te, tt⟩, _⟩ := i.uses v vm _ _ va
   have own := (i.takes tu tum _ tua).1
   rw [tuw, tue] at own
   obtain ⟨x, xm, xa, xw, xe, hb, t0, tm0, ta0, tb0, aw, z⟩ :=
     walk S i C k t tm ta (by rw [tw]) u.who u.epoch own rfl (by rw [te]; exact lag)
   have tv : HB P V (eu.generic || ev.generic) s.tr t v :=
     .next tm vm tw tt (by simp [ta]) (by simp [ta]) (.inr (not_signal (by simp [va])))
-  refine protect S i um ua adv cl xm xa xw xe (hb.via (by simp [ta]) tv) (fun f => ?_)
+  refine protect S i um ua vm va cl xm xa xw xe (hb.via (by simp [ta]) tv) (fun f => ?_)
     fun m => mma.resolve_right (by simp [m])
   obtain ⟨rfl, w⟩ := lands.resolve_left (by simp [f])
   exact ⟨t0, tm0, ta0, aw.symm, by rw [w, tb0], z.elim (· ▸ tv) (·.via (by simp [ta]) tv)⟩
@@ -1068,7 +1113,7 @@ theorem joint {V s} (S : Seated P V) (i : Inv P V s) {u v : Event} {r su eu ev k
     beq_iff_eq] at L
   obtain ⟨mma, c, _, ⟨⟨C, far⟩, back⟩, lands⟩ := L
   obtain ⟨_, ⟨tu, tum, tua, tuw, tue, _⟩, _⟩ := i.uses u um _ _ ua
-  obtain ⟨adv, ⟨t, tm, ta, tw, te, tt⟩, _⟩ := i.uses v vm _ _ va
+  obtain ⟨_, ⟨t, tm, ta, tw, te, tt⟩, _⟩ := i.uses v vm _ _ va
   have own := (i.takes tu tum _ tua).1
   rw [tuw, tue] at own
   obtain ⟨m, aw, lag⟩ : ∃ m, Awaits V.chan.depth su m v.epoch ∧ Lag V.chan.depth su.flip k u.epoch m := by
@@ -1084,7 +1129,7 @@ theorem joint {V s} (S : Seated P V) (i : Inv P V s) {u v : Event} {r su eu ev k
   have tv : HB P V (eu.generic || ev.generic) s.tr ty v :=
     (HB.next tym ym tyw tyt (by simp [tya]) (by simp [tya]) (by rw [close_signal ya, yw]; exact rq)).via (by simp [ya])
       (hby.via (by simp [ta]) (.next tm vm tw tt (by simp [ta]) (by simp [ta]) (.inr (not_signal (by simp [va])))))
-  refine protect S i um ua adv cl xm xa xw xe (hb.via (by simp [tya]) tv) (fun f => ?_)
+  refine protect S i um ua vm va cl xm xa xw xe (hb.via (by simp [tya]) tv) (fun f => ?_)
     fun m => mma.resolve_right (by simp [m])
   obtain ⟨rfl, w⟩ := lands.resolve_left (by simp [f])
   exact ⟨t0, tm0, ta0, aw0.symm, by rw [w, tb0], z.elim (· ▸ tv) (·.via (by simp [tya]) tv)⟩

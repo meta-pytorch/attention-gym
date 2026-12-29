@@ -307,7 +307,7 @@ def exposed (P : Policy) (V : View) (tr : List Event) (r : Nat) (su : Side) (eu 
   late u ||
   ((V.chan.seats su).any fun x => x.role == u.who.role && !publishes x.mech eu) ||
   ([Kind.tmemStore, .tmemLoad, .smemAsync].any fun k => pairRequires eu.storage k eu.access ev.access &&
-    tr.all fun f => !fencedB P tr k u f || late f) ||
+    (u.async || tr.all fun f => !fencedB P tr k u f || late f)) ||
   (eu.isBulkRead && tr.all fun f => !drainedB tr u f || late f) ||
   (eu.isFill && tr.all fun t => t.act != .take .consumer || t.epoch != u.epoch || V.chan.word[r]? != some t.who.cta ||
     late t) ||
@@ -324,8 +324,8 @@ theorem exposed_unprotected {P V tr r su eu ev u v} (h : exposed P V tr r su eu 
     rw [H.published x m a] at b; cases b
   · simp only [List.any_eq_true, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true] at h
     obtain ⟨k, _, need, none⟩ := h
-    obtain ⟨f, fm, w, hb⟩ := H.fenced k need
-    exact apart_no_hb ((none f fm).resolve_left (by simp [fencedB_of w])) hb
+    obtain ⟨sync, f, fm, w, hb⟩ := H.fenced k need
+    exact apart_no_hb ((none.resolve_left (by simp [sync]) f fm).resolve_left (by simp [fencedB_of w])) hb
   · simp only [Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true] at h
     obtain ⟨f, fm, w, hb⟩ := H.drained h.1
     exact apart_no_hb ((h.2 f fm).resolve_left (by simp [drainedB_of w])) hb
@@ -456,6 +456,26 @@ theorem copy_local_only :
     ({ v with chan := { v.chan with consumers := [{ role := 1, mech := .cpasync }] } } : View).check .all = false ∧
     ({ v with chan := { v.chan with consumers := [{ role := 1, mech := .umma }] } } : View).check .all = false ∧
     (copied copy bulk).check .all = false := by decide +kernel
+
+/-- A copy to the async proxy. The consumer drains its bulk store before it returns the stage. -/
+def crossed (read : Effect) (fence : List Op) : View where
+  chan := { depth := 1, producers := [{ role := 0, mech := .cpasync }],
+            consumers := [{ role := 1, mech := if read = mma then .umma else .threads }], writes := [copy], reads := [read] }
+  roles := [{ lanes := 1, body := .loop (ops (.take .producer :: .use .producer 0 copy :: fence ++ [.close .producer 0])) },
+            { lanes := 1, body := .loop (ops ([.take .consumer, .use .consumer 0 read] ++
+                (if read = bulk then [.fence .bulkCommit, .fence (.bulkWait 0)] else []) ++ [.close .consumer 0])) }]
+
+/-- The guarantee itself, not only the checker, refuses such a pair, with every assumption and also behind a proxy fence
+of the copying lane, which does not wait for the copy. -/
+theorem copy_not_proxy : ∀ read ∈ [mma, bulk], ∀ fence ∈ [[], [proxy]],
+    (crossed read fence).check .all = false ∧ ¬ RaceFree .all (crossed read fence) := by
+  intro read r fence f
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at r f
+  rcases r with rfl | rfl <;> rcases f with rfl | rfl
+  · exact ⟨by decide +kernel, racy_not_raceFree (ts := [fills 1, reads 0 2]) (i := 1) (j := 4) (r := 0) (by decide +kernel)⟩
+  · exact ⟨by decide +kernel, racy_not_raceFree (ts := [(⟨0, 0, 0⟩, 4, [true]), reads 0 2]) (i := 1) (j := 5) (r := 0) (by decide +kernel)⟩
+  · exact ⟨by decide +kernel, racy_not_raceFree (ts := [fills 1, reads 0 2]) (i := 1) (j := 4) (r := 0) (by decide +kernel)⟩
+  · exact ⟨by decide +kernel, racy_not_raceFree (ts := [(⟨0, 0, 0⟩, 4, [true]), reads 0 2]) (i := 1) (j := 5) (r := 0) (by decide +kernel)⟩
 
 /-- `fa4`'s score slot: the reader overwrites what it loaded, so one `wait::st` completes both. -/
 def scores (body : List Op) (lanes : Nat := 1) : View where

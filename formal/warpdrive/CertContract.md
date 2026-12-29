@@ -79,7 +79,9 @@ if it issued no copies. The word counts lanes, not copies, warps or bytes. The a
 its SMEM writes use the generic proxy. `Agent.cpAsync` distinguishes those writes from `st.shared`, which
 this mechanism cannot publish even if the policy allows `asyncRelay`. The default policy gives no relay of
 prior acquires. `Warps` readers need `electedLane` for their return; an MMA or a TMA store cannot read the
-stage through the async proxy. See PTX ISA 9.5 [§8.9.1.1](https://docs.nvidia.com/cuda/archive/13.5.0/parallel-thread-execution/index.html#program-order-async-operations),
+stage through the async proxy. The checker refuses such a channel (`View.copySides`), and so does the guarantee:
+`pairRequires` asks for a proxy fence between the copy and an MMA read, a TMA read or a TMA write, and by `Protects.fenced` a
+fence in the copying lane does not complete a copy that may still be in flight (`copy_not_proxy`). See PTX ISA 9.5 [§8.9.1.1](https://docs.nvidia.com/cuda/archive/13.5.0/parallel-thread-execution/index.html#program-order-async-operations),
 [§9.7.15.16.18](https://docs.nvidia.com/cuda/archive/13.5.0/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-cp-async-mbarrier-arrive)
 and [§9.7.15.16.19](https://docs.nvidia.com/cuda/archive/13.5.0/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-test-wait-try-wait).
 
@@ -351,7 +353,7 @@ predicates, the opposite arm, a nested loop, missing IR and dropped previews, wa
 [Controls.lean](Warpdrive/Cert/Controls.lean) shows the statement itself can fail. Each mutant there reaches a
 race or a stray access from the initial state, even with every assumption: `dropped_wait`, `late_access`, `dropped_proxy_fence`,
 `dropped_load_wait`, `dropped_store_wait`, `dropped_bulk_wait`, `ownership_hole`, `narrow_scope` (issue 1227),
-`wrong_target`, `wrong_word`, `elected_commit`, `copy_not_store`, `issuer_reuse`, `store_then_load`, `older_group_open` and
+`wrong_target`, `wrong_word`, `elected_commit`, `copy_not_store`, `copy_not_proxy`, `issuer_reuse`, `store_then_load`, `older_group_open` and
 `newer_group_open`. In `issuer_reuse` an MMA role reuses its own stage with no consumer to wait for.
 `contract_discriminates` refutes the contract for a
 checker that skips the fences. `held_twice` reaches a second lap with two leases held and returned out of order, and
@@ -476,6 +478,9 @@ Each blocking item from the first review below, by number. All five are closed; 
 5. `Grant`: open for every channel at that revision; [Step 2a](#step-2a-pending-re-review) came later.
 
 Also: `test_contract_axioms` covers every control, and controls reach `retire`, both arms of a branch and a bulk wait.
+
+After the sign-off, and not re-reviewed: `Protects.fenced` holds of synchronous accesses only, and `pairRequires` covers
+copies to the async proxy ([non-bulk copies](#non-bulk-copies)). Both make `RaceFree` stronger. The checker is unchanged.
 
 ## Review record
 

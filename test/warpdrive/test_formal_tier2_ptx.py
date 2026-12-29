@@ -376,6 +376,51 @@ def test_no_entry_is_guessed(kernel, tmp_path, mutant):
     assert why in result.stderr
 
 
+# With the sign in the bits above the result, the load moves to the other stage, which the lane does not hold.
+HIGH = ["and.b32 %r30, %r30, 8192;", "add.s32 %r29, %r29, %r30;"]
+WIDE = {
+    "s16_s8": (128, ["cvt.s16.s8 %r30, %rs1;", "shr.u32 %r30, %r30, 16;"]),
+    "s32_s8": (128, ["cvt.s32.s8 %rd0, %rs1;", "mov.b64 {_, %r30}, %rd0;"]),
+    "s32_s16": (32768, ["cvt.s32.s16 %rd0, %rs1;", "mov.b64 {_, %r30}, %rd0;"]),
+    "s8_s32": (128, ["cvt.u32.u16 %r30, %rs1;", "cvt.s8.s32 %r30, %r30;", "shr.u32 %r30, %r30, 16;"]),
+    # The width of a nested block's register is not known, so the result may be anything.
+    "nested": (128, ["{", ".reg .b32 wide;", "cvt.s16.s8 wide, %rs1;", "shr.u32 %r30, wide, 16;", "}"]),
+}
+
+
+def converted(value: int, convert: list[str]):
+    return before(r"ld\.shared\.b16", f"mov.b16 %rs1, {value};", *convert, *HIGH)
+
+
+@pytest.mark.parametrize("mutant", WIDE)
+def test_signed_result_in_wider_register(kernel, tmp_path, mutant):
+    """``cvt`` extends the sign to the width of the register, not of its result (PTX ISA 9.5 §9.7.10.24)."""
+    ptx, cert = kernel("second")
+    ptx = converted(*WIDE[mutant])(ptx)
+    refuses(wdcheck(tmp_path, ptx, cert), ptx, "tiles", "ld.shared.b16", "is outside held stage 0")
+
+
+EXACT = {
+    # No sign to extend.
+    "s16_s8": (127, WIDE["s16_s8"][1]),
+    "s32_s8": (127, WIDE["s32_s8"][1]),
+    "s32_s16": (32767, WIDE["s32_s16"][1]),
+    # As wide as the result. Bit 13 of the negative values is clear once the sign is gone.
+    "s16_s8_same_width": (128, ["cvt.s16.s8 %rs1, %rs1;", "cvt.u32.u16 %r30, %rs1;", "add.s32 %r30, %r30, 128;"]),
+    "s32_s8_same_width": (128, ["cvt.s32.s8 %r30, %rs1;", "add.s32 %r30, %r30, 128;"]),
+    "s32_s16_same_width": (32768, ["cvt.s32.s16 %r30, %rs1;", "add.s32 %r30, %r30, 32768;"]),
+    # Zeros above an unsigned result.
+    "u32_u16": (32768, ["cvt.u32.u16 %rd0, %rs1;", "mov.b64 {_, %r30}, %rd0;"]),
+}
+
+
+@pytest.mark.parametrize("name", EXACT)
+def test_known_conversion(kernel, tmp_path, name):
+    ptx, cert = kernel("second")
+    result = wdcheck(tmp_path, converted(*EXACT[name])(ptx), cert)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 # Bytes 64 to 96 of the window belong to nothing.
 SPARE = "mov.b32 %r16, __dynamic_shmem__0;"
 COPIES = [

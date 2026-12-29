@@ -35,7 +35,7 @@ PATH="$PWD/../../agent_space/toolchains/lean-4.19.0-linux_aarch64/bin:$PATH" \
 | Lean | Python |
 | --- | --- |
 | `rules` | `RULES` (all four, in source order) |
-| `pairRequires s k m t` | some rule of `matching_rules(s, m, t)` has kind `k` |
+| `pairRequires s k m t` | some rule of `matching_rules(s, m, t)` has kind `k`, or `copyRule` applies. That rule has no row in `RULES`: it is about `Agent.cpAsync`, which Python does not distinguish from a generic write |
 | `required` | `required`, in `FENCE_KINDS` order |
 | `defaultAccess` | `default_access` |
 | `derived` | `derived_fences`; `Channel.smem` stands for bound `buffer=` storage |
@@ -49,7 +49,7 @@ Proved about the transcription, stated here for legal declarations. The selector
 write. The constructor rejects it as a consumer and rejects `CpAsync → Umma` before selection, even though
 the Lean selector is defined on those inputs too.
 
-- `pairRequires_smem`: a pair asks for `smem_async` exactly when a generic access is followed
+- `pairRequires_smem`: a pair asks for `smem_async` exactly when a generic access, or the write of a non-bulk copy, is followed
   by a conflicting async-proxy access that is not a UMMA write.
 - `commit_iff`: a commit fence is derived iff the producer is not external, storage is
   declared, the producer is `Threads` or `Warps`, and some consumer is `Umma`. It assumes
@@ -101,7 +101,7 @@ execution with a stale read. Of the six return edges, only the fence is shown ne
 | `Threads`/`Warps → Umma` with SMEM storage | `smem_async`, none | Selection only (`commit_iff`). [`JointGemm`](Warpdrive/JointGemm.lean) counts an MMA completion as an EMPTY participant, but nothing interprets `tcgen05.mma` reading SMEM through the async proxy, so the commit fence is not interpreted. |
 | `Umma` consumer, then a generic refill | none | Not proved and not fixable by a channel fence: the generic write comes after the async read. [guarantees.md](../../docs/warpdrive/guarantees.md#hardware-assumptions) lists this as a hardware assumption. |
 | `Tma → Umma`, including the `Umma` role of a per-role consumer | none | Not interpreted (async → async). |
-| `CpAsync → Threads`/`Warps` | none | Generic → generic. [Tier 1](CertContract.md#what-is-modeled) distinguishes these copies from ordinary stores. |
+| `CpAsync → Threads`/`Warps` | none | Generic → generic. [Tier 1](CertContract.md#non-bulk-copies) distinguishes these copies from ordinary stores. |
 | `Threads`/`Warps → Threads`/`Warps` | none | Not restated (generic → generic). |
 | External side | none for that side | Raw code fences and signals itself. |
 

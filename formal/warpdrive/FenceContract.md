@@ -17,7 +17,7 @@ and `_End._thread_arrive` at `0d725a16` (including #1227).
 | Generic read → TMA refill | Each reader fences before **release** | `explicitProxy`, X1a, including a TMA channel without `buffer=` |
 
 `Threads` and `Warps` are generic. `CpAsync` writes through the generic proxy but completes asynchronously.
-Its CTA-local readers must be generic, so it derives neither proxy fence ([publication](CertContract.md#what-is-modeled)).
+Its CTA-local readers must be generic, so it derives neither proxy fence ([publication](CertContract.md#non-bulk-copies)).
 MMA operands require bound SMEM. Mixed consumers are
 checked role by role; an MMA role does not inherit thread readers' release fences.
 Same-proxy and read/read pairs have no cross-proxy obligation. An external signal is raw;

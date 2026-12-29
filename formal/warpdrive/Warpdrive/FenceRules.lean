@@ -2,8 +2,8 @@
 (`FencePolicy`) so that a certificate can import it without the PTX model. -/
 namespace Warpdrive.FencePolicy
 
-/-- `cpAsync` is a distinct issuer, not an async proxy. The fence table has no rule for its
-copies: only generic readers are admitted, and only the noinc arrival can publish the copies. -/
+/-- `cpAsync` is a distinct issuer, not an async proxy: its copies write through the generic one, and
+only the noinc arrival can publish them. -/
 inductive Agent where
   | threads | tma | umma | cpAsync
   deriving DecidableEq
@@ -38,9 +38,13 @@ def rules : List Rule := [
   ⟨.tmem, [wr], [rd, wr, ⟨.umma, false⟩, ⟨.umma, true⟩], .tmemStore⟩,
   ⟨.tmem, [rd], [wr, ⟨.umma, true⟩], .tmemLoad⟩]
 
-/-- Some rule of `matching_rules(storage, mine, theirs)` asks for `kind`. -/
+/-- What `RULES` need not say, since `Channel` rejects such pairs: a copy is a generic write to the async proxy too. A
+fence in its lane does not wait for it to land, so nothing meets this rule (`Cert.Protects`, `Tier2.Orders`). -/
+def copyRule : Rule := ⟨.smem, [⟨.cpAsync, true⟩], [⟨.umma, false⟩, ⟨.tma, false⟩, ⟨.tma, true⟩], .smemAsync⟩
+
+/-- Some rule of `matching_rules(storage, mine, theirs)`, or `copyRule`, asks for `kind`. -/
 def pairRequires (s : Storage) (k : Kind) (m t : Access) : Bool :=
-  rules.any fun r => r.storage == s && r.mine.contains m && r.theirs.contains t && r.kind == k
+  (copyRule :: rules).any fun r => r.storage == s && r.mine.contains m && r.theirs.contains t && r.kind == k
 
 /-- `required`: the kinds some pair asks for, in `FENCE_KINDS` order. -/
 def required (s : Storage) (mine theirs : List Access) : List Kind :=

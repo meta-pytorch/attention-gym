@@ -442,9 +442,9 @@ theorem Core.orders (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (D : D
   refine .inr ⟨ord p.ordered, ei, ej, hi, hj, fun u hu v hv c' => ?_⟩
   obtain ⟨rfl, rfl⟩ := clash_unique U.does U'.does cl s1 s2 u hu v hv c'
   refine ⟨fun k rk => ?_, p.mma⟩
-  obtain ⟨f, fm, ⟨fw, h⟩, hb⟩ := p.fenced k rk
+  obtain ⟨ag, f, fm, ⟨fw, h⟩, hb⟩ := p.fenced k rk
   obtain ⟨fa, lt⟩ := h.resolve_right (by rw [F.waitSt]; simp)
-  have ag := Cert.asks_threads rk
+  simp only [Cert.Event.async, U.act, bne_eq_false_iff_eq] at ag
   have at_i : i = pos x.time ∧ ei = .step t a := by
     rcases U.image with ⟨-, -, h⟩ | ⟨q, -⟩
     · rcases U.event with ⟨h', -, -⟩ | ⟨g, h', -⟩

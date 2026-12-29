@@ -126,6 +126,10 @@ into a CpAsync ring. Order cannot pass through the copy effect to relay an earli
 requires `asyncRelay` (PTX ISA 9.5 §§8.9.1.1, 9.7.15.16.18–19). There is no support for the count-incrementing arrival
 or non-bulk group commit/wait. An outstanding covered copy at return is refused.
 
+A copy into a stage that an MMA or the TMA reads through the async proxy is never ordered: `Orders` wants the `smem_async`
+completion that `pairRequires` asks for from the copying lane, after a step of that lane, and a copy's landing is no step.
+So the semantics itself excludes the pair. It does not rely on the checker, whose `copySides` refuses such a channel.
+
 A channel that hands over SMEM and TMEM at once is judged in two parts. `ds.smem` is its rendezvous with the SMEM alone, and
 a verdict on it says nothing about `ds.tmem`, which stays uncovered.
 
@@ -201,7 +205,11 @@ A loop of unknown length may hold aligned instructions if its guard is such a fo
    with mask -1 gives every lane of the warp the same value, and nothing says which. PTX says so for the first three, and that
    `.ballot` copies each lane's predicate into its bit. `mapa.shared::cluster.u32 d, a, r` gives `a` itself, the same number, if `r` is
    the CTA's own `%cluster_ctarank`, and else an unknown function of `a` and `r`. PTX says only that `d` is the address in
-   CTA `r` that corresponds to `a`. The comparison of the tree with the text does not cover
+   CTA `r` that corresponds to `a`. A `cvt` may write a register wider than its result type. `ptxas` then extends the sign of
+   a signed result to the **declared width of the register**, and fills with zeros for any other type (§9.7.10.24, §9.4.1).
+   The decoder does the same for the signed forms it computes (`s8.s32`, `s16.s8`, `s32.s8`, `s32.s16`), with the
+   width from the entry's `.reg`. It keeps no width for a register of a nested block, so there the result is an unknown
+   function of the operand, as for every other signed `cvt`. The comparison of the tree with the text does not cover
    the lexer.
 3. **The Lean kernel** (4.19.0) and the three axioms.
 4. **The Lean compiler and runtime**, with the C compiler that builds the binary. The premises are
@@ -321,6 +329,7 @@ Each row names what the diagnostic says; the tests check the PTX line it points 
 | Warp 0 waits at barrier 0 once more, ahead of its inits: `bar.sync 0x0`, `barrier.sync.aligned 0`, `barrier.cta.sync.aligned 0` (`second` only) | the `mbarrier.init` | initializes an mbarrier after `bar.sync` |
 | The same with `bar.sync %r16` where `%r16` is 0, `bar.sync 0, 64`, `bar.sync 16` or `bar.sync 1, 5` (`second` only) | that `bar.sync` | no literal, barrier 0 with a thread count, no such barrier, or a wrong thread count |
 | `.multicast::cluster` on the copy (`second` only) | the copy | unmodeled instruction |
+| The load's address plus bit 13 of what `cvt.s16.s8` leaves above bit 15 of a `.b32` register, of the entry or of a nested block, or of what `cvt.s32.s8` or `cvt.s32.s16` leaves above bit 31 of a `.b64` one, for a negative value (`second` only) | the `ld.shared` | outside the held stage |
 
 | Change to `Gemm()` | Channel | Reason |
 | --- | --- | --- |
@@ -506,7 +515,8 @@ two-entry module. They also replace a real prefill copy with an ordinary store. 
 verifies with no relay assumption. Two producers may write disjoint halves, not overlapping bytes. Removing the
 hardware arrival, changing it to a thread arrival, moving a copy outside its stage, misaligning it or exceeding
 its source-size bound all cause refusals. [Decoder controls](../../test/warpdrive/test_formal_tier2_ptx.py)
-cover reachable and unreachable calls, function bodies, argument shadowing, ambiguous entries and copy syntax.
+cover reachable and unreachable calls, function bodies, argument shadowing, ambiguous entries, copy syntax and the width of
+`cvt` results.
 
 The value domain knows the arithmetic that CuTe uses for tcgen05 SMEM descriptors (`>> 4`, `& 0x3fc0` or a wider mask,
 `| c·2^14` and the 32-bit halves), so another encoding is refused. The one-lap fallback still applies to the old GEMM `acc` protocol.
