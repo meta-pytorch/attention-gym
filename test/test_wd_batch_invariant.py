@@ -271,7 +271,7 @@ def _op_args(family: str, name: str, dtype) -> tuple:
     out = torch.empty_like(x["v"])
     if family == "gdn":
         return {
-            "fwd_paged_v2": (*operands, pool, slots, None, cu, scale, out),
+            "fwd_paged_v3": (*operands, pool, slots, None, cu, scale, out),
             "bwd": (*operands, do, cu, False, scale),
             "bwd_with_state": (*operands, do, state, d_state, cu, scale),
         }[name]
@@ -289,7 +289,7 @@ def _op_args(family: str, name: str, dtype) -> tuple:
 OPS = [
     ("kda", "fwd_paged_v3"),
     *(("kda", name) for name in ("local_bwd", "bwd_with_state", "bwd_with_exit_cotangent")),
-    ("gdn", "fwd_paged_v2"),
+    ("gdn", "fwd_paged_v3"),
     *(("gdn", name) for name in ("bwd", "bwd_with_state")),
 ]
 

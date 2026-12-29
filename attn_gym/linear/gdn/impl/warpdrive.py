@@ -10,6 +10,7 @@ import torch
 from torch import Tensor
 
 from attn_gym._backends.autograd import apply_function
+from attn_gym.linear._delta_rule.gate import RawInputs
 from attn_gym.linear._delta_rule.replay import replay_paged_chunk_forward
 from attn_gym.linear._delta_rule.span import pack_dense_batch
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoint_op_args
@@ -231,13 +232,14 @@ def paged_chunk_forward(
     replay_state: ReplayState | None = None,
     state_checkpoints: StateCheckpoints | None = None,
     out: Tensor | None = None,
+    raw_inputs: RawInputs | None = None,
 ) -> Tensor:
     """Advance selected ``state_cache`` slots in place with the warpdrive chunk kernel,
     optionally through replay-backed decode and prefill. A validated caller-owned ``out``
     receives the output: the plain paged forward and replay's unpack store into it. The plain
     paged forward operator checks its operands; replay checks the backend before it moves state."""
     require_inference_only(
-        (q, k, value, gate, beta, state_cache, *(replay_state or ())),
+        (q, k, value, gate, beta, state_cache, *(replay_state or ()), *(raw_inputs or ())[:2]),
         "paged_chunk_gdn is inference-only; call under torch.no_grad() or torch.inference_mode()",
     )
     if not q.is_cuda:  # The operators dispatch only CUDA tensors.
@@ -263,6 +265,7 @@ def paged_chunk_forward(
             batch_invariant=batch_invariant,
             # Only caller-packed lengths can vary by more than a replay suffix (<64 tokens).
             device_plan=device_plan and cu_seqlens is not None,
+            raw_inputs=raw_inputs,
         ),
         state_checkpoints=state_checkpoints,
         out=out,
@@ -286,6 +289,7 @@ def _paged_chunk_state_forward(
     state_checkpoints: StateCheckpoints | None = None,
     out: Tensor | None = None,
     commit_boundary: bool = False,
+    raw_inputs: RawInputs | None = None,
 ) -> Tensor:
     """Advance selected state-cache slots with the paged warpdrive GDN forward, storing into
     ``out`` or a fresh compact output."""
@@ -311,6 +315,7 @@ def _paged_chunk_state_forward(
         *state_checkpoint_op_args(state_checkpoints),
         device_plan,
         commit_boundary,
+        *(raw_inputs or ()),
     )
     return output
 

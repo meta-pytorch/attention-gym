@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from attn_gym.linear._delta_rule.gate import gate_transform
 from attn_gym.linear._delta_rule.replay import copy_replay_tails
-from attn_gym.linear.gdn import chunk_gdn, paged_chunk_gdn, recurrent_gdn, recurrent_gdn_decode
+from attn_gym.linear.gdn import chunk_gdn, paged_chunk_gdn, paged_gdn_prefill, recurrent_gdn, recurrent_gdn_decode
 from attn_gym.linear.kda import (
     KernelOptions,
     active_token_mask,
@@ -53,6 +53,7 @@ KDA_OPS = [
 GDN_OPS = [
     "chunk_gdn",
     "paged_chunk_gdn",
+    "paged_gdn_prefill",
     "recurrent_gdn",
     "recurrent_gdn_decode",
 ]

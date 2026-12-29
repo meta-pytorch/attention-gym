@@ -10,7 +10,7 @@ import torch
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
-from attn_gym.linear import StateCheckpoints, paged_kda_prefill
+from attn_gym.linear import StateCheckpoints, paged_gdn_prefill, paged_kda_prefill
 from attn_gym.linear._delta_rule.warpdrive import work_tables
 from attn_gym.linear._delta_rule.warpdrive.bundles import (
     gdn_chain_forward,
@@ -162,6 +162,7 @@ def test_padded_pack_past_a_span_step(family) -> None:
     [
         ("gdn", 128, torch.float32, "plain"),
         ("gdn", 64, torch.bfloat16, "plain"),
+        ("gdn", 128, torch.float32, "raw"),
         ("gdn", 128, torch.float32, "replay"),
         ("kda", 128, torch.bfloat16, "plain"),
         ("kda", 128, torch.float32, "raw"),
@@ -201,10 +202,16 @@ def test_paged_replays(family, dim, pool_dtype, mode) -> None:
         )
         out = torch.full((TOKENS + 8, HEADS, dim), float("nan"), device="cuda", dtype=torch.bfloat16)[8:][None]
         if raw_params is not None:
-            result = paged_kda_prefill(
-                *inputs, *raw_params, pool, routes, cu_seqlens=cu, has_initial_state=resumed,
-                lower_bound=-5.0, kernel_options=options, state_checkpoints=checkpoints, out=out,
-            )  # fmt: skip
+            if family == "kda":
+                result = paged_kda_prefill(
+                    *inputs, *raw_params, pool, routes, cu_seqlens=cu, has_initial_state=resumed,
+                    lower_bound=-5.0, kernel_options=options, state_checkpoints=checkpoints, out=out,
+                )  # fmt: skip
+            else:
+                result = paged_gdn_prefill(
+                    *inputs, *raw_params, pool, routes, cu_seqlens=cu, has_initial_state=resumed,
+                    kernel_options=options, state_checkpoints=checkpoints, out=out,
+                )  # fmt: skip
         else:
             result = paged(
                 *inputs, pool, routes, cu_seqlens=cu, has_initial_state=resumed, kernel_options=options,
