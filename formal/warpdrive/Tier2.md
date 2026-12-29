@@ -5,18 +5,10 @@
 undefined step (V1) and no unordered conflict on its storage (V2), for every launch in the domain below,
 every interleaving and every trip count. No kernel has Lean of its own.
 
-**Verdict: it carries over from `Gemm()` to a GDN kernel and to both FA4 kernels, but no FA4 kernel is covered in full.**
-With zero lines of kernel-specific Lean and no refusal:
-
-| Kernel | Verified | Uncovered | Wall |
-| --- | --- | --- | --- |
-| `fa4_bwd` | 5 of 13: `k`, `v`, `lse`, `dpsum`, and the SMEM that `ds` hands over | `q`, `do`, `s`, `dp`, `dq`, `dkv[0]`, `dkv[1]`, and the TMEM of `ds` | 3.3 s |
-| `fa4_fwd` | 6 of 11: `q`, `stats` and `epi`, two slots each | `kv`, and both slots of `s` and `p_last` | 2.1 s |
-| `gdn_recompute` | 4 of 6: `k`, `tinv`, `v`, `gate` | `sched`, `ckpt` | 12.8 s |
-| `Gemm()` | 2 of 2 | | 0.5 s |
-
-Of the 19 kernels in the survey [below](#beyond-the-kernels-above), six have verified channels, 22 in all. Every result is
-conditional on the named assumptions it prints.
+**The [19-kernel survey](#beyond-the-kernels-above) verifies 30 channels in eight kernels, up from 22 in six.**
+Six are in KDA. The two new GDN results are a ring whose consumers signal in different ways and a ring whose
+consumer depends on the physical stage. None of these results claims an entire attention kernel. Read the printed
+assumptions and storage ranges for each verdict.
 
 ```sh
 cd formal/warpdrive && lake build wdcheck   # the default `lake build` does not include it
@@ -64,26 +56,30 @@ or without an offset, and no register in scope can take that name. A register ca
 name is the prefix of a range in scope with digits behind it, such as `a02` or `a7` next to `a<4>`. From any other
 address the load reads an unknown value. So does a load of type `.s8`, `.s16` or `.s32`, which may extend the sign.
 
-The module may hold one entry and nothing else that matters to it:
+The module must have one SMEM window, `.extern .shared .align 1024 .b8 __dynamic_shmem__0[];`, and a
+one-dimensional `.reqntid` for the kernel. A bundled module may have several entries. The decoder parses and reprints
+**all** of them. By default there must be exactly one. If the certificate's thread count identifies a unique entry,
+`wdcheck` can select that entry by name. It prints the name, which is also an argument of the theorem. Nothing is
+claimed of the other entries.
 
-- One `.entry`, one `.reqntid`, one SMEM window `.extern .shared .align 1024 .b8 __dynamic_shmem__0[];` and at most one
-  `.maxntid`. `.func` stands nowhere, not even as a prototype such as `.extern .func __assertfail`.
-- Ahead of the entry's body only `.version`, `.target`, `.address_size`, `.reqntid`, `.maxntid`, `.minnctapersm`,
-  `.maxnreg`, `.file` and `.pragma`, and the entry's `.param` list. A `.global`, `.const` or second `.shared` is
-  unreadable, and so is text behind the entry's body.
+Before the entries, the grammar accepts function declarations (`.extern .func` or `.func` ending in a semicolon)
+and initialized global byte arrays such as assertion strings. No function definition is accepted, even if unused.
+A call may have block-local `.param` variables for its arguments, without shadowing entry parameters, the SMEM window
+or registers. A reachable `call` is still an unmodeled instruction (V1 refusal). In `gdn_tinv` only the 32-thread helper
+calls `__assertfail`; the verdict names the 384-thread entry.
 
 ## The theorem
 
 [`wdcheck_sound`](Warpdrive/Tier2/Proof.lean):
 
 ```lean
-theorem wdcheck_sound (read : Ptx.decode text = .ok k)
+theorem wdcheck_sound (read : Ptx.decode text entry = .ok k)
     (script : S.ok k C.steady = true) (shared : C.shared.all (S.shares k) = true)
     (sane : C.sane = true) (lay : C.ok k = true)
     (closed : ∀ t < k.threads, ∀ lead, ∃ T, C.closed k t lead split T = true) :
-    ptx text = some k ∧ (∃ l, Domain C.size C.steady C.bytes C.spans l) ∧
-      Verified.Defined  k (contract ptx C.profile C.bytes C.spans) ∧
-      Verified.RaceFree k (contract ptx C.profile C.bytes C.spans)
+    ptx entry text = some k ∧ (∃ l, Domain C.size C.steady C.bytes C.spans l) ∧
+      Verified.Defined  k (contract (ptx entry) C.profile C.bytes C.spans) ∧
+      Verified.RaceFree k (contract (ptx entry) C.profile C.bytes C.spans)
 ```
 
 `#print axioms`: `[propext, Classical.choice, Quot.sound]`. There is no `sorry` and no `native_decide`.
@@ -97,15 +93,38 @@ conclusion of this theorem for the text it read.
 | The search finds the script, the plan's tables and the lane states. It is untrusted. | [Search](Warpdrive/Tier2/Search.lean) |
 | Every reachable machine state has each lane in its table and a Tier 1 execution behind the whole CTA. | [Core](Warpdrive/Tier2/Core.lean), [Inv](Warpdrive/Tier2/Inv.lean), [Proof](Warpdrive/Tier2/Proof.lean) |
 | No accepted step is a fault (V1). | `step_safe` in [Lane](Warpdrive/Tier2/Lane.lean), `Script.sound` in [Warp](Warpdrive/Tier2/Warp.lean) |
-| Tier 1 order becomes PTX order; `certContract` orders the conflicts. Two producer lanes never store the same bytes, and one lane's stores are in program order. A one-lap channel may skip the completion before its return, so its case shows that only accesses of one epoch conflict and orders them by the lemmas behind that theorem (`Cert.inv`, `Cert.linked`, `Cert.opposite`) directly. | [Race](Warpdrive/Tier2/Race.lean) |
+| Tier 1 order becomes PTX order; `certContract` orders the conflicts. No two producer lanes own the same word; ordinary stores by one lane are ordered, whereas its copies must be disjoint within each lease. A one-lap channel may skip the completion before its return, so its case shows that only accesses of one epoch conflict and orders them by the lemmas behind that theorem (`Cert.inv`, `Cert.linked`, `Cert.opposite`) directly. | [Race](Warpdrive/Tier2/Race.lean) |
 | Tier 1's waits for bulk-store groups are waits in the PTX run that cover the same stores. | `Grouped.next` in [Groups](Warpdrive/Tier2/Groups.lean) |
 | Cell-level conflicts give `Verified.RaceFree`. | `raceFree_of_cells` in [Bridge](Warpdrive/Tier2/Bridge.lean) |
 
-**Channels it can check.** A ring in one CTA, each side one role that joins every epoch. The producer is a TMA warp, a
-tcgen05 warp, or a crew of threads that store into the stage they hold. The consumer is a tcgen05 warp or a crew of threads.
-Several copies may fill one stage, each with its own part. The lanes of a crew signal each for itself, or one
-[elected lane](#one-signal-per-warp) signals for its warp. The consumer may copy its stage out to global memory by
-[bulk stores](#bulk-store-groups).
+**Channels it can check.** Each side of a single-CTA ring may have several roles, each joining every epoch.
+[Crews](Warpdrive/Tier2/Crews.lean) matches each role to a distinct range of lanes and its Tier 1 seat. The programmed
+arrival count is the **sum** of their credits: one per thread for Threads and CpAsync, one per warp for Warps and
+one per elected engine issuer for UMMA or TMA. The producer has one mechanism; a TMA or UMMA producer is a single
+warp. TMA also owes the bytes of its fill, possibly in several copies. Consumer roles may mix Threads, Warps and UMMA.
+For example, the EMPTY words of `gdn_bprop_summary.dout` count 128 thread arrivals plus one UMMA commit.
+[Ring](Warpdrive/Tier2/Ring.lean) counts a delayed signal as issued before it arrives, but grants the stage only
+on the **actual phase advance**. Joining the same side gives no order between two roles' accesses. Every PTX
+access to a covered stage must fit its role: only the producer writes, only the consumer reads, and the checker
+rejects overlapping producers even across roles. Tier 1 alone is not a byte-disjointness proof.
+
+For simple SMEM handoffs with one effect per side, the exporter can also check each physical stage as a depth-one
+ring. This handles overlapping leases or rotating roles when each stage has the same participants every lap (the
+stride divides the depth). Each part has its own checked view, barrier pair and byte ranges; **every** part must
+pass on the complete PTX for a single verified verdict. The verdict is the conjunction of the listed claims, not a
+proof that the exporter chose the intended partition. The exporter also looks for raw SMEM allocations ahead of
+`begin_roles` in the captured IR. As with other proposed offsets, check the printed ranges.
+
+### Non-bulk copies
+
+`cp.async.ca.shared.global` writes 4, 8 or 16 naturally aligned bytes in SMEM; `.cg` writes 16. A source size must not
+exceed the copy size. A shorter or ignored source still writes the whole destination, with zero padding. Global
+source addresses and data are outside the claim. The write is an asynchronous **generic-proxy** effect, not a
+`st.shared`. A lane's `cp.async.mbarrier.arrive.noinc` contributes one credit after that lane's earlier copies land.
+Only those copies get the completion edge. It does not publish ordinary stores; the checker rejects a generic store
+into a CpAsync ring. Order cannot pass through the copy effect to relay an earlier acquire. A separate relay edge
+requires `asyncRelay` (PTX ISA 9.5 §§8.9.1.1, 9.7.15.16.18–19). There is no support for the count-incrementing arrival
+or non-bulk group commit/wait. An outstanding covered copy at return is refused.
 
 A channel that hands over SMEM and TMEM at once is judged in two parts. `ds.smem` is its rendezvous with the SMEM alone, and
 a verdict on it says nothing about `ds.tmem`, which stays uncovered.
@@ -152,17 +171,17 @@ Beside barrier misuse and accesses outside the window:
 - **Part of a warp at `bar.warp.sync`.** It "is undefined if the executing thread is not in the membermask" (§9.7.15.2). The
   check knows the lanes of a whole warp only, so any mask but a literal whose value is -1 is undefined to reach.
 - **Barriers of the CTA.** They are `bar.sync` and `barrier.sync`, with or without `.cta` and, for `barrier`, `.aligned`. The
-  barrier counts by its value: `0x0` is barrier 0, where all lanes of the CTA wait. A register, a number above 15, barrier 0 with
-  a thread count, and a thread count that is no literal multiple of 32 are undefined to reach.
+  barrier counts by its value: `0x0` is barrier 0, where all lanes of the CTA wait. With a register ID the checker requires a
+  literal positive thread count divisible by 32 and proves the ID is in 1..15 at each visit. Unknown IDs, numbers above
+  15, barrier 0 with a thread count, and dynamic thread counts are undefined to reach.
 - **Size of a bulk copy.** The size operand of `cp.async.bulk` and `cp.reduce.async.bulk` must be a multiple of 16
   (§9.7.10.28.4.1 and .2). This holds for every copy a lane runs, whichever channel it belongs to.
 - **Natural alignment.** An `ld.shared` or `st.shared` of `n` bytes needs an address that `n` divides, and an
   mbarrier one that 8 divides.
-- **MMA operands in row 0.** One MMA reads 32 bytes along K of each 128-byte row, from 1 KiB swizzle atoms
-  ([GemmOperand.md](GemmOperand.md)). Its operand must start at most 96 bytes into an atom. From any later start its
-  rows would spill into the atom after the extent, which the check counts from the atom's first byte. If the
-  instruction descriptor makes an operand MN-major, both must start with their atom. The descriptor may be a literal or a
-  register whose value the check derives, such as one set by `mov.b32`. This takes 128-byte swizzle.
+- **MMA operands in row 0.** For 128-byte rows a K-major operand's 32-byte K slice must start at most 96 bytes
+  into the first 1 KiB swizzle atom ([GemmOperand.md](GemmOperand.md)). An MN-major operand or one with 32-byte
+  rows must start at the beginning of its atom. Instruction descriptor bits 15 and 16 select MN-major for A and B
+  separately. The footprint is counted from the beginning of the first atom.
 - **Barrier words in a stage.** `mbarrier.init` writes the 8 bytes at its address. Those bytes, and the operand of
   every other barrier instruction, must miss each stage the channel covers.
 
@@ -177,7 +196,7 @@ A loop of unknown length may hold aligned instructions if its guard is such a fo
 2. **The decoder**, [Ptx.lean](Warpdrive/Tier2/Ptx.lean). An instruction it does not model is undefined to reach.
    It also finds the branches that decide about aligned instructions, and rejects code from which no path returns.
    Lanes that part at any other branch are taken to rejoin before the next aligned instruction, as they do
-   after an `elect.sync` block; PTX does not promise where. `shfl.sync.idx.b32 d, a, 0, 31, -1` is lane 0's broadcast to its
+   after an `elect.sync` block; PTX does not promise where. `shfl.sync.idx.b32 d, a, 0, 31, -1` (also clamp 0) is lane 0's broadcast to its
    warp; the other `shfl.sync` forms it knows give an arbitrary value. `vote.sync` in its `.all`, `.any`, `.uni` and `.ballot` forms
    with mask -1 gives every lane of the warp the same value, and nothing says which. PTX says so for the first three, and that
    `.ballot` copies each lane's predicate into its bit. `mapa.shared::cluster.u32 d, a, r` gives `a` itself, the same number, if `r` is
@@ -194,8 +213,10 @@ A loop of unknown length may hold aligned instructions if its guard is such a fo
    Nothing compares the bytes with the copy's tensor map, or an extent with the M, N and K of the MMA's instruction
    descriptor. The major-ness comes from the instruction descriptor if the check can derive its value. If it cannot and an
    operand starts inside an atom, the MMA is taken to have no MN-major operand, and the verdict prints that as a premise
-   of its own (`Profile.kMajor`). `Gemm()` needs this: it picks the descriptor by two flags among its parameters. Nothing
-   reads the swizzle mode from the operand descriptors; it is taken to be 128 bytes.
+   of its own (`Profile.kMajor`). Both alternatives of GEMM's descriptor select K-major operands; the checker now
+   tracks both values. The **swizzle is a premise**, not proved from size or decoded from the high descriptor bits.
+   For each operand with a span below 1 KiB, the premise specifies 32-byte rows (256-byte atoms); otherwise it specifies
+   128-byte rows (1 KiB atoms). A verdict prints the assumed layout for each operand.
 6. **The launch domain:** a 1 KiB-aligned SMEM window in the first 256 KiB; lanes numbered so that a lane's warp is
    `%tid.x / 32` and its `%laneid` is `%tid.x % 32`, which PTX does not promise; an `elect.sync` that always picks
    the same lane of a warp; and parameters and `%ctaid` that read the same in every lane.
@@ -206,9 +227,10 @@ Some instructions have no effect in the semantics:
 | Instructions | Why they may be ignored |
 | --- | --- |
 | `membar`, `fence.acq_rel`, `fence.sc`, `fence.mbarrier_init`, other `fence.proxy` forms | They only add order. Without them the check sees more races, never fewer. |
-| `bar.sync` and `barrier.sync` on barriers 1 to 15, given as a literal | They only make lanes wait and add order. Nobody waits there, so lanes interleave more freely than on the GPU. A rendezvous that hangs is a liveness failure, which is [not claimed](#not-claimed). Barrier 0 is modeled, and every other form is [undefined](#what-counts-as-undefined-v1), as is a `bar.warp.sync` with a mask other than -1. |
+| `bar.sync` and `barrier.sync` on barriers 1 to 15, literal or proved in range | They only make lanes wait and add order. Nobody waits there, so lanes interleave more freely than on the GPU. A rendezvous that hangs is a liveness failure, which is [not claimed](#not-claimed). Barrier 0 is modeled, and every other form is [undefined](#what-counts-as-undefined-v1), as is a `bar.warp.sync` with a mask other than -1. |
 | `setmaxnreg.dec`, `setmaxnreg.inc` | They move registers between warps. That no live register is given up is up to the compiler; `wdcheck` does not check it. `setmaxnreg.try_inc` writes a predicate and is refused. |
 | `tcgen05.relinquish_alloc_permit`, `tcgen05.dealloc` | They concern the TMEM allocation's lifetime, which is [not claimed](#not-claimed). |
+| `st.param` | It writes a call argument, not SMEM. Reaching the call itself is a fault. |
 | `st.global`, `tensormap.replace` on a descriptor in global memory | Global memory is not claimed. |
 | `griddepcontrol` | It orders grids, and one launch is claimed. |
 
@@ -230,12 +252,12 @@ Verdicts name these when they use them:
 | `mmaReuse` | An MMA's SMEM operand reads are done when its commit signals. |
 | `freshParity` | A parity-1 wait on a barrier with no completed phase is defined and passes. |
 | `uniformWait` | The guard of a `bra.uni` is uniform. |
-| `steadyLoads` | The lanes of a warp that run the same load from the same address after the same turns read the same value, in global memory and in SMEM. It holds if nobody writes the kernel's work schedule while it runs. The caller must allow it (`steady_loads=True`), and a verdict uses it only if the script needs it. In `gdn_recompute` it also stands for the uncovered `sched` channel: the compute lanes load the next row from its stage (L3568) and loop on it. |
+| `steadyLoads` | The lanes of a warp that run the same load from the same address after the same turns read the same value, in global memory and in SMEM. It holds if nobody writes the kernel's work schedule while it runs. The caller must allow it (`steady_loads=True`), and a verdict uses it only if the script needs it. In `gdn_recompute` it also stands for the refused `sched` channel: the compute lanes load the next row from its stage (L3568) and loop on it. |
 
 ## Results
 
 PTX from CuTeDSL 4.8.1 for `sm_100a`, compiled offline. The verdicts and instruction counts use the rebased kernels.
-Timings here and in the survey below are historical (before the rebase): median of five runs on a 144-core Neoverse-V2 host, with
+Timings in this detail table only are historical (before the rebase): median of five runs on a 144-core Neoverse-V2 host, with
 process start and decoding. The channels run in parallel, and so do each channel's lanes, in 32 tasks.
 
 | Module | Verdict | Assumes | Wall | CPU |
@@ -254,14 +276,11 @@ process start and decoding. The channels run in parallel, and so do each channel
 | `gdn_recompute`, 2,975 instructions, 256 lanes | `k`, `tinv` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait`, `steadyLoads` | 1.5 s each | 353 s for all |
 | | `v` verified | `freshParity`, `uniformWait`, `steadyLoads` | 8.6 s | |
 | | `gate` verified | `freshParity`, `uniformWait`, `steadyLoads` | 9.9 s | |
-| | `sched`, `ckpt` uncovered | | | |
+| | `sched` refused, `ckpt` uncovered | | | |
 
-The whole run takes 3.3 s for `fa4_bwd`, 2.1 s and up to 2.2 GB for `fa4_fwd`, and 12.8 s and up to 4.5 GB for
-`gdn_recompute`.
-
-`v` goes from the TMA to 128 compute lanes, and `gate` from 32 lanes that store it to the same 128. Why the last two
-stay uncovered: `sched` has two compute roles on its consumer side, and all 32 lanes of the load warp write it, each the same
-word, which V2 counts as a race. The compute lanes write `ckpt` in two layouts, zeros at L293 and the state at L1032, in
+`v` goes from the TMA to 128 compute lanes, and `gate` from 32 lanes that store it to the same 128. The joined
+`sched` ring is now checked: lanes of the load warp write the same word at offset 288, which V2 counts as a race.
+The compute lanes write `ckpt` in two layouts, zeros at L293 and the state at L1032, in
 different epochs. The check gives each byte one lane for all epochs, so it cannot say that the two never meet. Its signals and its
 bulk-store group are of the kinds that pass elsewhere.
 
@@ -272,7 +291,7 @@ bulk-store group are of the kinds that pass elsewhere.
 | `q`, `s` (bwd), `kv` (fwd) | A lane holds two stages, or drops one without a signal. The lane state has one held stage. |
 | `dp`, `dq`, `dkv[0]`, `dkv[1]`, `ds.tmem` (bwd) | They hand over TMEM. It is one cell here, and lanes that are not elected read it. |
 | `do` (bwd) | Its stages share bytes with `dVepi`, which the channel does not hand over. |
-| `s[0]`, `s[1]` (fwd) | The consumer is not one role that joins every epoch. |
+| `s[0]`, `s[1]` (fwd) | TMEM is one cell here; the channel has two stages. |
 | `p_last[0]`, `p_last[1]` (fwd) | The certificate names no storage. |
 
 **GEMM's two drains.** A fresh compile now has a `tcgen05.wait::ld` before the epilogue releases `acc`
@@ -409,7 +428,7 @@ operands and guards from a tree and check that the comparison with the text noti
 | `__dynamic_shmem__0` as a register of the entry | the entry may declare only ranges |
 | `__dynamic_shmem__0` as a `.shared` variable of the entry, or `%laneid` behind a label, where no lane passes | cannot read the line |
 | `__dynamic_shmem__0` as a parameter | takes the name of the SMEM window |
-| A second `.reqntid`, `.maxntid`, `.extern .shared` or `.entry` | expected one |
+| A second `.reqntid`, `.maxntid`, `.extern .shared` or ambiguous `.entry` | expected one |
 | The checked body given to a `.visible .func` or `.weak .func`, behind an entry whose one-line body races or stores out of bounds | functions are not modeled |
 | A one-line body, or a line with a brace, ahead of the entry's `{` | a brace ahead of the entry's body |
 | A second window written `.extern\f.shared` | expected one |
@@ -439,32 +458,55 @@ A missing `tcgen05` thread-sync fence is a fault here (V1), where PTX only leave
 Other GEMM configurations, with no change to Lean: `ab_stages=2` and `ab_stages=4, tile_n=64` verify in full.
 With `acc_stages=2`, `ab` verifies and `acc` is uncovered, because TMEM is one cell.
 
-The 19 kernels in `test_formal_cert.py`, with `steady_loads=True`. All but `gdn_tinv` decode. Totals: 22 channels verified, 29
-refused and 135 uncovered. The same 22 verify as before the rebase; `kda_summary.kr` moved from uncovered to refused. The FA4 and MLA kernels need `flash_attn` to build.
+All 19 configurations in [test_formal_cert.py](../../test/warpdrive/test_formal_cert.py) now decode. The survey
+compiled each offline for `sm_100a` and exported it with `steady_loads=True`. FA4 and MLA need `flash_attn`.
+Before is the verified count at `982c6ee8`; there was no verdict on the unreadable module. Wall time is one CPU
+run of the executable per module, including process startup and decoding but not PTX capture or export. The
+sum of the times rounded to hundredths is 130.89 s. A refusal means the checker did not find a proof, not that
+the kernel is wrong. As before, separate slots and SMEM/TMEM verdicts count separately.
 
-| Kernel | Verified | Refused | Uncovered | Wall | What stops the rest |
-| --- | --- | --- | --- | --- | --- |
-| `gemm` | 2: `ab`, `acc` | 0 | 0 | 0.5 s | |
-| `fa4_fwd` | 6: `q`, `stats`, `epi`, two slots each | 0 | 5 | 2.0 s | [Above](#results). |
-| `fa4_bwd` | 5: `k`, `v`, `lse`, `dpsum`, `ds.smem` | 0 | 8 | 3.3 s | [Above](#results). |
-| `gdn_recompute` | 4: `k`, `tinv`, `v`, `gate` | 0 | 2 | 12.6 s | [Above](#results). |
-| `gdn_summary` | 3: `k`, `tinv`, `v` | 2 | 1 | 3.5 s | The MMAs of its loop do not follow the certified role on some abstract path. |
-| `gdn_bprop_summary` | 2: `tinv`, `a_tile` | 6 | 3 | 3.5 s | Phases that depend on how two loop counts relate; threads that write the TMEM they hand over. |
-| `gdn_bprop` | 0 | 3 | 13 | 4.6 s | Sides of more than one role; no named storage; operands that start inside a swizzle atom under a computed descriptor. |
-| `gdn_prefill` | 0 | 1 | 15 | 6.6 s | Raw code drives an end of eight rings. Non-bulk `CpAsync` (`beta`) is Tier 1 only; `v` is refused at a wait whose SMEM address cannot be derived. |
-| `kda_bprop` | 0 | 5 | 14 | 4.7 s | Sides of more than one role; no named storage; ring cursors computed as a loaded count mod the depth. |
-| `kda_bprop_summary` | 0 | 6 | 3 | 1.8 s | Operands that start inside a swizzle atom, and may be MN-major. |
-| `kda_prefill` | 0 | 2 | 8 | 0.8 s | Sides of more than one role; a branch on which the lanes of a warp are not shown to agree. |
-| `kda_prep_prefill` | 0 | 2 | 3 | 0.7 s | Too many states. |
-| `kda_recompute` | 0 | 1 | 7 | 2.9 s | Sides of more than one role; barrier pointers handed out; too many states. |
-| `kda_summary` | 0 | 1 | 6 | 4.0 s | `kr`: cannot show that a branch deciding an aligned instruction is warp-uniform. Other sides have several roles. |
-| `fa4_fwd_clc_pair`, `fa4_bwd_2cta`, `sparse_mla` | 0 | 0 | 42 | 0.6 s or less | Clusters. The semantics has one CTA. |
-| `pgemm_clc_pair` | 0 | 0 | 5 | 0.1 s | Clusters. |
-| `gdn_tinv` | | | | | Unreadable: a `.func` prototype, `__assertfail`. |
+| Kernel | Before | Verified now | Refused | Uncovered | Wall |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `gemm` | 2 | 2: `ab`, `acc` | 0 | 0 | 0.80 s |
+| `pgemm_clc_pair` | 0 | 0 | 0 | 5 | 0.10 s |
+| `fa4_fwd` | 6 | 6: `q`, `stats`, `epi`, two slots each | 0 | 5 | 2.15 s |
+| `fa4_fwd_clc_pair` | 0 | 0 | 0 | 14 | 0.45 s |
+| `fa4_bwd` | 5 | 5: `k`, `v`, `lse`, `dpsum`, `ds.smem` | 0 | 8 | 3.39 s |
+| `fa4_bwd_2cta` | 0 | 0 | 0 | 14 | 0.18 s |
+| `sparse_mla` | 0 | 0 | 0 | 14 | 0.66 s |
+| `gdn_bprop` | 0 | 0 | 11 | 5 | 35.56 s |
+| `gdn_bprop_summary` | 2 | **3**: `dout`, `tinv`, `a_tile` | 7 | 1 | 3.88 s |
+| `gdn_prefill` | 0 | 0 | 4 | 12 | 18.00 s |
+| `gdn_recompute` | 4 | 4: `k`, `tinv`, `v`, `gate` | 1 | 1 | 10.81 s |
+| `gdn_summary` | 3 | 3: `k`, `tinv`, `v` | 3 | 0 | 3.16 s |
+| `gdn_tinv` | unreadable | **1**: `gate` (all eight stages) | 1 | 2 | 20.79 s |
+| `kda_bprop` | 0 | 0 | 11 | 8 | 7.45 s |
+| `kda_bprop_summary` | 0 | **6**: `beta`, `dscale`, `kk`, `qk`, `tinv`, `a` | 3 | 0 | 13.14 s |
+| `kda_prefill` | 0 | 0 | 3 | 7 | 5.30 s |
+| `kda_prep_prefill` | 0 | 0 | 4 | 1 | 0.86 s |
+| `kda_recompute` | 0 | 0 | 2 | 6 | 3.36 s |
+| `kda_summary` | 0 | 0 | 6 | 1 | 0.85 s |
+| **Total** | **22** | **30** | **56** | **104** | **130.89 s** |
 
-A refusal here says that the checker found no proof, not that the kernel is wrong. Channels that signal once per warp are judged
-now, so some that were uncovered before count as refused. The largest next steps are rings with several roles on a side, a lane
-that holds two stages, and TMEM as more than one cell.
+`kda_bprop_summary.kk` has two Warps consumers and an UMMA consumer. Its module uses both 128-byte and 32-byte
+swizzle. In addition to the shorter atom, the checker needs to track an unknown value masked to a single bit
+as two alternatives, and to preserve the correlation between the guard and the offsets in a bounded loop.
+
+`gdn_prefill.beta` is **exported, not verified**. The three one-stage claims locate the FULL words at 147632,
+147640 and 147648 after the two leading raw allocations. The producer uses register source sizes and a non-bulk
+arrival. The whole-program walk refuses an MMA at L16232 in another warp: the conservative footprint can hit a
+barrier or leave the window. A successful check of the producer alone would not suffice. In `gdn_bprop` an
+unbounded signed counter feeds the barrier address at L23517; no bound on its value is assumed. In `gdn_tinv`
+`k` has variable fill sizes rather than the checker's fixed list of pieces. Cluster configurations remain outside
+the single-CTA model.
+
+[Joined-ring controls](../../test/warpdrive/test_formal_tier2_join.py) change a 129-credit init to 128 or 130,
+drop the thread role's release, add a consumer store, misaddress a KDA operand, and break a stage's init in the
+two-entry module. They also replace a real prefill copy with an ordinary store. The compiled `CopyStage` control
+verifies with no relay assumption. Two producers may write disjoint halves, not overlapping bytes. Removing the
+hardware arrival, changing it to a thread arrival, moving a copy outside its stage, misaligning it or exceeding
+its source-size bound all cause refusals. [Decoder controls](../../test/warpdrive/test_formal_tier2_ptx.py)
+cover reachable and unreachable calls, function bodies, argument shadowing, ambiguous entries and copy syntax.
 
 The value domain knows the arithmetic that CuTe uses for tcgen05 SMEM descriptors (`>> 4`, `& 0x3fc0` or a wider mask,
 `| c·2^14` and the 32-bit halves), so another encoding is refused. The one-lap fallback still applies to the old GEMM `acc` protocol.

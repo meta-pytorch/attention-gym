@@ -20,9 +20,9 @@ def items {α : Type} (j : Json) (k : String) (f : Json → Except String α) : 
   (← field (α := List Json) j k).mapM f
 
 def agent : String → Except String Agent
-  | "threads" => .ok .threads | "tma" => .ok .tma | "umma" => .ok .umma | s => .error s!"agent {s}"
+  | "cpAsync" => .ok .cpAsync | "threads" => .ok .threads | "tma" => .ok .tma | "umma" => .ok .umma | s => .error s!"agent {s}"
 def mech : String → Except String Mech
-  | "threads" => .ok .threads | "warps" => .ok .warps | "tma" => .ok .tma | "umma" => .ok .umma | s => .error s!"mechanism {s}"
+  | "cpasync" => .ok .cpasync | "threads" => .ok .threads | "warps" => .ok .warps | "tma" => .ok .tma | "umma" => .ok .umma | s => .error s!"mechanism {s}"
 def side : String → Except String Side
   | "producer" => .ok .producer | "consumer" => .ok .consumer | s => .error s!"side {s}"
 
@@ -78,12 +78,11 @@ structure Channel where
 
 def channel (size : Nat) (j : Json) : Except String Channel := do
   let V ← view (← j.getObjVal? "view")
-  let crew (s : String) : Except String Crew := do
-    let c ← j.getObjVal? s
+  let crew (c : Json) : Except String Crew := do
     return ⟨← field c "role", ← field c "first", ← field c "lanes", ← mech (← field c "mech")⟩
-  let p ← crew "producer"
-  let c ← crew "consumer"
-  let V := refine V ([p, c].filterMap fun c => if c.elected then some c.role else none)
+  let p ← items j "producer" crew
+  let c ← items j "consumer" crew
+  let V := refine V ((p ++ c).filterMap fun c => if c.elected then some c.role else none)
   return { name := ← field j "name", fresh := ← field j "fresh", tx := ← field j "tx", plan := {
     view := V, policy := { V.policy with waitSt := false }, size
     full := ← field j "full", empty := ← field j "empty", bufs := ← field j "bufs", tmem := ← field j "tmem"
@@ -130,17 +129,17 @@ def at_ (k : Program) (pc : Nat) : String :=
   | none => "end of program"
 
 /-- A channel of the program in `text` with a proof of what its verdict claims. -/
-structure Accepted (text : String) (k : Program) where
+structure Accepted (text : String) (entry : Option String) (k : Program) where
   plan : Plan
   states : Nat
-  claim : Tier2.ptx text = some k ∧ (∃ l, Domain plan.size plan.steady plan.bytes plan.spans l) ∧
-    Verified.Defined k (contract Tier2.ptx plan.profile plan.bytes plan.spans) ∧
-    Verified.RaceFree k (contract Tier2.ptx plan.profile plan.bytes plan.spans)
+  claim : Tier2.ptx entry text = some k ∧ (∃ l, Domain plan.size plan.steady plan.bytes plan.spans l) ∧
+    Verified.Defined k (contract (Tier2.ptx entry) plan.profile plan.bytes plan.spans) ∧
+    Verified.RaceFree k (contract (Tier2.ptx entry) plan.profile plan.bytes plan.spans)
 
-def judge {text : String} {k : Program} (read : Ptx.decode text = .ok k) (bufs : Search.Buffers) (T : Search.Ties)
+def judge {text : String} {entry : Option String} {k : Program} (read : Ptx.decode text entry = .ok k) (bufs : Search.Buffers) (T : Search.Ties)
     (S : Search.Sites) (shared : List Nat)
     (script : Except (Nat × String) (Script × Bool)) (fresh : Search.Fresh) (c : Channel) :
-    Except (String × List String) (Accepted text k) :=
+    Except (String × List String) (Accepted text entry k) :=
   let refused (why : List String) := .error ("refused", why)
   if !(c.plan.view.check c.plan.policy) then
     refused ((c.plan.view.explain c.plan.policy).map ("the certificate itself fails: " ++ ·)) else
@@ -152,7 +151,7 @@ def judge {text : String} {k : Program} (read : Ptx.decode text = .ok k) (bufs :
   match attempt bufs T S steady shared k fresh c with
   | .error (pc, t, why) =>
     if why == Search.layouts then
-      let mech := if c.plan.producer.mech == .warps then "Warps" else "Threads"
+      let mech := if c.plan.producer.any (·.mech == .warps) then "Warps" else "Threads"
       .error ("uncovered", [s!"its producer side signals through {mech}, and {why}", at_ k pc])
     else refused [at_ k pc, s!"lane {t}: {why}"]
   | .ok f =>
@@ -170,7 +169,7 @@ def coverage (C : Plan) : List String :=
     "covers " ++ if C.tmem then "the TMEM allocation" else
       s!"SMEM bytes {list (C.profile.cover.smem.map fun (a, n) => s!"[{a}, {a + n})")}, in {C.depth} stages"]
 
-def Accepted.report {text k} (A : Accepted text k) : List String :=
+def Accepted.report {text entry k} (A : Accepted text entry k) : List String :=
   let C := A.plan
   let line pc := (k.source[pc]?.getD (0, "")).1
   s!"assumes {if (assumptions C).isEmpty then "nothing beyond the PTX fragment" else ", ".intercalate (assumptions C)}" ::
@@ -179,7 +178,8 @@ def Accepted.report {text k} (A : Accepted text k) : List String :=
     C.bytes.map (fun (pc, n) => s!"premise: the copy at line {line pc} moves {n} bytes") ++
     C.spans.map (fun (pc, m, n) =>
       s!"premise: the MMA at line {line pc} reads at most {m} and {n} bytes of its operands, " ++
-        "with 128-byte swizzle") ++
+        if atom m = atom n then s!"with {atom m / 8}-byte swizzle"
+        else s!"with {atom m / 8}- and {atom n / 8}-byte swizzle respectively") ++
     C.kMajor.map (fun pc =>
       s!"premise: the MMA at line {line pc} has no MN-major operand; " ++
         "its instruction descriptor is computed, and not known here") ++
@@ -203,7 +203,7 @@ def inventory (k : Program) : List String :=
 
 structure Input where
   bufs : List (Nat × Nat × Nat)
-  channels : List Channel
+  channels : List (String × List Channel)
   uncovered : List (String × String)
   /-- The kernel's author says that nobody writes what its guards load (`Launch.steady`). -/
   steady : Bool
@@ -214,34 +214,59 @@ def input (source : String) : Except String Input := do
   let bufs ← items j "buffers" fun b => do
     let [o, n, d] ← fromJson? (α := List Nat) b | .error "a buffer is [offset, stage bytes, stages]"
     return (o, n, d)
-  return { bufs, channels := ← items j "channels" (channel (← field j "size")), uncovered, steady := ← field j "steadyLoads" }
+  let read := channel (← field j "size")
+  let channels ← items j "channels" fun c => do
+    let parts ← match c.getObjVal? "parts" with
+      | .ok _ => items c "parts" read
+      | .error _ => pure [← read c]
+    if parts.isEmpty then throw "a channel has no parts"
+    return (← field (α := String) c "name", parts)
+  return { bufs, channels, uncovered, steady := ← field j "steadyLoads" }
 
 /-- Read it all again. On its own, or the compiler would reuse what `main` has read. -/
-@[noinline] def fresh (text source : String) (i : Nat) : Search.Fresh := fun _ => do
-  let k ← Ptx.decode text
-  let some c := (← input source).channels[i]? | .error "no channel"
+@[noinline] def fresh (text source : String) (entry : Option String) (i j : Nat) : Search.Fresh := fun _ => do
+  let k ← Ptx.decode text entry
+  let some (_, cs) := (← input source).channels[i]? | .error "no channel"
+  let some c := cs[j]? | .error "no part"
   return (k, c.plan)
+
+/-- A bundled launch can include other kernels. Select by the certificate's CTA size only
+when that determines a unique entry, and report its exact name. Otherwise keep the decoder's
+single-entry check and diagnostic. -/
+def selectEntry (text source : String) : Option String := do
+  let threads : Nat ← ((Json.parse source).bind (field · "threads")).toOption
+  let entries ← (Ptx.entries text).toOption
+  guard (entries.length > 1)
+  let [(name, _)] := entries.filter (·.2 == threads) | none
+  return name
 
 def main (args : List String) : IO UInt32 := do
   let [ptx, cert] := args | IO.eprintln "usage: wdcheck KERNEL.ptx KERNEL.cert.json"; return 2
   let text ← IO.FS.readFile ptx
   let source ← IO.FS.readFile cert
-  match read : Ptx.decode text, input source with
+  let entry := selectEntry text source
+  match read : Ptx.decode text entry, input source with
   | .error e, _ => IO.eprintln s!"{ptx}: {e}"; return 2
   | _, .error e => IO.eprintln s!"{cert}: {e}"; return 2
   | .ok k, .ok { bufs, channels, uncovered, steady } =>
+    if let some name := entry then IO.println s!"selected .entry {name} (other entries are not checked)"
     let size := k.code.countP fun i => i != .meet && i != .disperse
     IO.println s!"{size} instructions, {k.threads} lanes: {", ".intercalate (inventory k)}"
     let ties := Search.ties k.code (Search.live k.code (Search.needs fun _ => true) Search.exact)
     let script := together k steady
     let shared := script.toOption.elim [] fun S => (List.range k.code.size).filter (S.1.shares k)
     let sites := Search.sites k ties shared
-    let tasks ← channels.mapIdxM fun i c => IO.asTask do
+    let tasks ← channels.mapIdxM fun i (name, parts) => IO.asTask do
       let start ← IO.monoMsNow
-      let (verdict, out) := match judge read bufs ties sites shared script (fresh text source i) c with
-        | .ok A => ("verified", A.report)
+      -- For a projected ring we claim only the conjunction of the reported covers.
+      -- Each physical stage has a separate proof for the entire program.
+      let checks := parts.mapIdx fun j c => Task.spawn fun _ =>
+        judge read bufs ties sites shared script (fresh text source entry i j) c
+      -- Join every task, including when an earlier part failed.
+      let (verdict, out) := match (checks.map (·.get)).mapM id with
+        | .ok accepted => ("verified", (accepted.flatMap Accepted.report).eraseDups)
         | .error e => e
-      return (verdict, s!"{c.name}: {verdict}" :: out.map ("  " ++ ·) ++ [s!"  {(← IO.monoMsNow) - start} ms"])
+      return (verdict, s!"{name}: {verdict}" :: out.map ("  " ++ ·) ++ [s!"  {(← IO.monoMsNow) - start} ms"])
     let mut verdicts := uncovered.map fun _ => "uncovered"
     for t in tasks do
       let (verdict, out) ← IO.ofExcept t.get

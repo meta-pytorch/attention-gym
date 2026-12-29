@@ -434,7 +434,7 @@ theorem Follows.local {t : Nat} {i : Instr} {q q' : Lane} (F : S.Follows k l t q
   | timeout =>
     exact F.advance ok code (by simp) rfl rfl (.head _) fun H =>
       H.kill (fun r n => by simp at n; simp [Lane.put, n]) rfl rfl
-  | nop | after | before | goto | fall =>
+  | nop | named | after | before | goto | fall =>
     exact F.advance ok code (by simp) rfl rfl (by simp [Instr.successors])
       fun H => ⟨H.env, H.reads⟩
   | jump => exact F.advance ok code (by simp) rfl rfl (by simp [Instr.successors]) fun H => ⟨H.env, H.reads⟩

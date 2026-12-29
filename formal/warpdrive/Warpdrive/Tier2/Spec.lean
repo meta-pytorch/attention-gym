@@ -4,7 +4,7 @@ import Warpdrive.Cert.Spec
 /-! # A lane-level semantics for decoded PTX, and what `wdcheck` proves about it
 
 Definitions only. `Ptx.lean` decodes text into `Program`; the machine here runs every lane of one
-CTA over it, together with the TMA and tcgen05 effects those lanes issue. It is a semantics of the
+CTA over it, together with the cp.async, TMA and tcgen05 effects those lanes issue. It is a semantics of the
 **PTX fragment**, fixed independently of any kernel: `Profile` only selects which channel's words
 and payload cells the clauses V1 and V2 speak about, and under which named assumptions.
 
@@ -41,6 +41,7 @@ inductive Cmp where
 that is true when nonzero. -/
 inductive Alu where
   | mov (w : Nat) | add (w : Nat) | sub (w : Nat) | mad (w : Nat) | shl (w : Nat) | shr (w : Nat)
+  | sar (w : Nat) | sext (src dst : Nat) | mulWide (w : Nat)
   | and | or | xor
   | pand | por | pxor | pnot
   | sel | cmp (c : Cmp) (signed : Bool) (w : Nat)
@@ -62,6 +63,8 @@ inductive Instr where
   /-- A load from global memory. -/
   | fetch (ds : List Nat) (a : Addr)
   | nop
+  /-- A named rendezvous with a computed ID. Barrier 0 has separate semantics. -/
+  | named (id : Src)
   | ret
   /-- `guard = (p, b)`: taken when `p` is `b`. `uni`: written `bra.uni`. -/
   | br (guard : Option (Nat × Bool)) (uni : Bool) (target : Nat)
@@ -88,6 +91,9 @@ inductive Instr where
   /-- A bulk copy into SMEM that completes on `w`. `bytes` is what it moves if the instruction says so, and nothing if
   its tensor map does. -/
   | copy (dst w : Addr) (bytes : Option Src)
+  /-- Non-bulk global-to-shared copy. Any suffix beyond the source size is zero-filled. -/
+  | cp (dst : Addr) (n : Nat) (srcSize : Option Src)
+  | cpArrive (w : Addr)
   /-- A bulk copy out of SMEM. -/
   | bulkStore (src : Addr) (bytes : Option Src)
   /-- `a`, `b`: the SMEM operand descriptors, twice the same if the other operand is in TMEM. `desc`: the instruction
@@ -195,6 +201,8 @@ inductive Act where
   | tmemLoad
   | tmemStore
   | copy (a n w : Nat)
+  | cp (a n : Nat)
+  | cpArrive (w : Nat)
   | bulkStore (a n : Nat)
   | mma (a na b nb : Nat)
   | commit (w : Nat)
@@ -202,12 +210,12 @@ inductive Act where
 
 /-- Instructions whose effect happens later. -/
 def Act.async : Act → Bool
-  | .copy .. | .bulkStore .. | .mma .. | .commit _ => true
+  | .copy .. | .cp .. | .cpArrive _ | .bulkStore .. | .mma .. | .commit _ => true
   | _ => false
 
 /-- The barrier an asynchronous effect signals. -/
 def Act.word : Act → Option Nat
-  | .copy _ _ w | .commit w => some w
+  | .copy _ _ w | .commit w | .cpArrive w => some w
   | _ => none
 
 inductive Event where
@@ -258,6 +266,9 @@ def Alu.eval : Alu → List Nat → Nat
   | .mad w, [x, y, z] => (x * y + z) % 2 ^ w
   | .shl w, [x, y] => (x <<< y) % 2 ^ w
   | .shr w, [x, y] => (x % 2 ^ w) >>> y
+  | .sar w, [x, y] => (toInt w x / (2 ^ min w y) % 2 ^ w).toNat
+  | .sext src dst, [x] => (toInt src x % 2 ^ dst).toNat
+  | .mulWide w, [x, y] => (toInt w x * toInt w y % 2 ^ (2 * w)).toNat
   | .and, [x, y] => x &&& y
   | .or, [x, y] => x ||| y
   | .xor, [x, y] => x ^^^ y
@@ -297,6 +308,7 @@ inductive Local (l : Launch) (t : Nat) : Instr → Lane → Lane → Prop where
   | havoc {ds q q'} : Havoc ds q q' → Local l t (.havoc ds) q q'
   | app {d f x y z q} : Local l t (.app d f x y z) q (q.put d (l.fn f (x.eval l t q) (y.eval l t q) (z.eval l t q)))
   | fetch {ds a q q'} : Havoc ds q q' → l.Reads t ds a q q' → Local l t (.fetch ds a) q { q' with reads := q.reads + 1 }
+  | named {id q} : Local l t (.named id) q { q with pc := q.pc + 1 }
   | nop {q} : Local l t .nop q { q with pc := q.pc + 1 }
   | after {q} : Local l t (.tfence true) q { q with pc := q.pc + 1, waited := [] }
   | before {q} : Local l t (.tfence false) q { q with pc := q.pc + 1, loaded := false }
@@ -323,27 +335,36 @@ def Launch.moved (l : Launch) (t : Nat) (q : Lane) : Option Src → Nat
   | some n => n.eval l t q
   | none => l.bytes q.pc
 
-/-- Bits 0..13 of an SMEM operand descriptor hold its address over 16. An operand stays in the 1 KiB
-swizzle atoms from there on, `Launch.span` bytes in all. -/
-def operand (v : Nat) : Nat := 16 * (v % 2 ^ 14) / 1024 * 1024
-def operandOff (l : Launch) (v : Nat) : Nat := operand v - l.base
+/-- The operand span premise includes its swizzle: 32-byte rows (256-byte atoms) for spans
+under 1 KiB, 128-byte rows (1 KiB atoms) otherwise. This is a layout hypothesis, *not* a
+consequence of the size or a decoding of the high descriptor bits. -/
+def atom (span : Nat) : Nat := if span < 1024 then 256 else 1024
+
+/-- Bits 0..13 of an SMEM operand descriptor hold its address over 16. The footprint starts at
+the beginning of its first swizzle atom. -/
+def operand (span v : Nat) : Nat := 16 * (v % 2 ^ 14) / atom span * atom span
+def operandOff (l : Launch) (span v : Nat) : Nat := operand span v - l.base
 
 /-- Bit 15 or 16 of an instruction descriptor makes A or B MN-major. -/
-def mnMajor (desc : Nat) : Bool := desc / 2 ^ 15 % 4 ≠ 0
+def mnMajor (desc bit : Nat) : Bool := desc / 2 ^ bit % 2 ≠ 0
 
 /-- Where in its first atom the operand starts. -/
-def inAtom (v : Nat) : Nat := 16 * (v % 2 ^ 14) % 1024
-/-- One MMA reads 32 bytes along K of each 128-byte row (`GemmOperand.md`). If the first slice, at byte `x` of its
+def inAtom (span v : Nat) : Nat := 16 * (v % 2 ^ 14) % atom span
+/-- One MMA reads 32 bytes along K of each row (`GemmOperand.md`). If the first slice, at byte `x` of its
 atom, is not in row 0, some row of every atom falls into the next one, and at the end past the atoms `operand` counts.
-Of an MN-major operand it reads whole rows, so that one must start with its atom. -/
-def OffRow (mn : Bool) (x : Nat) : Prop := if mn then x ≠ 0 else 128 < x + 32
-instance (mn : Bool) (x : Nat) : Decidable (OffRow mn x) := by unfold OffRow; infer_instance
+An MN-major operand, or one with 32-byte rows, must start with its atom. -/
+def OffRow (span : Nat) (mn : Bool) (x : Nat) : Prop := if mn || span < 1024 then x ≠ 0 else 128 < x + 32
+instance (span : Nat) (mn : Bool) (x : Nat) : Decidable (OffRow span mn x) := by unfold OffRow; infer_instance
 
 /-- The instructions that leave more than registers behind, other than the barrier's own. -/
 def Instr.act (l : Launch) (t : Nat) (q : Lane) : Instr → Option Act
+  | .cp d n _ => some (.cp (d.off l t q) n)
+  | .cpArrive w => some (.cpArrive (w.off l t q))
   | .copy d w n => some (.copy (d.off l t q) (l.moved t q n) (w.off l t q))
   | .bulkStore a n => some (.bulkStore (a.off l t q) (l.moved t q n))
-  | .mma a b _ => some (.mma (operandOff l (a.eval l t q)) (l.span q.pc).1 (operandOff l (b.eval l t q)) (l.span q.pc).2)
+  | .mma a b _ =>
+    let (m, n) := l.span q.pc
+    some (.mma (operandOff l m (a.eval l t q)) m (operandOff l n (b.eval l t q)) n)
   | .commit w => some (.commit (w.off l t q))
   | .fence k => some (.fence k)
   | .group => some .group
@@ -387,7 +408,7 @@ def Word.expect (w : Word) (n : Nat) : Word := settle { w with arrived := w.arri
 /-- An asynchronous effect reaches its barrier: a copy pays its bytes, a commit arrives. -/
 def Word.land (w : Word) : Act → Word
   | .copy _ n _ => settle { w with debt := w.debt - n }
-  | .commit _ => w.arrive 1
+  | .commit _ | .cpArrive _ => w.arrive 1
   | _ => w
 
 def State.move (s : State) (t : Nat) (q : Lane) : State :=
@@ -396,11 +417,14 @@ def State.move (s : State) (t : Nat) (q : Lane) : State :=
 def State.set (s : State) (w : Nat) (v : Word) : State :=
   { s with word := fun u => if u = w then v else s.word u }
 
-/-- An MMA completes after the earlier MMAs of its lane, and a commit signals after them. -/
+/-- A commit must follow the issuing lane's earlier MMAs, a non-bulk arrival its earlier non-bulk
+copies. Neither engine waits for the other. -/
+def Act.awaits : Act → Act → Prop
+  | .commit _, .mma .. | .mma .., .mma .. | .cpArrive _, .cp .. => True
+  | _, _ => False
+
 def State.ready (s : State) (f : Flight) : Prop :=
-  match f.act with
-  | .copy .. | .bulkStore .. => True
-  | _ => ∀ g ∈ s.flight, g.tid = f.tid → g.pos < f.pos → ∀ a na b nb, g.act ≠ .mma a na b nb
+  ∀ g ∈ s.flight, g.tid = f.tid → g.pos < f.pos → ¬ f.act.awaits g.act
 
 /-- What lane `t` waits for before `a`: the bulk stores that it issued before it closed a group, once `n` newer groups
 are closed. It waits "until only N or fewer of the most recent bulk async-groups are pending and all the prior bulk
@@ -471,6 +495,7 @@ def Event.effects : Event → List Effect
   | .step _ (.store ..) | .step _ (.init _) => [⟨.smem, .threads, true⟩]
   | .step _ .tmemLoad => [⟨.tmem, .threads, false⟩]
   | .step _ .tmemStore => [⟨.tmem, .threads, true⟩]
+  | .land _ _ (.cp ..) _ => [⟨.smem, .cpAsync, true⟩]
   | .land _ _ (.copy ..) _ => [⟨.smem, .tma, true⟩]
   | .land _ _ (.bulkStore ..) _ => [⟨.smem, .tma, false⟩]
   | .land _ _ (.mma ..) _ => [⟨.smem, .umma, false⟩, ⟨.tmem, .umma, true⟩]
@@ -507,6 +532,9 @@ inductive Edge (P : Policy) (tr : List Event) : Node → Node → Prop where
   /-- `tcgen05.commit` signals after its lane's earlier MMAs. -/
   | commit {i j k k' t a na b nb w g g' : Nat} : tr[i]? = some (.land k t (.mma a na b nb) g') →
       tr[j]? = some (.land k' t (.commit w) g) → k < k' → Edge P tr (.at i) (.phase w g)
+  /-- Only the issuer's earlier non-bulk copies are published by this hardware arrival. -/
+  | cp {i j k k' t a n w g g' : Nat} : tr[i]? = some (.land k t (.cp a n) g') →
+      tr[j]? = some (.land k' t (.cpArrive w) g) → k < k' → Edge P tr (.at i) (.phase w g)
   | relay {i j k t w g : Nat} {a b : Act} : P.asyncRelay = true → tr[i]? = some (.step t a) → tr[j]? = some (.land k t b g) →
       b.word = some w → i ≤ k → Edge P tr (.at i) (.phase w g)
   /-- A true wait observes the phase that completed last. -/
@@ -579,7 +607,7 @@ def Event.writes : Event → Cell → Prop
   | .step _ (.store a n), .smem x => within a n x
   | .step _ (.init w), .smem x => within w 8 x
   | .step _ .tmemStore, .tmem => True
-  | .land _ _ (.copy a n _) _, .smem x => within a n x
+  | .land _ _ (.cp a n) _, .smem x | .land _ _ (.copy a n _) _, .smem x => within a n x
   | .land _ _ (.mma ..) _, .tmem => True
   | _, _ => False
 
@@ -621,21 +649,24 @@ def Fault (F : Profile) (k : Program) (s : State) (t : Nat) : Prop :=
   | some .meet | some (.cast ..) | some .rally => Astray k s t (q.turns ++ [(q.pc, true)])
   | some (.steer p _ _) => Astray k s t (q.turns ++ [(q.pc, decide (q.reg p ≠ 0))])
   | some (.br (some _) true _) => F.uniform = false
+  | some (.named x) => x.eval l t q = 0 ∨ 16 ≤ x.eval l t q
   | some (.init a _) => Stray F l (a.eval l t q) ∨ (F.cover.hits (a.off l t q) ∧
       (a.off l t q ∉ F.cover.words ∨ (s.word (a.off l t q)).count ≠ 0))
   | some (.wait _ a x) => BadWord F s t a ∨ (a.off l t q ∈ F.cover.words ∧ F.fresh = false ∧
       x.eval l t q % 2 = 1 ∧ (s.word (a.off l t q)).phase = 0)
   -- A signal gives an earlier `tcgen05.ld` no order without `tcgen05.fence::before_thread_sync`; a commit fences itself.
   | some (.arrive _ a _) => BadWord F s t a ∨ (F.cover.tmem = true ∧ q.loaded = true ∧ a.off l t q ∈ F.cover.words)
-  | some (.expect _ a _) | some (.commit a) => BadWord F s t a
+  | some (.expect _ a _) | some (.commit a) | some (.cpArrive a) => BadWord F s t a
   | some (.tmemLoad _) | some .tmemStore => F.cover.tmem = true ∧ Unfenced F q
+  | some (.cp a n src) => BadSpan F l (a.eval l t q) n ∨ a.eval l t q % n ≠ 0 ∨
+      ∃ v, src = some v ∧ n < v.eval l t q
   | some (.bulkStore a n) => BadSpan F l (a.eval l t q) (l.moved t q n) ∨ Uneven l t q n
   | some (.copy d w n) => BadWord F s t w ∨ BadSpan F l (d.eval l t q) (l.moved t q n) ∨ Uneven l t q n
   | some (.mma a b desc) =>
-    let mn := mnMajor (desc.eval l t q) && !F.kMajor.contains q.pc
-    BadSpan F l (operand (a.eval l t q)) (l.span q.pc).1 ∨
-      BadSpan F l (operand (b.eval l t q)) (l.span q.pc).2 ∨ Unfenced F q ∨
-      OffRow mn (inAtom (a.eval l t q)) ∨ OffRow mn (inAtom (b.eval l t q))
+    let mn bit := mnMajor (desc.eval l t q) bit && !F.kMajor.contains q.pc
+    let (m, n) := l.span q.pc
+    BadSpan F l (operand m (a.eval l t q)) m ∨ BadSpan F l (operand n (b.eval l t q)) n ∨ Unfenced F q ∨
+      OffRow m (mn 15) (inAtom m (a.eval l t q)) ∨ OffRow n (mn 16) (inAtom n (b.eval l t q))
   -- PTX requires natural alignment.
   | some (.load _ a n) | some (.store a n) => BadSpan F l (a.eval l t q) n ∨ a.eval l t q % n ≠ 0
   | _ => False

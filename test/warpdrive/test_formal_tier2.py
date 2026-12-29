@@ -255,9 +255,8 @@ def test_gemm(kernel, tmp_path):
     assert "2 verified, 0 refused, 0 uncovered" in result.stdout
     assert "covers SMEM bytes [1024, 50176), [50176, 148480), in 3 stages\n" in result.stdout
     assert "covers the TMEM allocation\n" in result.stdout
-    assert re.search(
-        r"premise: the MMA at line \d+ has no MN-major operand; its instruction descriptor is", result.stdout
-    )
+    # Both alternatives of the descriptor select K-major operands. They now stay finite.
+    assert "has no MN-major operand" not in result.stdout
 
 
 def third_mma(start: str, units: int) -> tuple[str, str]:
@@ -591,7 +590,6 @@ ALLOW_LIST = {
     "out_of_bounds": (into_function(OUT_OF_BOUNDS, ".visible"), FUNCTION),
     "weak_function": (into_function(RACE, ".weak"), FUNCTION),
     "function_after_form_feed": (into_function(RACE, ".visible\f"), FUNCTION),
-    "function_prototype": (declare(".extern .func foo();"), "line 15: functions are not modeled"),
     "body_on_one_line": (swap(REQNTID, f"{REQNTID}{RACE}\n"), BRACE),
     "statement_behind_brace": (swap(REQNTID + "{\n", REQNTID + "{ ret;\n{\n"), BRACE),
     "closing_brace": (swap(REQNTID, REQNTID + "}\n"), BRACE),

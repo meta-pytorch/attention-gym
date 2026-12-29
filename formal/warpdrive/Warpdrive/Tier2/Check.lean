@@ -82,6 +82,8 @@ def Alu.swizzle : Alu → List (Option AVal) → Option AVal
   | .shr w, [some (.ptr c), some (.const 3)] => if 32 ≤ w then some (.oct (c / 8)) else none
   | .and, [some (.oct c), some (.const n)] => if n < 128 then some (.const (c % 128 &&& n)) else none
   | .xor, [some (.const n), some (.ptr c)] => if n < 1024 then some (.ptr (c / 1024 * 1024 + (n ^^^ c % 1024))) else none
+  | .and, [none, some (.const n)] => if n = 2 ^ n.log2 then some (.any .const [0, n]) else none
+  | .sel, [some (.const x), some (.const y), none] => some (.any .const [x, y])
   | .cmp .eq false 32, [some .rank, some .rank] => some (.const 1)
   | _, _ => none
 
@@ -146,8 +148,8 @@ structure Plan where
   /-- Each buffer's offset and bytes per stage; stages are contiguous. -/
   bufs : List (Nat × Nat)
   tmem : Bool
-  producer : Crew
-  consumer : Crew
+  producer : List Crew
+  consumer : List Crew
   /-- The lane that initializes each mbarrier, and the program counters' copy sizes and MMA extents. -/
   initBy : List (Nat × Nat) := []
   bytes : List (Nat × Nat) := []
@@ -166,7 +168,8 @@ structure Plan where
   kMajor : List Nat := []
   deriving DecidableEq
 
-def Crew.elected (c : Crew) : Bool := !c.mech.manual
+def Crew.seat (c : Crew) : Cert.Seat := ⟨c.role, 0, 1, c.mech⟩
+def Crew.elected (c : Crew) : Bool := c.mech == .tma || c.mech == .umma
 def Crew.count (c : Crew) : Nat := if c.elected then 1 else c.lanes
 /-- Arrivals that complete a phase. -/
 def Crew.signals (c : Crew) : Nat := if c.mech = .warps then c.lanes / 32 else c.count
@@ -179,15 +182,21 @@ namespace Plan
 def twice : String := "a one-lap channel's producer takes a stage twice"
 
 def depth (C : Plan) : Nat := C.view.chan.depth
-def crew (C : Plan) : Side → Crew
+def crews (C : Plan) : Side → List Crew
   | .producer => C.producer
   | .consumer => C.consumer
+/-- Resolve the role by its physical range. Only `side` decides whether a lane participates. -/
+def crew (C : Plan) (s : Side) (t : Nat) : Crew :=
+  ((C.crews s).find? fun c => c.first ≤ t && t < c.stop).getD ⟨0, 0, 0, .threads⟩
+def mech (C : Plan) (s : Side) (t : Nat) : Mech := (C.crew s t).mech
+def signals (C : Plan) (s : Side) : Nat := ((C.crews s).map Crew.signals).sum
+def byBytes (C : Plan) (s : Side) : Bool := (C.crews s).any (·.mech == .tma)
 /-- The mbarrier of stage `i` that side `s` signals. -/
 def word (C : Plan) (s : Side) (i : Nat) : Nat := (match s with | .producer => C.full | .consumer => C.empty) + 8 * i
 def words (C : Plan) : List Nat :=
   (List.range C.depth).map (C.word .producer) ++ (List.range C.depth).map (C.word .consumer)
 def side (C : Plan) (t : Nat) (lead : Bool) : Option Side :=
-  if C.producer.has t lead then some .producer else if C.consumer.has t lead then some .consumer else none
+  if C.producer.any (·.has t lead) then some .producer else if C.consumer.any (·.has t lead) then some .consumer else none
 def total (C : Plan) : Nat := (C.fills.map (·.bytes)).sum
 /-- Where part `f` of stage `i` is. -/
 def _root_.Warpdrive.Tier2.Fill.at (f : Fill) (i : Nat) : Nat := f.buf.1 + f.buf.2 * i + f.start
@@ -214,6 +223,8 @@ structure Ghost where
   todo : Option (List Fill) := none
   /-- A signal the elected lane owes for its warp: 1 from the `bar.warp.sync` on, 2 once it left that. -/
   due : Nat := 0
+  /-- Non-bulk copies already issued under this lease. Even copies of the same lane must not overlap. -/
+  copied : List (Nat × Nat) := []
   cont : List Stmt
   deriving DecidableEq
 
@@ -290,7 +301,7 @@ def close (s : Side) (g : Ghost) : Except String Ghost := do
     | .error e =>
       if C.once && s == .consumer then do Ghost.run (← g.run (.fence (.run .tmemLoad)) "a signal") (.close s 0) "a signal"
       else .error s!"{e}; an access or a completion it owes is missing"
-  return { g with held := false, todo := none }
+  return { g with held := false, todo := none, copied := [] }
 
 /-- Why a store is refused whose bytes `owners` gives to another lane. -/
 def taken (x : Nat) : String := s!"another lane also stores the bytes at offset {x}"
@@ -314,10 +325,20 @@ def perform (t : Nat) (side : Option Side) (g : Ghost) (a : Act) : Except String
       | some c => .ok { g with cont := c }
       | none => .ok g
     | _, _ => .ok g
+  | .cp x n => if !C.clear x n then .error "cp.async leaves the SMEM window or hits an mbarrier" else
+    if C.apart x n then .ok g else match side with
+    | some .producer => do
+      if C.mech .producer t != .cpasync then .error "this producer issues no cp.async" else
+      let g ← C.lease .producer g
+      if !C.inStage (C.slot g) x n then .error s!"cp.async at offset {x} is outside held stage {C.slot g}" else
+      if !C.owns t x n then .error (taken x) else
+      if !g.copied.all (fun b => x + n ≤ b.1 || b.1 + b.2 ≤ x) then .error "overlapping cp.async writes in one stage" else
+      return { ← g.use .producer ⟨.smem, .cpAsync, true⟩ with copied := (x, n) :: g.copied }
+    | _ => .error "cp.async into the channel's stages outside its producer"
   | .store x n => if !C.clear x n then .error "store leaves the SMEM window or hits an mbarrier" else
     if C.apart x n then .ok g else match side with
     | some .producer =>
-      if !C.producer.mech.manual then .error "generic store into the channel's stages" else do
+      if !(C.mech .producer t).manual then .error "generic store into the channel's stages" else do
       let g ← C.lease .producer g
       if !C.inStage (C.slot g) x n then .error s!"store at offset {x} is outside held stage {C.slot g}" else
       if !C.owns t x n then .error (taken x) else
@@ -328,14 +349,14 @@ def perform (t : Nat) (side : Option Side) (g : Ghost) (a : Act) : Except String
     | none => .error "a lane of neither side loads the channel's stage"
     | some .producer => .error "the producer loads the channel's stage"
     | some s =>
-      if !(C.crew s).mech.manual then .error "this side makes no generic accesses" else
+      if !(C.mech s t).manual then .error "this side makes no generic accesses" else
       if !g.held then .error "loads the channel's stage without holding it" else
       if !C.inStage (C.slot g) x n then .error s!"load at offset {x} is outside held stage {C.slot g}" else
       g.use s ⟨.smem, .threads, false⟩
   | .tmemLoad => if !C.tmem then .ok g else match side with
     | none => .error "a lane of neither side loads TMEM"
     | some s =>
-      if !(C.crew s).mech.manual then .error "this side makes no tcgen05.ld" else
+      if !(C.mech s t).manual then .error "this side makes no tcgen05.ld" else
       if !g.held then .error "loads TMEM without holding it" else g.use s ⟨.tmem, .threads, false⟩
   | .tmemStore => if !C.tmem then .ok g else .error "tcgen05.st into the channel's TMEM"
   | .bulkStore x n => if !C.clear x n then .error "bulk copy leaves the SMEM window or hits an mbarrier" else
@@ -343,7 +364,7 @@ def perform (t : Nat) (side : Option Side) (g : Ghost) (a : Act) : Except String
     | none => .error "a lane of neither side copies the channel's stage out"
     | some .producer => .error "the producer copies the channel's stage out"
     | some s =>
-      if !(C.crew s).mech.manual then .error "this side makes no bulk copies" else
+      if !(C.mech s t).manual then .error "this side makes no bulk copies" else
       if !g.held then .error "copies the channel's stage out without holding it" else
       if !C.inStage (C.slot g) x n then .error s!"copy out of offset {x} is outside held stage {C.slot g}" else
       g.use s ⟨.smem, .tma, false⟩
@@ -351,7 +372,7 @@ def perform (t : Nat) (side : Option Side) (g : Ghost) (a : Act) : Except String
     if !C.tmem && C.apart x nx && C.apart y ny then .ok g else match side with
     | none => .error "a lane of neither side issues an MMA on the channel"
     | some s => do
-      if (C.crew s).mech != .umma then .error "this side issues no MMA" else
+      if C.mech s t != .umma then .error "this side issues no MMA" else
       let g ← C.lease s g
       if C.tmem then g.use s ⟨.tmem, .umma, true⟩ else
       if !((C.inStage (C.slot g) x nx || C.apart x nx) && (C.inStage (C.slot g) y ny || C.apart y ny)) then
@@ -363,7 +384,7 @@ def perform (t : Nat) (side : Option Side) (g : Ghost) (a : Act) : Except String
     | some s => match g.todo with
       | none => .error "copy before mbarrier.arrive.expect_tx"
       | some bs => do
-        if (C.crew s).mech != .tma then .error "this side issues no copy" else
+        if C.mech s t != .tma then .error "this side issues no copy" else
         if !g.held then .error "copy without a stage" else
         if w ≠ C.word s (C.slot g) then
           .error s!"copy completes on the mbarrier at {w}, not its stage's {C.word s (C.slot g)}" else
@@ -372,17 +393,24 @@ def perform (t : Nat) (side : Option Side) (g : Ghost) (a : Act) : Except String
         | some b =>
           let g ← g.use s ⟨.smem, .tma, true⟩
           if bs.erase b = [] then C.close s g else return { g with todo := some (bs.erase b) }
+  | .cpArrive w => if C.free w then .ok g else match side with
+    | none => .error "a lane of neither side signals the channel"
+    | some s =>
+      if C.mech s t != .cpasync then .error "this side signals by no cp.async.mbarrier.arrive.noinc" else
+      if !g.held then .error "signals a stage it does not hold" else
+      if w ≠ C.word s (C.slot g) then .error s!"signals the mbarrier at {w}, not its stage's {C.word s (C.slot g)}" else
+      C.close s g
   | .commit w => if C.free w then .ok g else match side with
     | none => .error "a lane of neither side signals the channel"
     | some s => do
-      if (C.crew s).mech != .umma then .error "this side signals by no tcgen05.commit" else
+      if C.mech s t != .umma then .error "this side signals by no tcgen05.commit" else
       if !g.held then .error "signals a stage it does not hold" else
       if w ≠ C.word s (C.slot g) then .error s!"signals the mbarrier at {w}, not its stage's {C.word s (C.slot g)}" else
       C.close s g
 
 /-- The signal of lane `t` at the barrier `w`. -/
-def send (s : Side) (lead : Bool) (g : Ghost) (w : Nat) : Except String Ghost :=
-  let warps := (C.crew s).mech = .warps
+def send (t : Nat) (s : Side) (lead : Bool) (g : Ghost) (w : Nat) : Except String Ghost :=
+  let warps := C.mech s t = .warps
   if warps ∧ !lead then .error "signals for its warp without being elected" else
   if warps ∧ g.due = 0 then .error "signals a stage that its warp has not given back by a bar.warp.sync" else
   if warps ∧ g.due = 1 then .error "signals before it left its bar.warp.sync" else
@@ -443,17 +471,18 @@ def barrier (t : Nat) (a : Abs) (x : Addr) : Except String Nat := do
   if C.size < w + 8 then .error s!"the mbarrier at offset {w} leaves the SMEM window" else
   if C.apart w 8 then return w else .error s!"the mbarrier at offset {w} overlaps the channel's stages"
 
-def operandAt (t : Nat) (a : Abs) (mn : Bool) (x : Src) : Except String Nat :=
+def operandAt (t span : Nat) (a : Abs) (mn : Bool) (x : Src) : Except String Nat :=
   match a.val t x with
   | some (.wide c) | some (.dsc c) =>
     if C.size ≤ 16 * c then .error "operand leaves the SMEM window" else
-    if OffRow mn (16 * c % 1024) then
+    if OffRow span mn (16 * c % atom span) then
+      if span < 1024 then .error s!"the MMA operand at offset {16 * c} misses its 256-byte swizzle atom" else
       if mn then
         .error <| s!"the MMA operand at offset {16 * c} starts at byte {16 * c % 1024} of its 1 KiB swizzle atom, " ++
           "and the instruction descriptor may make it MN-major" else
       .error <| s!"the MMA operand at offset {16 * c} starts at byte {16 * c % 1024} of its 1 KiB swizzle atom, " ++
         "so its 32-byte K slice is not in row 0"
-    else .ok (16 * c / 1024 * 1024)
+    else .ok (16 * c / atom span * atom span)
   | _ => .error "cannot derive the SMEM address in this operand descriptor"
 
 def _root_.Warpdrive.Tier2.Abs.number (a : Abs) (t : Nat) (x : Src) : Except String Nat :=
@@ -463,11 +492,11 @@ def _root_.Warpdrive.Tier2.Abs.number (a : Abs) (t : Nat) (x : Src) : Except Str
 
 /-- Where both operands of an MMA start. One may be MN-major if the descriptor `desc` says so, or if it is unknown and the
 plan assumes nothing about it. -/
-def operands (t pc : Nat) (a : Abs) (x y desc : Src) : Except String (Nat × Nat) := do
-  let mn := match a.number t desc with
-    | .ok v => mnMajor v
+def operands (t pc : Nat) (n : Nat × Nat) (a : Abs) (x y desc : Src) : Except String (Nat × Nat) := do
+  let mn bit := match a.number t desc with
+    | .ok v => mnMajor v bit
     | .error _ => !C.kMajor.contains pc
-  return (← C.operandAt t a mn x, ← C.operandAt t a mn y)
+  return (← C.operandAt t n.1 a (mn 15) x, ← C.operandAt t n.2 a (mn 16) y)
 
 /-- `Launch.moved`: by the instruction, which must not be `Uneven`, or by the plan. -/
 def moved (t pc : Nat) (a : Abs) : Option Src → Except String Nat
@@ -480,6 +509,11 @@ def moved (t pc : Nat) (a : Abs) : Option Src → Except String Nat
 
 /-- `Instr.act` on known values. -/
 def act (t pc : Nat) (a : Abs) : Instr → Except String Act
+  | .cp d n src => do
+    let m ← match src with | none => .ok n | some v => a.number t v
+    if n < m then .error s!"cp.async source size {m} exceeds {n} bytes" else
+    return .cp (← C.datum t a d n) n
+  | .cpArrive w => return .cpArrive (← C.barrier t a w)
   | .copy d w n => do
     let n ← C.moved t pc a n
     return .copy (← C.offset t a d) n (← C.barrier t a w)
@@ -488,8 +522,8 @@ def act (t pc : Nat) (a : Abs) : Instr → Except String Act
     return .bulkStore (← C.offset t a x) n
   | .mma x y desc => do
     if a.waited then .error "no tcgen05.fence::after_thread_sync since the channel's wait"
-    let (u, v) ← C.operands t pc a x y desc
     let some n := C.spans.lookup pc | .error "no operand extents for this MMA"
+    let (u, v) ← C.operands t pc n a x y desc
     return .mma u n.1 v n.2
   | .commit w => return .commit (← C.barrier t a w)
   | .fence k => return .fence k
@@ -508,7 +542,7 @@ def rally (t : Nat) (lead : Bool) (pc : Nat) (g : Ghost) : Except String Ghost :
   match C.side t lead with
   | none => .ok g
   | some s =>
-    if (C.crew s).mech ≠ .warps ∨ !C.rallies.contains pc then .ok g else
+    if C.mech s t ≠ .warps ∨ !C.rallies.contains pc then .ok g else
     if !g.held then .error "reaches the bar.warp.sync of a stage it does not hold" else do
     let g ← C.close s g
     return { g with due := if lead then 1 else 0 }
@@ -524,8 +558,13 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
   | some i => match i with
     | .bad why => .error why
     -- `bar.sync` does not wait for a lane that returned, so the others would use what this one owes.
-    | .ret => if C.paid t a then .ok [] else .error "returns before bar.sync without initializing its mbarriers"
+    | .ret => if C.paid t a then
+        if a.ghost.copied.isEmpty then .ok [] else .error "returns without cp.async.mbarrier.arrive.noinc"
+      else .error "returns before bar.sync without initializing its mbarriers"
     | .nop | .meet => .ok [(pc + 1, a)]
+    | .named x => do
+      let id ← a.number t x
+      if id = 0 ∨ 16 ≤ id then .error s!"computed barrier {id} is not in 1..15" else return [(pc + 1, a)]
     | .rally => do return [(pc + 1, { a with ghost := ← C.rally t lead pc a.ghost })]
     | .disperse => .ok [(pc + 1, { a with ghost := { a.ghost with due := if a.ghost.due = 0 then 0 else 2 } })]
     | .tfence true => .ok [(pc + 1, { a with waited := false })]
@@ -553,9 +592,9 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
       if !C.words.contains w then .error "initializes a misaligned mbarrier"
       if a.synced || a.inited.contains w || C.initBy.lookup w ≠ some t then
         .error "initializes an mbarrier twice or after bar.sync"
-      let c := if C.words.idxOf w < C.depth then C.crew .producer else C.crew .consumer
-      if (← a.number t n) ≠ c.signals then
-        .error s!"the mbarrier at {w} counts {← a.number t n} arrivals, but {c.signals} lanes signal it"
+      let c := if C.words.idxOf w < C.depth then C.signals .producer else C.signals .consumer
+      if (← a.number t n) ≠ c then
+        .error s!"the mbarrier at {w} counts {← a.number t n} arrivals, but {c} lanes signal it"
       return [(pc + 1, { a with inited := C.words.filter fun v => v = w || a.inited.contains v })]
     | .wait p x y => do
       let w ← C.barrier t a x
@@ -585,9 +624,9 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
       match C.side t lead with
       | none => .error "a lane of neither side signals the channel"
       | some s =>
-        if !(C.crew s).mech.manual then .error "this side signals by no mbarrier.arrive"
+        if !(C.mech s t).manual then .error "this side signals by no mbarrier.arrive"
         if (← a.number t n) ≠ 1 then .error "arrives for more than one lane"
-        return [(pc + 1, { q with ghost := ← C.send s lead a.ghost w })]
+        return [(pc + 1, { q with ghost := ← C.send t s lead a.ghost w })]
     | .expect ds x n => do
       let w ← C.barrier t a x
       let q := a.kill ds
@@ -597,13 +636,13 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
       match C.side t lead with
       | none => .error "a lane of neither side arms the channel"
       | some s =>
-        if (C.crew s).mech != .tma then .error "this side arms no mbarrier"
+        if C.mech s t != .tma then .error "this side arms no mbarrier"
         let g ← C.lease s a.ghost
         if g.todo ≠ none then .error "arms its stage twice"
         if w ≠ C.word s (C.slot g) then .error s!"arms the mbarrier at {w}, not its stage's {C.word s (C.slot g)}"
         if (← a.number t n) ≠ C.total then .error s!"expects {← a.number t n} bytes, but its copies bring {C.total}"
         return [(pc + 1, { q with ghost := { g with todo := some C.fills } })]
-    | .copy .. | .bulkStore .. | .mma .. | .commit _ | .fence _ | .group | .drain _ | .tmemLoad _ | .tmemStore | .load .. | .store .. => do
+    | .cp .. | .cpArrive _ | .copy .. | .bulkStore .. | .mma .. | .commit _ | .fence _ | .group | .drain _ | .tmemLoad _ | .tmemStore | .load .. | .store .. => do
       let g ← C.perform t (C.side t lead) a.ghost (← C.act t pc a i)
       if g ≠ a.ghost && !a.synced then .error "uses the channel before bar.sync"
       return [(pc + 1, { a.kill i.defs with ghost := g, loaded := a.loaded || i.loads })]
@@ -611,7 +650,7 @@ def step (k : Program) (t : Nat) (lead : Bool) (pc : Nat) (a : Abs) : Except Str
 /-! ## The whole check -/
 
 def start (t : Nat) (lead : Bool) : Abs where
-  ghost := { cont := match C.side t lead with | some s => [(C.view.role (C.crew s).role).body] | none => [] }
+  ghost := { cont := match C.side t lead with | some s => [(C.view.role (C.crew s t).role).body] | none => [] }
 
 def closed (k : Program) (t : Nat) (lead : Bool) (split : Array (List Nat)) (T : Array (List Abs)) : Bool :=
   (T[0]?.getD []).any (·.covers (C.start t lead)) && (List.range T.size).all fun pc => (T[pc]?.getD []).all fun a =>
@@ -628,27 +667,40 @@ def separate : List Fill → Bool
   | [] => true
   | f :: fs => fs.all (fun g => f.buf != g.buf || f.start + f.bytes ≤ g.start || g.start + g.bytes ≤ f.start) && separate fs
 
-/-- The layout and the view, on their own. The channel stays in one CTA, each side is one role that joins
-every epoch, producers signal by bytes, commits or arrivals and consumers by commits or arrivals. The lanes of whole warps may leave the
-arrivals to the elected ones.
-TMEM is one cell, so a channel over it has one stage. A channel without storage would make the claim empty. -/
+def CrewOK (threads : Nat) (c : Crew) : Prop :=
+  (C.view.role c.role).ranks = [0] ∧ (C.view.role c.role).lanes = c.count ∧ 0 < c.count ∧ c.stop ≤ threads ∧
+  (c.elected = true → c.first % 32 = 0) ∧
+  (c.mech = .warps → c.first % 32 = 0 ∧ c.lanes % 32 = 0 ∧ C.tmem = false)
+
+instance (threads : Nat) (c : Crew) : Decidable (C.CrewOK threads c) := by unfold CrewOK; infer_instance
+
+def SeparateCrews (a b : Crew) : Prop := a.role ≠ b.role ∧ (a.stop ≤ b.first ∨ b.stop ≤ a.first)
+
+instance (a b : Crew) : Decidable (SeparateCrews a b) := by unfold SeparateCrews; infer_instance
+
+/-- Each seat joins every epoch. Warpdrive gives a producer side one mechanism, and an elected
+producer (TMA or MMA) one warp. Consumer roles may each signal differently. Only a consumer
+may read SMEM with an MMA; only a producer may write the channel's TMEM with it. -/
+def Layout (threads : Nat) : Prop :=
+  (∀ s ∈ Cert.sides, C.crews s ≠ [] ∧ C.view.chan.seats s = (C.crews s).map Crew.seat) ∧
+  (C.producer ++ C.consumer).Pairwise SeparateCrews ∧
+  (∀ c ∈ C.producer ++ C.consumer, C.CrewOK threads c) ∧
+  (∀ c ∈ C.producer, (c.elected = true → C.producer = [c]) ∧ (C.once = true → c.mech.manual = false) ∧
+    (c.mech = .umma → C.tmem = true) ∧ (∀ d ∈ C.producer, d.mech = c.mech)) ∧
+  (∀ c ∈ C.consumer, c.mech ≠ .tma ∧ c.mech ≠ .cpasync ∧ (c.mech = .umma → C.tmem = false))
+
+instance (threads : Nat) : Decidable (C.Layout threads) := by unfold Layout; infer_instance
+
+/-- The layout and the view, on their own. TMEM is one cell, so a channel over it has one
+stage. A channel without storage would make the claim empty. -/
 def ok (k : Program) : Bool :=
   let V := C.view
-  let seat (c : Crew) (l : List Cert.Seat) := match l with
-    | [x] => x.role == c.role && x.first == 0 && x.stride == 1 && x.mech == c.mech
-    | _ => false
-  let lanes (c : Crew) := (V.role c.role).ranks == [0] && (V.role c.role).lanes == c.count && 0 < c.count &&
-    c.stop ≤ k.threads && (c.mech == .threads || c.first % 32 == 0) && (c.mech != .warps || (c.lanes % 32 == 0 && !C.tmem))
-  0 < C.depth && seat C.producer V.chan.producers && seat C.consumer V.chan.consumers &&
-  C.producer.role != C.consumer.role && lanes C.producer && lanes C.consumer &&
-  (C.producer.stop ≤ C.consumer.first || C.consumer.stop ≤ C.producer.first) &&
-  (C.producer.mech == .tma || C.producer.mech == .umma || (C.producer.mech.manual && !C.once)) &&
-  (C.consumer.mech == .umma || C.consumer.mech.manual) &&
+  0 < C.depth && decide (C.Layout k.threads) &&
   V.chan.fullTo == [[0]] && V.chan.emptyTo == [[0]] && V.chan.fill == [[0]] && V.chan.pair == [[0]] &&
   (C.full + 8 * C.depth ≤ C.empty || C.empty + 8 * C.depth ≤ C.full) &&
   C.bufs.all (fun b => 0 < b.2) && disjoint (C.bufs.map fun b => (b.1, b.2 * C.depth)) &&
   C.fills.all (fun f => C.bufs.contains f.buf && 0 < f.bytes && f.start + f.bytes ≤ f.buf.2) && separate C.fills &&
-  (C.producer.mech != .tma || C.fills != []) && (!C.tmem || (C.bufs == [] && C.depth == 1)) && (C.tmem || C.bufs != []) &&
+  (!C.byBytes .producer || C.fills != []) && (!C.tmem || (C.bufs == [] && C.depth == 1)) && (C.tmem || C.bufs != []) &&
   C.rallies.all (fun pc => k.code[pc]? == some .rally) && C.words.all (fun w => (C.initBy.lookup w).any (· < k.threads)) &&
   !C.policy.waitSt && V.check C.policy
 
@@ -656,7 +708,8 @@ def ok (k : Program) : Bool :=
 def _root_.Warpdrive.Tier2.keyed {α} [BEq α] (xs : List (Nat × α)) : Bool := xs.all fun x => xs.lookup x.1 == some x.2
 
 /-- Some launch has these sizes. -/
-def sane : Bool := 0 < C.size && C.size ≤ 2 ^ 18 && keyed C.bytes && keyed C.spans
+def sane : Bool := 0 < C.size && C.size ≤ 2 ^ 18 && keyed C.bytes && keyed C.spans &&
+  C.spans.all fun (_, m, n) => 0 < m && 0 < n
 
 end Plan
 

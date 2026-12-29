@@ -43,15 +43,14 @@ def recompute(tmp_path_factory):
 def test_gdn_recompute(recompute, tmp_path):
     ptx, cert = recompute
     result = wdcheck(tmp_path, ptx, cert())
-    assert result.returncode == 0, result.stdout + result.stderr
+    refuses(result, ptx, "sched", "st.shared", "another lane also stores the bytes at offset 288")
     tensor_core = "assumes asyncRelay, mmaReuse, freshParity, uniformWait, steadyLoads\n"
     threads = "assumes freshParity, uniformWait, steadyLoads\n"
     for channel, assumes in {"k": tensor_core, "tinv": tensor_core, "v": threads, "gate": threads}.items():
         assert f"{channel}: verified\n  {assumes}" in result.stdout
-    for channel in ("sched", "ckpt"):
-        assert f"{channel}: uncovered\n  its producer side signals through Warps" in result.stdout
+    assert "ckpt: uncovered\n  its producer side signals through Warps" in result.stdout
     assert "different instructions (layout limit or possible race)" in result.stdout
-    assert "4 verified, 0 refused, 2 uncovered" in result.stdout
+    assert "4 verified, 1 refused, 1 uncovered" in result.stdout
 
 
 def test_verdict_must_cover_storage(recompute, tmp_path):

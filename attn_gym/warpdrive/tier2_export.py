@@ -12,6 +12,7 @@ mistake can only make it refuse a kernel::
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tempfile
 from dataclasses import replace
@@ -32,7 +33,9 @@ def export(kernel, *, steady_loads: bool = False) -> dict:
     memory: nothing writes the kernel's work schedule while it runs, and a schedule handed over in SMEM arrives whole. ``wdcheck`` cannot check this and lists it when a verdict needs it."""
     cert: Certificate = certify.certify(kernel)
     uncovered = dict(cert.uncovered)
-    offsets, size = _smem_layout(kernel)
+    prefix = _before_barriers(kernel)
+    base = sum(buf[1] for buf in prefix)
+    offsets, size = _smem_layout(kernel, base)
     channels = []
     for view in cert.views:
         # An access or completion this adds is checked against the PTX like any other.
@@ -43,12 +46,19 @@ def export(kernel, *, steady_loads: bool = False) -> dict:
             view, name = _smem_part(view), f"{name}.smem"
         if why := _unsupported(kernel, view):
             uncovered[name] = why
+            continue
+        chan = kernel._ws_chans[view.channel]
+        if _per_stage(chan, view):
+            parts = [_channel(kernel, view, name, offsets, base, i) for i in range(chan.n)]
+            channels.append({"name": name, "parts": parts})
         else:
-            channels.append(_channel(kernel, view, name, offsets))
+            channels.append(_channel(kernel, view, name, offsets, base))
     return {
         "kernel": cert.kernel,
+        "threads": kernel.num_threads,
         "size": size,
-        "buffers": [
+        "buffers": prefix
+        + [
             [offsets[name], nbytes, buf.stages]
             for name, buf in kernel._ws_results.smem.items()
             if (nbytes := _stage_bytes(buf)) is not None
@@ -92,21 +102,39 @@ def _mech(chan, side: str, ri) -> str:
     return certify.alias.mech_name(chan.mechanism(side, ri.role))
 
 
+def _per_stage(chan, view: View) -> bool:
+    """A simple SMEM handoff can be checked one physical stage at a time if the lanes
+    rotate by stage, or one lane can hold two stages. Each stage must always have the
+    same participants. The checker then proves all epochs of that stage, independently.
+    """
+    if view.slot is not None or not chan.buffers or _in_tmem(view):
+        return False
+    split = any(op.lease for role in view.roles for op in role.ops)
+    for side in SIDES:
+        for ri in _bound(chan, side, view):
+            first, stride = chan.epoch_walk(side, ri)
+            if chan.n % stride or _mech(chan, side, ri) not in ("Threads", "CpAsync"):
+                return False
+            split |= (first, stride) != (0, 1)
+        if len(view.effects(side)) != 1:
+            return False
+    return split
+
+
 def _unmodeled(kernel, chan, view: View) -> str | None:
     ops = [op for role in view.roles for op in role.ops]
     if kernel.cluster.size > 1:
         return "clusters are outside the single-CTA PTX semantics"
-    for side, allowed in zip(SIDES, (("Tma", "Umma", "Threads", "Warps"), ("Umma", "Threads", "Warps")), strict=True):
+    split = _per_stage(chan, view)
+    for side in SIDES:
         bound = _bound(chan, side, view)
-        if len(bound) != 1 or (not chan.fixed and chan.epoch_walk(side, bound[0]) != (0, 1)):
-            return f"its {side} side is not one role that joins every epoch"
-        (ri,) = bound
-        mech = _mech(chan, side, ri)
-        if mech not in allowed:
-            return f"its {side} side signals through {mech}, which wdcheck does not follow"
-        if mech not in ("Threads", "Warps") and ri.num_warps != 1:
-            return f"{ri.name} elects one lane in each of {ri.num_warps} warps"
-    if any(op.kind == "retire" or op.lease for op in ops):
+        if not bound or (not split and any(chan.epoch_walk(side, ri) != (0, 1) for ri in bound)):
+            return f"not every role on its {side} side joins every epoch"
+        for ri in bound:
+            mech = _mech(chan, side, ri)
+            if mech in ("Tma", "Umma") and ri.num_warps != 1:
+                return f"{ri.name} elects one lane in each of {ri.num_warps} warps"
+    if any(op.kind == "retire" or (op.lease and not split) for op in ops):
         return "a lane holds two stages or drops one without a signal"
     if _in_tmem(view) and chan.n != 1:
         return f"the PTX semantics has one TMEM cell, which cannot tell its {chan.n} stages apart"
@@ -129,11 +157,34 @@ def _stage_bytes(buf) -> int | None:
     return buf.stage_bytes if buf.stage_stride == buf.stage_bytes else None
 
 
-def _smem_layout(kernel) -> tuple[dict[str, int], int]:
+def _before_barriers(kernel) -> list[list[int]]:
+    """Whole byte arrays allocated ahead of begin_roles in the same SMEM partition.
+    Only propose a prefix when its end and the barrier array can both be identified.
+    As for all of _smem_layout, the verdict names the actual PTX offsets it checked.
+    """
+    if kernel._ws_ir is None:
+        return []
+    _, barriers = kernel._barrier_plan()
+    prefix, end = [], 0
+    arrays = re.findall(
+        r'"cute\.memref\.alloca".*?-> !cute\.memref<i8, smem, align<(\d+)>, "(\d+):1">', kernel._ws_ir.text
+    )
+    for align, nbytes in arrays:
+        align, nbytes = int(align), int(nbytes)
+        if (align, nbytes) == (8, 8 * max(1, barriers)):
+            return prefix if end % 8 == 0 else []
+        if end % align:
+            return []
+        prefix.append([end, nbytes, 1])
+        end += nbytes
+    return []
+
+
+def _smem_layout(kernel, base: int) -> tuple[dict[str, int], int]:
     """Each buffer's offset and the bytes in use, replaying ``begin_roles``' allocations in order. The
     compiler places them; ``wdcheck`` sees the real addresses and refuses a layout that is not this one."""
     _, barriers = kernel._barrier_plan()
-    end = 8 * max(barriers, 1)
+    end = base + 8 * max(barriers, 1)
     if kernel.trace_backend == "globaltimer":
         end += 8 * len(kernel._ws_roles) * tracing.MAX_DEPTH
     if any(ri.uses_tmem for ri in kernel._ws_roles):
@@ -151,24 +202,58 @@ def _smem_layout(kernel) -> tuple[dict[str, int], int]:
     return offsets, end
 
 
-def _channel(kernel, view: View, name: str, offsets: dict[str, int]) -> dict:
+def _channel(kernel, view: View, name: str, offsets: dict[str, int], base: int, stage: int | None = None) -> dict:
     chan = kernel._ws_chans[view.channel]
     index = {role.name: i for i, role in enumerate(view.roles)}
-    crews = {}
-    for side in SIDES:
-        (ri,) = _bound(chan, side, view)
-        mech = _mech(chan, side, ri).lower()
-        crews[side] = {"role": index[ri.name], "first": 32 * ri.first_warp, "lanes": ri.num_threads, "mech": mech}
+
+    def joins(side, ri):
+        first, stride = chan.epoch_walk(side, ri)
+        return stage is None or stage % stride == first
+
+    crews = {
+        side: [
+            {
+                "role": index[ri.name],
+                "first": 32 * ri.first_warp,
+                "lanes": ri.num_threads,
+                "mech": _mech(chan, side, ri).lower(),
+            }
+            for ri in _bound(chan, side, view)
+            if joins(side, ri)
+        ]
+        for side in SIDES
+    }
     tables = {name: json.loads(view.chan[name]) for name in ("depth", "fullTo", "emptyTo", "fill", "word", "pair")}
     # A slot is a ring of one stage.
     slot = view.slot or 0
+    roles = [
+        {"ranks": list(role.ranks), "lanes": role.lanes, "body": {"kind": "block", "body": _block(role.ops, 0)}}
+        for role in view.roles
+    ]
+    if stage is not None:
+        slot = stage
+        tables["depth"] = 1
+        # A one-stage role repeats one take/use/close. refine allows more uses of the
+        # same effect. No role is trusted: wdcheck matches every access and signal.
+        for role in roles:
+            role["body"] = {"kind": "block", "body": []}
+        for side, bound in crews.items():
+            for seat in bound:
+                roles[seat["role"]]["body"] = {
+                    "kind": "loop",
+                    "body": [
+                        {"kind": "take", "side": side},
+                        {"kind": "use", "side": side, "lease": 0, "effect": _effect(view.effects(side)[0])},
+                        {"kind": "close", "side": side, "lease": 0},
+                    ],
+                }
     stages = [(offsets[buf.name], _stage_bytes(kernel._ws_results.smem[buf.name])) for buf in chan.buffers.values()]
     return {
         "name": name,
         "fresh": chan.wait != "reuse",
         "tx": chan.producer.tx_bytes if isinstance(chan.producer, Tma) and not chan.buffers else None,
-        "full": kernel.barrier_offset(view.channel, "full") + 8 * slot,
-        "empty": kernel.barrier_offset(view.channel, "empty") + 8 * slot,
+        "full": base + kernel.barrier_offset(view.channel, "full") + 8 * slot,
+        "empty": base + kernel.barrier_offset(view.channel, "empty") + 8 * slot,
         # Two buffers may be views of the same bytes.
         "bufs": [[start + slot * nbytes, nbytes] for start, nbytes in dict.fromkeys(stages)],
         "tmem": _in_tmem(view),
@@ -178,16 +263,13 @@ def _channel(kernel, view: View, name: str, offsets: dict[str, int]) -> dict:
                 **tables,
                 "scope": chan.remote_scope,
                 **{
-                    f"{side}s": [{"role": c["role"], "first": 0, "stride": 1, "mech": c["mech"]}]
-                    for side, c in crews.items()
+                    f"{side}s": [{"role": c["role"], "first": 0, "stride": 1, "mech": c["mech"]} for c in bound]
+                    for side, bound in crews.items()
                 },
                 "writes": [_effect(e) for e in view.effects("producer")],
                 "reads": [_effect(e) for e in view.effects("consumer")],
             },
-            "roles": [
-                {"ranks": list(role.ranks), "lanes": role.lanes, "body": {"kind": "block", "body": _block(role.ops, 0)}}
-                for role in view.roles
-            ],
+            "roles": roles,
         },
     }
 

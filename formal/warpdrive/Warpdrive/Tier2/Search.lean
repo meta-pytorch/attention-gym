@@ -318,6 +318,9 @@ the parity and the count at a barrier that `ours` names. -/
 def needs (ours : Nat → Bool) (pc : Nat) : Instr → List Nat
   | .init a x | .bulkStore a (some x) => srcs [a.reg, x]
   | .wait _ a x | .arrive _ a x | .expect _ a x => srcs (if ours pc then [a.reg, x] else [a.reg])
+  | .named x => srcs [x]
+  | .cp a _ n => srcs (a.reg :: n.toList)
+  | .cpArrive a => srcs [a.reg]
   | .copy a w n => srcs ([a.reg, w.reg] ++ n.toList)
   | .mma a b desc => srcs [a, b, desc]
   | .commit a | .bulkStore a _ | .load _ a _ | .store a _ => srcs [a.reg]
@@ -335,14 +338,14 @@ def learn (k : Program) (C : Plan) (t pc : Nat) (a : Abs) : Plan :=
   | some (.init x _) => match C.offset t a x with
     | .ok w => if C.words.contains w && (C.initBy.lookup w).isNone then { C with initBy := (w, t) :: C.initBy } else C
     | _ => C
-  | some (.store x n) => if !C.producer.mech.manual then C else match C.offset t a x with
+  | some (.store x n) | some (.cp x n _) => match C.offset t a x with
     | .ok x => if C.apart x n then C else
       { C with owners := (List.range ((n + 3) / 4)).foldl (fun os i =>
         if (os.lookup (x / 4 + i)).isSome then os else (x / 4 + i, t) :: os) C.owners }
     | _ => C
   -- Assume what an unknown descriptor makes of the operands only where it matters.
   | some (.mma x y desc) =>
-    if C.kMajor.contains pc || (a.number t desc).isOk || (C.operands t pc a x y desc).isOk then C
+    if C.kMajor.contains pc || (a.number t desc).isOk || (C.operands t pc ((C.spans.lookup pc).getD (0, 0)) a x y desc).isOk then C
     else { C with kMajor := pc :: C.kMajor }
   | _ => C
 
@@ -372,8 +375,8 @@ def nobody (k : Program) : Plan where
   empty := 0
   bufs := []
   tmem := false
-  producer := ⟨0, k.threads, 0, .threads⟩
-  consumer := ⟨0, k.threads, 0, .threads⟩
+  producer := []
+  consumer := []
   bytes := (which fun i => i matches .copy .. | .bulkStore ..).map (·, 0)
   spans := (which fun i => i matches .mma ..).map (·, 0, 0)
 where
@@ -386,12 +389,17 @@ def Sites.see (S : Sites) (C : Plan) (t pc : Nat) (a : Abs) (i : Option Instr) :
   match i with
   | some (.copy d _ _) => seen d fun x => { S with copies := S.copies.insert (pc, x) }
   | some (.bulkStore d _) => seen d fun x => { S with stores := S.stores.insert (pc, x) }
-  | some (.wait _ x _) | some (.arrive _ x _) | some (.expect _ x _) | some (.init x _) | some (.commit x) =>
+  | some (.wait _ x _) | some (.arrive _ x _) | some (.expect _ x _) | some (.init x _) | some (.commit x) | some (.cpArrive x) =>
       seen x fun x => { S with words := S.words.insert (pc, x) }
-  | some (.load _ x _) | some (.store x _) => seen x fun x => { S with data := S.data.insert (pc, x) }
-  | some (.mma x y desc) => match C.operands t pc a x y desc with
-    | .ok (x, y) => { S with mmas := S.mmas.insert (pc, x, y) }
-    | .error _ => S
+  | some (.load _ x _) | some (.store x _) | some (.cp x _ _) => seen x fun x => { S with data := S.data.insert (pc, x) }
+  | some (.mma x y _) =>
+    -- Collect starts before the span (and hence the swizzle) is known. Plan.act checks both.
+    let start (x : Src) := match a.val t x with
+      | some (.wide c) | some (.dsc c) => some (16 * c)
+      | _ => none
+    match start x, start y with
+    | some x, some y => { S with mmas := S.mmas.insert (pc, x, y) }
+    | _, _ => S
   | _ => S
 
 /-- Walk the first lane of each warp, elected, past whatever stops it. -/
@@ -443,7 +451,7 @@ def sizes (bufs : Buffers) (seen : List (Nat × Nat)) : List (Nat × Nat) :=
 /-- An operand may reach to the end of its stage. -/
 def extents (bufs : Buffers) (S : Sites) : List (Nat × Nat × Nat) :=
   (S.mmas.map (·.1)).eraseDups.filterMap fun pc =>
-    let rest x := (bufferAt bufs x).map fun (o, b, _) => b - (x - o) % b
+    let rest x := (bufferAt bufs x).map fun (o, b, _) => b - (x - o) % b / 1024 * 1024
     let ns := (S.mmas.filter (·.1 == pc)).map fun (_, x, y) => (rest x, rest y)
     let most (xs : List (Option Nat)) : Option Nat := do return (← xs.mapM id).foldl max 0
     do return (pc, ← most (ns.map (·.1)), ← most (ns.map (·.2)))
@@ -461,15 +469,22 @@ def precise (k : Program) (S : Sites) (C : Plan) : Array Regs :=
   let near : Regs := .ofList <| (S.data ++ S.copies ++ S.stores).filterMap (fun (pc, x) => if inside x then some pc else none) ++
     S.mmas.filterMap fun (pc, x, y) => if inside x || inside y then some pc else none
   let own (pc : Nat) : Instr → Bool
-    | .wait .. | .arrive .. | .expect .. | .init .. | .commit _ => ours S C pc
-    | .copy .. | .bulkStore .. | .mma .. | .load .. | .store .. => near.contains pc
+    | .wait .. | .arrive .. | .expect .. | .init .. | .commit _ | .cpArrive _ => ours S C pc
+    | .cp .. | .copy .. | .bulkStore .. | .mma .. | .load .. | .store .. => near.contains pc
     | _ => false
-  live k.code (fun pc i => if own pc i then needs (fun _ => true) pc i else []) exact
+  -- Keep a bounded loop's induction variable correlated with its other cursors, even if the
+  -- comparison only bounds a read in another channel.
+  let back (pc p n : Nat) : Bool := n < pc && match k.code[pc-1]? with
+    | some (.alu r (.cmp ..) [.reg _, .imm _]) => r == p
+    | _ => false
+  live k.code (fun pc i => if own pc i then needs (fun _ => true) pc i else match i with
+    | .br (some (p, _)) _ n | .steer p _ n => if back pc p n then [p] else []
+    | _ => []) exact
 
 /-- The last `bar.warp.sync` before each arrival of a side whose elected lanes signal. -/
 def rallies (k : Program) (S : Sites) (C : Plan) : List Nat :=
   let words := [FencePolicy.Side.producer, .consumer].flatMap fun s =>
-    if (C.crew s).mech == .warps then (List.range C.depth).map (C.word s) else []
+    if (C.crews s).any (·.mech == .warps) then (List.range C.depth).map (C.word s) else []
   let arrives := S.words.filterMap fun (pc, x) =>
     if words.contains x && k.code[pc]?.any (· matches .arrive ..) then some pc else none
   (arrives.eraseDups.filterMap fun pc => (List.range pc).reverse.find? fun i => k.code[i]? == some .rally).eraseDups
@@ -478,21 +493,22 @@ def rallies (k : Program) (S : Sites) (C : Plan) : List Nat :=
 def place (k : Program) (T : Ties) (S : Sites) (C : Plan) (tx : Nat) : Except (Nat × Nat × String) Plan := do
   let G := guide k.code T (live k.code (needs (ours S C)) exact) (needs (ours S C)) #[]
   -- The stage lies past the window, so any address passes here; the search that follows checks the result.
+  let some producer := C.producer.head? | throw (0, 0, "no producer")
   let base := C
   let mut C := { C with bufs := [(2 ^ 18, tx)], fills := [⟨(2 ^ 18, tx), 0, tx⟩], size := 2 ^ 18, fresh := true }
-  let mut worst := (0, C.producer.first, "no copy places this channel's stages")
-  let mut work := #[(0, C.start C.producer.first true)]
+  let mut worst := (0, producer.first, "no copy places this channel's stages")
+  let mut work := #[(0, C.start producer.first true)]
   let mut i := 0
   while i < work.size && i < 100 * k.code.size do
     let some (pc, a) := work[i]? | throw worst
     i := i + 1
-    C := learn k C C.producer.first pc a
+    C := learn k C producer.first pc a
     if let some (.copy d _ _) := k.code[pc]? then
-      let x ← (C.offset C.producer.first a d).mapError (pc, C.producer.first, ·)
+      let x ← (C.offset producer.first a d).mapError (pc, producer.first, ·)
       let o := x - tx * C.slot a.ghost
       return { base with bufs := [(o, tx)], size := o + tx * C.depth }
-    match C.step k C.producer.first true pc a with
-    | .error why => if pc ≥ worst.1 then worst := (pc, C.producer.first, why)
+    match C.step k producer.first true pc a with
+    | .error why => if pc ≥ worst.1 then worst := (pc, producer.first, why)
     | .ok next =>
       for (pc', a') in next do
         let s := (pc', G.trim pc' a')
@@ -554,7 +570,7 @@ def disputed (k : Program) (G : Guide) (C : Plan) : Stop → Stop
       | return .refused pc t why
     let here := walk k G u (C.start u true) false fun hit pc' a =>
       (hit || pc' == pc && match k.code[pc]? with
-        | some (.store x n) => (C.offset u a x).toOption.any fun x => x / 4 ≤ w && w < (x + n + 3) / 4
+        | some (.store x n) | some (.cp x n _) => (C.offset u a x).toOption.any fun x => x / 4 ≤ w && w < (x + n + 3) / 4
         | _ => true, C.step k u true pc' a)
     return match here with
       | .ok (false, _) => if u == t then .refused pc t why else .refused pc t layouts
@@ -651,8 +667,8 @@ where
     let mut G := G
     -- The crews first: an assumption that is missing shows there.
     let warps := (List.range ((k.threads + 31) / 32)).map (32 * ·)
-    let stores := if C.producer.elected then [] else (List.range C.producer.lanes).map (C.producer.first + ·)
-    let firsts : List Nat := (C.producer.first :: C.consumer.first :: stores ++ warps).eraseDups
+    let stores := C.producer.flatMap fun c => if c.elected then [] else List.range' c.first c.lanes
+    let firsts := ((C.producer ++ C.consumer).map Crew.first ++ stores ++ warps).eraseDups
     for t in firsts do
       let (C', _, lost) ← (one k G C t true).mapError (disputed k G C)
       C := C'

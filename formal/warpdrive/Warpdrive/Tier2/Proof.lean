@@ -14,18 +14,10 @@ variable {C : Plan} {l : Launch} {k : Program} {T : Tables}
 
 theorem start_good (F : C.Fit l k.threads) :
     Good (C.shape l) ⟨fun _ _ => 0, fun _ _ => 0, fun _ _ => 0, fun _ _ _ => 0, fun _ _ => {}, fun _ _ => [], none⟩ := by
-  refine ⟨F.depth, F.nodup, F.single, F.headed, fun _ _ _ => .inl rfl, by simp, fun _ _ _ _ _ _ _ => by simp [laps_zero],
+  refine ⟨F.depth, F.nodup, F.crewed, F.single, F.heads, fun _ _ _ => .inl rfl, by simp, fun _ _ _ _ _ => by simp [laps_zero],
     fun _ _ _ _ => ⟨Nat.le_refl _, rfl⟩, fun s i hi => ?_⟩
-  obtain ⟨b, bm⟩ := List.exists_mem_of_length_pos (F.crewed s)
-  refine ⟨fun _ _ => by simp [laps_zero], ⟨b, bm, rfl⟩, ?_⟩
-  cases m : (C.shape l).mech s with
-  | threads | warps => simp [laps_zero, List.countP_eq_zero]
-  | umma => simp [laps_zero]
-  | tma => simp [laps_zero]
-  | cpasync =>
-    change (C.crew s).mech = .cpasync at m
-    have h := F.engine (s := s) (by rw [m]; rfl)
-    simp [m] at h
+  refine ⟨fun _ _ => by simp [laps_zero], ?_⟩
+  cases (C.shape l).byBytes s <;> simp [laps_zero, List.countP_eq_zero]
 
 theorem start_holds (F : C.Fit l k.threads) (H : Closed C k T) {q : Nat → Lane}
     (q0 : ∀ t, (q t).pc = 0 ∧ (q t).syncs = 0 ∧ (q t).casts = 0 ∧ (q t).waited = [] ∧ (q t).loaded = false ∧
@@ -33,18 +25,15 @@ theorem start_holds (F : C.Fit l k.threads) (H : Closed C k T) {q : Nat → Lane
     Holds C k l T { launch := l, lane := q } [] := by
   refine ⟨fun t => (C.start t (l.lead t)).ghost, C.view.init, id, _, ⟨rfl, rfl,
     ⟨Log.nil, start_good F, fun _ _ _ => rfl, fun _ _ _ => .refl _,
-      by simp, .init, ?_, ?_, fun _ => rfl, by simp [Plan.start], by simp, ?_, ?_, ?_, by simp [Cert.View.init]⟩,
-    ?_, ?_, fun _ _ _ => .inl rfl, ?_, by simp⟩, ⟨fun _ _ t _ => by simp [(q0 t).2.2.2.2.2.1, Plan.shuts],
+      by simp, .init, ?_, ?_, fun _ => rfl, by simp [Plan.start], by simp, ?_, ?_, ?_, by simp [Cert.View.init],
+      by constructor <;> simp [CopyAt, Cert.View.init]⟩,
+    ?_, ?_, fun _ _ _ => .inl rfl, ?_, by simp⟩, ⟨fun _ t _ _ => by simp [(q0 t).2.2.2.2.2.1, Plan.shuts],
     by simp [Cert.View.init], fun _ _ _ _ h => by simp [Plan.start] at h⟩,
     ⟨by simp [Cert.View.init], by simp [Drains, Cert.View.init]⟩⟩
   · intro s t m
     refine ⟨?_, rfl, .inl ⟨rfl, by have := F.depth; show 0 < _; omega⟩, by simp [Plan.start], fun _ => ⟨rfl, rfl, rfl⟩,
       fun _ => rfl, fun _ _ _ => rfl, fun _ _ h => absurd rfl h⟩
-    have lv : C.view.live (C.part s t) := by
-      obtain ⟨a, b⟩ := F.live s
-      refine ⟨?_, ?_⟩
-      · show 0 ∈ (C.view.role (C.crew s).role).ranks; rw [a]; exact .head _
-      · show _ < (C.view.role (C.crew s).role).lanes; rw [b]; exact F.within m
+    have lv := F.live m
     simp only [Cert.View.init, if_pos lv, Plan.start, F.side.mp m]; rfl
   · intro t _ _; rfl
   · constructor <;> simp [Cert.View.init]
@@ -147,7 +136,7 @@ theorem quiet_core (I : Inv C k l T s tr gh cs pos R) (F : C.Fit l k.threads) (t
     (fun s i hi => same _ (mem_words.mpr ⟨s, i, hi, rfl⟩)) (fun _ _ _ => rfl)
   rw [as] at B
   have V : Covers C tr cs pos := I.covers
-  exact ⟨R', B, V.step .refl fun h => absurd h nt, .refl, fun _ _ => by rw [sh], fun _ _ _ h _ => h, .refl⟩
+  exact ⟨R', B, V.step .refl fun h => absurd h nt, .refl, fun _ _ _ => by rw [sh], fun _ _ h _ _ => h, .refl⟩
 
 theorem untouched {a : Act} (h : ∀ c, ¬ a.accesses c) : ¬ C.Touches a := fun ⟨c, _, x⟩ => h c x
 
@@ -440,7 +429,7 @@ theorem step_arrives {t ds x n q} (J : Joined C k l s tr gh cs pos R) (W : Warpe
     obtain ⟨R', B, V, K⟩ := quiet_core I F t (a := .arrive _ (s.word (C.word sd (C.slot (gh t)))).phase)
       (word := s.word) nt rfl rfl (by simp) (fun _ _ => ⟨rfl, rfl, rfl⟩)
     rcases way with ⟨nw, hd, cl⟩ | ⟨mw, ld, du, rfl⟩
-    · have th : (C.crew sd).mech = .threads := by revert mc nw; cases (C.crew sd).mech <;> simp [FencePolicy.Mech.manual]
+    · have th : C.mech sd t = .threads := by revert mc nw; cases C.mech sd t <;> simp [FencePolicy.Mech.manual]
       obtain ⟨cs', pos', R'', B', ex⟩ := B.arrive F mt th hd (p := tr.length) (by simp) (by simp) (I.count hs ct) cl
       refine I.signal ht hv fit (mem (.head _)) (.inr ⟨ct, arrive_word _ _⟩) B' (fun {i t' b} h tc => ?_)
         (fun u h => setg_ne h) rfl rfl rfl rfl rfl rfl setg_self.symm (K.trans ex).grown (by rw [setg_self, close_due cl]; exact id)
@@ -448,18 +437,20 @@ theorem step_arrives {t ds x n q} (J : Joined C k l s tr gh cs pos R) (W : Warpe
       exact ⟨z, ex.ext.1 zm, (ex.ext.2 z zm).trans zp, u⟩
     -- The elected lane signals for its warp.
     have hh : C.head l sd t = t := by unfold Plan.head; rw [if_pos mw]; simpa [Launch.lead] using ld
+    have mech : ∀ {u}, u ∈ C.lanes l sd → C.head l sd u = t → C.mech sd u = .warps := fun {u} m h => by
+      rw [← (F.headed sd u m).2, h, mw]
     have hw : ∀ {u}, C.head l sd u = t → u / 32 = t / 32 := fun {u} h => by
-      unfold Plan.head at h; rw [if_pos mw] at h; rw [← h]; exact (D.leader _).symm
+      unfold Plan.head at h; rw [← h]; split; exact (D.leader _).symm; rfl
     have tie := B.ties sd t mt
     have nh : (gh t).held = false := eq_false_of_ne_true fun h => by have := tie.owes.held h; omega
-    have own := tie.owes.behind hh mc (by omega)
+    have own := tie.owes.behind hh (F.counted mt mc) (by omega)
     have sl : C.slot (gh t) = R'.sent sd t % C.depth := Near.slot F.depth (own ▸ (tie.idle nh).1 ▸ tie.near)
-    have own' : R.shut sd t = R'.sent sd t + 1 := by rw [← K.shut sd mw]; exact own
-    obtain ⟨⟨j, Q, pq, cq, gj⟩, all⟩ := J.left sd mw t mt du
+    have own' : R.shut sd t = R'.sent sd t + 1 := by rw [← K.shut sd t mw]; exact own
+    obtain ⟨⟨j, Q, pq, cq, gj⟩, all⟩ := J.left sd t mw mt du
     obtain ⟨R2, B2, sh⟩ := B.send F mt mc hh (by omega)
-      (fun u um hu => by rw [K.shut sd mw, ← own']; exact all u um (hw hu))
+      (fun u um hu => by rw [K.shut sd u (mech um hu), ← own']; exact all u um (mech um hu) (hw hu))
       (by rw [← sl]; exact I.count hs ct) fun u um hu x xm xa xw xe => by
-        obtain ⟨P, y, pp, cp, ry, gi⟩ := J.stamp sd mw u um x xm xa xw
+        obtain ⟨P, y, pp, cp, ry, gi⟩ := J.stamp sd u (mech um hu) um x xm xa xw
         have le : rallied k (P ++ [y]) ≤ rallied k Q := by
           have go : P ++ [y] <+: Q ∨ Q <+: P ++ [y] := by
             rcases W.comparable (hw hu) with h | h
@@ -472,7 +463,7 @@ theorem step_arrives {t ds x n q} (J : Joined C k l s tr gh cs pos R) (W : Warpe
           · have := shuts_mono (C := C) h; omega
         have el : C.policy.electedLane = true := by
           have ok := F.check; simp only [Cert.View.check, Bool.and_eq_true] at ok
-          exact (Cert.seated ok.1.1).elect sd _ (by rw [F.seats]; exact .head _) mw
+          exact (Cert.seated ok.1.1).elect sd _ (F.seat mt) mw
         have up : ∀ {i : Nat} {a : Event}, tr[i]? = some a →
             (tr ++ [Event.step t (.arrive (C.word sd (C.slot (gh t))) (s.word (C.word sd (C.slot (gh t)))).phase)])[i]? = some a :=
           fun h => by rw [List.getElem?_append_left (lt_of_get h)]; exact h
@@ -480,18 +471,17 @@ theorem step_arrives {t ds x n q} (J : Joined C k l s tr gh cs pos R) (W : Warpe
           (a := Event.step t (.arrive (C.word sd (C.slot (gh t))) (s.word (C.word sd (C.slot (gh t)))).phase))
         have ph : (s.word (C.word sd (C.slot (gh t)))).phase = x.epoch / C.depth := by
           have hi := Nat.mod_lt (R'.sent sd t) F.depth
-          have man : ((C.shape l).mech sd).manual = true := mc
-          obtain ⟨-, -, -, -, -, eq⟩ := (slot_manual man).mp (B.good.slot sd _ hi)
+          have eq := B.good.signaled hi mt (F.counted mt mc)
           rw [sl, ← B.wired sd _ hi, xe]
           exact (B.good.holding mt (show R'.sent sd t + 1 ≤ R'.taken sd t by rw [(tie.idle nh).1]; omega)
-            (Nat.le_of_eq ((eq t mt).trans (laps_at ..)))).1
+            (Nat.le_of_eq (eq.trans (laps_at ..)))).1
         refine .trans (.one (.warp el (hw hu) (up gi) (up gj) le)) ⟨_, _, up gj⟩
           (.trans (.one (.po (up gj) last (lt_of_get gj))) ⟨_, _, last⟩ (.one ?_))
         rw [xe, ← sl, ← xe, ← ph]
         exact .arrive last
     rw [← sl] at B2
     exact I.signal ht hv fit (mem (.head _)) (.inr ⟨ct, arrive_word _ _⟩) B2 V (fun u h => setg_ne h) rfl rfl rfl rfl rfl rfl
-      setg_self.symm ⟨K.ext, fun s w => by rw [sh]; exact K.shut s w, K.closes, .inl K.calm⟩ (by simp)
+      setg_self.symm ⟨K.ext, fun s u w => by rw [sh]; exact K.shut s u w, K.closes, .inl K.calm⟩ (by simp)
 
 theorem step_expects {t ds x n q} (H : Closed C k T) (ht : t < k.threads)
     (hi : k.code[(s.lane t).pc]? = some (.expect ds x n)) (hv : Havoc ds (s.lane t) q) :
@@ -518,14 +508,14 @@ theorem step_expects {t ds x n q} (H : Closed C k T) (ht : t < k.threads)
       (word := s.word) nt rfl rfl (by simp) (fun _ _ => ⟨rfl, rfl, rfl⟩)
     obtain ⟨hd, cs', pos', R1, B1, ex⟩ := B.lease F mt (p := tr.length)
       (a := .expect (C.word sd (C.slot g)) (s.word (C.word sd (C.slot g))).phase) (by simp) (by simp) ls
-    have one : C.heads l sd = 1 := F.heads_one (by rw [mc]; rfl)
+    have one : C.heads l sd = 1 := F.heads_one ((F.bytes mt).mpr mc)
     obtain ⟨R2, B2, sh⟩ := B1.arm F mt mc (by rw [setg_self]; exact hd) (by rw [setg_self]; exact td)
       (by rw [setg_self]; exact (I.count hs ct).trans one)
     rw [setg_self, setg_setg] at B2
     have K := K.trans ex
     refine I.signal ht hv fit (mem (.head _)) (.inr ⟨ct, expect_word _ _⟩) B2 (fun {i t' b} h tc => ?_)
       (fun u h => setg_ne h) rfl rfl rfl rfl rfl rfl setg_self.symm
-      ⟨K.ext, fun s w => by rw [sh]; exact K.shut s w, K.closes, .inl K.calm⟩ (by rw [setg_self, ← lease_due ls]; exact id)
+      ⟨K.ext, fun s u w => by rw [sh]; exact K.shut s u w, K.closes, .inl K.calm⟩ (by rw [setg_self, ← lease_due ls]; exact id)
     obtain ⟨z, zm, zp, u⟩ := V h tc
     exact ⟨z, ex.ext.1 zm, (ex.ext.2 z zm).trans zp, u⟩
 
@@ -570,7 +560,7 @@ theorem step_land {f} (m : f ∈ s.flight) (rd : s.ready f) :
         word := fun w => if f.act.word = some w then (s.word w).land f.act else s.word w }
       (tr ++ [.land f.pos f.tid f.act (f.act.word.elim 0 fun w => (s.word w).phase)]) := by
   have V0 : Covers C tr cs pos := I.covers
-  obtain ⟨R', B, sh⟩ := I.core.land F m (fun w e => by unfold State.ready at rd; rw [e] at rd; exact rd)
+  obtain ⟨R', B, sh⟩ := I.core.land F m rd
     (fun sd i hi e => I.count hi (I.flew f m _ (mem_words.mpr ⟨sd, i, hi, rfl⟩) e))
   have cnt : ∀ w, (if f.act.word = some w then (s.word w).land f.act else s.word w).count = (s.word w).count := fun w => by
     split
@@ -581,7 +571,7 @@ theorem step_land {f} (m : f ∈ s.flight) (rd : s.ready f) :
     · exact (land_word _ _).2
     · exact Nat.le_refl _
   refine ⟨gh, cs, pos, R', ⟨I.launch, by simp [I.now], B, Covers.land V0, fun t ht => ?_, fun sd i hi => ?_,
-    fun t ht sy w wm => ?_, fun g gm w wm e => ?_⟩, ⟨.refl, fun _ _ => by rw [sh], fun _ _ _ h _ => h, .inl .refl⟩, fun _ => id⟩
+    fun t ht sy w wm => ?_, fun g gm w wm e => ?_⟩, ⟨.refl, fun _ _ _ => by rw [sh], fun _ _ h _ _ => h, .inl .refl⟩, fun _ => id⟩
   · obtain ⟨a, am, fit⟩ := I.lanes t ht
     exact ⟨a, am, fit.congr fit.env rfl rfl rfl fit.fenced fit.ghost rfl (fun w _ => phase w) fun w _ => cnt w⟩
   · dsimp only
@@ -613,7 +603,7 @@ theorem step_rallies {t} (J : Joined C k l s tr gh cs pos R) (H : Closed C k T) 
     (by simp [State.move, Lane.turn]) (fun _ _ => Nat.le_refl _) fun _ _ => rfl
   rcases rally_cases hg with ⟨rfl, far⟩ | ⟨sd, g1, side, mw, ry, hd, cl, rfl⟩
   · refine ⟨gh, cs, pos, R', I.move ht rfl rfl rfl B V (fun _ _ => rfl) (.same I fun _ _ => rfl) (mem (.head _)) (fit' rfl)
-      (fun h => .inl h) (fun f fm => .inl fm), J.next led (fun sd w u m => ?_) (K.grown (n := 0)) fun _ => id, K.ext, K.calm⟩
+      (fun h => .inl h) (fun f fm => .inl fm), J.next F led (fun sd u w m => ?_) (K.grown (n := 0)) fun _ => id, K.ext, K.calm⟩
     by_cases eu : u = t
     · subst eu; exact .inr ⟨_, on, far sd (F.side.mp m) w⟩
     · exact .inl (off u eu)
@@ -623,9 +613,9 @@ theorem step_rallies {t} (J : Joined C k l s tr gh cs pos R) (H : Closed C k T) 
     (due := if l.lead t then 1 else 0) cl (fun h => by
       unfold Plan.head at h; rw [if_pos mw] at h; simp [Launch.lead, h])
     (fun tm => ⟨rfl, by dsimp only; rw [mw]; exact ⟨_, rfl⟩⟩)
-  rw [K.shut sd mw] at sh cx
-  have sh' : ∀ sd', (C.crew sd').mech = .warps → ∀ u, u ≠ t → R2.shut sd' u = R.shut sd' u := fun sd' w u h => by
-    rw [sh, set2_other fun c => h c.2, K.shut sd' w]
+  rw [K.shut sd t mw] at sh cx
+  have sh' : ∀ sd' u, C.mech sd' u = .warps → u ≠ t → R2.shut sd' u = R.shut sd' u := fun sd' u w h => by
+    rw [sh, set2_other fun c => h c.2, K.shut sd' u w]
   have st : R2.shut sd t = R.shut sd t + 1 := by rw [sh]; simp
   have one : ∀ {sd'}, t ∈ C.lanes l sd' → sd' = sd := fun m => by
     have := F.side.mp m; rw [side] at this; exact (Option.some.inj this).symm
@@ -637,31 +627,31 @@ theorem step_rallies {t} (J : Joined C k l s tr gh cs pos R) (H : Closed C k T) 
     · rw [off u eu]; exact List.prefix_rfl
   refine ⟨_, cs', pos', R2, I.move ht rfl rfl rfl B2 (fun {i t' b} h tc => ?_) (fun u h => setg_ne h) (.same I fun _ _ => rfl)
     (mem (.head _)) (fit' setg_self.symm) (fun h => .inl h) (fun f fm => .inl fm),
-    ⟨fun sd' w u m => ?_, fun sd' w u m x xm xa xw => ?_, fun sd' w u m d => ?_⟩, ex, cm⟩
+    ⟨fun sd' u w m => ?_, fun sd' u w m x xm xa xw => ?_, fun sd' u w m d => ?_⟩, ex, cm⟩
   · obtain ⟨z, zm, zp, u⟩ := V h tc
     exact ⟨z, ex.1 zm, (ex.2 z zm).trans zp, u⟩
   · by_cases eu : u = t
     · subst eu; obtain rfl := one m
-      rw [st, on, more, J.tally _ w u m]
-    · rw [sh' sd' w u eu, off u eu]; exact J.tally sd' w u m
+      rw [st, on, more, J.tally _ u w m]
+    · rw [sh' sd' u w eu, off u eu]; exact J.tally sd' u w m
   · rcases cx x xm sd' xa with x0 | ⟨rfl, w', e', p'⟩
-    · obtain ⟨P, y, p, c, r, g⟩ := J.stamp sd' w u m x x0 xa xw
+    · obtain ⟨P, y, p, c, r, g⟩ := J.stamp sd' u w m x x0 xa xw
       exact ⟨P, y, p.trans (pre u), c, r, by rw [ex.2 x x0, List.getElem?_append_left (led x x0)]; exact g⟩
     · obtain rfl := F.inj m mt (xw.symm.trans w')
-      refine ⟨_, _, by rw [on]; exact List.prefix_rfl, by rw [e', J.tally _ w u m], ry, ?_⟩
+      refine ⟨_, _, by rw [on]; exact List.prefix_rfl, by rw [e', J.tally _ u w m], ry, ?_⟩
       rw [p', show rallied k ((s.lane u).turns ++ [((s.lane u).pc, true)]) = rallied k (s.lane u).turns + 1 by
         rw [rallied, List.countP_append, List.countP_cons, hi]; rfl]
       simp
   · by_cases eu : u = t
     · subst eu; rw [setg_self] at d; dsimp only at d; split at d <;> omega
     · rw [setg_ne eu] at d
-      obtain ⟨⟨j, P, p, c, g⟩, all⟩ := J.left sd' w u m d
-      rw [sh' sd' w u eu]
-      refine ⟨⟨j, P, p.trans (pre u), c, by rw [List.getElem?_append_left (lt_of_get g)]; exact g⟩, fun v vm vw => ?_⟩
-      have := all v vm vw
+      obtain ⟨⟨j, P, p, c, g⟩, all⟩ := J.left sd' u w m d
+      rw [sh' sd' u w eu]
+      refine ⟨⟨j, P, p.trans (pre u), c, by rw [List.getElem?_append_left (lt_of_get g)]; exact g⟩, fun v vm wv vw => ?_⟩
+      have := all v vm wv vw
       by_cases ev : v = t
       · subst ev; obtain rfl := one vm; omega
-      · rw [sh' sd' w v ev]; exact this
+      · rw [sh' sd' v wv ev]; exact this
 
 omit D sz in
 theorem step_disperses {t} (J : Joined C k l s tr gh cs pos R) (W : Warped C k l s tr) (H : Closed C k T) (ht : t < k.threads)
@@ -678,27 +668,27 @@ theorem step_disperses {t} (J : Joined C k l s tr gh cs pos R) (W : Warped C k l
     by_cases h : u = t
     · subst h; simp [State.move]
     · simp [State.move, h]
-  have J1 := J.next (s' := s.move t { s.lane t with pc := (s.lane t).pc + 1 })
+  have J1 := J.next F (s' := s.move t { s.lane t with pc := (s.lane t).pc + 1 })
     (e := .step t (.disperse (rallied k (s.lane t).turns))) (fun x xm => I.core.ledger.bound (I.core.ledger.time x xm))
-    (fun _ _ u _ => .inl (same u)) (K.grown (n := 0)) fun _ => id
+    (fun _ u _ _ => .inl (same u)) (K.grown (n := 0)) fun _ => id
   refine ⟨_, cs, pos, R', I.move ht rfl rfl rfl (B.leave t (d := if (gh t).due = 0 then 0 else 2) (by split <;> simp [*])) V
     (fun u h => setg_ne h) (.same I fun _ _ => rfl) (mem (.head _)) ?_ (fun h => .inl h) (fun f fm => .inl fm),
-    ⟨J1.tally, J1.stamp, fun sd w u m d => ?_⟩, K.ext, K.calm⟩
+    ⟨J1.tally, J1.stamp, fun sd u w m d => ?_⟩, K.ext, K.calm⟩
   · rw [setg_self, ← fit.ghost]
     exact fit.congr (by simpa [State.move] using fit.env) rfl rfl rfl
       ⟨by simpa [State.move] using fit.fenced.1, by simpa [State.move] using fit.fenced.2⟩ rfl (by simp [State.move])
       (fun _ _ => Nat.le_refl _) fun _ _ => rfl
   by_cases eu : u = t
   · subst eu
-    refine ⟨⟨tr.length, _, by rw [same]; exact List.prefix_rfl, by rw [K.shut sd w]; exact (J.tally sd w u m).symm, by simp⟩,
-      fun v vm vw => ?_⟩
-    rw [K.shut sd w, J.tally sd w u m, J.tally sd w v vm]
+    refine ⟨⟨tr.length, _, by rw [same]; exact List.prefix_rfl, by rw [K.shut sd u w]; exact (J.tally sd u w m).symm, by simp⟩,
+      fun v vm wv vw => ?_⟩
+    rw [K.shut sd u w, K.shut sd v wv, J.tally sd u w m, J.tally sd v wv vm]
     rcases all v (F.bound sd v vm) vw with r | r
     · rcases W.comparable vw with h | h
       · exact shuts_tight W.rallies h r
       · exact shuts_mono h
     · exact shuts_mono (W.ended (F.bound sd v vm) r u ht vw.symm)
-  · rw [setg_ne eu] at d; exact J1.left sd w u m d
+  · rw [setg_ne eu] at d; exact J1.left sd u w m d
 
 /-- Every transition keeps the invariant. -/
 theorem Inv.step (H : Closed C k T) {e} (h : Step k s e s') (J : Joined C k l s tr gh cs pos R) (G : Grouped C l tr cs pos)
@@ -715,7 +705,7 @@ theorem Inv.step (H : Closed C k T) {e} (h : Step k s e s') (J : Joined C k l s 
     rintro ⟨gh', cs', pos', R', I', J', ext, calm⟩; exact ⟨gh', cs', pos', R', I', J', grp I' ext (.inl calm)⟩
   have go : Moved C k l T gh cs pos R s' (tr ++ [e]) → (∀ t n, e ≠ .step t (.rally n)) → Holds C k l T s' (tr ++ [e]) := by
     rintro ⟨gh', cs', pos', R', I', K, due⟩ ne
-    refine ⟨gh', cs', pos', R', I', J.next (fun x xm => I.core.ledger.bound (I.core.ledger.time x xm)) (fun sd w u m => ?_) K due,
+    refine ⟨gh', cs', pos', R', I', J.next F (fun x xm => I.core.ledger.bound (I.core.ledger.time x xm)) (fun sd u w m => ?_) K due,
       grp I' K.ext (by simpa using K.groups)⟩
     exact (Script.unrallied h ne u).imp id fun ⟨y, e, n⟩ => ⟨y, e, eq_false_of_ne_true fun c => n (W.rallies _ c)⟩
   cases h with
@@ -752,19 +742,19 @@ theorem keyed_sound {α} [BEq α] [LawfulBEq α] {xs : List (Nat × α)} (h : ke
   exact eq_of_beq (h x m)
 
 /-- The decoder `wdcheck` runs. -/
-def ptx (text : String) : Option Program := (Ptx.decode text).toOption
+def ptx (entry : Option String) (text : String) : Option Program := (Ptx.decode text entry).toOption
 
 /-- **What `verified` means.** `wdcheck` prints it for a channel after it computed the premises: an accepted channel is
 defined (V1) and race free (V2) on every launch in its domain, and there is one. -/
-theorem wdcheck_sound {text : String} {split : Array (List Nat)} {S : Script} (read : Ptx.decode text = .ok k)
+theorem wdcheck_sound {text : String} {entry : Option String} {split : Array (List Nat)} {S : Script} (read : Ptx.decode text entry = .ok k)
     (script : S.ok k C.steady = true) (shared : C.shared.all (S.shares k) = true) (sane : C.sane = true) (lay : C.ok k = true)
     (closed : ∀ t < k.threads, ∀ lead, ∃ T, C.closed k t lead split T = true) :
-    ptx text = some k ∧ (∃ l, Domain C.size C.steady C.bytes C.spans l) ∧
-    Verified.Defined k (contract ptx C.profile C.bytes C.spans) ∧
-      Verified.RaceFree k (contract ptx C.profile C.bytes C.spans) := by
+    ptx entry text = some k ∧ (∃ l, Domain C.size C.steady C.bytes C.spans l) ∧
+    Verified.Defined k (contract (ptx entry) C.profile C.bytes C.spans) ∧
+      Verified.RaceFree k (contract (ptx entry) C.profile C.bytes C.spans) := by
   unfold Plan.sane at sane
   simp only [Bool.and_eq_true, decide_eq_true_eq] at sane
-  obtain ⟨⟨⟨sz, top⟩, kb⟩, ks⟩ := sane
+  obtain ⟨⟨⟨⟨sz, top⟩, kb⟩, ks⟩, -⟩ := sane
   obtain ⟨T, cl⟩ : ∃ T : Tables, ∀ t < k.threads, ∀ b, C.closed k t b split (T t b) = true := by
     classical
     refine ⟨fun t b => if h : ∃ T, C.closed k t b split T = true then h.choose else #[], fun t lt b => ?_⟩

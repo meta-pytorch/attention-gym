@@ -100,6 +100,17 @@ private theorem wide_sound (W : Window l size) {w v n c : Nat} (hw : 32 ≤ w) (
   simp only [AVal.fits, decide_eq_true_eq, AVal.holds, Form.holds] at f k ⊢
   rw [mod14 hw]; omega
 
+private theorem masked (x k : Nat) : x &&& 2^k = 0 ∨ x &&& 2^k = 2^k := by
+  cases hx : x.testBit k
+  · left; apply Nat.eq_of_testBit_eq; intro i
+    by_cases h : k = i
+    · subst i; simp [hx]
+    · simp [Nat.testBit_two_pow, h]
+  · right; apply Nat.eq_of_testBit_eq; intro i
+    by_cases h : k = i
+    · subst i; simp [hx]
+    · simp [Nat.testBit_two_pow, h]
+
 theorem swizzle_sound (W : Window l size) {op : Alu} {as : List (Option AVal)} {vs : List Nat}
     (h : KnowsAll l size as vs) {x : AVal} (e : op.swizzle as = some x) (f : x.fits size = true) :
     x.holds l size (op.eval vs) := by
@@ -139,6 +150,20 @@ theorem swizzle_sound (W : Window l size) {op : Alu} {as : List (Option AVal)} {
     rw [Nat.mod_eq_of_lt (show v < 2 ^ 10 from hn), show w % 2 ^ 10 = c % 1024 by omega] at m
     rw [Nat.div_eq_of_lt (show v < 2 ^ 10 from hn), Nat.zero_xor] at d
     omega
+  · obtain ⟨v, w, rfl, -, k⟩ := two h
+    split at e <;> cases e
+    rename_i mask
+    have a := k _ rfl
+    simp only [AVal.holds, Form.holds] at a
+    simp only [AVal.holds, Form.holds, Alu.eval, a]
+    rw [mask]
+    simp
+    exact masked v _
+  · obtain ⟨v, w, u, rfl, k1, k2, -⟩ := three h
+    cases e
+    have a := k1 _ rfl; have b := k2 _ rfl
+    simp only [AVal.holds, Form.holds] at a b
+    by_cases p : u = 0 <;> simp [AVal.holds, Form.holds, Alu.eval, a, b, p]
   · -- this CTA's rank against itself
     obtain ⟨v, w, rfl, k, k'⟩ := two h
     cases e

@@ -172,12 +172,12 @@ theorem barrier_sound (W : Window l C.size) (sz : 0 < C.size) (H : Env.sound l C
     omega
 
 theorem operand_sound (W : Window l C.size) (sz : 0 < C.size) (H : Env.sound l C.size a.env (s.lane t)) {x : Src} {w}
-    {mn} (h : C.operandAt t a mn x = .ok w) :
-    operand (x.eval l t (s.lane t)) = l.base + w ∧ operandOff l (x.eval l t (s.lane t)) = w ∧
-      ¬ OffRow mn (inAtom (x.eval l t (s.lane t))) := by
+    {span mn} (h : C.operandAt t span a mn x = .ok w) :
+    operand span (x.eval l t (s.lane t)) = l.base + w ∧ operandOff l span (x.eval l t (s.lane t)) = w ∧
+      ¬ OffRow span mn (inAtom span (x.eval l t (s.lane t))) := by
   have al := W.aligned
   have ft := W.fits
-  suffices q : operand (x.eval l t (s.lane t)) = l.base + w ∧ ¬ OffRow mn (inAtom (x.eval l t (s.lane t))) from
+  suffices q : operand span (x.eval l t (s.lane t)) = l.base + w ∧ ¬ OffRow span mn (inAtom span (x.eval l t (s.lane t))) from
     ⟨q.1, by unfold operandOff; rw [q.1]; omega, q.2⟩
   unfold Plan.operandAt at h
   have k := val_sound sz H x
@@ -185,29 +185,31 @@ theorem operand_sound (W : Window l C.size) (sz : 0 < C.size) (H : Env.sound l C
   · rename_i c e
     split at h; · cases h
     split at h
-    · split at h <;> cases h
+    · split at h; · cases h
+      split at h <;> cases h
     cases h; rename_i nr
     obtain ⟨v, -⟩ := k _ e
-    have p : inAtom (x.eval l t (s.lane t)) = 16 * c % 1024 := by unfold inAtom; rw [v]; omega
-    rw [p]; exact ⟨by unfold operand; rw [v]; omega, nr⟩
+    have p : inAtom span (x.eval l t (s.lane t)) = 16 * c % atom span := by unfold inAtom; rw [v]; unfold atom; split <;> omega
+    rw [p]; exact ⟨by unfold operand; rw [v]; unfold atom; split <;> omega, nr⟩
   · rename_i c e
     split at h; · cases h
     split at h
-    · split at h <;> cases h
+    · split at h; · cases h
+      split at h <;> cases h
     cases h; rename_i nr
     obtain ⟨v, -⟩ := k _ e
     have v : x.eval l t (s.lane t) % 2 ^ 14 = l.base / 16 + c := by rw [v, Nat.mod_eq_of_lt (by omega)]
-    have p : inAtom (x.eval l t (s.lane t)) = 16 * c % 1024 := by unfold inAtom; rw [v]; omega
-    rw [p]; exact ⟨by unfold operand; rw [v]; omega, nr⟩
+    have p : inAtom span (x.eval l t (s.lane t)) = 16 * c % atom span := by unfold inAtom; rw [v]; unfold atom; split <;> omega
+    rw [p]; exact ⟨by unfold operand; rw [v]; unfold atom; split <;> omega, nr⟩
   · cases h
 
 theorem operands_sound (W : Window l C.size) (sz : 0 < C.size) (H : Env.sound l C.size a.env (s.lane t)) {x y desc : Src}
-    {pc : Nat} {w : Nat × Nat} (h : C.operands t pc a x y desc = .ok w) :
-    let mn := mnMajor (desc.eval l t (s.lane t)) && !C.kMajor.contains pc
-    (operand (x.eval l t (s.lane t)) = l.base + w.1 ∧ operandOff l (x.eval l t (s.lane t)) = w.1 ∧
-      ¬ OffRow mn (inAtom (x.eval l t (s.lane t)))) ∧
-    (operand (y.eval l t (s.lane t)) = l.base + w.2 ∧ operandOff l (y.eval l t (s.lane t)) = w.2 ∧
-      ¬ OffRow mn (inAtom (y.eval l t (s.lane t)))) := by
+    {pc : Nat} {n w : Nat × Nat} (h : C.operands t pc n a x y desc = .ok w) :
+    let mn bit := mnMajor (desc.eval l t (s.lane t)) bit && !C.kMajor.contains pc
+    (operand n.1 (x.eval l t (s.lane t)) = l.base + w.1 ∧ operandOff l n.1 (x.eval l t (s.lane t)) = w.1 ∧
+      ¬ OffRow n.1 (mn 15) (inAtom n.1 (x.eval l t (s.lane t)))) ∧
+    (operand n.2 (y.eval l t (s.lane t)) = l.base + w.2 ∧ operandOff l n.2 (y.eval l t (s.lane t)) = w.2 ∧
+      ¬ OffRow n.2 (mn 16) (inAtom n.2 (y.eval l t (s.lane t)))) := by
   unfold Plan.operands at h
   simp only [bind, Except.bind, pure, Except.pure] at h
   split at h; · cases h
@@ -217,17 +219,17 @@ theorem operands_sound (W : Window l C.size) (sz : 0 < C.size) (H : Env.sound l 
   obtain ⟨x1, x2, x3⟩ := operand_sound W sz H hu
   obtain ⟨y1, y2, y3⟩ := operand_sound W sz H hv
   -- What the check took for MN-major covers what is.
-  have weaken : ∀ {mn mn' : Bool} {p : Nat}, (mn' = true → mn = true) → ¬ OffRow mn p → ¬ OffRow mn' p := by
-    intro mn mn' p imp h
-    cases mn <;> cases mn' <;> simp_all [OffRow]
-  have may : (mnMajor (desc.eval l t (s.lane t)) && !C.kMajor.contains pc) = true →
-      (match a.number t desc with | .ok v => mnMajor v | .error _ => !C.kMajor.contains pc) = true := by
+  have weaken : ∀ {mn mn' : Bool} {n p : Nat}, (mn' = true → mn = true) → ¬ OffRow n mn p → ¬ OffRow n mn' p := by
+    intro mn mn' n p imp h
+    cases mn <;> cases mn' <;> by_cases sn : n < 1024 <;> simp [OffRow, sn] at h ⊢ <;> simp_all
+  have may (bit : Nat) : (mnMajor (desc.eval l t (s.lane t)) bit && !C.kMajor.contains pc) = true →
+      (match a.number t desc with | .ok v => mnMajor v bit | .error _ => !C.kMajor.contains pc) = true := by
     intro h
     rw [Bool.and_eq_true] at h
     split
     · rename_i e; rw [← number_sound sz H e]; exact h.1
     · exact h.2
-  exact ⟨⟨x1, x2, weaken may x3⟩, ⟨y1, y2, weaken may y3⟩⟩
+  exact ⟨⟨x1, x2, weaken (may 15) x3⟩, ⟨y1, y2, weaken (may 16) y3⟩⟩
 
 theorem put_sound {q : Lane} {d x : Nat} {v : Option AVal} (H : Env.sound l C.size a.env q) (k : Knows l C.size v x) :
     Env.sound l C.size (a.put d v).env (q.put d x) := by
@@ -301,7 +303,7 @@ theorem step_wait {p x y} (hi : k.code[pc]? = some (.wait p x y)) (h : C.step k 
 theorem step_arrive {ds x n} (hi : k.code[pc]? = some (.arrive ds x n)) (h : C.step k t lead pc a = .ok next) :
     ∃ w, C.barrier t a x = .ok w ∧ ((C.free w = true ∧ next = [(pc + 1, a.kill ds)]) ∨
       (w ∈ C.words ∧ a.synced = true ∧ (C.tmem = true → a.loaded = false) ∧ ∃ s g, C.side t lead = some s ∧
-        (C.crew s).mech.manual = true ∧ a.number t n = .ok 1 ∧ C.send s lead a.ghost w = .ok g ∧
+        (C.mech s t).manual = true ∧ a.number t n = .ok 1 ∧ C.send t s lead a.ghost w = .ok g ∧
         next = [(pc + 1, { a.kill ds with ghost := g })])) := by
   unfold Plan.step at h
   rw [hi] at h
@@ -333,9 +335,9 @@ theorem step_arrive {ds x n} (hi : k.code[pc]? = some (.arrive ds x n)) (h : C.s
   exact .inr ⟨by simpa using m, by simpa using sy, fun h => by simpa [h] using nl, s, g, sd, by simpa using mc, hv, cl, rfl⟩
 
 /-- A signal is for the stage the lane holds, or for the one its warp gave back. -/
-theorem send_cases {s g g' w} (h : C.send s lead g w = .ok g') : w = C.word s (C.slot g) ∧
-    (((C.crew s).mech ≠ .warps ∧ g.held = true ∧ C.close s g = .ok g') ∨
-      ((C.crew s).mech = .warps ∧ lead = true ∧ 1 < g.due ∧ g' = { g with due := 0 })) := by
+theorem send_cases {s g g' w} (h : C.send t s lead g w = .ok g') : w = C.word s (C.slot g) ∧
+    ((C.mech s t ≠ .warps ∧ g.held = true ∧ C.close s g = .ok g') ∨
+      (C.mech s t = .warps ∧ lead = true ∧ 1 < g.due ∧ g' = { g with due := 0 })) := by
   unfold Plan.send at h
   dsimp only at h
   split at h; · cases h
@@ -368,8 +370,8 @@ theorem step_rally (hi : k.code[pc]? = some .rally) (h : C.step k t lead pc a = 
   cases h; exact ⟨g, hg, rfl⟩
 
 theorem rally_cases {g g'} (h : C.rally t lead pc g = .ok g') :
-    (g' = g ∧ ∀ s, C.side t lead = some s → (C.crew s).mech = .warps → C.rallies.contains pc = false) ∨
-    ∃ s g1, C.side t lead = some s ∧ (C.crew s).mech = .warps ∧ C.rallies.contains pc = true ∧ g.held = true ∧
+    (g' = g ∧ ∀ s, C.side t lead = some s → C.mech s t = .warps → C.rallies.contains pc = false) ∨
+    ∃ s g1, C.side t lead = some s ∧ C.mech s t = .warps ∧ C.rallies.contains pc = true ∧ g.held = true ∧
       C.close s g = .ok g1 ∧ g' = { g1 with due := if lead then 1 else 0 } := by
   unfold Plan.rally at h
   split at h
@@ -392,7 +394,7 @@ theorem rally_cases {g g'} (h : C.rally t lead pc g = .ok g') :
 
 theorem step_expect {ds x n} (hi : k.code[pc]? = some (.expect ds x n)) (h : C.step k t lead pc a = .ok next) :
     ∃ w, C.barrier t a x = .ok w ∧ ((C.free w = true ∧ next = [(pc + 1, a.kill ds)]) ∨
-      (w ∈ C.words ∧ a.synced = true ∧ ∃ s g, C.side t lead = some s ∧ (C.crew s).mech = .tma ∧
+      (w ∈ C.words ∧ a.synced = true ∧ ∃ s g, C.side t lead = some s ∧ C.mech s t = .tma ∧
         C.lease s a.ghost = .ok g ∧ g.todo = none ∧
         w = C.word s (C.slot g) ∧ a.number t n = .ok C.total ∧
         next = [(pc + 1, { a.kill ds with ghost := { g with todo := some C.fills } })])) := by
@@ -431,7 +433,7 @@ theorem step_expect {ds x n} (hi : k.code[pc]? = some (.expect ds x n)) (h : C.s
 theorem step_init {x n} (hi : k.code[pc]? = some (.init x n)) (h : C.step k t lead pc a = .ok next) :
     ∃ w, C.barrier t a x = .ok w ∧ ((C.free w = true ∧ next = [(pc + 1, a)]) ∨
       (w ∈ C.words ∧ a.synced = false ∧ w ∉ a.inited ∧ C.initBy.lookup w = some t ∧
-        a.number t n = .ok (if C.words.idxOf w < C.depth then C.crew .producer else C.crew .consumer).signals ∧
+        a.number t n = .ok (if C.words.idxOf w < C.depth then C.signals .producer else C.signals .consumer) ∧
         next = [(pc + 1, { a with inited := C.words.filter fun v => v = w || a.inited.contains v })])) := by
   unfold Plan.step at h
   rw [hi] at h
@@ -449,7 +451,7 @@ theorem step_init {x n} (hi : k.code[pc]? = some (.init x n)) (h : C.step k t le
   rename_i v hv
   simp only [Bool.or_eq_true, not_or, Bool.not_eq_true, List.contains_eq_mem, decide_eq_false_iff_not, decide_eq_true_eq,
     Decidable.not_not, ne_eq] at q
-  have ct : v = (if C.words.idxOf w < C.depth then C.crew .producer else C.crew .consumer).signals ∧
+  have ct : v = (if C.words.idxOf w < C.depth then C.signals .producer else C.signals .consumer) ∧
       next = [(pc + 1, { a with inited := C.words.filter fun v => v = w || a.inited.contains v })] := by
     split at h <;> (rename_i c; split at h) <;> try (split at h <;> cases h)
     all_goals rename_i ct; cases h; simp only [c, if_true, if_false]; exact ⟨by simpa using ct, trivial⟩
@@ -457,7 +459,7 @@ theorem step_init {x n} (hi : k.code[pc]? = some (.init x n)) (h : C.step k t le
 
 /-- Instructions that `Instr.act` describes. -/
 def Instr.acts : Instr → Bool
-  | .copy .. | .bulkStore .. | .mma .. | .commit _ | .fence _ | .group | .drain _ | .tmemLoad _ | .tmemStore | .load .. | .store .. => true
+  | .cp .. | .cpArrive _ | .copy .. | .bulkStore .. | .mma .. | .commit _ | .fence _ | .group | .drain _ | .tmemLoad _ | .tmemStore | .load .. | .store .. => true
   | _ => false
 
 theorem step_act {i} (hi : k.code[pc]? = some i) (ha : i.acts = true) (h : C.step k t lead pc a = .ok next) :
@@ -525,14 +527,24 @@ theorem act_sound {s : State} {t : Nat} {a : Abs} {i : Instr} {b : Act} (D : Dom
   case mma x y desc =>
     split at h; · cases h
     split at h <;> try cases h
-    rename_i w hw
-    split at h <;> cases h
     rename_i n hn
+    split at h <;> cases h
+    rename_i w hw
     obtain ⟨hx, hy⟩ := operands_sound W sz H hw
     simp only [Instr.act, hx.2.1, hy.2.1, D.operands _ (lookup_mem hn)]
-  case commit w =>
+  case commit w | cpArrive w =>
     split at h <;> cases h
     rename_i x hx; simp only [Instr.act, (offset_sound W sz H (barrier_sound W sz H hx).1).2.1]
+  case cp d n src =>
+    cases src with
+    | none => simp only [Nat.lt_irrefl, if_false] at h; split at h <;> cases h
+              rename_i x hx; simp only [Instr.act, (offset_sound W sz H (datum_sound W sz H hx).1).2.1]
+    | some v =>
+      dsimp only at h
+      split at h; · cases h
+      split at h; · cases h
+      split at h <;> cases h
+      rename_i x hx; simp only [Instr.act, (offset_sound W sz H (datum_sound W sz H hx).1).2.1]
   case load ds x n =>
     split at h <;> cases h
     rename_i x hx; simp only [Instr.act, (offset_sound W sz H (datum_sound W sz H hx).1).2.1]
@@ -584,14 +596,13 @@ theorem perform_word {t sd g g' b w} (F : 0 < C.depth) (h : C.perform t sd g b =
       rw [List.length_erase_of_mem bm] at this
       have := List.length_pos_of_mem bm; omega
   | commit mech hd cl =>
-    cases e
-    refine .inr ⟨mem_words.mpr ⟨_, _, slot, rfl⟩, ?_⟩
-    rintro rfl
-    have := close_held cl; rw [hd] at this; cases this
+    rcases mech with ⟨-,rfl⟩ | ⟨-,rfl⟩ <;> cases e <;>
+      refine .inr ⟨mem_words.mpr ⟨_, _, slot, rfl⟩, ?_⟩
+    all_goals rintro rfl; have := close_held cl; rw [hd] at this; cases this
 
 theorem perform_clear {t sd g g' b} (h : C.perform t sd g b = .ok g') :
     match b with
-    | .load x n | .store x n | .copy x n _ | .bulkStore x n => C.clear x n = true
+    | .load x n | .store x n | .cp x n | .copy x n _ | .bulkStore x n => C.clear x n = true
     | .mma x nx y ny => C.clear x nx = true ∧ C.clear y ny = true
     | _ => True := by
   cases b <;> simp only [Plan.perform] at h <;> try trivial
@@ -646,6 +657,13 @@ theorem step_safe {s : State} {g : Ghost} {t : Nat} {a : Abs} {lead next} (D : D
     split at h; · cases h
     rename_i u; simp only [Bool.true_and, Bool.not_eq_true', Bool.not_eq_false] at u
     simp [Plan.profile, u]
+  · rename_i x hi
+    unfold Plan.step at h; rw [hi] at h
+    simp only [bind, Except.bind, pure, Except.pure] at h
+    split at h; · cases h
+    rename_i v hv
+    split at h; · cases h
+    rw [sl, number_sound sz H.env hv]; assumption
   · rename_i x n hi
     obtain ⟨w, hw, c⟩ := step_init hi h
     obtain ⟨hw, -, ns⟩ := barrier_sound W sz H.env hw
@@ -686,6 +704,12 @@ theorem step_safe {s : State} {g : Ghost} {t : Nat} {a : Abs} {lead next} (D : D
     split at hb <;> cases hb
     rename_i w hw
     exact good hw ((perform_word dp hg rfl).imp id fun c => ⟨c.1, sy c.2⟩)
+  · rename_i x hi
+    obtain ⟨b, g', hb, hg, sy, -⟩ := step_act hi rfl h
+    simp only [Plan.act, bind, Except.bind, pure, Except.pure] at hb
+    split at hb <;> cases hb
+    rename_i w hw
+    exact good hw ((perform_word dp hg rfl).imp id fun c => ⟨c.1, sy c.2⟩)
   · rename_i ds hi
     obtain ⟨b, g', hb, -⟩ := step_act hi rfl h
     rintro ⟨h1, w, h, m⟩
@@ -700,6 +724,23 @@ theorem step_safe {s : State} {g : Ghost} {t : Nat} {a : Abs} {lead next} (D : D
     split at hb; · cases hb
     rename_i nw
     exact H.fenced.waited (eq_false_of_ne_true nw) w h m
+  · rename_i x n src hi
+    obtain ⟨b, g', hb, hg, -, -⟩ := step_act hi rfl h
+    have valid : ∃ w, C.datum t a x n = .ok w ∧ b = .cp w n ∧ ∀ v, src = some v → v.eval l t (s.lane t) ≤ n := by
+      cases src <;> simp only [Plan.act, bind, Except.bind, pure, Except.pure, Nat.lt_irrefl, if_false] at hb
+      · split at hb <;> cases hb; exact ⟨_, ‹_›, rfl, nofun⟩
+      · split at hb; · cases hb
+        rename_i m hm
+        split at hb; · cases hb
+        split at hb <;> cases hb
+        refine ⟨_, ‹_›, rfl, ?_⟩; rintro v ⟨⟩; rw [number_sound sz H.env hm]; omega
+    obtain ⟨_, hw, rfl, valid⟩ := valid
+    obtain ⟨hw, al⟩ := datum_sound W sz H.env hw
+    rw [sl]
+    rintro (h | h | ⟨v,e,h⟩)
+    · exact clear_span (offset_sound W sz H.env hw).1 (perform_clear hg) h
+    · exact h al
+    · exact Nat.not_lt_of_le (valid v e) h
   · rename_i x _ hi
     obtain ⟨b, g', hb, hg, -, -⟩ := step_act hi rfl h
     simp only [Plan.act, bind, Except.bind, pure, Except.pure] at hb
@@ -731,12 +772,12 @@ theorem step_safe {s : State} {g : Ghost} {t : Nat} {a : Abs} {lead next} (D : D
     split at hb; · cases hb
     rename_i nw
     split at hb <;> try cases hb
-    rename_i w hw
-    split at hb <;> cases hb
     rename_i n hn
+    split at hb <;> cases hb
+    rename_i w hw
     have c := perform_clear hg
     obtain ⟨hx, hy⟩ := operands_sound W sz H.env hw
-    rw [sl, D.operands _ (lookup_mem hn)]
+    simp only [sl, D.operands _ (lookup_mem hn)]
     rintro (h | h | ⟨w, h, m⟩ | h | h)
     · exact clear_span hx.1 c.1 h
     · exact clear_span hy.1 c.2 h

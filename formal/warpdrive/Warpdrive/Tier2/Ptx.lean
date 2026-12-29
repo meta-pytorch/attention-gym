@@ -7,7 +7,7 @@ decoder is part of the semantics: it is trusted, and it runs only as compiled co
 text:
 
 * It is closed under refusal. Text outside the grammar fails the whole module; an instruction it does not model becomes
-  `Instr.bad`, which is undefined to reach.
+  `Instr.bad`, which is undefined to reach. A call is one: functions may be declared, but none may have a body here.
 * The tree must print as the very tokens it was read from (`Module.check`), so no rule of the grammar can drop or
   misread one. What the lexer itself leaves out is blanks and `//` comments. Which register or parameter a name stands for
   is not part of that comparison.
@@ -121,6 +121,8 @@ inductive Operand where
   | address (x : String) (disp : Option String)
   /-- `[map, {x, y}]` -/
   | tile (map : String) (xs : List String)
+  /-- `(x, y)`, the arguments or the result of a call. -/
+  | group (xs : List String)
   /-- Text with a form feed. It matches nothing the decoder knows, so from it the decoder can only know less. -/
   | unread (ts : List Tok)
   deriving DecidableEq
@@ -130,12 +132,21 @@ structure Declared where
   name : String
   count : Option String
 
+/-- `.param .u32 name` or `.param .align 64 .b8 name[128]`. -/
+structure Param where
+  align : Option String
+  type : String
+  name : String
+  size : Option String
+
 /-- A statement. The braces of a block are statements of their own. -/
 inductive Stmt where
   | open
   | close
   | label (l : String)
   | reg (type : String) (names : List Declared)
+  /-- A variable that holds an argument or the result of a call. -/
+  | param (p : Param)
   | pragma (s : String)
   | loc (file line column : String)
   /-- The guard is the register, and whether a `!` stands before it. -/
@@ -153,28 +164,31 @@ inductive Directive where
   | pragma (s : String)
   /-- `.extern .shared .align 1024 .b8 name[];` -/
   | shared (align type name : String)
+  /-- `.global .align 1 .b8 name[3] = {97, 98, 0};` -/
+  | global (align type name size : String) (values : List String)
+  /-- A declaration without a body: `.extern .func (.param .b32 result) name (.param .b64 x) .noreturn;` -/
+  | func (extern : Bool) (result : Option Param) (name : String) (params : List Param) (noreturn : Bool)
 
-/-- `.param .u32 name` or `.param .align 64 .b8 name[128]`. -/
-structure Param where
-  align : Option String
-  type : String
-  name : String
-  size : Option String
-
-structure Module where
-  /-- The directives ahead of the entry, and those between its parameters and its body. -/
-  before : Array Directive
+structure Entry where
   visible : Bool
-  entry : String
+  name : String
   params : List Param
+  /-- The directives between the parameters and the body. -/
   after : Array Directive
   /-- Up to and with the brace that closes the entry. -/
   body : Array Line
+
+structure Module where
+  /-- The directives ahead of the first entry. Between entries and behind the last there is nothing. -/
+  before : Array Directive
+  entries : Array Entry
 
 /-! ## Printing -/
 
 def commas (xs : List (List Tok)) : List Tok := (xs.intersperse [.mark ',']).flatten
 def words (xs : List String) : List Tok := commas (xs.map ([.word ·]))
+/-- `l xs r`, such as `(x, y)`. -/
+def around (l : Char) (xs : List Tok) (r : Char) : List Tok := .mark l :: xs ++ [.mark r]
 
 /-- An optional part, with what stands around it. -/
 def part (l : List Tok) (x : Option String) (r : List Tok := []) : List Tok := x.elim [] fun x => l ++ .word x :: r
@@ -183,18 +197,26 @@ def Operand.print : Operand → List Tok
   | .atom s => [.word s]
   | .not p => [.mark '!', .word p]
   | .alt d p => [.word d, .mark '|', .word p]
-  | .vector xs => .mark '{' :: words xs ++ [.mark '}']
+  | .vector xs => around '{' (words xs) '}'
   | .address x disp => .mark '[' :: .word x :: part [.mark '+'] disp ++ [.mark ']']
   | .tile map xs => .mark '[' :: .word map :: .mark ',' :: .mark '{' :: words xs ++ [.mark '}', .mark ']']
+  | .group xs => around '(' (words xs) ')'
   | .unread ts => ts
 
 def Declared.print (d : Declared) : List Tok := .word d.name :: part [.mark '<'] d.count [.mark '>']
+
+def Param.print (p : Param) : List Tok :=
+  .word ".param" :: part [.word ".align"] p.align ++ .word p.type :: .word p.name :: part [.mark '['] p.size [.mark ']']
+
+/-- `(.param .b32 x, .param .b32 y)` -/
+def parameters (ps : List Param) : List Tok := around '(' (commas (ps.map Param.print)) ')'
 
 def Stmt.print : Stmt → List Tok
   | .open => [.mark '{']
   | .close => [.mark '}']
   | .label l => [.word l, .mark ':']
   | .reg type names => .word ".reg" :: .word type :: commas (names.map Declared.print) ++ [.mark ';']
+  | .param p => p.print ++ [.mark ';']
   | .pragma s => [.word ".pragma", .text s, .mark ';']
   | .loc file line column => [.word ".loc", .word file, .word line, .word column]
   | .instr guard op args =>
@@ -207,15 +229,20 @@ def Directive.print : Directive → List Tok
   | .pragma s => [.word ".pragma", .text s, .mark ';']
   | .shared align type name =>
     [.word ".extern", .word ".shared", .word ".align", .word align, .word type, .word name, .mark '[', .mark ']', .mark ';']
+  | .global align type name size values =>
+    [.word ".global", .word ".align", .word align, .word type, .word name, .mark '[', .word size, .mark ']', .mark '='] ++
+      around '{' (words values) '}' ++ [.mark ';']
+  | .func extern result name params noreturn =>
+    (if extern then [.word ".extern"] else []) ++ .word ".func" :: result.elim [] (parameters [·]) ++ .word name ::
+      parameters params ++ (if noreturn then [.word ".noreturn"] else []) ++ [.mark ';']
 
-def Param.print (p : Param) : List Tok :=
-  .word ".param" :: part [.word ".align"] p.align ++ .word p.type :: .word p.name :: part [.mark '['] p.size [.mark ']']
+def directives (ds : Array Directive) : List Tok := ds.toList.flatMap Directive.print
 
 def Module.print (m : Module) : Array Tok :=
-  let directives (ds : Array Directive) := ds.toList.flatMap Directive.print
-  let head := directives m.before ++ (if m.visible then [.word ".visible"] else []) ++ .word ".entry" :: .word m.entry ::
-    .mark '(' :: commas (m.params.map Param.print) ++ .mark ')' :: directives m.after ++ [.mark '{']
-  m.body.foldl (fun out l => l.stmt.print.foldl .push out) head.toArray
+  m.entries.foldl (init := (directives m.before).toArray) fun out e =>
+    let head : List Tok := (if e.visible then [.word ".visible"] else []) ++ .word ".entry" :: .word e.name ::
+      parameters e.params ++ directives e.after ++ [.mark '{']
+    e.body.foldl (fun out l => l.stmt.print.foldl .push out) (out ++ head)
 
 /-- Whether the tree holds each token of the text, in order. -/
 def Module.check (m : Module) (ts : Array Token) : Except Fault Unit :=
@@ -269,22 +296,23 @@ def pragma : Read String := do
   expect (.mark ';')
   return s
 
-/-- `x, y}` -/
-def closing : List Tok → Option (List String)
-  | [.word x, .mark '}'] => some [x]
-  | .word x :: .mark ',' :: ts => (closing ts).map (x :: ·)
+/-- `x, y}`, or another bracket at the end. -/
+def closing (r : Char) : List Tok → Option (List String)
+  | [.word x, t] => if t == .mark r then some [x] else none
+  | .word x :: .mark ',' :: ts => (closing r ts).map (x :: ·)
   | _ => none
 
 def Operand.read : List Tok → Option Operand
   | [.word s] => some (.atom s)
   | [.mark '!', .word p] => some (.not p)
   | [.word d, .mark '|', .word p] => some (.alt d p)
-  | .mark '{' :: ts => (closing ts).map .vector
+  | .mark '{' :: ts => (closing '}' ts).map .vector
+  | .mark '(' :: ts => (closing ')' ts).map .group
   | [.mark '[', .word x, .mark ']'] => some (.address x none)
   | [.mark '[', .word x, .mark '+', .word d, .mark ']'] => some (.address x (some d))
   | .mark '[' :: .word map :: .mark ',' :: .mark '{' :: ts => do
     guard (ts.getLast? == some (.mark ']'))
-    return .tile map (← closing ts.dropLast)
+    return .tile map (← closing '}' ts.dropLast)
   | _ => none
 
 /-- A name or a number, with a suffix like that of `%tid.x`. -/
@@ -293,15 +321,16 @@ def simple (s : String) : Bool :=
   | [] => false
   | x :: suffix => (identifier x || x == "_" || x.front.isDigit || x.front == '-') && !x.contains ':' && suffix.all (·.all plain)
 
-/-- The tokens up to a comma outside of brackets, or up to the `;`. -/
-def operand : Read Operand := do
+/-- The tokens up to a comma outside of brackets, or up to the `;`. Only a call has parentheses. -/
+def operand (call : Bool) : Read Operand := do
   let mut ts := #[]
   let mut depth := 0
   while !((← sees (.mark ';')) || (depth == 0 && (← sees (.mark ',')))) do
     let t ← next
     match t with
+    | .mark '(' => if call then depth := depth + 1 else refuse
     | .mark '{' | .mark '[' => depth := depth + 1
-    | .mark '}' | .mark ']' => depth := depth - 1
+    | .mark '}' | .mark ']' | .mark ')' => depth := depth - 1
     | .word s => if !simple s then refuse
     | _ => pure ()
     ts := ts.push t
@@ -318,9 +347,27 @@ def instruction (guard : Option (Bool × String)) (op : String) : Read Stmt := d
     | _ => false
   if modifier || !plain op.back || !op.all (fun c => plain c || c == '.' || c == ':') then
     refuse "cannot tell the opcode from the operands of"
-  let args ← if ← sees (.mark ';') then pure [] else list operand
+  let args ← if ← sees (.mark ';') then pure [] else list (operand (op == "call" || op.startsWith "call."))
   expect (.mark ';')
   return .instr guard op args
+
+def shmem : String := "__dynamic_shmem__0"
+
+/-- A name that the module declares outside of the entries' bodies, or a parameter of an entry. It may not take one that the decoder reads by itself. -/
+def outer : Read String := do
+  let x ← word fun _ => true
+  if x.any (· == '%') || x == shmem then refuse "takes the name of a register or of the SMEM window:"
+  if identifier x then return x else refuse
+
+def param : Read Param := do
+  expect (.word ".param")
+  let align ← if ← accept (.word ".align") then some <$> word number else pure none
+  let type ← type
+  let name ← outer
+  if !(← accept (.mark '[')) then return ⟨align, type, name, none⟩
+  let size ← word number
+  expect (.mark ']')
+  return ⟨align, type, name, some size⟩
 
 def declared : Read Declared := do
   let name ← word identifier
@@ -329,9 +376,21 @@ def declared : Read Declared := do
   expect (.mark '>')
   return ⟨name, some count⟩
 
+/-- `(.param .b32 x, .param .b32 y)` -/
+def parameterList : Read (List Param) := do
+  expect (.mark '(')
+  if ← accept (.mark ')') then return []
+  let params ← list param
+  expect (.mark ')')
+  return params
+
 /-- Anything else, such as `.shared`, may declare a name. As an unmodeled instruction it would pass where no lane reaches it,
 and the name would be lost. -/
 def statement : Read Stmt := do
+  if ← sees (.word ".param") then
+    let p ← param
+    expect (.mark ';')
+    return .param p
   match ← next with
   | .mark '{' => return .open
   | .mark '}' => return .close
@@ -353,7 +412,10 @@ def statement : Read Stmt := do
     return .label w
   | _ => refuse
 
-/-- The statements up to the end of the entry, which must be the end of the text. A statement ends its line, except in a
+/-- Whether an entry starts here. -/
+def atEntry : Read Bool := return (← sees (.word ".visible")) || (← sees (.word ".entry"))
+
+/-- The statements up to the end of the entry, behind which only another entry may stand, on a line of its own. A statement ends its line, except in a
 block that starts on the same line, as inline assembly prints it. No compiler prints other lines, and a reader of the
 module may overlook what they hold. -/
 def body (text : String) : Read (Array Line) := do
@@ -372,12 +434,24 @@ def body (text : String) : Read (Array Line) := do
     let last := (← get).last
     out := out.push { line := first.line, text := (text.extract first.start last.start).trim, stmt }
     if let some t := ← peek then
-      if done then throw (t.line, "text after the entry:")
+      if done && !(← atEntry) then throw (t.line, "text after the entry:")
       if t.line == last.line && blocks.head? != some t.line then throw (t.line, "cannot read")
   return out
 
 /-- The directives with a list of plain words or numbers. -/
 def settings : List String := [".target", ".address_size", ".reqntid", ".maxntid", ".minnctapersm", ".maxnreg"]
+
+/-- The rest of a function's declaration. `parse` has refused the ones with a body. -/
+def prototype (extern : Bool) : Read Directive := do
+  let result ← if ← sees (.mark '(') then
+      let [p] ← parameterList | refuse
+      pure (some p)
+    else pure none
+  let name ← outer
+  let params ← parameterList
+  let noreturn ← accept (.word ".noreturn")
+  expect (.mark ';')
+  return .func extern result name params noreturn
 
 /-- What may stand around the head of the entry. -/
 def directive : Read Directive := do
@@ -388,7 +462,21 @@ def directive : Read Directive := do
     let path ← string
     return .file n path (← if ← accept (.mark ',') then list (word String.isNat) else pure [])
   | .word ".pragma" => return .pragma (← pragma)
+  | .word ".func" => prototype false
+  -- The operand of an instruction cannot name what is in it, so nothing that the semantics speaks about can depend on it.
+  | .word ".global" =>
+    expect (.word ".align")
+    let align ← word number
+    let type ← type
+    let name ← outer
+    expect (.mark '[')
+    let size ← word number
+    expect (.mark ']'); expect (.mark '='); expect (.mark '{')
+    let values ← list (word fun s => (literal 64 s).isSome)
+    expect (.mark '}'); expect (.mark ';')
+    return .global align type name size values
   | .word ".extern" =>
+    if ← accept (.word ".func") then return ← prototype true
     expect (.word ".shared"); expect (.word ".align")
     let align ← word number
     let type ← type
@@ -399,55 +487,48 @@ def directive : Read Directive := do
   | .mark '{' | .mark '}' => refuse "a brace ahead of the entry's body:"
   | _ => refuse
 
-def shmem : String := "__dynamic_shmem__0"
-
-/-- The name of the entry or of a parameter. It may not take one that the decoder reads by itself. -/
-def outer : Read String := do
-  let x ← word fun _ => true
-  if x.any (· == '%') || x == shmem then refuse "takes the name of a register or of the SMEM window:"
-  if identifier x then return x else refuse
-
-def param : Read Param := do
-  expect (.word ".param")
-  let align ← if ← accept (.word ".align") then some <$> word number else pure none
-  let type ← type
-  let name ← outer
-  if !(← accept (.mark '[')) then return ⟨align, type, name, none⟩
-  let size ← word number
-  expect (.mark ']')
-  return ⟨align, type, name, some size⟩
-
-def module (text : String) : Read Module := do
-  let mut before := #[]
-  while !((← sees (.word ".visible")) || (← sees (.word ".entry"))) do before := before.push (← directive)
+def entry (text : String) : Read Entry := do
   let visible ← accept (.word ".visible")
   expect (.word ".entry")
-  let entry ← outer
-  expect (.mark '(')
-  let params ← if ← sees (.mark ')') then pure [] else list param
-  expect (.mark ')')
+  let name ← outer
+  let params ← parameterList
   let mut after := #[]
   while !(← sees (.mark '{')) do after := after.push (← directive)
   expect (.mark '{')
   -- On the entry's own line, as in `{ ret; }`, a body is easy to overlook, and no compiler prints one there.
   if (← peek).any (·.line == (← get).last.line) then refuse "a brace ahead of the entry's body:"
-  return { before, visible, entry, params, after, body := ← body text }
+  return { visible, name, params, after, body := ← body text }
 
-/-- The syntax of the module, which holds all of its text but the comments. -/
-def parse (text : String) : Except Fault Module := do
+def module (text : String) : Read Module := do
+  let mut before := #[]
+  while !(← atEntry) do before := before.push (← directive)
+  let mut entries := #[← entry text]
+  while (← peek).isSome do entries := entries.push (← entry text)
+  return { before, entries }
+
+/-- Whether the function whose `.func` is ahead of these tokens has a body. -/
+def defined (ts : List Token) : Bool :=
+  (ts.find? fun t => t.tok == .mark ';' || t.tok == .mark '{').all (·.tok == .mark '{')
+
+/-- The syntax of the module, which holds all of its text but the comments. `one`: it must have a single entry. -/
+def parse (text : String) (one : Bool := false) : Except Fault Module := do
   -- `ptxas` stops at a NUL.
   if text.any (· == '\x00') then throw (0, "a NUL character")
   if (text.splitOn "/*").length > 1 then throw (0, "block comments are not modeled")
   let ts ← lex text
+  for (t, i) in ts.zipIdx do
+    if t.tok == .word ".func" && defined (ts.extract (i + 1)).toList then throw (t.line, "functions are not modeled:")
   -- `ptxas` takes a second `.reqntid` or window. The grammar has no place for some of these, but here the message is plain.
-  if let some t := ts.find? (·.tok == .word ".func") then throw (t.line, "functions are not modeled:")
   let all := (ts.map (·.tok)).filter (!·.odd)
   let once (name : String) (n : Nat) : Except Fault Unit :=
     if n == 1 then pure () else throw (0, s!"expected one {name}, not {n}")
-  for d in [".entry", ".reqntid"] do once d (all.count (.word d))
+  if one then once ".entry" (all.count (.word ".entry"))
   once ".extern.shared" ((all.zip (all.extract 1)).count (.word ".extern", .word ".shared"))
-  if all.count (.word ".maxntid") > 1 then throw (0, "expected at most one .maxntid")
   let m ← (module text).run' { ahead := ts.toList }
+  let named (d : String) (ds : Array Directive) := ds.countP fun | .setting name _ => name == d | _ => false
+  for e in m.entries do
+    once ".reqntid" (named ".reqntid" (m.before ++ e.after))
+    if named ".maxntid" (m.before ++ e.after) > 1 then throw (0, "expected at most one .maxntid")
   m.check ts
   return m
 
@@ -462,6 +543,8 @@ structure Names where
   locals : List (String × Nat) := []
   /-- The parameters of the entry. -/
   params : List String := []
+  /-- Entry register files with 16-bit elements. -/
+  short : List String := []
 
 /-- The digits a name ends in. -/
 def digits (s : String) : String := s.takeRightWhile Char.isDigit
@@ -527,10 +610,10 @@ def registerOps : List String := ["abs", "add", "addc", "and", "bfe", "bfi", "bf
 def carried : List String := ["addc", "subc", "madc"]
 
 /-- Prefixes of operations this semantics gives no effect: they only add order (so leaving them out adds
-races), end a resource's lifetime, change a register budget or touch global memory. -/
+races), end a resource's lifetime, change a register budget, touch global memory or store an argument of a call. -/
 def inert : List String := ["setmaxnreg.dec.", "setmaxnreg.inc.", "fence.mbarrier_init.", "fence.proxy.",
   "fence.acq_rel.", "fence.sc.",
-  "membar.", "st.global.", "tcgen05.relinquish_alloc_permit.", "tcgen05.dealloc.", "griddepcontrol."]
+  "membar.", "st.global.", "st.param.", "tcgen05.relinquish_alloc_permit.", "tcgen05.dealloc.", "griddepcontrol."]
 
 def bits (op : String) : Option Nat :=
   match op.splitOn "." |>.getLast? with
@@ -561,7 +644,7 @@ def exact (n : Names) (op : String) (args : List Operand) : Option (List Instr) 
   let bin (f : Alu) (w : Nat) (d a b : Operand) (v := w) := do
     return [Instr.alu (← n.reg d) f [← n.src w a, ← n.src v b]]
   let ty := (op.splitOn ".").getLast?.getD ""
-  let integer := ["b32", "u32", "s32", "b64", "u64", "s64"].contains ty
+  let integer := ["b16", "u16", "s16", "b32", "u32", "s32", "b64", "u64", "s64"].contains ty
   match op.splitOn ".", args with
   | ["mov", "pred"], [d, a] => if n.isPred a then return [.alu (← n.reg d) .por [.reg (← n.reg a), .imm 0]] else un (.mov 1) 1 d a
   | ["mov", _], [d, a] =>
@@ -588,7 +671,7 @@ def exact (n : Names) (op : String) (args : List Operand) : Option (List Instr) 
       | "add" => bin (.add w) w d a b | "sub" => bin (.sub w) w d a b
       | "and" => bin .and w d a b | "or" => bin .or w d a b | "xor" => bin .xor w d a b
       | "shl" => bin (.shl w) w d a b (v := 32)
-      | "shr" => guard (ty.startsWith "u" || ty.startsWith "b"); bin (.shr w) w d a b (v := 32)
+      | "shr" => bin (if ty.startsWith "s" then .sar w else .shr w) w d a b (v := 32)
       | _ => none
   | ["mad", "lo", _], [d, a, b, c] =>
     guard integer; let w ← bits op; return [.alu (← n.reg d) (.mad w) [← n.src w a, ← n.src w b, ← n.src w c]]
@@ -605,7 +688,19 @@ def exact (n : Names) (op : String) (args : List Operand) : Option (List Instr) 
     let w ← bits op
     bin (.cmp (← comparison c) (ty.startsWith "s") w) w d a b
   | ["cvt", "u64", "u32"], [d, a] => un (.mov 32) 32 d a
-  | ["shfl", "sync", "idx", "b32"], [d, a, .atom "0", .atom "31", .atom "-1"] => return [.cast (← n.reg d) (← n.reg a)]
+  | ["cvt", "u16", "u32"], [d, a] => un (.mov 16) 32 d a
+  | ["cvt", "u32", "u16"], [d, a] => un (.mov 16) 16 d a
+  | ["cvt", "s8", "s32"], [d, a] =>
+    -- A signed result narrower than its register is sign extended.
+    let .atom name := d | none
+    guard ((n.locals.lookup name).isNone && n.short.contains (name.dropRight (digits name).length))
+    un (.sext 8 16) 32 d a
+  | ["cvt", "s16", "s8"], [d, a] => un (.sext 8 16) 8 d a
+  | ["cvt", "s32", "s8"], [d, a] => un (.sext 8 32) 8 d a
+  | ["cvt", "s32", "s16"], [d, a] => un (.sext 16 32) 16 d a
+  | ["mul", "wide", "s16"], [d, a, b] => bin (.mulWide 16) 16 d a b
+  | ["shfl", "sync", "idx", "b32"], [d, a, .atom "0", .atom clamp, .atom "-1"] =>
+    guard (clamp == "31" || clamp == "0"); return [.cast (← n.reg d) (← n.reg a)]
   | "vote" :: "sync" :: _, [d, _, .atom "-1"] =>
     guard (["vote.sync.all.pred", "vote.sync.any.pred", "vote.sync.uni.pred", "vote.sync.ballot.b32"].contains op)
     return [.cast (← n.reg d) none]
@@ -638,6 +733,27 @@ def bulk (way : String) (op : String) : Bool :=
 def bulkCopy (op : String) : Bool :=
   bulk "shared::cta.global.tile.mbarrier::complete_tx::bytes" op && !(op.splitOn ".").any (·.startsWith "multicast::")
 def bulkStore : String → Bool := bulk "global.shared::cta.tile.bulk_group"
+
+/-- `cp.async.{ca,cg}.shared.global [dst], [src], size{, src-size | ignore-src}` (PTX ISA 9.5 §9.7.10.28.3.1). With a
+prefetch size, which is a hint. All of `size` is written, with zeros for what the source does not give, as for a source that
+a predicate `ignore-src` turns off. -/
+def globalCopy (n : Names) (level : String) (args : List Operand) : Option Instr := do
+  let dst :: .address .. :: size :: rest := args | none
+  let dst ← n.addr dst
+  let size ← n.src 32 size
+  let .imm size := size | none
+  guard ((if level == "ca" then [4, 8, 16] else [16]).contains size)
+  match rest with
+  | [] => return .cp dst size none
+  | [x] =>
+    let x ← n.src 32 x
+    match x with
+    | .imm m => guard (m ≤ size)
+    -- A register of a nested block may be of any type. If it is a predicate, this asks for more than PTX does.
+    | .reg r => if r % 16 == 5 then return .cp dst size none
+    | _ => none
+    return .cp dst size (some x)
+  | _ => none
 
 /-- `shfl.sync` between the lanes of a warp, other than `Instr.cast`. What a lane receives is left arbitrary, so it matters
 only that the whole warp takes part. -/
@@ -672,7 +788,12 @@ def ctaBarrier (op : String) (args : List Operand) : Instr :=
 /-- Memory and synchronization. -/
 def effectful (n : Names) (op : String) (args : List Operand) : Option (List Instr) := do
   let dests := args.head?.bind n.dests
-  if ctaBarriers.contains op then return [ctaBarrier op args]
+  if ctaBarriers.contains op then
+    if let [id, count] := args then
+      if let some r := n.reg id then
+        if let some m := constant count then
+          if 0 < m && m % 32 == 0 then return [.named (.reg r)]
+    return [ctaBarrier op args]
   match op, args with
   | "elect.sync", [.alt d p, all] => guard (all == .atom "-1"); return [.elect (← n.dests (.atom d)) (← n.reg (.atom p))]
   | "mbarrier.init.shared.b64", [a, c] | "mbarrier.init.shared::cta.b64", [a, c] => return [.init (← n.addr a) (← n.src 32 c)]
@@ -685,6 +806,9 @@ def effectful (n : Names) (op : String) (args : List Operand) : Option (List Ins
   -- A lane outside of the mask makes it undefined, and which lanes come here is known for a whole warp only.
   | "bar.warp.sync", [mask] =>
     return if constant mask == some (2 ^ 32 - 1) then [.rally, .disperse] else [.bad "bar.warp.sync with a mask other than -1"]
+  -- Without `.noinc` it also raises the count of the barrier.
+  | "cp.async.mbarrier.arrive.noinc.shared.b64", [a] | "cp.async.mbarrier.arrive.noinc.shared::cta.b64", [a] =>
+    return [.cpArrive (← n.addr a)]
   | "cp.async.bulk.commit_group", [] => return [.group]
   | "cp.async.bulk.wait_group", [.atom n] | "cp.async.bulk.wait_group.read", [.atom n] => return [.drain (← literal 32 n)]
   | "fence.proxy.async", [] | "fence.proxy.async.shared::cta", [] => return [.fence .smemAsync]
@@ -695,6 +819,10 @@ def effectful (n : Names) (op : String) (args : List Operand) : Option (List Ins
   | "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64", [a]
   | "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cta.b64", [a] => return [.commit (← n.addr a)]
   | _, _ =>
+    if let "cp" :: "async" :: level :: space :: "global" :: hint := op.splitOn "." then
+      if ["ca", "cg"].contains level && ["shared", "shared::cta"].contains space &&
+          [[], ["L2::64B"], ["L2::128B"], ["L2::256B"]].contains hint then
+        return [← globalCopy n level args]
     if bulkCopy op then
       let (d :: _ :: w :: _) := args | none
       return [.copy (← n.addr d) (← n.addr w) none]
@@ -781,8 +909,9 @@ structure Body where
   blocks : List (Nat × List (String × Nat)) := []
   opened : Nat := 0
   params : List String
+  short : List String := []
 
-def Body.names (b : Body) : Names := ⟨b.blocks.flatMap (·.2), b.params⟩
+def Body.names (b : Body) : Names := ⟨b.blocks.flatMap (·.2), b.params, b.short⟩
 
 def Body.label (b : Body) (l : String) : String :=
   if l.startsWith "$" then l else s!"{(b.blocks.head?.map (·.1)).getD 0}/{l}"
@@ -842,11 +971,22 @@ def Body.declare (b : Body) (k : Nat) (ds : List Declared) : Except String Body 
     let fresh := names.mapIdx fun i r => (r, 16 * (1000000 * id + regs.length + i) + 15)
     return { b with blocks := (id, fresh ++ regs) :: rest }
 
+/-- Whether a nested block may declare the variable `s` for a call. It may hide no register and no parameter of the entry:
+the decoder looks both up by name, and does not know that `s` stands in between. -/
+def Body.vacant (b : Body) (s : String) : Bool :=
+  !b.blocks.isEmpty && declarable s && (b.names.find s).isNone && !b.names.ranged s && !b.params.contains s
+
 def Body.step (b : Body) (l : Line) : Except String Body := do
   match l.stmt with
   | .open => return { b with blocks := (b.opened + 1, []) :: b.blocks, opened := b.opened + 1 }
   | .close => return { b with blocks := b.blocks.tail }
-  | .reg _ ds => b.declare l.line ds
+  | .reg ty ds =>
+    let b ← b.declare l.line ds
+    if b.blocks.isEmpty && bits ty == some 16 then return { b with short := ds.map (·.name) ++ b.short }
+    return b
+  | .param p =>
+    if !b.vacant p.name then .error s!"line {l.line}: no variable for a call may be declared here as {p.name}"
+    return b
   | .pragma _ | .loc .. => return b
   | .label s =>
     if b.labels.contains (b.label s) then .error s!"line {l.line}: duplicate label {b.label s}"
@@ -883,6 +1023,9 @@ def defs : Instr → List Nat
 
 /-- What a register operation reads. -/
 def uses : Instr → List Nat
+  | .named x => srcs [x]
+  | .cp dst _ size => srcs (dst.reg :: size.toList)
+  | .cpArrive w => srcs [w.reg]
   | .alu _ _ xs => srcs xs
   | .app _ _ x y z => srcs [x, y, z]
   | .fetch _ a | .load _ a _ => srcs [a.reg]
@@ -943,12 +1086,25 @@ def threads : Directive → Option Nat
   | .setting ".reqntid" [x, "1", "1"] => do let n ← literal 32 x; guard (0 < n); return n
   | _ => none
 
-def decode (text : String) : Except String Program := do
-  let m ← (parse text).mapError fun (k, why) =>
+def Entry.threads (e : Entry) : Except String Nat :=
+  (e.after.findSome? Ptx.threads).elim (.error "no one-dimensional .reqntid") .ok
+
+def read (text : String) (one : Bool := false) : Except String Module :=
+  (parse text one).mapError fun (k, why) =>
     if k == 0 then why else s!"line {k}: {why} {((text.splitOn "\n").getD (k - 1) "").trim}"
-  let some n := m.after.findSome? threads | .error "no one-dimensional .reqntid"
+
+/-- The name of each entry of a module, and how many lanes it has. -/
+def entries (text : String) : Except String (List (String × Nat)) := do
+  (← read text).entries.toList.mapM fun e => return (e.name, ← e.threads)
+
+/-- The program of the entry with this name. Without one, the module must have a single entry. -/
+def decode (text : String) (entry : Option String := none) : Except String Program := do
+  let m ← read text entry.isNone
+  let [e] := m.entries.toList.filter fun e => entry.all (· == e.name)
+    | .error s!"expected one .entry {entry.getD ""}"
+  let n ← e.threads
   if !m.before.any (· matches .shared "1024" ".b8" "__dynamic_shmem__0") then .error "no 1 KiB-aligned dynamic SMEM window"
-  let b ← m.body.foldlM Body.step { params := m.params.map (·.name) }
+  let b ← e.body.foldlM Body.step { params := e.params.map (·.name) }
   let source := b.items.map (·.2)
   let code ← (steer (← b.link)).mapError fun i => s!"line {(source.getD i (0, "")).1}: no path from here returns"
   return { threads := n, code, source }
@@ -956,27 +1112,48 @@ def decode (text : String) : Except String Program := do
 /-! ## The check notices what a rule of the grammar would drop -/
 
 private def sample : String := ".version 9.4\n.target sm_100a\n.extern .shared .align 1024 .b8 __dynamic_shmem__0[];
+.extern .func (.param .b32 r) f (.param .b64 x, .param .b32 y) .noreturn;\n.func g();\n.global .align 1 .b8 s[2] = {97, 0};
 .visible .entry k(\n.param .align 8 .b8 a[16], .param .u32 b\n)\n.reqntid 64, 1, 1
 {\n.reg .b32 %r<8>;\n.loc 1 2 3\nL: // blanks\n@!%p1 bra L;
 { .reg .b64 x, y<2>; mov.b64 {_, %r1}, x; elect.sync %r1|%p1, -1; add.s32\x0c%r1, %r2, 8; }
-cp.async.bulk [%r1+-16], [%rd1, {%r1, %r2}], [%r3];\n.pragma \"nounroll\";\nret;\n}\n"
+cp.async.bulk [%r1+-16], [%rd1, {%r1, %r2}], [%r3];\n.pragma \"nounroll\";
+{ .param .align 8 .b8 q[8]; call.uni (r), f, (q, q); }\nret;\n}\n.entry j()\n.reqntid 32, 1, 1\n{\nret;\n}\n"
 
 /-- Whether the tree of `sample`, after `edit`, still passes for its text. -/
 private def passes (edit : Module → Module) : Bool :=
   (do (edit (← parse sample)).check (← lex sample) : Except Fault Unit).isOk
 
+private def first (edit : Entry → Entry) (m : Module) : Module := { m with entries := m.entries.modify 0 edit }
+
 /-- The statement `i` without its guard and its last operand or name. -/
-private def cut (i : Nat) (m : Module) : Module :=
-  { m with body := m.body.modify i fun l => { l with stmt := match l.stmt with
+private def cut (i : Nat) : Module → Module := first fun e =>
+  { e with body := e.body.modify i fun l => { l with stmt := match l.stmt with
     | .instr _ op args => .instr none op args.dropLast
     | .reg type names => .reg type names.dropLast
+    | .param p => .param { p with size := none }
     | .loc file line _ => .loc file line ""
     | s => s } }
 
+/-- The directive `i` without one of its parts. -/
+private def trim (i : Nat) (m : Module) : List Module :=
+  let change (d : Directive) : Module := { m with before := m.before.set! i d }
+  match m.before[i]? with
+  | some (.func extern result name params noreturn) =>
+    [change (.func (!extern) result name params noreturn), change (.func extern result name params (!noreturn))] ++
+      (if result.isSome then [change (.func extern none name params noreturn)] else []) ++
+      (if params.isEmpty then [] else [change (.func extern result name params.tail noreturn)])
+  | some (.global align type name size values) => [change (.global align type name size values.dropLast)]
+  | _ => []
+
 #guard passes id
-#guard (List.range 14).all fun i => !passes fun m => { m with body := m.body.eraseIdx! i }
-#guard [0, 1, 3, 5, 6, 7, 8, 10].all fun i => !passes (cut i)
-#guard !passes fun m => { m with after := #[] }
-#guard !passes fun m => { m with params := m.params.tail }
+#guard (List.range 18).all fun i => !passes (first fun e => { e with body := e.body.eraseIdx! i })
+#guard [0, 1, 3, 5, 6, 7, 8, 10, 13, 14].all fun i => !passes (cut i)
+#guard (List.range 6).all fun i => !passes fun m => { m with before := m.before.eraseIdx! i }
+#guard ((parse sample).toOption.map fun m => (List.range 6).map fun i => (trim i m).length) == some [0, 0, 0, 4, 2, 1]
+#guard ((parse sample).toOption.map fun m => (List.range 6).flatMap (trim · m)).any (·.all fun m => !passes fun _ => m)
+#guard !passes (first fun e => { e with after := #[] })
+#guard !passes (first fun e => { e with params := e.params.tail })
+#guard !passes fun m => { m with entries := m.entries.pop }
+#guard (entries sample).toOption == some [("k", 64), ("j", 32)]
 
 end Warpdrive.Tier2.Ptx
