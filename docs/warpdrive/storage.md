@@ -54,6 +54,19 @@ Layouts bind later because they often depend on the entry point's tiled MMA.
 - `buffer=` takes one buffer or a nonempty dictionary of named buffers from this kernel's
   plan.
 
+### Capacity
+
+One CTA can use 232,448 bytes (227 KiB) of SMEM on SM100 and SM103, and 334,848 bytes (327 KiB)
+on SM107. `begin_roles()` raises `ValueError` when the plan's buffers and the layer's barriers
+exceed the limit of the architecture being compiled for. It does not count alignment padding or
+what you allocate through the returned `smem`, so a kernel close to the limit can still fail at
+launch with `CUDA_ERROR_INVALID_VALUE`.
+
+Above 227 KiB, SM107 runs the kernel in CUDA's oversized shared memory mode, which leaves 8 KiB
+of L1 cache. CuTeDSL selects the mode from the kernel's size. Torch's
+`shared_memory_per_block_optin` reports 227 KiB on SM107 as well, so do not size an oversized plan
+from it.
+
 ## The handle selects the stage
 
 With one bound buffer, `h.data` is a tensor; with several, it is a dictionary:

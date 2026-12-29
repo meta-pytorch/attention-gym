@@ -98,6 +98,7 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 from attn_gym.warpdrive.compat import FastDivmodDivisor
 from attn_gym.warpdrive.examples.fa4_common import LN2, LOG2_E, tile_row
 from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles, tma_store
+from attn_gym.warpdrive.tmem import RUBIN_TMEM_COLS
 
 TILE_M = 128  # MMA M: KV tokens of one S subtile, head dims of one O tile (one lane per row)
 MMA_N_MIN = 8
@@ -226,7 +227,7 @@ class SwapABDecode(WarpSpecialized):
         Q/K ``head_dim`` must be a multiple of ``tile_k``; V/O ``head_dim_v`` of 128.
         ``roles`` overrides placement and budgets by name. Defaults use FA4's 64/120/208
         register split for 32-head tiles, with no register adjustment otherwise.
-        TMEM/SMEM overflow raises at construction or first collection.
+        Compilation checks TMEM and SMEM against the target's limits.
         """
         if tile_hq not in (1, 2, 4, 8, 16, 32):
             raise ValueError(f"tile_hq must be a power of two up to 32, got {tile_hq}")
@@ -338,7 +339,9 @@ class SwapABDecode(WarpSpecialized):
             .region("L", n, O_STAGES)
             .region("O", self.d_tiles * n, O_STAGES)
         )
-        _ = self.tmem_plan.alloc_cols  # raises when the plan exceeds 512 columns
+        # The compile checks its own target's limit; a constructor may run for another GPU.
+        if self.tmem_plan.used_cols > RUBIN_TMEM_COLS:
+            raise ValueError(f"TMEM plan needs {self.tmem_plan.used_cols} > {RUBIN_TMEM_COLS} columns on any target")
         mapping = SplitKV(per_sequence)
         self.work = WorkStream(mapping=mapping, schedule=OneShot(), ready=PdlWait() if per_sequence else None)
 
@@ -349,6 +352,8 @@ class SwapABDecode(WarpSpecialized):
         not a workload-specific optimum; see docs/warpdrive/examples.md for benchmarks.
         """
         n = self.tile_hq_mma
+        # Budget SM100's 227 KiB on SM107 too: a larger kernel leaves it 8 KiB of L1 cache.
+        # Explicit kv_stages can use the rest.
         # P, Q, barriers and stats; the O staging tile shares the K ring's bytes.
         fixed = self.p_stages * n * self.tile_n * 2 + n * self.head_dim * 2 + 1024
         total = (get_smem_capacity_in_bytes("sm_100") - fixed) // self.kv_stage_bytes - 1

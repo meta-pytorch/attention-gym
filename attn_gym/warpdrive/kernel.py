@@ -57,7 +57,7 @@ from attn_gym.warpdrive.cluster import (
     rank_in,
     rank_value,
 )
-from attn_gym.warpdrive.compat import SmemAllocator, TmemAllocator, mbarrier_arrive, mbarrier_wait
+from attn_gym.warpdrive.compat import SmemAllocator, TmemAllocator, mbarrier_arrive, mbarrier_wait, target_arch
 from attn_gym.warpdrive.describe import KernelChecks, describe_kernel, kernel_checks
 from attn_gym.warpdrive.fences import FenceReport
 from attn_gym.warpdrive.liveness import Liveness
@@ -93,6 +93,7 @@ from attn_gym.warpdrive.storage import (
     ResolvedBuffer,
     SmemPlan,
     allocate,
+    check_smem_capacity,
     stage_extent,
 )
 from attn_gym.warpdrive.thread_sync import tcgen05_after_thread_sync, tcgen05_before_thread_sync
@@ -476,6 +477,7 @@ class TraceResults:
     ready: bool = False
     tma: dict[str, TmaReport] = field(default_factory=dict)
     smem: dict[str, ResolvedBuffer] = field(default_factory=dict)
+    tmem_cols: int | None = None  # columns allocated on the compile's target
     alias: AliasReport | None = None
     fences: FenceReport | None = None
     opt_outs: list[OptOut | FenceSkip] = field(default_factory=list)
@@ -1109,9 +1111,9 @@ class WarpSpecialized(metaclass=_KernelType):
             if len(ts.parties) < 2 or len({r.role for r in ts.parties}) != 1:
                 raise ProtocolError(f"turnstile {name} needs >= 2 instances of one role")
             ts.parties.sort(key=lambda r: r.index)
-        if self.tmem_plan is not None:
-            _ = self.tmem_plan.alloc_cols  # raises when over capacity
-        elif any(r.uses_tmem for r in roles):
+        # Capacity depends on the target, which only the compile knows: precompile_many collects
+        # roles for its cache key in a process that may target another GPU. begin_roles checks it.
+        if self.tmem_plan is None and any(r.uses_tmem for r in roles):
             raise ProtocolError("roles take Tmem but the kernel has no tmem_plan")
 
     def _plan_registers(self, roles):
@@ -1525,14 +1527,21 @@ class WarpSpecialized(metaclass=_KernelType):
             self._ws_streams[name]._bound = problem
             problem.start()  # per-CTA start values, computed once ahead of role dispatch
         smem = SmemAllocator()
+        layer_bytes = 0
+
+        def layer_array(dtype, count):
+            nonlocal layer_bytes
+            layer_bytes += count * (dtype.width // 8)
+            return smem.allocate_array(dtype, count)
+
         plan, total = self._barrier_plan()
-        bars = smem.allocate_array(cutlass.Int64, max(total, 1))
+        bars = layer_array(cutlass.Int64, max(total, 1))
         self._ws_bars = {name: bars + off for name, off, _ in plan}
         self._init_barriers(bars, self._barrier_init_runs(plan))
         self._ws_trace_starts = None
         if self.trace_backend == "globaltimer":  # start times of open ranges, per role
             depth = tracing.MAX_DEPTH
-            starts = smem.allocate_array(cutlass.Int64, len(self._ws_roles) * depth)
+            starts = layer_array(cutlass.Int64, len(self._ws_roles) * depth)
             layout = cute.make_layout((len(self._ws_roles), depth), stride=(depth, 1))
             self._ws_trace_starts = cute.make_tensor(starts, layout)
         self._ws_tmem = None
@@ -1540,8 +1549,9 @@ class WarpSpecialized(metaclass=_KernelType):
         tmem_roles = [r for r in self._ws_roles if r.uses_tmem]
         if tmem_roles:
             alloc_role, alloc_warp = self._tmem_allocator()
-            holder = smem.allocate_array(cutlass.Int32, 1)
-            dealloc_bar = smem.allocate_array(cutlass.Int64, 1) if two_cta else None
+            self._ws_results.tmem_cols = self.tmem_plan.alloc_cols
+            holder = layer_array(cutlass.Int32, 1)
+            dealloc_bar = layer_array(cutlass.Int64, 1) if two_cta else None
             tmem = TmemAllocator(
                 holder,
                 barrier_for_retrieve=pipeline.NamedBarrier(
@@ -1550,6 +1560,7 @@ class WarpSpecialized(metaclass=_KernelType):
                 allocator_warp_id=alloc_warp,
                 is_two_cta=two_cta,
                 two_cta_tmem_dealloc_mbar_ptr=dealloc_bar,
+                arch=target_arch(),
             )
             self._ws_tmem = tmem
             self._ws_tmem_alloc_role = alloc_role
@@ -1557,9 +1568,10 @@ class WarpSpecialized(metaclass=_KernelType):
             self._ws_tmem_dealloc_bar = dealloc_bar
             if not clustered:  # a cluster allocates after the cluster sync in run_roles
                 # Only the allocator warp executes tcgen05.alloc (checked inside).
-                tmem.allocate(self.tmem_plan.alloc_cols)
+                tmem.allocate(self._ws_results.tmem_cols)
                 tmem.relinquish_alloc_permit()
         self._allocate_plan(smem, layouts or {})
+        check_smem_capacity(self._ws_smem_buffers, self._ws_results.smem, layer_bytes)
         return smem
 
     def _tmem_allocator(self) -> tuple[RoleInstance, int]:
@@ -1708,7 +1720,7 @@ class WarpSpecialized(metaclass=_KernelType):
             pipeline.pipeline_init_arrive(cluster_shape_mn=self.cluster.shape, is_relaxed=True)
             pipeline.pipeline_init_wait(cluster_shape_mn=self.cluster.shape)
             if cutlass.const_expr(self._ws_tmem is not None):
-                self._ws_tmem.allocate(self.tmem_plan.alloc_cols)
+                self._ws_tmem.allocate(self._ws_results.tmem_cols)
                 self._ws_tmem.relinquish_alloc_permit()
                 cute.arch.sync_threads()  # publishes the TMEM base address
         uniform = _uniform_unit(self)
@@ -2003,7 +2015,7 @@ class WarpSpecialized(metaclass=_KernelType):
                 mbarrier_arrive(bar, peer, scope="cluster_relaxed")
                 mbarrier_wait(bar, 0, scope="cluster")
             tcgen05_after_thread_sync()
-            cute.arch.dealloc_tmem(ptr, self.tmem_plan.alloc_cols, is_two_cta=self.cluster.pair)
+            cute.arch.dealloc_tmem(ptr, self._ws_results.tmem_cols, is_two_cta=self.cluster.pair, arch=target_arch())
 
     def _set_regs(self, regs):
         if regs is None:

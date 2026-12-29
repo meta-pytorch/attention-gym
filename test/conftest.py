@@ -281,6 +281,24 @@ def fused_chunk_default(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def compile_for(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
+    """``compile_for(arch)``: CuTeDSL targets ``arch`` for the rest of the test, whatever the GPU.
+
+    ``jit_cache`` does not see the change: compile through ``__wrapped__``, and do not launch.
+    """
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    from attn_gym._backends.arch import cutedsl_targets_rubin
+
+    def select(arch: str) -> None:
+        if arch.startswith("sm_107") and not cutedsl_targets_rubin():
+            pytest.skip("CuTeDSL 4.8+ is needed to compile for SM107")
+        monkeypatch.setattr(CuTeDSL._get_dsl().envar, "arch", arch)
+
+    return select
+
+
+@pytest.fixture
 def traced_compiles(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep this test's compiles out of the jit_cache disk cache (``CUTE_DSL_NO_CACHE``).
 
