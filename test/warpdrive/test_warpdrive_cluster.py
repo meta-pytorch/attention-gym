@@ -433,6 +433,13 @@ def test_multicast_copy_needs_a_multicast_channel(requires_blackwell):
     assert isinstance(info.value, ProtocolError) or "ProtocolError" in repr(info.value)
 
 
+def test_persistent_gemm_default_tma_stays_verified(requires_blackwell):
+    # Only the opt-in path needs runtime byte counts.
+    op = PersistentGemm()
+    compile_persistent_gemm(op)
+    assert op.checks().channels["ab"].tma == "verified"
+
+
 def test_2x2_gemm_tma_check_verifies_multicast(requires_blackwell):
     op = PersistentGemm(cluster=PAIRS_2X2, tile_n=224)
     compile_persistent_gemm(op)
@@ -866,6 +873,29 @@ def test_cluster_gemm_capped_grid(requires_blackwell, cluster, schedule, max_cta
     tile_n = 256 if cluster.size > 2 else None
     check_gemm(SCHEDULES[schedule], 1100, 2064, 200, max_ctas=max_ctas, cluster=cluster,
                tile_n=tile_n, reps=3)  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "cluster,k",
+    [
+        (SingleCta(), 64),  # the loader can run several items ahead
+        (PAIR, 640),  # ten resident A tiles, four ring stages
+        (PAIR, 648),  # one more K tile: stream both operands
+        (PAIRS_2X2, 136),  # drain both leaders before overwriting multicast A
+        (Cluster(2, 2), 256),  # exactly one lap, both operands multicast without pairs
+        (PAIRS_4X2, 328),  # both operands multicast, three leaders release each stage
+    ],
+)
+def test_persistent_gemm_reuse_a(requires_blackwell, cluster, k):
+    """One cluster visits six columns of a row, then changes A at a ragged edge."""
+    torch.manual_seed(0)
+    m, n = 128 * cluster.m + 3, 128 * cluster.n * 5 + 8
+    config = {"cluster": cluster, "max_ctas": cluster.size, "mapping": Raster(along="n"), "tile_n": 128, "ab_stages": 4}
+    # Small integers make the FP32 dot products exact before the final BF16 rounding.
+    a, b = [torch.randint(-3, 4, (rows, k), device="cuda", dtype=torch.bfloat16) for rows in (m, n)]
+    out = persistent_gemm(a, b, reuse_a=True, **config)
+    assert torch.equal(out, (a.float() @ b.float().T).bfloat16())
+    assert torch.equal(out.view(torch.int16), persistent_gemm(a, b, **config).view(torch.int16))
 
 
 @pytest.mark.parametrize("cluster", [SingleCta(), PAIR], ids=["single", "pair"])

@@ -59,6 +59,38 @@ Both wrappers require:
 `PersistentGemm` defaults to two accumulator stages: the next mainloop can use one while
 the epilogue drains the other. All stage choices must fit SMEM and TMEM.
 
+### Keep A across output tiles
+
+Pass `reuse_a=True` when a persistent worker visits several columns of the same tile row in
+succession. The choice is static; M, N and K stay dynamic. For example, with four M tiles
+and 76 CTA pairs, plain `Raster()` and `StaticPersistent()` step by 76 items, so each pair
+keeps the same row:
+
+```python
+from attn_gym.warpdrive import Raster
+
+a = torch.randn(1024, 640, device="cuda", dtype=torch.bfloat16)
+b = torch.randn(16384, 640, device="cuda", dtype=torch.bfloat16)
+d = persistent_gemm(a, b, cluster=CtaPair(), mapping=Raster(), max_ctas=152,
+                    tile_n=128, ab_stages=4, reuse_a=True)
+```
+
+Each CTA uses four 8 KiB B stages here. Of the 192 KiB input budget that leaves ten 16 KiB
+A tiles, enough for K up to 640. Larger K streams A and B by ring stage as usual. The default
+mapping (`Raster(swizzle=8)`) and dynamic schedules need not repeat a row. Reuse is off by
+default: check the actual assignment and benchmark the cost of a shallower pipeline.
+
+When A fits, the loader writes A by K tile instead of ring stage. A row change loads both
+operands; a repeat loads only B. Every CTA sees the same row changes and takes the same
+stages. [Variable bytes](channels.md#variable-bytes) counts the full destination tiles,
+including multicast contributions; the layer doubles the count for a pair. The TMA check
+reports these runtime counts as `unverified`.
+
+MMA waits for the stage carrying each new A tile before its first read. If a read happens
+at epoch `e`, the loader waits for its completion at `e + ab_stages`, including all multicast
+readers. The next write of that A tile is at least `ceil(K / 64)` epochs later. When that's
+less than a ring lap, the loader drains the ring with `ab.tail()` before changing rows.
+
 ### Choose the tile width
 
 **Do not copy a fixed `tile_n` into your kernel.** The launch ends with its busiest cluster, which

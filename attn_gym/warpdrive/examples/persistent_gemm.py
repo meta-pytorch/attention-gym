@@ -102,7 +102,7 @@ def balanced_tile_n(m: int, n: int, cluster, max_ctas: int, epi_tile_n: int = 32
 
 
 @cute.jit
-def accumulate_tiles(params, *, ab: Consumer, acc: Producer, work: WorkCursor, tmem: Tmem):
+def accumulate_tiles(params, *, ab: Consumer, acc: Producer, work: WorkCursor, tmem: Tmem, resident_a=None):
     """The MMA role: accumulate each work item's K tiles into the next accumulator stage.
 
     ``params`` supplies ``tiled_mma``, ``acc_layout``, ``num_k_tiles`` and the ``tCrA``/``tCrB``
@@ -110,17 +110,26 @@ def accumulate_tiles(params, *, ab: Consumer, acc: Producer, work: WorkCursor, t
     """
     tiled_mma = params.tiled_mma
     tCtAcc = cute.make_tensor(tmem.ptr("acc"), params.acc_layout)
-    ab = ab.views(A=params.tCrA, B=params.tCrB)
+    if cutlass.const_expr(resident_a is None):
+        ab = ab.views(A=params.tCrA, B=params.tCrB)
+    else:
+        ab = ab.views(B=params.tCrB)
     while work.valid:
         with acc.produce() as a:
             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
             for k in cutlass.range(params.num_k_tiles, unroll=1):
                 with ab.consume() as s:
                     for kb in cutlass.range_constexpr(cute.size(params.tCrA.tensor, mode=[2])):
+                        if cutlass.const_expr(resident_a is None):
+                            frag_a = s.view("A", None, None, kb)
+                        else:
+                            # The first use of k waits here for the stage that carried A[k].
+                            index = k if resident_a else s.index
+                            frag_a = params.tCrA.tensor[None, None, kb, index]
                         cute.gemm(
                             tiled_mma,
                             tCtAcc[None, None, None, a.index],
-                            s.view("A", None, None, kb),
+                            frag_a,
                             s.view("B", None, None, kb),
                             tCtAcc[None, None, None, a.index],
                         )
@@ -263,6 +272,7 @@ class PersistentGemm(WarpSpecialized):
         epi_tile_n: int = 32,
         roles: dict[str, RoleConfig] | None = None,
         early_release: bool = True,
+        reuse_a: bool = False,
     ):
         """Configure the persistent tile loop, channels and roles.
 
@@ -274,9 +284,15 @@ class PersistentGemm(WarpSpecialized):
 
         ``early_release`` returns the accumulator after the last subtile reaches registers,
         before its SMEM staging and TMA store. If false, release follows the last store issue.
+
+        ``reuse_a`` keeps A across consecutive items with the same M tile if all K tiles fit.
+        Reducing ``ab_stages`` leaves more space for A at the cost of a shallower pipeline.
         """
         if type(early_release) is not bool:
             raise ValueError(f"early_release must be a bool, got {early_release!r}")
+        if type(reuse_a) is not bool:
+            raise ValueError(f"reuse_a must be a bool, got {reuse_a!r}")
+        self.reuse_a = reuse_a
         self.cluster = cluster or SingleCta()
         cs = self.cluster.pair_size  # CTAs per MMA
         if epi_tile_n not in EPI_TILE_NS:
@@ -300,9 +316,16 @@ class PersistentGemm(WarpSpecialized):
         self.cta_tile_shape_mnk = cta_tile
         self.c_layout = LayoutEnum.ROW_MAJOR
         self.acc_stages = acc_stages
-        stage_bytes = (cta_tile[0] + cta_tile[1] // cs) * cta_tile[2] * 2  # this CTA's copies
-        if ab_stages is None:  # leave SMEM beyond 192 KB for the epilogue and barriers
-            ab_stages = 192 * 1024 // stage_bytes
+        a_bytes = CTA_TILE_M * TILE_K * 2
+        self.b_bytes = (tile_n // cs) * TILE_K * 2
+        stage_bytes = a_bytes + self.b_bytes  # bytes landing in each CTA, including multicast
+        budget = 192 * 1024  # leave the rest for the epilogue and barriers
+        if ab_stages is None:
+            ab_stages = budget // stage_bytes
+        self.a_stages = ab_stages
+        if reuse_a:
+            # Even the streaming fallback needs one A tile per ring stage.
+            self.a_stages = max(ab_stages, (budget - ab_stages * self.b_bytes) // a_bytes)
         self.smem_plan = SmemPlan()
         a = self.smem_plan.buffer("A", self.dtype, align=1024)
         b = self.smem_plan.buffer("B", self.dtype, align=1024)
@@ -318,7 +341,8 @@ class PersistentGemm(WarpSpecialized):
                     "needs a power-of-two count of MMA tiles along each cluster mode"
                 )
         multicast = "n" * (self.pairs_mn[1] > 1) + "m" * (self.pairs_mn[0] > 1)
-        self.ab = Ring(ab_stages, Tma(stage_bytes, multicast=multicast), Umma, buffer={"A": a, "B": b})
+        buffers = {"B": b} if reuse_a else {"A": a, "B": b}
+        self.ab = Ring(ab_stages, Tma(stage_bytes, multicast=multicast), Umma, buffer=buffers)
         # The epilogue's loads complete before the MMA role overwrites the stage for the next tile.
         self.acc = Ring(acc_stages, Umma, Threads, release_fence="tmem_load")
         # The 4 epilogue warps meet before warp 0 stores a staged subtile and before any warp
@@ -332,16 +356,22 @@ class PersistentGemm(WarpSpecialized):
         epi = (self.c_stages, self.epi_tile[1])
         epi = "" if epi == (2, 32) else f"c{epi[0]}x{epi[1]}_"
         release = "" if self.early_release else "late_"
+        reuse = "reuse_a_" if self.reuse_a else ""
         return (
             f"warpdrive_pgemm_{self.cluster.get_key()}_n{self.tile_n}_ab{self.ab.n}_"
-            f"acc{self.acc_stages}_{epi}{release}"
+            f"acc{self.acc_stages}_{epi}{release}{reuse}"
             f"{self.work.get_key()}{self.trace_key()}"
         )
 
     @role(warps=4, regs=40)
     @cute.jit
     def load(self, params: PersistentGemmParams, *, ab: Producer, work: WorkCursor):
-        ab = ab.views(A=params.tAsA, B=params.tBsB)
+        if cutlass.const_expr(self.reuse_a):
+            ab = ab.views(B=params.tBsB)
+            resident_a = params.num_k_tiles <= self.a_stages
+            prev_m = Int32(-1)
+        else:
+            ab = ab.views(A=params.tAsA, B=params.tBsB)
         mcast_a = {} if params.mcast_a is None else {"mcast_mask": params.mcast_a}
         mcast_b = {} if params.mcast_b is None else {"mcast_mask": params.mcast_b}
         while work.valid:
@@ -349,10 +379,29 @@ class PersistentGemm(WarpSpecialized):
             with unchecked("bounds", reason=PAST_EDGE):
                 tAgA = params.tAgA[None, m, None]
                 tBgB = params.tBgB[None, n, None]
+            if cutlass.const_expr(self.reuse_a):
+                # Every CTA sees the same cluster row changes, even with a fixed pair offset.
+                load_a = (m != prev_m) | ~resident_a
+                tx = cutlass.select_(load_a, self.ab.producer.tx_bytes, self.b_bytes)
+                # If a whole ring lap separates reads of A[k], acquire has already waited
+                # for its last MMA release by the time we overwrite it. Otherwise drain
+                # all readers on a row change, including other multicast destinations.
+                if (prev_m >= 0) & (m != prev_m) & (params.num_k_tiles < self.ab.n):
+                    ab.tail()
+                prev_m = m
+            else:
+                tx = None
             for k in cutlass.range(params.num_k_tiles, unroll=1):
-                with ab.produce() as s:
-                    a, b = s.view("A"), s.view("B")
-                    cute.copy(params.tma_a, tAgA[None, k], a, tma_bar_ptr=s.barrier, **mcast_a)
+                with ab.produce(bytes=tx) as s:
+                    if cutlass.const_expr(self.reuse_a):
+                        if load_a:
+                            index = k if resident_a else s.index
+                            a = params.tAsA.tensor[None, index]
+                            cute.copy(params.tma_a, tAgA[None, k], a, tma_bar_ptr=s.barrier, **mcast_a)
+                        b = s.view("B")
+                    else:
+                        a, b = s.view("A"), s.view("B")
+                        cute.copy(params.tma_a, tAgA[None, k], a, tma_bar_ptr=s.barrier, **mcast_a)
                     cute.copy(params.tma_b, tBgB[None, k], b, tma_bar_ptr=s.barrier, **mcast_b)
             work.advance()
         return ab, work
@@ -369,7 +418,8 @@ class PersistentGemm(WarpSpecialized):
         tmem: Tmem,
     ):
         tmem.skip_teardown_drain(reason="the MMA warp issues no tcgen05.ld or tcgen05.st")
-        return accumulate_tiles(params, ab=ab, acc=acc, work=work, tmem=tmem)
+        resident_a = params.num_k_tiles <= self.a_stages if cutlass.const_expr(self.reuse_a) else None
+        return accumulate_tiles(params, ab=ab, acc=acc, work=work, tmem=tmem, resident_a=resident_a)
 
     @role(warps=range(4), regs=160)
     @cute.jit
@@ -500,7 +550,7 @@ class PersistentGemm(WarpSpecialized):
             cute.nvgpu.OperandMajorMode.K,
         )
         tiled_mma = cute.make_tiled_mma(op)
-        a_layout = sm100_utils.make_smem_layout_a(tiled_mma, tile, self.dtype, self.ab.n)
+        a_layout = sm100_utils.make_smem_layout_a(tiled_mma, tile, self.dtype, self.a_stages)
         b_layout = sm100_utils.make_smem_layout_b(tiled_mma, tile, self.dtype, self.ab.n)
         # 2-CTA loads (CtaGroup.TWO) signal the leader's full barrier from both CTAs; loads
         # shared along a cluster mode are multicast.
@@ -577,7 +627,7 @@ def persistent_gemm(
     pairs sharing A. ``tile_n`` defaults to ``balanced_tile_n`` for the shape and grid; each width
     compiles once. Pass it with a large ``ab_stages``, whose SMEM grows with the width.
     ``config`` accepts the other ``PersistentGemm`` options: ``ab_stages``, ``acc_stages``,
-    ``c_stages``, ``epi_tile_n``, ``roles`` and ``early_release``.
+    ``c_stages``, ``epi_tile_n``, ``roles``, ``early_release`` and ``reuse_a``.
     """
     out = check_gemm_args(a, b, out)
     if out.numel() == 0:
