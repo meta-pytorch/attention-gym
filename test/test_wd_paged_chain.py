@@ -149,7 +149,7 @@ def _assert_chain_launch(monkeypatch: pytest.MonkeyPatch, family: Family, *, che
         yield
     assert op is not None, "the chain prefill was not built"
     checks = op.checks()
-    assert checks.liveness not in ("error", "possible deadlock"), op.describe()
+    assert checks.liveness not in ("error", "possible deadlock", "possible phase lap"), op.describe()
     assert "missing fence" not in checks.fences.values(), op.describe()
 
 

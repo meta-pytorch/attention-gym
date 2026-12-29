@@ -612,6 +612,14 @@ _TILES = (
     "channels bind no buffer for these subtiles; generic stores read by tcgen05.mma need smem_async"
 )
 FENCE_UNVERIFIED = {
+    ("gdn_bprop", "y commit_fence tmem_store"): (
+        "cg1 reads KS while producing Y. MMA reads Y, not KS; the Y store drain also completes "
+        "the pipelined KS loads, checked by releases=ks"
+    ),
+    ("gdn_bprop", "dstate_smem commit_fence tmem_load+smem_async"): (
+        "cg2 drains the dS loads before cg1 rescales TMEM; cg0 and MMA read only the staged "
+        "SMEM copy, which cg2 publishes with smem_async"
+    ),
     ("gdn_bprop", "q release_fence none"): (
         "cg1's ldmatrix reads of sQ are followed by its explicit fence_async_shared before the "
         "release, so the TMA refill needs no further fence"
@@ -751,7 +759,7 @@ def _check(tmp_path, build, *args, **kwargs) -> str:
 
 
 @pytest.mark.parametrize("solve_dtype", ["bf16", "tf32"])
-def test_kda_prefill_graph_labels_raw_state_signals(solve_dtype):
+def test_kda_prefill_graph_distinguishes_one_way_state_signals(solve_dtype):
     from attn_gym.linear._delta_rule.warpdrive.kda_prefill import KdaLoadPairPrefill
 
     op = KdaLoadPairPrefill(
@@ -767,11 +775,15 @@ def test_kda_prefill_graph_labels_raw_state_signals(solve_dtype):
         precision=OperandDtypes("tf32", solve_dtype),
     )
     graph = op.describe(format="mermaid")
-    assert "user-driven (unchecked)" in graph
-    assert "slot 5: state_update_inputs_ready (arrivals: 8)" in graph
-    assert "slot 6: left_state_updated_even (arrivals: 1)" in graph
-    assert "slot 7: left_state_updated_odd (arrivals: 1)" in graph
-    assert ("slot 10: tf32_output_operand_ready (arrivals: 4)" in graph) == (solve_dtype == "tf32")
+    assert "state_update_inputs_ready · Ring(1)" in graph
+    assert op.state_update_inputs_ready.scope.full_counts == {0: [8]}
+    assert op.state_update_inputs_ready.external == "producer"
+    for channel in ("left_state_updated", "right_state_updated"):
+        assert f"{channel} · Ring(2)" in graph
+        assert getattr(op, channel).scope.empty_counts == {0: []}
+    # The TF32 operand shares an edge (and, in TF32 builds, the fence label) with the other operands.
+    assert "tf32_output_operand_ready" in graph
+    assert op.tf32_output_operand_ready.commit_fence == (("tmem_store",) if solve_dtype == "tf32" else ())
 
 
 @pytest.mark.parametrize("case", KERNELS, ids=_kernel_id)
@@ -854,32 +866,35 @@ SEEDED_KERNELS = {
     "gdn_recompute": ("GdnRecompute", ("bf16", 128, 128, True), {"state_dtype": "fp32"}),
     "kda_bprop": ("KdaBprop", (*KDA, True, True, True, 152), {"beta_dtype": "fp32"}),
     "kda_bprop_summary": ("KdaBpropSummary", ("bf16", 128, 128, True), {}),
-    "kda_prefill": ("KdaPrefill", (*KDA, 1, True, True, 0, 152), KDA_TF32),
+    # Exercise the chunk commit alone. With initial state, seed_kda also commits this ring
+    # and would need a second by-hand wait inside the helper.
+    "kda_prefill": ("KdaPrefill", (*KDA, 1, False, True, 0, 152), KDA_TF32),
     "kda_prep_prefill": (
         "KdaPrepPrefill",
         ("bf16", 128, 2, True, True, 0, 152),
         {"state_dtype": "fp32", "solve_dtype": "tf32"},
     ),
-    "kda_recompute": ("KdaRecompute", (*KDA, True, 152), KDA_TF32),
+    "kda_recompute": ("KdaRecompute", (*KDA, False, 152), KDA_TF32),
     "kda_summary": ("KdaSummary", (*KDA, 152), {"beta_dtype": "fp32", **TF32}),
     "attn_gym.warpdrive.examples.fa4_bwd": ("FlashAttentionBackward2Cta", (), {}),
 }
 # Waits that complete a handoff: (module, the wait, the line after it).
 SEEDED = [
-    ("gdn_bprop", WAIT_LD, 'if has_state:\n                SIG.before_sync_and_arrive(sig, "kk_free")'),
-    ("gdn_bprop", WAIT_LD, "uh.commit()"),  # the wait #1304 added
-    ("gdn_recompute", WAIT_ST, 'SIG.before_sync_and_arrive(sig, "y")'),
-    ("gdn_prefill", WAIT_ST, "tcgen05_before_thread_sync()"),
-    ("kda_prefill", WAIT_ST, 'warp_arrive(state_signals + STATE_SLOT["right_state_operand_ready"])'),
-    ("kda_summary", WAIT_ST, "warp_arrive(signals + (SIN_L if half == 0 else SIN_R))"),
-    ("kda_recompute", WAIT_ST, "warp_arrive(tstate + SIN_R)\n        store_tmem(right"),
-    ("kda_prep_prefill", WAIT_ST, "warp_arrive(tstate + UIN)\n"),
-    ("kda_bprop", WAIT_ST, "before_sync_and_arrive(tsig + NBDY_IN)"),
+    ("kda_prep_prefill", WAIT_ST, "uh.commit()"),
     ("attn_gym.warpdrive.examples.fa4_bwd", WAIT_LD, "self.signal_ds()"),
 ]
 # Ring fences that complete a handoff: (module, ring, side, the same wait by hand, the line after it).
 SEEDED_RINGS = [
+    ("gdn_bprop", "dq_total", "release_fence", WAIT_LD, "dq_h.release()"),
+    ("gdn_bprop", "dyp", "commit_fence", WAIT_ST, "dyh.commit()"),
     ("gdn_bprop_summary", "do_prime", "commit_fence", WAIT_ST, "dph.commit()"),
+    ("gdn_recompute", "y", "commit_fence", WAIT_ST, "yh.commit()"),
+    ("gdn_prefill", "slot1", "commit_fence", WAIT_ST, "dh.commit()"),
+    ("kda_bprop", "nbdy_in", "commit_fence", WAIT_ST, "nbdy_h.commit()"),
+    ("kda_prefill", "right_state_operand_ready", "commit_fence", WAIT_ST, "rh.commit()"),
+    ("kda_recompute", "sin_r", "commit_fence", WAIT_ST, "sh.commit()"),
+    ("kda_summary", "sin_l", "commit_fence", WAIT_ST, "sh.commit()"),
+    ("kda_summary", "sin_r", "commit_fence", WAIT_ST, "sh.commit()"),
     ("kda_prep_prefill", "o_acc", "release_fence", WAIT_LD, "oh.commit()"),
 ]
 
@@ -975,7 +990,7 @@ def test_beta_copies_land_before_the_stage_is_published(requires_blackwell, monk
 
 
 @pytest.mark.parametrize("waits", [0, 1], ids=["missing", "by-hand"])
-@pytest.mark.parametrize("kernel, ring, side, wait, after", SEEDED_RINGS, ids=["do_prime", "o_acc"])
+@pytest.mark.parametrize("kernel, ring, side, wait, after", SEEDED_RINGS, ids=[s[1] for s in SEEDED_RINGS])
 def test_missing_ring_completion_is_reported(
     requires_blackwell, monkeypatch, tmp_path, kernel, ring, side, wait, after, waits
 ):
@@ -994,6 +1009,63 @@ def test_waiver_does_not_cover_the_release_it_relies_on(requires_blackwell, tmp_
     mod = importlib.import_module(_module(kernel))
     found = _seeded_findings(kernel, mod, tmp_path, **{ring: ("release_fence", fence)})
     assert {f.rule for f in found} == {"tmem-drain"}, [f.describe() for f in found]
+
+
+@pytest.mark.parametrize("ring", ["kk", "u_acc"])
+def test_gdn_bprop_publishes_completed_reads(requires_blackwell, ring):
+    """KK's early return and the U return from #1304 both need wait::ld before the commit."""
+    from attn_gym.linear._delta_rule.warpdrive.gdn_bprop import GdnBprop, compile_gdn_bprop
+    from attn_gym.testing.warpdrive import raises_protocol
+
+    _, args, kwargs = SEEDED_KERNELS["gdn_bprop"]
+    op = GdnBprop(*args, **kwargs)
+    getattr(op, ring).release_fence = ()
+    raises_protocol(rf"releases={ring}.*tmem_load", lambda: compile_gdn_bprop.__wrapped__(op))
+
+
+def test_gdn_bprop_waits_before_reusing_accumulators(requires_blackwell):
+    """Pin the receiving half of the backward schedule, including both paths out of KK.
+
+    releases= checks the reader, not where the MMA warp waits. Dynamic guards and the
+    loop backedge keep this kernel outside the straight-line phase and alias checks.
+    """
+    from attn_gym.linear._delta_rule.warpdrive.gdn_bprop import GdnBprop, compile_gdn_bprop
+
+    _, args, kwargs = SEEDED_KERNELS["gdn_bprop"]
+    op = GdnBprop(*args, **kwargs)
+    compile_gdn_bprop.__wrapped__(op)
+    roles = op._ws_role_events
+    replies = {
+        (source.name, ev.data["handle"].chan.name)
+        for role in roles
+        for ev in role.events
+        for source in ev.data.get("releases", ())
+    }
+    mma = next(role for role in roles if role.name == "mma")
+    # First A is the KK/QK reply, second A carries dA. A wait must follow the
+    # original fill and precede the acquire for the next write to those columns.
+    opened = {}
+    for i, ev in enumerate(mma.events):
+        if ev.kind == "open":
+            h = ev.data["handle"]
+            opened.setdefault((h.chan.name, h.producer), []).append(i)
+    for product, reply, overwrite in (
+        ("kk", "kk_free", "ks"),  # state chunk only
+        ("kk", "a", "z_acc"),  # also when there is no state
+        ("ks", "y", "z_acc"),
+        ("z_acc", "z", "dm_acc"),
+        ("dm_acc", "dm", None),  # before the next trip's KK
+        ("a_acc", "a", "u_acc"),
+        ("u_acc", "u", "da_acc"),
+        ("du_total", "du_in", "z_acc"),  # the Z product reads the restaged dU
+    ):
+        assert (product, reply) in replies
+        start = opened[product, True][0]
+        wait = opened[reply, False][0]
+        stop = opened[overwrite, True][0] if overwrite else len(mma.events)
+        assert start < wait < stop, (product, reply, overwrite)
+        # kk_free and KS are in the same conditional; dm must wait inside the chunk loop.
+        assert mma.events[wait].where == mma.events[stop if overwrite else start].where
 
 
 def test_dropped_audited_fence_fails(requires_blackwell, tmp_path):

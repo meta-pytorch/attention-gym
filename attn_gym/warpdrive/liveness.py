@@ -6,6 +6,11 @@ verified or an error. Runtime loops are repeated a few fixed times, which proves
 cycle is "no deadlock found", a cycle is a warning. Runtime branches, raw ordering and
 cross-CTA protocols are outside this model; unsupported protocols and analysis failures remain
 unverified rather than failing compilation.
+
+A one-way ring (``empty=False``) has only its FULL barriers: its acquires wait for nothing and its
+releases signal nothing. Its stage's phase bit repeats every other use, so the graph must also show
+that other handoffs keep each use apart (``_phase_lap``). Repeating a loop cannot show that, so a
+one-way ring in a kernel with a runtime loop is unverified.
 """
 
 from __future__ import annotations
@@ -45,6 +50,12 @@ class Channel:
     fixed: bool = False
     named: bool = False
     tma: bool = False
+    empty: bool = True  # False: a one-way ring, whose releases do not reach its producers
+
+    @property
+    def lap(self) -> int:
+        """Epochs between two uses of one barrier."""
+        return 1 if self.fixed else self.stages
 
     def owners(self, producer: bool, slot: int | None, epoch: int) -> set[str]:
         return {
@@ -96,6 +107,10 @@ def check(kernel, roles: list) -> Liveness:
         events = {role.name: _events(role, channels, barrier_users) for role in roles}
         ops = [ev for role_events in events.values() for ev in role_events]
         looped = frozenset(ev.data.get("chan") for ev in ops if ev.where)
+        one_way = {ev.data["chan"] for ev in ops if ev.kind == "op" and not channels[ev.data["chan"]].empty}
+        if looped and one_way:
+            role, site = next((role, ev.site) for role, evs in events.items() for ev in evs if ev.where)
+            raise Unsupported(f"runtime loop with one-way ring {', '.join(sorted(one_way))}: {role} at {site}")
         deepest = max((channels[name].stages for name in looped if name), default=0)
         trips = sorted({1, 2, deepest + 1}) if looped else [1]
         # What the model takes on trust. With any of it a cycle is a warning, never a raise.
@@ -108,7 +123,9 @@ def check(kernel, roles: list) -> Liveness:
         for count in trips:
             result = _analyze(channels, _ops(channels, events, count), looped)
             if result.findings and assumed:
-                result.verdict = "possible deadlock"
+                result.verdict = (
+                    "possible phase lap" if result.findings[0].startswith("phase lap:") else "possible deadlock"
+                )
                 if looped:
                     result.findings[0] += f" Seen with every runtime loop running {count} times."
             if result.findings:
@@ -162,6 +179,7 @@ def _channels(kernel) -> dict[str, Channel]:
             ch.fixed,
             ch.named,
             isinstance(ch.producer, Tma),
+            ch.empty,
         )
     return channels
 
@@ -204,6 +222,8 @@ def _events(role, channels: dict[str, Channel], barrier_users: dict) -> list:
                 ch = channels[name]
                 stage = (name, d["slot"], d["order"])
                 match kind:
+                    case "try_wait" | "try_acquire" | "tail" if not ch.empty:
+                        raise Unsupported(f"{name}.{kind} on a one-way ring: {site}")
                     case "try_wait" | "try_acquire":
                         continue
                     case _ if d.get("span"):
@@ -332,7 +352,6 @@ def _analyze(channels: dict[str, Channel], ops: list[Op], looped: frozenset) -> 
         groups[(op.channel, op.slot, op.epoch)][op.kind].append(i)
     for (name, slot, epoch), kinds in list(groups.items()):
         ch = channels[name]
-        lap = 1 if ch.fixed else ch.stages
         example = ops[next(iter(kinds.values()))[0]]
         if epoch > 0 and (name, slot, epoch - 1) not in groups:
             raise Unsupported(f"non-contiguous epochs: {example.label()}")
@@ -363,14 +382,16 @@ def _analyze(channels: dict[str, Channel], ops: list[Op], looped: frozenset) -> 
             join(fills + arrivals, takes)
         else:
             join(fills, takes)
-        reuse = groups.get((name, slot, epoch + lap), {}).get("acquire", [])
-        join(kinds["release"], reuse + kinds["tail"])
+        if ch.empty:
+            reuse = groups.get((name, slot, epoch + ch.lap), {}).get("acquire", [])
+            join(kinds["release"], reuse + kinds["tail"])
         if ch.named:
             acquires = kinds["acquire"]
             arrivals = [entries[i] for i in acquires if entries[i] is not None]
             # Initial consumer EMPTY arrivals precede role bodies; epoch zero still needs every producer.
             join(arrivals, acquires)
     color = [0] * len(preds)
+    order = []  # every node after its predecessors
     for start in range(len(preds)):
         if color[start]:
             continue
@@ -379,6 +400,7 @@ def _analyze(channels: dict[str, Channel], ops: list[Op], looped: frozenset) -> 
         while stack:
             before = next(stack[-1], None)
             if before is None:
+                order.append(path[-1])
                 color[path.pop()] = 2
                 stack.pop()
             elif color[before] == 1:
@@ -388,4 +410,65 @@ def _analyze(channels: dict[str, Channel], ops: list[Op], looped: frozenset) -> 
                 color[before] = 1
                 path.append(before)
                 stack.append(iter(preds[before]))
-    return Liveness("verified")
+    lap = _phase_lap(channels, ops, groups, entries, preds, order)
+    return Liveness("error", findings=[f"phase lap: {lap}"]) if lap else Liveness("verified")
+
+
+def _phase_lap(
+    channels: dict[str, Channel],
+    ops: list[Op],
+    groups: dict[tuple, dict[str, list[int]]],
+    entries: dict[int, int | None],
+    preds: list[list[int]],
+    order: list[int],
+) -> str | None:
+    """The first use of a one-way ring's barrier that the graph does not keep apart from the
+    barrier's previous use, or None.
+
+    A wait tests one phase bit. For one physical barrier, let n be the distance between uses
+    (ring depth, or 1 for a fixed slot). The bit alone cannot distinguish the two zeros::
+
+        phase 0 -- FULL(e) --> phase 1 -- FULL(e+n) --> phase 0
+                               ^                       ^
+                         wait(e) passes          wait(e+n) passes
+
+    The graph must already order both pairs below. These are checks, not edges we add::
+
+        every wait(e) passes  ----> any producer signals e+n   (no missed flip)
+        some  wait(e) passes  ----> each wait(e+n) starts      (no stale bit)
+
+    A passed wait witnesses completion of FULL(e). A returning consumer supplies its own
+    witness; a rotating consumer that skipped e needs one through another handoff.
+    """
+    one_way = {key: kinds for key, kinds in groups.items() if not channels[key[0]].empty}
+    waits = {key: kinds["wait"] + kinds["peek"] for key, kinds in one_way.items()}
+    bit = {i: 1 << n for n, i in enumerate(i for group in waits.values() for i in group)}
+    if not bit:
+        return None
+    passed = [0] * len(preds)  # the waits known to have passed once each node has
+    for i in order:
+        passed[i] = bit.get(i, 0)
+        for before in preds[i]:
+            passed[i] |= passed[before]
+    for (name, slot, epoch), group in waits.items():
+        ch = channels[name]
+        later = (name, slot, epoch + ch.lap)
+        if later not in one_way:
+            continue
+        fix = f"Order them through another handoff, or give {name} its empty barriers back (empty=True)."
+        for signal in one_way[later]["commit"]:
+            for wait in group:
+                if not passed[signal] & bit[wait]:
+                    return (
+                        f"{ops[signal].label()} can signal the barrier again before "
+                        f"{ops[wait].label()} has passed. {fix}"
+                    )
+        completed = sum(bit[i] for i in group)
+        for wait in waits[later]:
+            entry = entries[wait]
+            if entry is None or not passed[entry] & completed:
+                return (
+                    f"{ops[wait].label()} can start before epoch {epoch} completes, and pass on an "
+                    f"older phase of the same barrier. {fix}"
+                )
+    return None

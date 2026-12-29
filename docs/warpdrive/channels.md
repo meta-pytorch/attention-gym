@@ -71,13 +71,13 @@ consumer phase         0  0  1  1  0  0
 producer phase         1  1  0  0  1  1
 ```
 
-The opposite initial phases let producers acquire empty stages while consumers wait for the
+By default, opposite initial phases let producers acquire empty stages while consumers wait for the
 first publication. Matching epochs preserve publication order and prevent reuse until all
 declared consumers release.
 
 **Acquire/wait advances the end; commit/release does not.** A handle keeps its index
 and phase after the end moves on. In each CTA, full mbarriers occupy `[0, n)` and empty
-mbarriers `[n, 2*n)` from the channel's base.
+mbarriers `[n, 2*n)` from the channel's base. [One-way channels](#one-way-channels) omit the latter.
 
 The mechanisms choose what completes the handoff:
 
@@ -136,6 +136,96 @@ multicast or pair-scoped stages when any acquire of the channel is conditional. 
 Skipped bytes are stale or uninitialized. They must not affect any output, even if they contain NaNs.
 `bytes=` cannot be combined with a `tx` override.
 
+## One-way channels
+
+Use `empty=False` when **another handoff already orders reuse**. It saves one mbarrier per
+stage and removes both the producer wait and consumer arrival on EMPTY. Prefer an ordinary
+ring if the producer must wait for these same consumers before filling the next stage.
+
+In GDN backward the MMA warp writes KK into accumulator columns. On chunks with state,
+it needs the columns back early for KS. On other chunks it can wait for A, which it already
+needs before Z. The reader finishes the same loads in both cases.
+
+Follow the same TMEM columns (`acc_a`) through one loop iteration. Each row names the
+publication the MMA warp waits for before its next write:
+
+```text
+    MMA writes   reader finishes     MMA waits for    next write to acc_a
++-> KK --------> cg0 reads KK ---+-> kk_free -------> KS    (with state)
+|                                +-> a -------------> Z     (no state)
+|   KS --------> cg1 reads KS -----> y -------------> Z     (with state)
+|   Z ---------> cg1 reads Z ------> z -------------> dM
+|   dM --------> cg0 reads dM -----> dm ------------> KK    (next iteration)
++----------------------------------------------------+
+```
+
+The first KK has no previous reader. After that, **the previous iteration's `dm.wait()`
+protects the next `kk.produce()`**. cg0 finishes its dM loads before publishing `dm`, and the
+MMA warp waits for that publication before it loops. There is no hidden wait in `kk.produce()`.
+The MMA warp waits for A on both paths, but only the state path needs the earlier reply.
+
+To read the pipeline graph, follow **one channel at a time**. A chip can group several
+independent channels with the same endpoints. For example, `ks -> y` says publishing Y
+completes cg1's earlier KS reads. What protects Y itself? Follow the result back to cg1:
+
+```text
+cg1 stores Y --y--> MMA reads Y to compute U --u_acc--> cg1 waits for U
+     ^                                                        |
+     +----------- next chunk, after cg1's own Y reads --------+
+```
+
+```python
+# Declarations (other channels omitted)
+self.kk = Ring(1, Umma, Threads, empty=False, release_fence="tmem_load")
+self.kk_free = Ring(1, Threads, Umma, empty=False)
+
+# MMA warp
+with kk.produce():                      # no wait for EMPTY
+    tmem.access("acc_a", write=True, by="umma")
+    ...                                 # issue KK
+if has_state:
+    kk_free.wait().release()            # notification only: wait, then close locally
+    ...                                 # overwrite KK with KS
+ah = a.wait()                           # covers KK even without the early reply
+...                                     # use A; wait for KS's reader too before Z
+ah.release()
+
+# cg0
+with kk.consume():
+    tmem.access("acc_a", read=True)
+    ...                                 # load KK
+                                        # wait::ld on exit, no arrival
+if has_state:
+    kk_free.acquire().commit(releases=kk)
+ah = a.acquire()
+...                                     # fill A
+ah.commit(releases=kk)
+```
+
+`releases=` is a checked assertion on an existing commit, not another signal. Pass a
+consumer end or a tuple of ends. Each must be an ordered one-way ring read by this role.
+The trace must show a closed, annotated read and its completion by this commit, including
+on each candidate branch. The claim costs no device instructions. It **does not** make the
+writer wait or let the KK read stand in for a later KS read. See the
+[fence contract](guarantees.md#fences) and the complete
+[GDN backward kernel](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/linear/_delta_rule/warpdrive/gdn_bprop.py).
+
+There are two separate obligations. Before the next publication to the same stage, every
+reader must have passed the previous FULL wait; otherwise the phase bit can wrap. Before
+the next **write**, every overlapping read must have completed and the writer must have
+observed its completion. Check both across branches, loop iterations and work items.
+[Verified liveness](guarantees.md#liveness) is not a proof of storage safety.
+
+`Ring` and `Slots` support `empty=False` in a single CTA with mbarriers. The restriction
+includes CTA-local channels in a cluster. Cross-CTA handoffs need a separate way to ensure
+remote accesses and arrivals finish before a peer exits; there is no EMPTY tail to wait on.
+Use `Threads`, `Warps` or `Umma`, or an [external producer](dropping-down.md) with explicit
+FULL counts.
+Consumer waits and probes still work. Close every handle, even a notification that carries
+no data. There is no EMPTY pointer, count, mask, producer probe or producer tail. Spans and
+`release(signal=False)` are not available. A `Slots` handle closes locally like a ring
+handle, but `releases=` cannot name a fixed-slot end.
+
 ## `cp.async` producers
 
 Threads that gather a stage with non-bulk `cp.async` do not have to wait for their copies. On a
@@ -187,6 +277,8 @@ cuDNN-frontend GDN/KDA kernels use:
 self.trip = Ring(1, Umma, Threads, wait="spin")  # a serial MMA <-> CUDA-core handoff
 ```
 
+`wait="spin"` tests once before entering the retry loop. `wait="spin_loop"` keeps the first
+probe inside the loop, with one static `try_wait` site instead of two.
 Spinning can shorten a serial chain of handoffs that are usually satisfied quickly, but the
 spinning warps compete for issue slots with co-resident warps. Choose it per channel and
 measure. It applies to `acquire`/`wait`, span `begin` and

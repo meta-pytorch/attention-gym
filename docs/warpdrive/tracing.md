@@ -133,7 +133,7 @@ checks.aliases  # {("P", "S"): "no hazard found", ...}; ("X", "X") for a buffer 
 | `channels[name].epochs` | `"verified"`, `"requires rendezvous"`, `"unverified"`, `"not checked yet"`; `None` without round-robin or exclusive sharing | `epochs` |
 | `aliases[(name, overlapped)]`, `(X, X)` for a buffer several channels bind | `"no hazard found"`, `"unverified"`, `"potential hazard"`; empty before a compile or with `alias_check="off"` | `name ~ overlapped` (`X ~ X`) in the alias diagnostic |
 | `fences[(channel, "commit_fence" or "release_fence")]` | `"covered"`, `"unverified"`, `"missing fence"` per explicit fence; empty before a compile or with `alias_check="off"` | the [fence check](channels.md#checking-explicit-fences) |
-| `liveness` | `"verified"`, `"no deadlock found"`, `"unverified"`, `"possible deadlock"`, `"error"`; `None` before compilation or with `liveness_check="off"` | `liveness` |
+| `liveness` | `"verified"`, `"no deadlock found"`, `"unverified"`, `"possible deadlock"`, `"possible phase lap"`, `"error"`; `None` before compilation or with `liveness_check="off"` | `liveness` |
 | `unbound_buffers` | names of buffers role bodies take through `self.buffer()` without binding all their channels ([unbound buffer](guarantees.md#unbound-buffers), an inspection finding); empty before a compile or with `alias_check="off"` | `unbound buffer` in the alias diagnostic |
 
 `describe()` supplies the evidence: copy sites, byte counts, epoch shares and findings.
@@ -467,12 +467,13 @@ to zoom, drag to pan, and press Fit to reset; with a node focused, the arrow key
 Select a card, chip or hub (click, or focus it and press Enter) to read it in the inspector
 below the graph:
 
-- A channel shows what completes its FULL barrier and its EMPTY barrier, drawn as one wire
-  each way between its writers and readers with the declared counts, plus its fences.
+- A channel shows one wire per barrier, with its arrival count and declared fences. A
+  [one-way channel](channels.md#one-way-channels) has only FULL: producers do not wait
+  and consumers read without sending a return signal.
 - A role shows its docstring, where its warps sit in each CTA of a cluster of up to four,
-  and every channel it fills or frees as "waits for ... then signals ...".
+  and what it waits for and signals on each channel.
 
-Under the inspector, a roles-by-channels table lists which role fills and which frees each
+Under the inspector, a roles-by-channels table lists which role fills, reads or frees each
 channel. Work streams, named barriers with unknown users and storage aliases follow it.
 Everything on the page comes from the declarations; nothing is measured.
 

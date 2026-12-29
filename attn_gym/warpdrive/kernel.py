@@ -1408,7 +1408,7 @@ class WarpSpecialized(metaclass=_KernelType):
                 continue  # hardware named barriers: no SMEM, no initialization
             sc = ch.scope
             plan.append((name, off, {c: sc.full_counts[c] + sc.empty_counts[c] for c in ranks}))
-            off += 2 * ch.n
+            off += ch.n if not ch.empty else 2 * ch.n
         for name, ts in self._ws_turns.items():
             if ts.enabled:
                 n = len(ts.parties)
@@ -1431,6 +1431,8 @@ class WarpSpecialized(metaclass=_KernelType):
         if not raw and (name not in self._ws_chans or self._ws_chans[name].named):
             raise ValueError(f"no mbarrier channel or Barriers named {name!r} with side {side!r}")
         plan, _ = self._barrier_plan()
+        if side == "empty" and not self._ws_chans[name].empty:
+            raise ValueError(f"{name}: empty=False has no EMPTY barrier")
         start = next(off for owner, off, _ in plan if owner == name)
         return 8 * (start if side == "full" else start + self._ws_chans[name].n)
 
@@ -1811,8 +1813,9 @@ class WarpSpecialized(metaclass=_KernelType):
             results.liveness = liveness.check(self, self._ws_role_events)
         if self.alias_check not in alias.MODES:
             raise ValueError(f"alias_check must be one of {alias.MODES}, got {self.alias_check!r}")
+        accesses = alias.AccessView(self, self._ws_role_events)
+        alias.check_releases(accesses)
         if self.alias_check != "off":
-            accesses = alias.AccessView(self, self._ws_role_events)
             results.alias = alias.check(accesses)
             results.fences = fences.check(accesses)
         for name, ch in self._ws_chans.items():

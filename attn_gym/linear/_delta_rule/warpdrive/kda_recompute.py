@@ -41,15 +41,15 @@ alternately (``c % 2``)::
                   --sched: 8 x next item-->           every other role
     cg0 (0-7) rr  --kk: K_decay, K_inv-->             mma, regmma
                   --restore: K_restore-->             mma
-                  --exchange: exp2(g) rows-->         cg1 (signal-only; see __init__)
+                  --exchange: exp2(g) rows-->         cg1 (one-way; see __init__)
     regmma (12)   --tinv: T-->                        mma (13)
     cg1 (8-11)    --ckpt: 2 x io checkpoint row-->    store (15): TMA store
     cg0           ..ckpt (left key half, raw arrivals; see __init__)
 
 The TMEM state recurrence between the MMA warp and the compute groups (io state operand, KS / U
-accumulators, Y / U operands, state-update completion) uses the upstream signal-only barriers
-(``tstate``, ``TSTATE_COUNTS``): every stage they guard is reused only after a later handoff of
-the same recurrence, so a channel's reuse wait would only lengthen the per-chunk critical path.
+accumulators, Y / U operands, state-update completion) uses one-way rings (``empty=False``; the
+handoffs are listed above ``KdaRecomputeParams``): every stage they guard is reused only after a
+later handoff of the same recurrence, so a reuse wait would only lengthen the per-chunk critical path.
 """
 
 from dataclasses import dataclass
@@ -65,7 +65,6 @@ from attn_gym.warpdrive import (
     AFTER_FENCE_COVERED,
     BEFORE_FENCE_COVERED,
     BOTH_FENCES_COVERED,
-    Barriers,
     Consumer,
     Instance,
     Local,
@@ -143,6 +142,7 @@ from .kda_common import (
     operand_dtypes,
     pair_token,
     precision_suffix,
+    publish_tmem,
     raw_beta_release,
     raw_beta_wait,
     solve_mma,
@@ -173,7 +173,7 @@ from .ptx import (
 )
 from .ragged import make_ragged_tmas
 from .tmem_tiles import lane_half, load_tmem, store_operand, store_tmem, tmem_tile
-from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_op, smem_desc
+from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_tmem_access, mma_ts_op, smem_desc
 
 CG0_WARPS = [range(4), range(4, 8)]  # two round-robin compute-group-0 instances
 CG0_REGS = 160
@@ -183,18 +183,20 @@ DECAY_STAGES = 2
 INTER_STAGES = 2
 CKPT_STAGES = 2
 
-# TMEM state handoffs (``tstate`` barriers, upstream counts), each completing once per epoch:
-#   SIN_L  left key half of the io state operand: CG0 instance (chunks after an item's first),
-#          CG1 (the seed); MMA waits before KS k-steps [0, n/2). Reuse: rewritten after SACC_L.
-#   SIN_R  right half, CG1; MMA waits before the rest of KS.
-#   KS, U  KS / U accumulators, MMA commit; CG1 reads. KS(c+1) / U(c+1) follow YIN / UIN waits
-#          that CG1 signals after reading them.
-#   YIN    Y operand, CG1; MMA waits before U. Rewritten after U completes.
-#   UIN    U operand (CG1) and the left-half state decay (CG0 instance): 4 + 4 arrivals; MMA
+# TMEM state handoffs: one-way rings (``empty=False``), so a producer never waits for its reader.
+# Another handoff of the recurrence orders each reuse:
+#   sin_l  left key half of the io state operand: CG0 instance (chunks after an item's first),
+#          CG1 (the seed); MMA waits before KS k-steps [0, n/2). Reuse: rewritten after sacc_l.
+#   sin_r  right half, CG1; MMA waits before the rest of KS. Rewritten after sacc_r.
+#   ks, u  KS / U accumulators, MMA commit; CG1 reads. KS(c+1) / U(c+1) follow yin / uin waits
+#          that CG1 signals after reading them. The loads need no wait::ld: CG1's stores of Y and
+#          the U operand follow them, and those signals complete the stores.
+#   yin    Y operand, CG1; MMA waits before U. Rewritten after U completes.
+#   uin    U operand (CG1) and the left-half state decay (CG0 instance): 4 + 4 arrivals; MMA
 #          waits before the state update.
-#   SACC_L / SACC_R (2 stages)  left / right state update committed; CG0 / CG1 read the state.
-SIN_L, SIN_R, KS, U, YIN, UIN, SACC_L, SACC_R = 0, 1, 2, 3, 4, 5, 6, 8
-TSTATE_COUNTS = (4, 4, 1, 1, 4, 8, 1, 1, 1, 1)
+#   sacc_l / sacc_r (2 stages)  left / right state update committed; CG0 / CG1 read the state.
+# sin_l and uin arrive through ``barrier_ptr``: a different group signals sin_l from epoch to
+# epoch, and each uin epoch joins CG1 with one of the two CG0 instances.
 
 
 @dataclass(frozen=True)
@@ -310,16 +312,17 @@ class KdaRecompute(WarpSpecialized):
             {"cg0": Warps, "cg1": Warps},
             buffer={k: buf[k] for k in ("K", "V", "Gate")},
         )
-        # Signal-only (the upstream gate_exchange_ready): CG0 instances arrive raw, CG1 waits. An
+        # One-way (the upstream gate_exchange_ready): CG0 instances publish in turn, CG1 waits. An
         # fp32 gate exchanges inside the raw gate stage, which the raw ring recycles after CG1's
         # release; a 16-bit gate's own stage is rewritten 4 chunks later by the instance that
         # wrote it, after its chunk c - 2 waited for the left state update of chunk c - 3,
         # which follows CG1's U operand of chunk c - 3 and so its exchange reads of chunk c - 4.
         self.exchange = Ring(
             self.ex_stages,
-            consumer=Warps,
-            external="producer",
-            override={"full_counts": 4},
+            Warps,
+            Warps,
+            producer_sharing=rr,
+            empty=False,
             buffer=None if gate == "fp32" else buf["Exchange"],
         )
         self.beta = Ring(RAW_STAGES, Warps, Warps, buffer=buf["Beta"])
@@ -354,10 +357,19 @@ class KdaRecompute(WarpSpecialized):
             override={"full_counts": 8},
             buffer=buf["Ckpt"],
         )
-        # The TMEM state recurrence (upstream protocol): signal-only barriers whose stage reuse
-        # is implied by the recurrence itself (see ``TSTATE_COUNTS``), so no channel reuse waits
-        # sit on the per-chunk critical path.
-        self.tstate = Barriers(len(TSTATE_COUNTS), counts=list(TSTATE_COUNTS))
+        # The TMEM state recurrence (upstream protocol, see the list above ``KdaRecomputeParams``):
+        # no reuse waits sit on the per-chunk critical path.
+        one_way = {"empty": False, "wait": "spin_loop"}
+        to_mma = {**one_way, "commit_fence": "tmem_store"}
+        self.sin_l = Ring(1, Warps, Umma, external="producer", override={"full_counts": 4}, **one_way)
+        self.sin_r = Ring(1, Warps, Umma, **to_mma)
+        self.ks = Ring(1, Umma, Warps, **one_way)
+        self.yin = Ring(1, Warps, Umma, **to_mma)
+        self.u = Ring(1, Umma, Warps, **one_way)
+        self.uin = Ring(1, Warps, Umma, external="producer", override={"full_counts": 8}, **one_way)
+        # The CG0 instance of chunk c > 0 takes epoch c - 1 and skips the other instance's.
+        self.sacc_l = Ring(2, Umma, Warps, consumer_roles=("cg0",), consumer_sharing=Sharing.EXCLUSIVE, **one_way)
+        self.sacc_r = Ring(2, Umma, Warps, **one_way)
         # Each CG0 instance syncs its four warps between its exchange stores and their reads.
         self.exchange_sync = NamedBarriers(2, threads=128)
         self.tmem_plan = (
@@ -369,6 +381,7 @@ class KdaRecompute(WarpSpecialized):
             .region("yin", B_T * solve_t.width // 32)  # one 16- or 32-bit operand
             .region("uin", B_T // 2)
         )
+        self.sin_right = range(d_k // 4, d_k // 2)  # the state operand's right-half columns
         self.work = WorkStream(schedule=OneShot(grid="1d"), ready=PdlWait())
         # MMA geometry: KS (TMEM state operand x K_decay), U (TMEM Y x the 16 x 16 T tile), the
         # state update (TMEM U x MN-major K_restore), split in two key halves when d_k = 128.
@@ -534,9 +547,10 @@ class KdaRecompute(WarpSpecialized):
         raw: Consumer,
         kk: Producer,
         restore: Producer,
+        exchange: Producer,
+        sacc_l: Consumer,
         sched: Consumer,
         work: WorkCursor,
-        tstate: Barriers,
         tmem: Tmem,
         me: Local,
     ):
@@ -567,6 +581,7 @@ class KdaRecompute(WarpSpecialized):
         raw_next = Int32(0)  # next raw epoch this instance takes (both instances join raw)
         rows_before = Int32(0)  # checkpoint rows of the CTA's earlier items
         cum_base = Int32(0)  # chunks before the current tile, across work items: raw epochs
+        sacc_l.skip(Int32(1 - stage))  # instance 1 (chunks 1, 3, ...) takes epochs 0, 2, ...
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
@@ -581,12 +596,13 @@ class KdaRecompute(WarpSpecialized):
                         raw.consume_unread(skip_fence="both", reason=BOTH_FENCES_COVERED)
                     raw_next = c + 1
                     chunk = compute_start + local
-                    raw, kk, restore = self.cg0_chunk(
+                    raw, kk, restore, exchange, sacc_l = self.cg0_chunk(
                         params,
                         raw,
                         kk,
                         restore,
-                        tstate,
+                        exchange,
+                        sacc_l,
                         c,
                         barrier,
                         chunk * B_T,
@@ -614,7 +630,7 @@ class KdaRecompute(WarpSpecialized):
             work.advance()
         if raw_next < cum_base:  # the other instance took the last chunk: release its stage
             raw.consume_unread(skip_fence="both", reason=BOTH_FENCES_COVERED)
-        return raw, kk, restore, sched, work
+        return raw, kk, restore, exchange, sacc_l, sched, work
 
     @cute.jit
     def cg0_chunk(
@@ -623,7 +639,8 @@ class KdaRecompute(WarpSpecialized):
         raw,
         kk,
         restore,
-        tstate,
+        exchange,
+        sacc_l,
         c,
         barrier,
         chunk_start,
@@ -654,14 +671,14 @@ class KdaRecompute(WarpSpecialized):
         s_gate = params.s_g + rh.index * g_stage_bytes
         # ---- gate prefix scan (log2 domain), exp2 -------------------------------------------
         g, ragged = load_gate_prefix(s_gate, gate_offsets, chunk_start, seqlen, self.gate_dtype, self.fastmath)
-        ex_stage = c % self.ex_stages  # == rh.index for an fp32 gate
+        eh = exchange.acquire()  # eh.index == rh.index for an fp32 gate
         if cutlass.const_expr(self.gate == "fp32"):
             s_ex = s_gate  # in place over this raw gate stage
         else:
-            s_ex = params.s_ex + ex_stage * (d_k * B_T * 4)
+            s_ex = params.s_ex + eh.index * (d_k * B_T * 4)
         store_gate_prefix(s_ex, g, lane, segment, seg_base, col, prefix_offsets, d_k)
         barrier.sync(aligned=True, skip_fence="both", reason=BOTH_FENCES_COVERED)
-        warp_arrive(self.barrier_ptr("exchange") + ex_stage, fence=False)
+        eh.commit(skip_fence="before", reason=BEFORE_FENCE_COVERED)
 
         # ---- raw K rows (zeroed past the sequence end), exp2(g) of the row --------------------
         k_stage = rh.index * (d_k * B_T * 2)
@@ -694,22 +711,23 @@ class KdaRecompute(WarpSpecialized):
 
         # ---- left key half of the state: io operand, decay by exp2(g_last), checkpoint ----
         if c > 0:  # the previous chunk's left update has landed
-            with self.trace_region("sacc_l.wait"):
-                spin_wait(tstate + SACC_L + ((c - 1) & 1), ((c - 1) >> 1) & 1)
+            # An item's first chunk waits too but reads no state, so the hold ends before the load.
+            with sacc_l.consume():
+                pass
+            sacc_l.skip()  # the other instance's epoch
         if local > 0:
             state = load_tmem(left, 32)
             packed = store_operand(left_in, state, io, 32)
-            cute.arch.fence_view_async_tmem_store()
-            warp_arrive(tstate + SIN_L)
+            publish_tmem(self.barrier_ptr("sin_l"))
             for b in cutlass.range_constexpr(dk_halves):
                 scaled = decay_state_row(state[b * 32 : (b + 1) * 32], b * 32, s_ex)
                 store_tmem(cute.local_tile(left, (32, 32), (b, 0)), scaled)
             cute.arch.fence_view_async_tmem_store()
             if store_row:
                 self.ckpt_left(params, row_index, packed, ckpt_row, ckpt_valid)
-        warp_arrive(tstate + UIN)  # the left half is decayed (with CG1's U operand)
+        warp_arrive(self.barrier_ptr("uin"))  # the left half is decayed (with CG1's U operand)
         rh.release()
-        return raw, kk, restore
+        return raw, kk, restore, exchange, sacc_l
 
     @cute.jit
     def ckpt_left(self, params, row_index, packed, ckpt_row, ckpt_valid):
@@ -740,9 +758,13 @@ class KdaRecompute(WarpSpecialized):
         beta: Consumer,
         exchange: Consumer,
         ckpt: Producer,
+        sin_r: Producer,
+        ks: Consumer,
+        yin: Producer,
+        u: Consumer,
+        sacc_r: Consumer,
         sched: Consumer,
         work: WorkCursor,
-        tstate: Barriers,
         tmem: Tmem,
         me: Local,
     ):
@@ -761,11 +783,7 @@ class KdaRecompute(WarpSpecialized):
             "ks": tmem_tile(tmem, "ks", warp % 4, B_T),
             "yin": solve_tile(tmem, "yin", warp % 4, self.solve_type),
         }
-        geo = (lane, ov_lo, ov_hi, value_dim, row_valid, tiles)
-        # Completed waits on the KS and U accumulators and on the right-half state updates.
-        n_ks = Int32(0)
-        n_u = Int32(0)
-        n_upd = Int32(0)
+        geo = (lane, ov_lo, ov_hi, value_dim, row_valid, tiles, tmem)
         n_raw = Int32(0)  # chunks consumed from raw and beta (see raw_beta_wait)
         while work.valid:
             unit, _, _ = work.item
@@ -775,16 +793,17 @@ class KdaRecompute(WarpSpecialized):
                 batch, head, write_start, write_end, compute_start, _s, seqlen = self.item(params, tile)
                 n_local = write_end - compute_start
                 if n_local > 0:
-                    exchange, ckpt, n_ks, n_u = self.cg1_first(
+                    exchange, ckpt, sin_r, ks, yin, u = self.cg1_first(
                         params,
                         raw,
                         beta,
                         exchange,
                         ckpt,
-                        tstate,
+                        sin_r,
+                        ks,
+                        yin,
+                        u,
                         n_raw,
-                        n_ks,
-                        n_u,
                         geo,
                         batch,
                         head,
@@ -794,17 +813,18 @@ class KdaRecompute(WarpSpecialized):
                     )
                 for local in cutlass.range(1, n_local, 1, unroll=1):
                     chunk = compute_start + local
-                    exchange, ckpt, n_ks, n_u, n_upd = self.cg1_chunk(
+                    exchange, ckpt, sin_r, ks, yin, u, sacc_r = self.cg1_chunk(
                         params,
                         raw,
                         beta,
                         exchange,
                         ckpt,
-                        tstate,
+                        sin_r,
+                        ks,
+                        yin,
+                        u,
+                        sacc_r,
                         n_raw + local,
-                        n_ks,
-                        n_u,
-                        n_upd,
                         geo,
                         chunk >= write_start,
                         chunk * B_T,
@@ -812,13 +832,11 @@ class KdaRecompute(WarpSpecialized):
                     )
                 n_raw += n_local
                 if n_local > 0:
-                    with self.trace_region("sacc_r.wait"):
-                        # The last update; the next item's fenced waits precede its TMEM accesses.
-                        spin_wait(tstate + SACC_R + (n_upd & 1), (n_upd >> 1) & 1, fence=False)
-                    n_upd += 1
+                    # The last update; the next item's fenced waits precede its TMEM accesses.
+                    sacc_r.consume_unread(skip_fence="after", reason=AFTER_FENCE_COVERED)
                 sched, tile = next_tile(sched)
             work.advance()
-        return raw, beta, exchange, ckpt, sched, work
+        return raw, beta, exchange, ckpt, sin_r, ks, yin, u, sacc_r, sched, work
 
     @cute.jit
     def cg1_first(
@@ -828,10 +846,11 @@ class KdaRecompute(WarpSpecialized):
         beta,
         exchange,
         ckpt,
-        tstate,
+        sin_r,
+        ks,
+        yin,
+        u,
         n_raw,
-        n_ks,
-        n_u,
         geo,
         batch,
         head,
@@ -841,7 +860,7 @@ class KdaRecompute(WarpSpecialized):
     ):
         """An item's first chunk: the seed of both state halves (or zeros) and the chunk-0
         checkpoint row, Y (carrying the seeded state), U."""
-        lane, ov_lo, ov_hi, _vd, _rv, tiles = geo
+        lane, ov_lo, ov_hi, _vd, _rv, tiles, tmem = geo
         io = self.io_dtype
         # Without an initial state no seed loads TMEM before the next fenced wait.
         skip = None if self.use_initial_state else "after"
@@ -854,9 +873,9 @@ class KdaRecompute(WarpSpecialized):
             seed = compute_start == 0
             if seed:
                 if write_start == 0:
-                    ckpt = self.seed_state(params, ckpt, geo, tstate, batch, head, s_ex, True)
+                    ckpt, sin_r = self.seed_state(params, ckpt, sin_r, geo, batch, head, s_ex, True)
                 else:
-                    ckpt = self.seed_state(params, ckpt, geo, tstate, batch, head, s_ex, False)
+                    ckpt, sin_r = self.seed_state(params, ckpt, sin_r, geo, batch, head, s_ex, False)
         else:
             if write_start == 0:
                 ckpt = self.zero_row(params, ckpt, geo)
@@ -871,38 +890,40 @@ class KdaRecompute(WarpSpecialized):
         y_lo = [Float32(0.0)] * 8
         y_hi = [Float32(0.0)] * 8
         if seed:
-            with self.trace_region("ks.wait"):
-                spin_wait(tstate + KS, n_ks & 1)
-            n_ks += 1
-            ks_lo = load_tmem(lane_half(tiles["ks"], 0))
-            for r in cutlass.range_constexpr(4):
-                y_lo[2 * r], y_lo[2 * r + 1] = beta_residual(v_lo[r], *betas[r], ks_lo[2 * r], ks_lo[2 * r + 1], io)
-            if cutlass.const_expr(self.d_v == 128):
-                ks_hi = load_tmem(lane_half(tiles["ks"], 1))
+            with ks.consume():
+                ks_lo = load_tmem(lane_half(tiles["ks"], 0))
                 for r in cutlass.range_constexpr(4):
-                    y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(v_hi[r], *betas[r], ks_hi[2 * r], ks_hi[2 * r + 1], io)
+                    y_lo[2 * r], y_lo[2 * r + 1] = beta_residual(v_lo[r], *betas[r], ks_lo[2 * r], ks_lo[2 * r + 1], io)
+                if cutlass.const_expr(self.d_v == 128):
+                    ks_hi = load_tmem(lane_half(tiles["ks"], 1))
+                    for r in cutlass.range_constexpr(4):
+                        y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(
+                            v_hi[r], *betas[r], ks_hi[2 * r], ks_hi[2 * r + 1], io
+                        )
         else:
             for r in cutlass.range_constexpr(4):
                 y_lo[2 * r], y_lo[2 * r + 1] = beta_residual(v_lo[r], *betas[r], None, None, io)
                 if cutlass.const_expr(self.d_v == 128):
                     y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(v_hi[r], *betas[r], None, None, io)
-        stage_y(tiles["yin"], y_lo, y_hi, self.d_v == 128, self.solve_type, tstate + YIN)
+        yin = self.publish_y(yin, tiles, tmem, y_lo, y_hi)
         raw_beta_release(raw, beta, stage)
-        n_u = self.stage_u(tstate, n_u, tiles)
-        eh.release(signal=False)  # signal-only channel (see __init__)
-        return exchange, ckpt, n_ks, n_u
+        u = self.stage_u(u, tiles)
+        eh.release()
+        return exchange, ckpt, sin_r, ks, yin, u
 
     @cute.jit
-    def seed_state(self, params, ckpt, geo, tstate, batch, head, s_ex, with_row: cutlass.Constexpr[bool]):
+    def seed_state(self, params, ckpt, sin_r, geo, batch, head, s_ex, with_row: cutlass.Constexpr[bool]):
         """Initial state row -> io state operand (left half, then right, each published as soon
         as it is stored), fp32 state decayed by the first chunk's exp2(g_last), and with
         ``with_row`` (the item writes chunk 0) the chunk-0 checkpoint row from the operand
         words."""
-        _l, _lo, _hi, value_dim, row_valid, tiles = geo
+        _l, _lo, _hi, value_dim, row_valid, tiles, tmem = geo
         io = self.io_dtype
         if cutlass.const_expr(not self.entry_states):
             src = params.state_in[batch, head, value_dim, None]
         half_blocks = self.d_k // 32
+        right = sin_r.acquire()
+        tmem.access("sin", write=True, cols=self.sin_right)
         for half in cutlass.range_constexpr(2):
             blocks = range(half * half_blocks, (half + 1) * half_blocks)
             if cutlass.const_expr(self.entry_states):
@@ -914,8 +935,10 @@ class KdaRecompute(WarpSpecialized):
                 vals = load_state(cute.local_tile(src, (self.d_k // 2,), (half,)))
             state = cute.local_tile(tiles["state"], (self.d_k // 2, 32), (half, 0))
             packed = store_operand(cute.local_tile(tiles["sin"], (self.d_k // 4, 32), (half, 0)), vals, io, 16)
-            cute.arch.fence_view_async_tmem_store()
-            warp_arrive(tstate + (SIN_L if half == 0 else SIN_R))
+            if cutlass.const_expr(half == 0):
+                publish_tmem(self.barrier_ptr("sin_l"))
+            else:
+                right.commit()
             for j, i in enumerate(blocks):
                 scaled = decay_state_row(vals[16 * j : 16 * j + 16], i * 16, s_ex)
                 store_tmem(cute.local_tile(state, (16, 32), (j, 0)), scaled)
@@ -933,12 +956,12 @@ class KdaRecompute(WarpSpecialized):
         cute.arch.fence_view_async_tmem_store()
         if cutlass.const_expr(with_row):
             ckpt = self.commit_whole_row(ch, ckpt)
-        return ckpt
+        return ckpt, sin_r
 
     @cute.jit
     def zero_row(self, params, ckpt, geo):
         """Chunk 0's checkpoint row with no initial state: zeros."""
-        _l, _lo, _hi, value_dim, row_valid, _tiles = geo
+        _l, _lo, _hi, value_dim, row_valid, _tiles, _tmem = geo
         ch = ckpt.acquire(skip_fence="after", reason=AFTER_FENCE_COVERED)
         ch.access(write=True, by="threads")
         zero = Int32(0)
@@ -960,12 +983,21 @@ class KdaRecompute(WarpSpecialized):
         return ckpt
 
     @cute.jit
-    def stage_u(self, tstate, n_u, tiles):
+    def publish_y(self, yin, tiles, tmem, y_lo, y_hi):
+        """Store the residual Y as the solve operand and hand it to the MMA warp."""
+        yh = yin.acquire()
+        tmem.access("yin", write=True)
+        stage_y(tiles["yin"], y_lo, y_hi, self.d_v == 128, self.solve_type)
+        yh.commit()
+        return yin
+
+    @cute.jit
+    def stage_u(self, u, tiles):
         """Wait for U = T Y and publish its io copy as the state update's operand."""
-        with self.trace_region("u.wait"):
-            spin_wait(tstate + U, n_u & 1)
-        stage_u16(tiles["u"], tiles["uin"], self.io_dtype, tstate + UIN)
-        return n_u + 1
+        with u.consume():
+            stage_u16(tiles["u"], tiles["uin"], self.io_dtype)
+        publish_tmem(self.barrier_ptr("uin"))
+        return u
 
     @cute.jit
     def cg1_chunk(
@@ -975,36 +1007,37 @@ class KdaRecompute(WarpSpecialized):
         beta,
         exchange,
         ckpt,
-        tstate,
+        sin_r,
+        ks,
+        yin,
+        u,
+        sacc_r,
         n_raw,
-        n_ks,
-        n_u,
-        n_upd,
         geo,
         store_row,
         chunk_start,
         seqlen,
     ):
         """A chunk after the first: right state half (operand, decay, checkpoint), Y, U."""
-        lane, ov_lo, ov_hi, value_dim, row_valid, tiles = geo
+        lane, ov_lo, ov_hi, value_dim, row_valid, tiles, tmem = geo
         io = self.io_dtype
         d_k = self.d_k
         half_blocks = d_k // 32
         stage = raw_beta_wait(raw, beta, n_raw, RAW_STAGES, fence=False)
-        with self.trace_region("sacc_r.wait"):
-            spin_wait(tstate + SACC_R + (n_upd & 1), (n_upd >> 1) & 1)
-        n_upd += 1
         # The right key half of this warp's 32 rows, 16 columns per copy.
         right = cute.local_tile(tiles["state"], (d_k // 2, 32), (1, 0))
-        state = load_tmem(right, 16)
+        # The state-operand store and its commit's wait::st order this read before the state update.
+        with sacc_r.consume():
+            state = load_tmem(right, 16)
+        sh = sin_r.acquire()
+        tmem.access("sin", write=True, cols=self.sin_right)
         packed = store_operand(cute.local_tile(tiles["sin"], (d_k // 4, 32), (1, 0)), state, io, 16)
         eh = exchange.wait()
         s_ex = params.s_g + eh.index * (d_k * B_T * 4)
         if cutlass.const_expr(self.gate != "fp32"):
             s_ex = params.s_ex + eh.index * (d_k * B_T * 4)
         scaled = decay_state_row(state, d_k // 2, s_ex)
-        cute.arch.fence_view_async_tmem_store()
-        warp_arrive(tstate + SIN_R)
+        sh.commit()
         store_tmem(right, scaled, 16)
         # ---- the right key half of the chunk's checkpoint row -------------------------------
         if store_row:
@@ -1023,13 +1056,11 @@ class KdaRecompute(WarpSpecialized):
                 cute.arch.fence_view_async_tmem_store()
         # ---- Y = beta (V - K_decay S), U -------------------------------------------------------
         v_lo, v_hi = load_v(params.s_v, stage, ov_lo, ov_hi, lane, chunk_start, seqlen, self.d_v)
-        with self.trace_region("ks.wait"):
-            spin_wait(tstate + KS, n_ks & 1)
-        n_ks += 1
-        ks_lo = load_tmem(lane_half(tiles["ks"], 0))
         ks_hi = [Float32(0.0)] * 8
-        if cutlass.const_expr(self.d_v == 128):
-            ks_hi = load_tmem(lane_half(tiles["ks"], 1))
+        with ks.consume():
+            ks_lo = load_tmem(lane_half(tiles["ks"], 0))
+            if cutlass.const_expr(self.d_v == 128):
+                ks_hi = load_tmem(lane_half(tiles["ks"], 1))
         s_beta = params.s_beta + stage * (B_T * 4)
         y_lo = []
         y_hi = [Float32(0.0)] * 8
@@ -1040,11 +1071,11 @@ class KdaRecompute(WarpSpecialized):
             y_lo += beta_residual(v_lo[r], b0, b1, ks_lo[2 * r], ks_lo[2 * r + 1], io)
             if cutlass.const_expr(self.d_v == 128):
                 y_hi[2 * r], y_hi[2 * r + 1] = beta_residual(v_hi[r], b0, b1, ks_hi[2 * r], ks_hi[2 * r + 1], io)
-        stage_y(tiles["yin"], y_lo, y_hi, self.d_v == 128, self.solve_type, tstate + YIN)
+        yin = self.publish_y(yin, tiles, tmem, y_lo, y_hi)
         raw_beta_release(raw, beta, stage)
-        n_u = self.stage_u(tstate, n_u, tiles)
-        eh.release(signal=False)  # signal-only channel (see __init__)
-        return exchange, ckpt, n_ks, n_u, n_upd
+        u = self.stage_u(u, tiles)
+        eh.release()
+        return exchange, ckpt, sin_r, ks, yin, u, sacc_r
 
     # ---- register MMA (warp 12): KK, L, T_inv ---------------------------------------------
 
@@ -1149,9 +1180,16 @@ class KdaRecompute(WarpSpecialized):
         kk: Consumer,
         restore: Consumer,
         tinv: Consumer,
+        sin_l: Consumer,
+        sin_r: Consumer,
+        ks: Producer,
+        yin: Consumer,
+        u: Producer,
+        uin: Consumer,
+        sacc_l: Producer,
+        sacc_r: Producer,
         sched: Consumer,
         work: WorkCursor,
-        tstate: Barriers,
         tmem: Tmem,
     ):
         elect = elect_sync()
@@ -1167,11 +1205,6 @@ class KdaRecompute(WarpSpecialized):
         b_seg = ksd.smem_subtile_B >> 4
         half_steps = ksd.num_k_steps // 2
         split = self.n_update < self.d_k
-        # Completed waits on the two state-operand halves, Y and the U operand.
-        n_sin = Int32(0)
-        n_y = Int32(0)
-        n_uin = Int32(0)
-        cum = Int32(0)
         while work.valid:
             unit, _, _ = work.item
             total = params.work_count[0]
@@ -1188,12 +1221,12 @@ class KdaRecompute(WarpSpecialized):
                     desc_kd = desc_opaque(smem_desc(stage_address(params.s_kdecay, kh.index), 16, 1024, SWIZZLE_128B))
                     if have_state:
                         # ---- KS = S K_decay^T: the left half of S lands first ----------------
-                        with self.trace_region("sin_l.wait"):
-                            spin_wait(tstate + SIN_L, n_sin & 1)
+                        left = sin_l.wait()
+                        acc = ks.acquire()
                         for f in cutlass.range_constexpr(ksd.num_k_steps):
                             if cutlass.const_expr(f == half_steps):
-                                with self.trace_region("sin_r.wait"):
-                                    spin_wait(tstate + SIN_R, n_sin & 1)
+                                right = sin_r.wait()
+                                mma_tmem_access(tmem, "sin", self.d_v, read=True, cols=self.sin_right)
                             sb = f // ksd.sps_B
                             mma_ts_op(
                                 ksd,
@@ -1204,8 +1237,9 @@ class KdaRecompute(WarpSpecialized):
                                 cutlass.Boolean(f > 0),
                                 elect,
                             )
-                        n_sin += 1
-                        umma_commit(tstate + KS, elect)
+                        left.release()
+                        right.release()
+                        acc.commit()
                     kh.release(signal=False)  # the role's elected lane commits (below)
                     umma_commit(kh.empty_barrier, elect)
                     qh = restore.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
@@ -1213,22 +1247,23 @@ class KdaRecompute(WarpSpecialized):
                     # ---- U = T Y ----------------------------------------------------------------
                     th = tinv.wait(skip_fence="after", reason=AFTER_FENCE_COVERED)
                     desc_t = solve_tile_desc(th.view(read=True, by="umma"))
-                    with self.trace_region("yin.wait"):
-                        spin_wait(tstate + YIN, n_y & 1)
-                    n_y += 1
+                    yh = yin.wait()
+                    mma_tmem_access(tmem, "yin", self.d_v, read=True)
+                    uh = u.acquire()
                     solve_mma(td, yin_col, desc_t, u_col, cutlass.Boolean(False), elect)
+                    yh.release()
                     th.release(signal=False)
                     umma_commit(th.empty_barrier, elect)
-                    umma_commit(tstate + U, elect)
+                    uh.commit()
                     # ---- S += K_restore^T U, left then right key half ---------------------------
                     desc_kr = desc_opaque(
                         smem_desc(stage_address(params.s_krestore, qh.index), 2048, 1024, SWIZZLE_128B)
                     )
-                    with self.trace_region("uin.wait"):
-                        spin_wait(tstate + UIN, n_uin & 1)
-                    n_uin += 1
+                    nh = uin.wait()
+                    left_acc = sacc_l.acquire()
+                    right_acc = sacc_r.acquire()
                     mma_ts_op(krd, uin_col, desc_kr, state_col, 0, have_state, elect)
-                    umma_commit(tstate + SACC_L + (cum & 1), elect)
+                    left_acc.commit()
                     if cutlass.const_expr(split):
                         mma_ts_op(
                             krd,
@@ -1241,11 +1276,11 @@ class KdaRecompute(WarpSpecialized):
                         )
                     qh.release(signal=False)
                     umma_commit(qh.empty_barrier, elect)
-                    umma_commit(tstate + SACC_R + (cum & 1), elect)
-                    cum += 1
+                    nh.release()
+                    right_acc.commit()
                 sched, tile = next_tile(sched)
             work.advance()
-        return kk, restore, tinv, sched, work
+        return kk, restore, tinv, sin_l, sin_r, ks, yin, u, uin, sacc_l, sacc_r, sched, work
 
     # ---- kernel and entry point ---------------------------------------------------------
 

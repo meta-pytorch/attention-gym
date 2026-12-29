@@ -80,6 +80,13 @@ What the layer supplies, checks and leaves to you:
     with that role's thread count and no native use of its ID, waits on no other role and is
     ignored.
 
+    A [one-way channel](channels.md#one-way-channels) adds no release-to-acquire edge.
+    Every wait must pass before the next publication to that stage, and a later wait must
+    not start before the preceding phase completes. A missing order is a `phase lap` error
+    (`possible phase lap`, a warning, if TMA placement is assumed). A runtime loop in a
+    protocol using a one-way channel makes it `unverified` instead of sampling trips.
+    This checks the barrier, not whether a later write races an outstanding read.
+
     Two things are taken on trust, and with either the verdict is `no deadlock found` (not a
     proof) or `possible deadlock` (a warning that names the ops, never a raise):
 
@@ -147,7 +154,19 @@ What the layer supplies, checks and leaves to you:
     pass keeps its release fences, including across loop trips and skipped branches
     ([storage and fences](channels.md#storage-and-fences)). Defaults order
     generic SMEM reads before a TMA refill and generic SMEM writes before an UMMA read;
-    [explicit values replace defaults](channels.md#storage-and-fences). The fence check compares
+    [explicit values replace defaults](channels.md#storage-and-fences).
+
+    A one-way release runs its local fences but has no peer. `commit(releases=end)` checks
+    this role's latest annotated read of that end, even with `alias_check="off"`. It requires
+    completion against an async-proxy overwrite, including a proxy fence for generic SMEM.
+    For TMEM it also requires an overlapping annotated producer write. It matches the exact
+    producer ordinal in straight-line non-rotating code without raw resets. Otherwise it checks
+    the footprint only, not which dynamic publication supplied the value. The
+    assertion cannot match across loop boundaries, raw end state or skips. It adds no edge,
+    does not infer unannotated loads, and does not establish matching guards or that a writer
+    waits before reusing the bytes.
+
+    The fence check compares
     explicit overrides against annotated accesses while handles were open, including a ring
     refilling itself. TMA fills and UMMA reads imply accesses to bound SMEM. On a side with an
     explicit `commit_fence` or `release_fence`, an `Umma` role's MMA access is implied, but its
@@ -194,12 +213,21 @@ What the layer supplies, checks and leaves to you:
     information; `no hazard found` is not proof of safe aliasing. `alias_check="warn"` reports
     findings, `"strict"` raises on hazards, and `"off"` skips analysis.
 
+    For a one-way channel the model never assumes a return edge. In straight-line traces
+    it also checks conflicting accesses to the same named storage under that channel's
+    producer and consumer handles, even without a declared alias. This extra check skips
+    external, rotating and exclusive channels and traces with dynamic handles or accesses.
+    Commit-to-wait edges assume matching phases; an unverified liveness result leaves that
+    assumption unchecked.
+
     The model covers single-CTA handoffs and cross-channel paths, unrolling dynamic loops twice
     and persistent work for two items. Ring reuse orders only its own statically disjoint stage
     spans (a one-stage ring has no other stage). Ring-stage SMEM across channels, round-robin
     matching, cross-channel paths through exclusive rings and unequal traced counts can remain
-    unverified. Channel edges pair the k-th commit with the k-th wait, and each release with the
-    acquire a ring's stage count (or a slot's one) later, in trace order. A branch or loop that
+    unverified. Channel edges pair the k-th commit with the k-th wait, and each two-way release with the
+    acquire a ring's stage count (or a slot's one) later, in trace order. For straight-line
+    one-way channels the commit ordinal is the stage's acquisition order and the first
+    preview of that stage already counts as its wait. A branch or loop that
     holds an earlier exchange of a role but not a later one may shift the later one's epoch (a
     skipped optional acquire leaves a later one the initial credit), and so may an exchange's
     own branch when a loop repeats it. Such an edge is unverified unless both roles reach the
