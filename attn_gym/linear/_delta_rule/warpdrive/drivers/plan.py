@@ -591,12 +591,13 @@ def saved_state_views(
     *,
     entries: bool,
 ) -> dict:
-    """``chain_buffers`` arguments placing the piece states ``saved_states`` pairs in
-    ``states``, the contiguous FP32 buffer a forward saves for its backward (at least
-    ``saved_rows`` rows). Chain states are ``X`` then ``M``, each ``[slots, heads_out, dim_v,
-    dim_k]``; ``M`` is ``[dim_k, dim_k]`` per head, so the rows hold it only when ``dim_k ==
-    dim_v``. Entry states keep ``entry_state_shape`` and land in ``state_x``. No arguments
-    without ``states`` or a pairing: the chain then allocates its own."""
+    """The ``state_x`` and ``state_m`` arguments of a chain (``chain_buffers``, ``forward.chain_launch``)
+    that place the piece states ``saved_states`` pairs in ``states``, the contiguous FP32 buffer a
+    forward saves for its backward (at least ``saved_rows`` rows). Chain states are ``X`` then
+    ``M``, each ``[slots, heads_out, dim_v, dim_k]``; ``M`` is ``[dim_k, dim_k]`` per
+    head, so the rows hold it only when ``dim_k == dim_v``. Entry states keep
+    ``entry_state_shape`` and land in ``state_x``. No arguments without ``states`` or a pairing:
+    the chain then allocates its own."""
     kind = None if states is None else saved_states(forward, backward, entries=entries)
     if kind is None:
         return {}
@@ -678,34 +679,33 @@ def chain_buffers(
     dim_k: int,
     device,
     *,
-    backward: bool,
     summary_scheduler: bool = True,
     state_x: torch.Tensor | None = None,
     state_m: torch.Tensor | None = None,
     scratch: dict[str, Spec | None] | None = None,
 ) -> dict:
-    """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain
+    """Piece table, work-item tables, scheduler rings and FP32 piece states of an exact chain backward
     of ``piece_slots`` slots (``PieceTable.slots``), carved with the caller's other ``scratch``
     (returned under its names). ``state_x`` and ``state_m`` place the piece entry states and
-    transitions in buffers the caller keeps (``saved_state_views``): those a forward saves for its
-    backward, or the backward reading them, which then builds no ``H`` (NOTE [Piece entry
-    states] in ``drivers.kda``)."""
+    transitions in buffers its forward saved (``saved_state_views``); the backward then builds no
+    ``H`` (NOTE [Piece entry states] in ``drivers.kda``). A chain forward views its scratch in its
+    launch instead (``scratch.chain_specs``)."""
     table = piece_table_layout(num_seqs, piece_slots, heads_out)
     state = (piece_slots, heads_out, dim_v, dim_k), torch.float32
     specs = {
         "piece_table": ((table.nbytes // 4,), torch.int32),
         "work_items": work_table(piece_slots * heads_out),
         "work_items_summary": work_table(table.item_rows),
-        "state_h": None if backward and state_x is not None else state,
+        "state_h": None if state_x is not None else state,
         "state_m": ((piece_slots, heads_out, dim_k, dim_k), torch.float32) if state_m is None else None,
         "state_x": state if state_x is None else None,
         # KDA's summary claims work from a counter; GDN's is one-shot. The prologue zeroes
         # all counters in one contiguous buffer before their respective kernels launch.
-        "scheduler_all": counters(2 * (1 + summary_scheduler + backward)),
+        "scheduler_all": counters(2 * (2 + summary_scheduler)),
         **(scratch or {}),
+        "state_g": state,
+        "state_dx_end": state,
     }
-    if backward:
-        specs.update(state_g=state, state_dx_end=state)
     buffers = dict(zip(specs, carve(device, *specs.values()), strict=True))
     # The chain prologue writes every consumed word, including padded piece offsets.
     # A memset here would delay the decision even on replays that skip the chain.
@@ -728,8 +728,5 @@ def chain_buffers(
     schedulers = buffers["scheduler_all"]
     if summary_scheduler:
         buffers["scheduler_summary"] = schedulers[2:4]
-    if backward:
-        buffers.update(scheduler_bwd=schedulers[:2], scheduler_series=schedulers[-2:])
-    else:
-        buffers["scheduler_prefill"] = schedulers[:2]
+    buffers.update(scheduler_bwd=schedulers[:2], scheduler_series=schedulers[-2:])
     return buffers

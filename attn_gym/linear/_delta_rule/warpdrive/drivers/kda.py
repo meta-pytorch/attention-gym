@@ -21,7 +21,7 @@ from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 from attn_gym.linear.types import StateCheckpoints
 
 from ..bundles.kda_chain_backward import build_chain_backward, run_chain_backward
-from ..bundles.kda_chain_forward import build_chain_forward, run_chain_forward
+from ..bundles.kda_chain_forward import build_chain_forward, chain_scratch_specs
 from ..bundles.kda_warmup_backward import build_warmup_backward, run_warmup_backward
 from ..bundles.kda_warmup_forward import PrepStatic, build_warmup_forward, scratch_specs
 from ..common import KDA_B_T as B_T
@@ -30,7 +30,14 @@ from ..kda_common import a_record_words, operand_dtypes
 from ..kda_recompute import checkpoint_rows
 from ..piece_chain import CHAIN_MIN_PIECES, chain_rows_per_cta
 from ..scratch import carve
-from .forward import capture_device_plan, chain_launch, run_warmup_forward, warmup_scratch
+from .forward import (
+    capture_device_plan,
+    chain_launch,
+    chain_scratch,
+    chain_seeds,
+    run_warmup_forward,
+    warmup_scratch,
+)
 from .plan import BackwardPlan as _BackwardPlan
 from .plan import (
     ChainCost,
@@ -209,59 +216,51 @@ def kda_forward(
         saved = saved_state_views(entry_states, plan, backward, heads_out, dim_v, dim_k, device, entries=True)
     table = plan.chain or (plan.device_chain and plan.device_chain.table)
     if table:
-        q_rows, k_rows, v_rows, gate_rows, beta_rows, o_rows = (t.select(0, 0) for t in (q, k, v, gate, beta, o))
-        seeds = {"seeds": ((num_seqs, heads_out, dim_v, dim_k), torch.float32)} if paged else {}
-        chain = chain_buffers(
+        sized = chain_scratch(
+            chain_scratch_specs,
+            tokens,
             num_seqs,
             table.slots,
             heads_out,
             dim_v,
             dim_k,
-            device,
-            backward=False,
-            scratch={"slots": tma_slots(tensors=5, b_t=B_T, keys=heads_out), **seeds},
-            **saved,
+            bool(saved),
+            paged,
         )
-        slots = chain.pop("slots")
-        seed = chain.pop("seeds") if paged else initial_state
+        chain = torch.empty(sized.nbytes, dtype=torch.uint8, device=device)
+        seed = chain_seeds(chain, sized) if paged else initial_state
         chain_final = seed if paged else final_state
         launch = build_chain_forward(
-            q=q_rows,
-            k=k_rows,
-            v=v_rows,
-            gate=gate_rows,
-            beta=beta_rows,
-            o=o_rows,
+            q=q,
+            k=k,
+            v=v,
+            gate=gate,
+            beta=beta,
+            o=o,
             cu_seqlens=cu_seqlens,
-            **chain,
             seed=seed,
             final_state=chain_final,
-            piece_slots=table.slots,
-            span_budget=table.span_budget,
-            heads_out=heads_out,
-            num_seqs=num_seqs,
-            b_t=B_T,
             chain_rows=chain_rows_per_cta(dim_v, dim_k, num_seqs, heads_out, plan.num_sm),
             num_sm=plan.num_sm,
+            int64_scratch=sized.int64,
             intra_chunk_dtypes=intra_chunk_dtypes,
             fastmath=fastmath,
             checkpoints=state_checkpoints,
-            commit_boundary=commit_boundary,
+            saved_states=bool(saved),
             # Only a final-state cotangent makes the backward read the last piece's transition.
-            save_transitions="state_m" in saved and output_final_state,
+            save_transitions=bool(saved) and output_final_state,
+            commit_boundary=commit_boundary,
         )
         run_chain = chain_launch(
-            run_chain_forward,
             launch,
             table,
             chain,
-            slots,
-            q_rows,
-            k_rows,
-            v_rows,
-            gate_rows,
-            beta_rows,
-            o_rows,
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            o,
             cu_seqlens,
             seed,
             chain_final,
@@ -271,6 +270,7 @@ def kda_forward(
             state_indices=state_indices,
             has_initial_state=has_initial_state,
             commit_boundary=commit_boundary,
+            **saved,
         )
         if plan.chain:
             run_chain()
@@ -347,7 +347,7 @@ def kda_forward(
     else:
         capture_device_plan(
             plan,
-            gate_rows,
+            gate.select(0, 0),
             cu_seqlens,
             scratch,
             warmup.specs,
@@ -487,7 +487,6 @@ def kda_backward(
             dim_v,
             dim_k,
             device,
-            backward=True,
             scratch={"checkpoints": checkpoints, "slots": slots},
             **saved,
         )

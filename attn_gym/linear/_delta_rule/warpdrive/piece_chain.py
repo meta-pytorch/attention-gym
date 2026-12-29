@@ -36,7 +36,7 @@ Layouts, fp32: ``H``, ``X`` ``[piece_slots, HO, V, K]``, ``M`` ``[piece_slots, H
 (contiguous), ``seed`` ``[num_seqs, HO, V, K]`` (fp32 or bf16). Slots are flat in sequence order:
 sequence ``b`` owns slots ``main_rows[b] // HO .. main_rows[b + 1] // HO``.
 
-Piece table (``piece_table_layout``): ``main_rows`` / ``summary_rows`` int32 ``[num_seqs + 1]``
+Piece table (``scratch.chain_specs``; packed by ``piece_table_layout`` in a backward): ``main_rows`` / ``summary_rows`` int32 ``[num_seqs + 1]``
 (each sequence's first row in the main and summary work tables; entry ``num_seqs`` is the
 table's row count) and ``cu_pieces`` int32 ``[piece_slots + 1]`` in real tokens, the flat slot
 starts followed by the batch end, padded with the batch end to the table's capacity. The main
