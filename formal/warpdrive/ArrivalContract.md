@@ -10,11 +10,12 @@ commit mask selects exactly a listed destination, including no high bits.
 | Host account | Modeled signal |
 | --- | --- |
 | `Threads`: `32 × width` | All lanes of each dispatched warp arrive on every target. |
+| `CpAsync`: `32 × width` | One CTA-local `cp.async.mbarrier.arrive.noinc` per producer lane, including lanes that copied nothing. |
 | `Warps`: thread count divided by 32 | One elected lane per warp arrives on every target. |
 | `Tma`: one per arming CTA | One elected `arrive.expect_tx` per armed target. Copies contribute bytes, not arrivals. |
 | `Umma`: one per issuing CTA | One elected commit pays one ticket per set bit at completion. |
 
-**Input boundary** (Python revision `16e0087b`). `kernel.py:_bind`, role placement,
+**Input boundary** (Python through `fcd30ecd`). `kernel.py:_bind`, role placement,
 `channels.py:Channel.slot_counts` and `cluster.py:derive_scope` resolve a row per sending
 instance/source CTA, with its slot, owner and targets already selected. `Admitted` requires
 nonempty spans, single-warp TMA/UMMA roles, duplicate-free in-range targets and equal width
@@ -28,9 +29,9 @@ It excludes named barriers, raw code, overrides, transaction bytes, visibility a
 **Evidence.** [`test_formal_arrival.py`](../../test/warpdrive/test_formal_arrival.py) replays
 `_signal` and `_arm` per warp, replacing device instructions with CPU observations. It checks
 recipients per source and payments against `_barrier_init_runs` for all active waiters, then
-compares the real counts with both Lean functions. Eight kernels cover JointGemm, clustered
-PersistentGemm and scheduler relay, multicast, fixed `Consumer[Instance]`, rotation and exclusive
-ownership (270 active rank/slot checks, 34 distinct Lean comparisons). No PTX or GPU execution.
+compares the real counts with both Lean functions. Nine kernels cover JointGemm, clustered
+PersistentGemm and scheduler relay, multicast, fixed `Consumer[Instance]`, `CpAsync`, rotation and exclusive
+ownership (274 active rank/slot checks, 35 distinct Lean comparisons). No PTX or GPU execution.
 [Controls](Warpdrive/Arrival/Controls.lean) drop JointGemm's 129th ticket, charge two idle
 warps, shift the pair mask by one, and exhibit an admitted change of owner. Count mismatches
 also expose unequal widths, changed lane participation, two-warp TMA, duplicate thread

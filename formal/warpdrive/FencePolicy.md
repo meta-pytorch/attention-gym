@@ -45,7 +45,9 @@ The [fence contract](FenceContract.md) reuses this selector for a closed, per-ro
 and a CPU regression against `required`, `derived_fences` and `Channel.fences`. It does not
 model `fences.check` (the trace-time check of explicit overrides).
 
-Proved about the transcription:
+Proved about the transcription, stated here for legal declarations. The selector sees `CpAsync` as a generic
+write. The constructor rejects it as a consumer and rejects `CpAsync → Umma` before selection, even though
+the Lean selector is defined on those inputs too.
 
 - `pairRequires_smem`: a pair asks for `smem_async` exactly when a generic access is followed
   by a conflicting async-proxy access that is not a UMMA write.
@@ -99,6 +101,7 @@ execution with a stale read. Of the six return edges, only the fence is shown ne
 | `Threads`/`Warps → Umma` with SMEM storage | `smem_async`, none | Selection only (`commit_iff`). [`JointGemm`](Warpdrive/JointGemm.lean) counts an MMA completion as an EMPTY participant, but nothing interprets `tcgen05.mma` reading SMEM through the async proxy, so the commit fence is not interpreted. |
 | `Umma` consumer, then a generic refill | none | Not proved and not fixable by a channel fence: the generic write comes after the async read. [guarantees.md](../../docs/warpdrive/guarantees.md#hardware-assumptions) lists this as a hardware assumption. |
 | `Tma → Umma`, including the `Umma` role of a per-role consumer | none | Not interpreted (async → async). |
+| `CpAsync → Threads`/`Warps` | none | Generic → generic. [Tier 1](CertContract.md#what-is-modeled) distinguishes these copies from ordinary stores. |
 | `Threads`/`Warps → Threads`/`Warps` | none | Not restated (generic → generic). |
 | External side | none for that side | Raw code fences and signals itself. |
 

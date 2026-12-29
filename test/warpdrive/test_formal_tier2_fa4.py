@@ -102,9 +102,13 @@ def wait(barrier: str) -> str:
     return rf"(\tmbarrier\.try_wait\S+ P1, \[{barrier}\], .*\n)"
 
 
-def expects(count: str):
-    """Expect half of a fill, whose size ``count`` holds."""
-    return edit(rf"\tmov\.b32 \t{count}, .*\n", "32768", "16384")
+def half_fill_at_base():
+    """Both K (backward) and Q[0] (forward) arm the first FULL word at the SMEM base."""
+    return edit(
+        r"\tmov\.b32 \t(%r\d+), 32768;\n\tmbarrier\.arrive\.expect_tx\.shared\.b64 %rd\d+, \[%r1\], \1;\n",
+        "32768",
+        "16384",
+    )
 
 
 SYNC, SIGNAL = r"^\tbar\.warp\.sync \t-1;\n", r"^(\tmbarrier\.arrive.*\n)"
@@ -162,11 +166,11 @@ MUTANTS = {
     "lse_next_stage": ("lse", edit(LSE_READ, "272", "784"), "+784]", "outside held stage"),
     "ds_lanes_overlap": ("ds.smem", edit(DS_WRITE, "%r882", "%r1+182320"), "+182320]", "another lane also stores"),
     # A ring that a TMA fills and MMAs read.
-    "k_expected_bytes": ("k", expects("%r1424"), "expect_tx", "expects 16384 bytes, but its copies bring 32768"),
+    "k_expected_bytes": ("k", half_fill_at_base(), "expect_tx", "expects 16384 bytes, but its copies bring 32768"),
     "k_copy_offset": ("k", K_COPY, "+100352]", "copy before mbarrier.arrive.expect_tx"),
     "k_mma_fences": ("k", mma_fences, "tcgen05.mma", "no tcgen05.fence::after_thread_sync"),
     # The forward kernel's rings, one slot each.
-    "q_expected_bytes": ("q[0]", expects("%r3032"), "expect_tx", "expects 16384 bytes, but its copies bring 32768"),
+    "q_expected_bytes": ("q[0]", half_fill_at_base(), "expect_tx", "expects 16384 bytes, but its copies bring 32768"),
     "stats_read_past_release": ("stats[0]", STATS_LATE, "+224]", UNHELD),
     "stats_misaligned": ("stats[0]", edit(STATS_READ, "224", "226"), "+226]", "is not aligned to 4 bytes"),
     "epi_no_group_wait": ("epi[0]", edit(EPI[0], r".*wait_group.*\n", ""), "+192]", OWED),

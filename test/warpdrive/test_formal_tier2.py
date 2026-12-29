@@ -250,7 +250,8 @@ def test_gemm(kernel, tmp_path):
     result = wdcheck(tmp_path, *kernel("gemm"))
     assert result.returncode == 0, result.stdout + result.stderr
     assert "ab: verified\n  assumes asyncRelay, mmaReuse, freshParity, uniformWait\n" in result.stdout
-    assert "acc: verified\n  assumes freshParity, uniformWait\n  one lap: " in result.stdout
+    assert "acc: verified\n  assumes freshParity, uniformWait\n" in result.stdout
+    assert "one lap:" not in result.stdout
     assert "2 verified, 0 refused, 0 uncovered" in result.stdout
     assert "covers SMEM bytes [1024, 50176), [50176, 148480), in 3 stages\n" in result.stdout
     assert "covers the TMEM allocation\n" in result.stdout
@@ -380,10 +381,19 @@ def test_broken_gemm(kernel, tmp_path, mutant):
     refuses(wdcheck(tmp_path, ptx, cert), ptx, channel, site, why)
 
 
+def test_gemm_without_release_drain(kernel, tmp_path):
+    """Without the first wait, the accumulator verifies only because it is never reused."""
+    ptx, cert = kernel("gemm")
+    ptx = cut(r"(\ttcgen05\.wait::ld\.sync\.aligned;\n)")(ptx)
+    result = wdcheck(tmp_path, ptx, cert)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "acc: verified\n  assumes freshParity, uniformWait\n  one lap: " in result.stdout
+
+
 GAPS = {
     "barrier_publication": drop("\tfence.mbarrier_init.release.cluster;\n"),
     "last_full_signal": cut(r"(\ttcgen05\.commit\..*\n)", last=True),  # hangs
-    "teardown_drain": drop("\ttcgen05.wait::ld.sync.aligned;\n"),  # before tcgen05.dealloc
+    "teardown_drain": cut(r"(\ttcgen05\.wait::ld\.sync\.aligned;\n)", last=True),  # before tcgen05.dealloc
 }
 
 

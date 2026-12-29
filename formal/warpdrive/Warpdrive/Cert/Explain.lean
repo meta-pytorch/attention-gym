@@ -35,7 +35,7 @@ def Stmt.fault (P : Policy) (chan : Chan) (role : Nat) : Stmt → Nat → Held �
 
 def Effect.show (e : Effect) : String :=
   (if e.storage = .smem then "smem " else "tmem ") ++
-  (match e.access.agent with | .threads => "threads " | .tma => "tma " | .umma => "umma ") ++
+  (match e.access.agent with | .threads => "threads " | .tma => "tma " | .umma => "umma " | .cpAsync => "cp.async ") ++
   if e.access.write then "write" else "read"
 
 def Lease.show (l : Lease) : String :=

@@ -387,7 +387,7 @@ structure Seated (P : Policy) (V : View) : Prop where
 theorem seated {V : View} (c : V.seated P = true) : Seated P V := by
   simp only [View.seated, sides, List.all_cons, List.all_nil, Bool.and_eq_true, decide_eq_true_eq,
     List.all_eq_true, Bool.and_true, Bool.or_eq_true, bne_iff_ne] at c
-  exact ⟨c.1, fun | .producer => distinct_eq c.2.1.1 | .consumer => distinct_eq c.2.2.1,
+  exact ⟨c.1.2, fun | .producer => distinct_eq c.2.1.1 | .consumer => distinct_eq c.2.2.1,
     fun | .producer => fun x m => (c.2.1.2 x m).1 | .consumer => fun x m => (c.2.2.2 x m).1,
     fun | .producer => fun x m w => (c.2.1.2 x m).2.resolve_right (· w)
         | .consumer => fun x m w => (c.2.2.2 x m).2.resolve_right (· w)⟩

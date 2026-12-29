@@ -7,7 +7,10 @@ The host counts a representative owner; the body may dispatch a different owner 
 that turn. No raw signals, overrides, named barriers or transaction-byte accounting. -/
 namespace Warpdrive.Arrival
 
-inductive Kind | threads | warps | tma | umma deriving DecidableEq
+inductive Kind | threads | warps | tma | umma | cpasync deriving DecidableEq
+
+/-- Every lane pays, even one that issued no copies before its noinc arrive. -/
+def Kind.perThread (k : Kind) : Bool := k == .threads || k == .cpasync
 
 structure Role where
   kind : Kind
@@ -33,7 +36,7 @@ structure Admitted (size : Nat) (s : Site) : Prop where
   initial : s.initial.valid
   payer : s.payer.valid
   width : s.initial.span.warps = s.payer.span.warps
-  lanes : s.initial.kind = .threads ↔ s.payer.kind = .threads
+  lanes : s.initial.kind.perThread = true ↔ s.payer.kind.perThread = true
   unique : s.targets.Nodup
   inside : ∀ d ∈ s.targets, d < size
 
@@ -42,7 +45,7 @@ placeholder. A rank with no participating waiter has no phase to account for. -/
 def credits (r : Role) : Nat :=
   let threads := r.span.warps * 32
   match r.kind with
-  | .threads => threads
+  | .threads | .cpasync => threads
   | .warps => threads / 32
   | .tma | .umma => 1
 
@@ -50,7 +53,7 @@ def programmed (sites : List Site) (d : Nat) : Nat :=
   (sites.map fun s => if d ∈ s.targets then credits s.initial else 0).sum
 
 /-- `_End._arrive`: a UMMA commit pays each selected bit, not one ticket for the
-entire mask. Normalize a local commit to a singleton mask. Other mechanisms issue
+entire mask. Normalize a local commit to a singleton mask. A CpAsync site has only its own CTA as target. Other mechanisms issue
 one operation per target (`_thread_arrive`, `_arm_targets`). -/
 def commitMask (size : Nat) (targets : List Nat) :=
   ClusterTargets.mask (fun d => targets.contains d) size
@@ -62,7 +65,7 @@ def recipients (size : Nat) (s : Site) : List Nat :=
 /-- One destination entry per unit arrival, not per instruction. Each dispatched
 warp issues from all lanes or one elected lane. Lane identity is erased. -/
 def emit (r : Role) (destinations : List Nat) : List Nat :=
-  let lanes := if r.kind = .threads then List.range 32 else [0]
+  let lanes := if r.kind.perThread then List.range 32 else [0]
   (List.range' r.span.first r.span.warps).flatMap fun _ => lanes.flatMap fun _ => destinations
 
 def arrivals (size : Nat) (sites : List Site) : List Nat :=

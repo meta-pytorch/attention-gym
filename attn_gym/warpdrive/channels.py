@@ -766,7 +766,7 @@ class HandleRecord(Lifetime):
     slot: int | None = None  # the Slots slot; None for a Ring stage (dynamic)
     producer: bool = False
     role: str = ""  # the role whose end opened it: its mechanism and fences close it
-    index: kernel_ir.ValueRef | None = None  # a Ring stage's index in the kernel's IR
+    index: int | kernel_ir.ValueRef | None = None  # a Ring stage index: constant or IR value
     order: int = 0  # how many acquires/waits/skips of its end (and slot) were traced before it
     resets: int = 0  # its end's raw state accesses before it opened
     # (op, site, epochs apart) of the first later wait on its own end (and slot) whose epoch is
@@ -934,7 +934,7 @@ class Handle(_Stage):
             slot=key,
             producer=is_producer,
             role=end._role,
-            index=kernel_ir.ref(getattr(index, "value", None)),
+            index=kernel_ir.stage_index(index),
             order=end._rec.taken(key) - 1,  # its own acquire/wait already counted
             resets=end._rec.resets,
         )
@@ -2214,7 +2214,7 @@ class ConsumerEnd(_End):
         self._check_slot(slot, "peek")
         index, phase, label = self._current(slot)
         self._check_hold(slot, "peek")
-        self._trace.record(self._chan.name, "peek", label, index=kernel_ir.ref(getattr(index, "value", None)))
+        self._trace.record(self._chan.name, "peek", label, index=kernel_ir.stage_index(index))
         with wait_range(self._trace, f"{self._chan.name}.peek"):
             _parity_wait(self._full(index), phase, self._chan.wait, self._wait_scope())
         after_sync(self._trace, skip)

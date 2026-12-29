@@ -16,7 +16,8 @@ at any later time, in any order. A word counts anonymous arrivals up to the numb
 They hold for any depth, seats, lanes and ranks that satisfy `Wired`, a finite condition on the channel's tables, and
 `Counted`, the programmed counts. Not claimed: that the emitted PTX implements these steps, or that a wait ever passes.
 
-A TMA fill's arrival stands for its `expect_tx` ticket and all its bytes: it lands when the last of them does. Two CTAs
+A CpAsync close sends one ticket per lane, not per warp or per copy. Its landing stands for completion of that
+lane's copies. A TMA fill's arrival stands for its `expect_tx` ticket and all its bytes: it lands when the last of them does. Two CTAs
 that fill one word are two payers, though the word is programmed with one ticket and the bytes of both. That the
 declared bytes are the ones that land stays a premise. -/
 namespace Warpdrive.Cert.Compose
@@ -33,12 +34,12 @@ structure Payer where
   deriving DecidableEq
 
 def unit : Mech → Nat → Nat
-  | .threads, lane => lane
+  | .threads, lane | .cpasync, lane => lane
   | .warps, lane => lane / 32
   | .tma, _ | .umma, _ => 0
 
 def units : Mech → Nat → Nat
-  | .threads, lanes => lanes
+  | .threads, lanes | .cpasync, lanes => lanes
   | .warps, lanes => (lanes + 31) / 32
   | .tma, _ | .umma, _ => 1
 
@@ -879,6 +880,7 @@ end Main
 
 def kind : Mech → Arrival.Kind
   | .threads => .threads
+  | .cpasync => .cpasync
   | .warps => .warps
   | .tma => .tma
   | .umma => .umma
@@ -888,7 +890,8 @@ only one of them arms it, and these rows count fills, not tickets. -/
 def sites (V : View) (s : Side) (i : Nat) : List Arrival.Site :=
   (V.chan.seats s).flatMap fun x => if x.first = i % x.stride then
     (V.role x.role).ranks.map fun c =>
-      Arrival.joined ⟨kind x.mech, 0, if x.mech.async then 1 else (V.role x.role).lanes / 32⟩ (V.chan.sent s c) else []
+      let warps := if x.mech == .tma || x.mech == .umma then 1 else (V.role x.role).lanes / 32
+      Arrival.joined ⟨kind x.mech, 0, warps⟩ (V.chan.sent s c) else []
 
 theorem programmed_flatMap {α} (l : List α) (f : α → List Arrival.Site) (r : Nat) :
     Arrival.programmed (l.flatMap f) r = (l.map fun x => Arrival.programmed (f x) r).sum := by
@@ -920,7 +923,7 @@ theorem counted_programmed {V : View} (warps : ∀ r ∈ V.roles, 32 ∣ r.lanes
     simp only [Function.comp, Arrival.joined]
     split
     · simp only [List.length_map, List.length_range, hw]
-      cases x.mech <;> simp [Arrival.credits, kind, units, FencePolicy.Mech.async] <;> omega
+      cases x.mech <;> simp [Arrival.credits, kind, units] <;> omega
     · rfl
   · rfl
 

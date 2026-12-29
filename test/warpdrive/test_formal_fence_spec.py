@@ -10,7 +10,19 @@ pytest.importorskip("cutlass.cute")
 
 import cutlass
 
-from attn_gym.warpdrive import Ring, Slots, SmemPlan, Threads, Tma, Umma, Warps, channels, protocol, thread_sync
+from attn_gym.warpdrive import (
+    CpAsync,
+    Ring,
+    Slots,
+    SmemPlan,
+    Threads,
+    Tma,
+    Umma,
+    Warps,
+    channels,
+    protocol,
+    thread_sync,
+)
 from attn_gym.warpdrive.fences import FENCE_KINDS, Access, derived_fences, required
 from formal.warpdrive.experiments.lean_certificate import PACKAGE, check_module
 
@@ -24,8 +36,10 @@ def declarations():
     x = SmemPlan().buffer("X", cutlass.Int32)
     groups = [dict(zip("abc", group, strict=False)) for n in range(1, 4) for group in itertools.combinations(MECHS, n)]
     for producer, consumer, buffer, external in itertools.product(
-        (*MECHS, Tma(16), Tma(16, multicast="m")), (*MECHS, *groups), (None, x), (None, "producer", "consumer")
+        (*MECHS, CpAsync, Tma(16), Tma(16, multicast="m")), (*MECHS, *groups), (None, x), (None, "producer", "consumer")
     ):
+        if producer is CpAsync and Umma in (consumer.values() if isinstance(consumer, dict) else (consumer,)):
+            continue
         if isinstance(producer, Tma) and producer.multicast and (external or isinstance(consumer, dict)):
             continue
         if external == "consumer" and isinstance(consumer, dict):
@@ -60,7 +74,7 @@ def test_fence_policy_matches_lean():
     for i, kwargs in enumerate(declarations()):
         c = Ring(2, **kwargs)
         multicast = boolean(isinstance(c.producer, Tma) and c.producer.multicast)
-        producer = ".tma" if isinstance(c.producer, Tma) else MECHS[c.producer]
+        producer = ".tma" if isinstance(c.producer, Tma) else f".{c.producer.__name__.lower()}"
         roles = c.consumer if c.per_role else {"reader": c.consumer}
         consumers = ", ".join(MECHS[m] for m in roles.values())
         external = f"some .{c.external}" if c.external else "none"
@@ -89,7 +103,7 @@ def test_replacements_do_not_change_derivation():
     for kwargs in declarations():
         base = Ring(2, **kwargs)
         roles = base.consumer if base.per_role else {"reader": base.consumer}
-        no_commit = isinstance(base.producer, Tma) or base.external == "producer"
+        no_commit = isinstance(base.producer, Tma) or base.producer is CpAsync or base.external == "producer"
         no_release = base.external == "consumer" or (base.per_role and set(roles.values()) == {Umma})
         scopes = [None, "cta", "cluster"]
         if base.producer in (Threads, Warps) and set(roles.values()) == {Umma}:

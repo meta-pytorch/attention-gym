@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Literal
 
 from attn_gym.warpdrive import alias, fences, raw_use
-from attn_gym.warpdrive.channels import SIDES, Threads, Tma, Umma, Warps
+from attn_gym.warpdrive.channels import SIDES, CpAsync, Threads, Tma, Umma, Warps
 from attn_gym.warpdrive.protocol import ProtocolError
 
 PACKAGE = Path(__file__).resolve().parents[2] / "formal" / "warpdrive"
@@ -51,7 +51,7 @@ class Effect:
     """One kind of access to a stage, as ``Cert.Effect``."""
 
     storage: str  # "smem" | "tmem"
-    agent: str  # "threads" | "tma" | "umma"
+    agent: str  # "threads" | "tma" | "umma" | "cpAsync"
     write: bool
 
     def lean(self) -> str:
@@ -62,6 +62,7 @@ class Effect:
 
 
 GENERIC_WRITE, GENERIC_READ = Effect("smem", "threads", True), Effect("smem", "threads", False)
+CP_ASYNC_WRITE = Effect("smem", "cpAsync", True)
 FILL, BULK_READ = Effect("smem", "tma", True), Effect("smem", "tma", False)
 MMA_READ = Effect("smem", "umma", False)
 TMEM_STORE, TMEM_LOAD = Effect("tmem", "threads", True), Effect("tmem", "threads", False)
@@ -81,8 +82,8 @@ HAND_FENCES = {
 
 # Flags of ``Cert.Policy``: what each assumes beyond PTX.
 ASSUMPTIONS = {
-    "asyncRelay": "async_relay: a TMA byte count or tcgen05.commit also carries what its issuer had observed, "
-    "which PTX does not give (§8.9.1.1)",
+    "asyncRelay": "async_relay: a TMA byte count, tcgen05.commit or cp.async.mbarrier.arrive also carries "
+    "what its issuer had observed, which PTX does not give (§8.9.1.1)",
     "electedLane": "elected_lane_sync: bar.warp.sync orders a warp's accesses before its elected lane's signal",
     "mmaReuse": "mma_reuse: MMA completion orders its SMEM reads before a later write, and a fill before an MMA",
     "waitSt": "wait_st: tcgen05.wait::st completes a load that a later store of its lane followed",
@@ -400,7 +401,7 @@ class _Translator:
         return handed, unleased
 
     def _attribute_raw_uses(self) -> tuple[dict, dict]:
-        """The accesses through ``self.buffer()`` tensors over covered channels.
+        """Whole-buffer and CpAsync stage accesses over covered channels.
 
         ``{role: [(event, use)]}`` holds each one that runs, by the kernel's IR, while its role holds the stage it
         addresses, as an operation just before the event at that index. ``{(channel, buffer): [why]}`` says why others
@@ -412,6 +413,14 @@ class _Translator:
             for ev in role.events:
                 if ev.kind == "raw_buffer":
                     taken += [(channel, ev.data["buffer"]) for channel in ev.data["channels"]]
+        # CpAsync fills use unannotated stage views. Scan even without self.buffer(): a store through h.data
+        # must not be mistaken for a copy just because the channel has a noinc commit.
+        taken += [
+            (chan.name, b.name)
+            for chan in self.kernel._ws_chans.values()
+            if chan.producer is CpAsync
+            for b in chan.buffers.values()
+        ]
         taken = [key for key in dict.fromkeys(taken) if key[0] not in self.uncovered]
         if not taken:
             return {}, {}
@@ -470,6 +479,8 @@ class _Translator:
         else:  # the bytes between one stage's end and the next one's start may be another buffer's
             stride, size = strides.pop() if len(strides) == 1 else None, smem[buffer].stage_bytes
         holders = uses.holders(site, held, stride, size)
+        if site.access == ("cpAsync", True) and chan.producer is not CpAsync:
+            return []  # a separate copy-group wait on an ordinary channel is not modeled
         if site.access == ("tma", True) and not all(uses.completes(site, h, chan.name) for h in holders):
             return []
         return holders
@@ -513,6 +524,8 @@ class _Translator:
         out = []
         if isinstance(mech, Tma):
             out.append(FILL)
+        elif mech is CpAsync:
+            out.append(CP_ASYNC_WRITE)
         elif mech is Umma:
             if tmem:
                 out.append(ACC_WRITE if producer else ACC_READ)
@@ -650,7 +663,9 @@ class _Translator:
             self.assumed[v][f"{ri.name} passes the raw views it takes only to MMAs"] = None
         payload = self._payload(v, side, ri)
         generic = GENERIC_WRITE if side == "producer" else GENERIC_READ
-        if not raw and (annotated or unfinished or not ev.data["fenced"]):  # annotated, or consumed unread
+        if mech is CpAsync and CP_ASYNC_WRITE in annotated:
+            payload = []  # the IR places the copies themselves
+        elif not raw and (annotated or unfinished or not ev.data["fenced"]):  # annotated, or consumed unread
             payload = [e for e in payload if e not in (generic, *annotated)]
         if unfinished and BULK_READ not in payload:
             payload.append(BULK_READ)
@@ -712,7 +727,9 @@ class _Translator:
         return View(chan.name, slot, data, roles, storages, premises)
 
     def _fills(self, chan) -> tuple[str, ...]:
-        """The premise that fills land on FULL, unless the TMA check showed it for each of them."""
+        """Fills without named CpAsync storage or without verified TMA byte counts."""
+        if chan.producer is CpAsync and not chan.buffers:
+            return (f"{chan.name} is filled only by cp.async copies under its producer leases",)
         if not isinstance(chan.producer, Tma):
             return ()
         tma = self.kernel._ws_results.tma.get(chan.name)
@@ -723,8 +740,14 @@ class _Translator:
         return (f"tma_fill_unverified: {fills} (TMA check: {found})",)
 
     def _raw_buffers(self, chan) -> tuple[str, ...]:
-        """The premise for each ``self.buffer()`` tensor over the channel's stages with an access that the kernel's
-        IR does not show under the lease of its stage."""
+        """Accesses via whole buffers or CpAsync views the IR cannot place under the lease of their stage."""
+        if chan.producer is CpAsync:
+            return tuple(
+                f"raw_buffer: {name} is filled only by cp.async under {chan.name}'s producer leases and accessed "
+                f"only as its handles say (not shown: {'; '.join(why)})"
+                for (channel, name), why in self.loose.items()
+                if channel == chan.name
+            )
         taken = [
             (role.name, ev.data["buffer"], ev.site)
             for _, role in self.roles

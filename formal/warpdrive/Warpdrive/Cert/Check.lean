@@ -180,13 +180,22 @@ def View.links (P : Policy) (V : View) : Bool :=
     (V.ranks su).all fun a => (V.ranks sv).all fun b => (V.chan.touches eu a).all fun r =>
       !(V.chan.touches ev b).contains r || V.linked P su sv eu ev a b r
 
+/-- A non-bulk copy arrives only on its own CTA's word. A producer-side proxy fence would run
+before the copies land, so a CpAsync ring allows only generic-proxy readers. -/
+def View.copySides (V : View) : Bool :=
+  if !V.chan.producers.any (·.mech == .cpasync) then V.chan.consumers.all (·.mech != .cpasync) else
+  V.chan.producers.all (·.mech == .cpasync) &&
+  V.chan.consumers.all (fun x => x.mech == .threads || x.mech == .warps) &&
+  V.chan.reads.all (fun e => e.storage == .smem && e.access.agent == .threads) &&
+  sides.all fun s => (V.ranks s).all fun r => (V.ranks s.flip).contains r && V.chan.sent s r == [r]
+
 /-- Each role holds one seat per side: a second would share its epoch count. -/
 def distinct : List Seat → Bool
   | [] => true
   | x :: l => l.all (·.role != x.role) && distinct l
 
 def View.seated (P : Policy) (V : View) : Bool :=
-  0 < V.chan.depth && sides.all fun s =>
+  V.copySides && 0 < V.chan.depth && sides.all fun s =>
     distinct (V.chan.seats s) && (V.chan.seats s).all fun x =>
       0 < x.stride && x.first < x.stride && (P.electedLane || x.mech != .warps)
 

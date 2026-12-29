@@ -8,8 +8,17 @@ open Cert (Effect)
 variable {C : Plan} {l : Launch} {T : Nat} {tr : List Event} {word : Nat → Word} {fl : List Flight} {gh : Nat → Ghost}
   {cs : Cert.State} {pos : Nat → Nat} {R : Ring}
 
-theorem engine {m : FencePolicy.Mech} (h : m.manual = false) : m = .tma ∨ m = .umma := by
-  cases m <;> simp [FencePolicy.Mech.manual] at h ⊢
+/-- CpAsync is also asynchronous, but not a mechanism in a Tier 2 plan. -/
+theorem Plan.Fit.engine (F : C.Fit l T) {s : Side} (h : (C.crew s).mech.manual = false) :
+    (C.crew s).mech = .tma ∨ (C.crew s).mech = .umma := by
+  cases s with
+  | producer =>
+    rcases F.produces with t | u | ⟨m, _⟩
+    · exact .inl t
+    · exact .inr u
+    · exact absurd m (by rw [show C.producer.mech.manual = false from h]; decide)
+  | consumer =>
+    exact .inr (F.consumes.resolve_right (by rw [show C.consumer.mech.manual = false from h]; decide))
 
 /-- `x` is a signal an engine delivers. -/
 def Late (C : Plan) (x : Cert.Event) : Prop := ∃ s, x.act = .close s ∧ (C.crew s).mech.manual = false
@@ -35,7 +44,7 @@ theorem late_iff (F : C.Fit l T) {x : Cert.Event} {i} (h : C.Shows l tr i x) : C
     · intro h; exact ⟨_, e, by revert h; cases (C.crew _).mech <;> simp [FencePolicy.Mech.manual, FencePolicy.Mech.async]⟩
     · rintro ⟨s2, e2, h⟩
       rw [e] at e2; cases e2
-      rcases engine h with h | h <;> rw [h] <;> rfl
+      rcases F.engine h with h | h <;> rw [h] <;> rfl
   · rename_i ne
     simp only [Bool.false_eq_true, false_iff]
     rintro ⟨s2, e2, -⟩; exact ne _ e2
@@ -109,7 +118,7 @@ theorem Core.transfer (B : Core C l tr word fl gh cs pos R) (F : C.Fit l T) (D :
       | phase w g =>
         obtain ⟨s2, cf2, -, rfl, rfl, dn⟩ := hy
         rw [cf] at cf2; cases cf2
-        rcases engine nm with mech | mech
+        rcases F.engine nm with mech | mech
         · have x1f : x1 = fill := by
             cases a <;> simp only [Plan.Does, mech, FencePolicy.Mech.manual, Bool.false_eq_true, reduceCtorEq, false_and, and_false] at dz
             exact dz.1

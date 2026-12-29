@@ -2,8 +2,10 @@
 (`FencePolicy`) so that a certificate can import it without the PTX model. -/
 namespace Warpdrive.FencePolicy
 
+/-- `cpAsync` is a distinct issuer, not an async proxy. The fence table has no rule for its
+copies: only generic readers are admitted, and only the noinc arrival can publish the copies. -/
 inductive Agent where
-  | threads | tma | umma
+  | threads | tma | umma | cpAsync
   deriving DecidableEq
 
 structure Access where
@@ -46,7 +48,7 @@ def required (s : Storage) (mine theirs : List Access) : List Kind :=
     mine.any fun m => theirs.any fun t => pairRequires s k m t
 
 inductive Mech where
-  | threads | warps | tma | umma
+  | threads | warps | tma | umma | cpasync
   deriving DecidableEq
 
 inductive Side where

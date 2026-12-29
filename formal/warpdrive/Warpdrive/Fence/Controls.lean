@@ -81,7 +81,7 @@ private def noReuse (a b : Access) (f scope : Bool) : Prop :=
 
 /-- X1a and X1b alone allow a refusal of the managed operand's reuse edge. -/
 theorem missingMmaReuse :
-    (∀ a b : Access, a.agent = .threads → b.agent ≠ .threads → noReuse a b true true) ∧
+    (∀ a b : Access, a.agent = .threads → (b.agent = .tma ∨ b.agent = .umma) → noReuse a b true true) ∧
     (∀ f, noReuse fill rd f true) ∧
     (let p := select operand .umma false; ¬ noReuse mma wr p.release (emptySufficient p false true)) := by
   refine ⟨fun a b ha hb => ⟨strict.explicitProxy a b ha hb, ?_⟩,

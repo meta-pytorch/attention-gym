@@ -71,6 +71,7 @@ REFUSED = {
     "guarded_label": ("@%p1 HERE:", READ),
     "two_guards": ("@%p1 @%p1 add.s32 %r3, %r3, 8;", READ),
     "two_strings": ('.pragma "a", "b";', READ),
+    "malformed_drain_tag": ("{ .reg .b64 %warpdrive_tmem_drain_x; }", "a nested block may not declare"),
     "names_without_comma": ("{ .reg .b32 a b; }", READ),
     "form_feed_behind_guard": ("@%p1\fadd.s32 %r3, %r3, 8;", READ),
     "form_feed_in_declaration": ("{ .reg .b32\fa; }", READ),

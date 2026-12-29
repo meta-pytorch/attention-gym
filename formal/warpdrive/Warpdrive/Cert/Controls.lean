@@ -390,6 +390,7 @@ theorem stray_not_leased {V ts p bs} (h : stray V ts p bs = true) : ¬ Leased V 
 
 /-! ## Witnesses -/
 
+def copy : Effect := ⟨.smem, .cpAsync, true⟩
 def fill : Effect := ⟨.smem, .tma, true⟩
 def load : Effect := ⟨.smem, .threads, false⟩
 def store : Effect := ⟨.smem, .threads, true⟩
@@ -427,6 +428,34 @@ theorem held_twice : (pairwise returns).check {} = true ∧ ∃ s, Reach (pairwi
   | some s =>
     rw [hs] at h
     exact ⟨s, play_reach hs, by simpa [Option.any] using h⟩
+
+/-- A lane issues a non-bulk copy and commits without waiting. Consumers may reuse the storage. -/
+def copied (write : Effect := copy) (read : Effect := load) : View where
+  chan := { depth := 1, producers := [{ role := 0, mech := .cpasync }], consumers := [{ role := 1, mech := .threads }],
+            writes := [write], reads := [read] }
+  roles := [{ lanes := 1, body := .loop (ops [.take .producer, .use .producer 0 write, .close .producer 0]) },
+            { lanes := 2, body := .loop (ops [.take .consumer, .use .consumer 0 read, .close .consumer 0]) }]
+
+theorem copy_handoff : (copied).check {} = true ∧ copy.generic = true ∧ Mech.async .cpasync = true := by
+  decide +kernel
+
+/-- Substituting an ordinary store breaks publication, even granting a relay of prior observations. -/
+theorem copy_not_store : (copied store).check .all = false ∧ ¬ RaceFree .all (copied store) :=
+  ⟨by decide +kernel, racy_not_raceFree (ts := [fills 1, reads 0 2]) (i := 1) (j := 4) (r := 0) (by decide +kernel)⟩
+
+/-- The next copy's completion does not relay the preceding EMPTY acquire to the next writer. -/
+theorem copy_not_relay : (copied copy store).check { asyncRelay := true } = true ∧
+    ¬ RaceFree {} (copied copy store) :=
+  ⟨by decide +kernel, racy_not_raceFree (ts := [fills 1, reads 0 3, reads 1 3, fills 1, reads 1 2]) (i := 4) (j := 13)
+    (r := 0) (by decide +kernel)⟩
+
+/-- Neither a larger scope nor hardware assumptions give a copy a remote target or an async-proxy reader. -/
+theorem copy_local_only :
+    let v := copied
+    ({ v with chan := { v.chan with scope := .cluster, fullTo := [[0, 1]] } } : View).check .all = false ∧
+    ({ v with chan := { v.chan with consumers := [{ role := 1, mech := .cpasync }] } } : View).check .all = false ∧
+    ({ v with chan := { v.chan with consumers := [{ role := 1, mech := .umma }] } } : View).check .all = false ∧
+    (copied copy bulk).check .all = false := by decide +kernel
 
 /-- `fa4`'s score slot: the reader overwrites what it loaded, so one `wait::st` completes both. -/
 def scores (body : List Op) (lanes : Nat := 1) : View where

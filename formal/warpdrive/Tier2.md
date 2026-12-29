@@ -52,8 +52,9 @@ such a name another meaning:
 
 - In the entry it accepts only ranges such as `.reg .b32 %r<41>;`, with a prefix that NVVM uses.
 - In a nested block it accepts single registers and short ranges such as `a<4>` with a plain name, or single ones with such
-  a prefix and a number. An inner `%r7` is a register of its own. The window's name is refused, and so is every other `%`
-  name. So are a range whose prefix ends in a digit, such as `a1<2>`, and a name whose last digits have a leading zero
+  a prefix and a number. An inner `%r7` is a register of its own. The numbered `%warpdrive_tmem_drain_N` registers
+  that FA4 uses for arrival state are also ordinary scoped locals: the tag waives no check here.
+  The window's name is refused, and so is every other `%` name. So are a range whose prefix ends in a digit, such as `a1<2>`, and a name whose last digits have a leading zero
   or are more than nine.
 - Any other declaration in the body, such as `.shared` or `.param`, is unreadable. So is a parameter that takes one
   of these names.
@@ -233,20 +234,21 @@ Verdicts name these when they use them:
 
 ## Results
 
-PTX from CuTeDSL 4.8.1 for `sm_100a`, compiled offline. The kernels are the examples of `attn_gym.warpdrive`. Median of five runs on a 144-core Neoverse-V2 host, with
+PTX from CuTeDSL 4.8.1 for `sm_100a`, compiled offline. The verdicts and instruction counts use the rebased kernels.
+Timings here and in the survey below are historical (before the rebase): median of five runs on a 144-core Neoverse-V2 host, with
 process start and decoding. The channels run in parallel, and so do each channel's lanes, in 32 tasks.
 
 | Module | Verdict | Assumes | Wall | CPU |
 | --- | --- | --- | --- | --- |
 | `reuse-second.ptx`, 97 instructions, 64 lanes | `tiles` verified | nothing beyond the fragment | 0.05 s | 0.1 s |
 | `reuse-first.ptx`, 111 instructions, 64 lanes | `ld` verified | nothing beyond the fragment | 0.05 s | 0.1 s |
-| `Gemm()`, 2,687 instructions, 256 lanes | `ab` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait` | 0.5 s for both | 5.7 s for both |
-| | `acc` verified, one lap | `freshParity`, `uniformWait` | | |
+| `Gemm()`, 2,688 instructions, 256 lanes | `ab` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait` | 0.5 s for both | 5.7 s for both |
+| | `acc` verified, including the return | `freshParity`, `uniformWait` | | |
 | `fa4_bwd`, 2,797 instructions, 512 lanes | `k`, `v` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait` | 0.7 s each | 54 s for all |
 | | `lse`, `dpsum` verified | `electedLane`, `freshParity`, `uniformWait` | 1.1 s, 0.8 s | |
 | | `ds.smem` verified | `asyncRelay`, `electedLane`, `mmaReuse`, `freshParity`, `uniformWait` | 3.1 s | |
 | | 8 others uncovered | | | |
-| `fa4_fwd`, 6,335 instructions, 512 lanes | `q[0]`, `q[1]` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait` | 0.8 s, 1.0 s | 62 s for all |
+| `fa4_fwd`, 6,337 instructions, 512 lanes | `q[0]`, `q[1]` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait` | 0.8 s, 1.0 s | 62 s for all |
 | | `stats[0]`, `stats[1]`, `epi[0]`, `epi[1]` verified | `freshParity`, `uniformWait` | 1.4 to 1.7 s each | |
 | | 5 others uncovered | | | |
 | `gdn_recompute`, 2,975 instructions, 256 lanes | `k`, `tinv` verified | `asyncRelay`, `mmaReuse`, `freshParity`, `uniformWait`, `steadyLoads` | 1.5 s each | 353 s for all |
@@ -273,10 +275,11 @@ bulk-store group are of the kinds that pass elsewhere.
 | `s[0]`, `s[1]` (fwd) | The consumer is not one role that joins every epoch. |
 | `p_last[0]`, `p_last[1]` (fwd) | The certificate names no storage. |
 
-**One lap.** GEMM's epilogue releases `acc` before its `tcgen05.wait::ld` (L2684 and L2687 of
-[the fixture](fixtures/gemm-default.ptx), which a fresh compile still matches byte for byte). That would race
-if the MMA warp took the stage again. It never does, and the checker proves that, so no return is awaited.
-The race proof for this case does not go through `certContract` ([above](#the-theorem)).
+**GEMM's two drains.** A fresh compile now has a `tcgen05.wait::ld` before the epilogue releases `acc`
+(#1351), as well as the teardown drain before deallocation. The ordinary proof checks the return. Drop only the
+first wait and the checker falls back to the one-lap proof: the MMA warp never takes the stage again, so no return
+is awaited. That is the case in [the older fixture](fixtures/gemm-default.ptx); its race proof does not go through
+`certContract` ([above](#the-theorem)). Dropping only the second wait tests the [lifetime gap](#not-claimed).
 
 A vector `ld.param` counts once per register. From scratch, the default `lake build` takes 101 s and `wdcheck` 59 s more. Each takes 0.13 s with nothing to do.
 
@@ -436,8 +439,8 @@ A missing `tcgen05` thread-sync fence is a fault here (V1), where PTX only leave
 Other GEMM configurations, with no change to Lean: `ab_stages=2` and `ab_stages=4, tile_n=64` verify in full.
 With `acc_stages=2`, `ab` verifies and `acc` is uncovered, because TMEM is one cell.
 
-The 19 kernels in `test_formal_cert.py`, with `steady_loads=True`. All but `gdn_tinv` decode. Totals: 22 channels verified, 28
-refused and 136 uncovered. The FA4 and MLA kernels need `flash_attn` to build.
+The 19 kernels in `test_formal_cert.py`, with `steady_loads=True`. All but `gdn_tinv` decode. Totals: 22 channels verified, 29
+refused and 135 uncovered. The same 22 verify as before the rebase; `kda_summary.kr` moved from uncovered to refused. The FA4 and MLA kernels need `flash_attn` to build.
 
 | Kernel | Verified | Refused | Uncovered | Wall | What stops the rest |
 | --- | --- | --- | --- | --- | --- |
@@ -448,13 +451,13 @@ refused and 136 uncovered. The FA4 and MLA kernels need `flash_attn` to build.
 | `gdn_summary` | 3: `k`, `tinv`, `v` | 2 | 1 | 3.5 s | The MMAs of its loop do not follow the certified role on some abstract path. |
 | `gdn_bprop_summary` | 2: `tinv`, `a_tile` | 6 | 3 | 3.5 s | Phases that depend on how two loop counts relate; threads that write the TMEM they hand over. |
 | `gdn_bprop` | 0 | 3 | 13 | 4.6 s | Sides of more than one role; no named storage; operands that start inside a swizzle atom under a computed descriptor. |
-| `gdn_prefill` | 0 | 1 | 15 | 6.6 s | Raw code drives an end of eight rings; SMEM addresses the value domain cannot derive. |
+| `gdn_prefill` | 0 | 1 | 15 | 6.6 s | Raw code drives an end of eight rings. Non-bulk `CpAsync` (`beta`) is Tier 1 only; `v` is refused at a wait whose SMEM address cannot be derived. |
 | `kda_bprop` | 0 | 5 | 14 | 4.7 s | Sides of more than one role; no named storage; ring cursors computed as a loaded count mod the depth. |
 | `kda_bprop_summary` | 0 | 6 | 3 | 1.8 s | Operands that start inside a swizzle atom, and may be MN-major. |
 | `kda_prefill` | 0 | 2 | 8 | 0.8 s | Sides of more than one role; a branch on which the lanes of a warp are not shown to agree. |
 | `kda_prep_prefill` | 0 | 2 | 3 | 0.7 s | Too many states. |
 | `kda_recompute` | 0 | 1 | 7 | 2.9 s | Sides of more than one role; barrier pointers handed out; too many states. |
-| `kda_summary` | 0 | 0 | 7 | 4.0 s | Sides of more than one role; barrier pointers handed out. |
+| `kda_summary` | 0 | 1 | 6 | 4.0 s | `kr`: cannot show that a branch deciding an aligned instruction is warp-uniform. Other sides have several roles. |
 | `fa4_fwd_clc_pair`, `fa4_bwd_2cta`, `sparse_mla` | 0 | 0 | 42 | 0.6 s or less | Clusters. The semantics has one CTA. |
 | `pgemm_clc_pair` | 0 | 0 | 5 | 0.1 s | Clusters. |
 | `gdn_tinv` | | | | | Unreadable: a `.func` prototype, `__assertfail`. |
@@ -464,5 +467,4 @@ now, so some that were uncovered before count as refused. The largest next steps
 that holds two stages, and TMEM as more than one cell.
 
 The value domain knows the arithmetic that CuTe uses for tcgen05 SMEM descriptors (`>> 4`, `& 0x3fc0` or a wider mask,
-`| c·2^14` and the 32-bit halves), so another encoding is refused. The one-lap rule exists because GEMM's `acc` is used once
-per CTA.
+`| c·2^14` and the 32-bit halves), so another encoding is refused. The one-lap fallback still applies to the old GEMM `acc` protocol.

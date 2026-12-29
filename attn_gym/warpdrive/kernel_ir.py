@@ -1,4 +1,4 @@
-"""The IR of a traced kernel, kept for ``certify`` to find the accesses made through whole-buffer tensors.
+"""The IR of a traced kernel, kept for ``certify`` to find whole-buffer accesses and unannotated CpAsync fills.
 
 A ``self.buffer()`` tensor leaves no event when it is loaded, stored or handed to an instruction. The IR does show
 it, so a compile keeps the finished kernel function as text (``raw_use.py`` reads it), with the trace events and a
@@ -99,14 +99,20 @@ def capturing():
 
 
 def capture_at_end(kernel) -> None:
-    """Keep ``kernel``'s IR as ``_ws_ir`` when the function being traced ends, if it handed out a whole buffer."""
+    """Keep ``kernel``'s IR as ``_ws_ir`` when the function being traced ends, if its accesses need the IR."""
     if _active:
         _active[-1].waiting = (kernel, ir.InsertionPoint.current.block)
 
 
 def _finish(kernel, function) -> None:
+    from attn_gym.warpdrive.channels import CpAsync  # channels imports kernel_ir
+
     function = function.operation
-    if kernel._ws_raw_buffers or any(ev.kind == "raw_buffer" for role in kernel._ws_role_events for ev in role.events):
+    if (
+        kernel._ws_raw_buffers
+        or any(ev.kind == "raw_buffer" for role in kernel._ws_role_events for ev in role.events)
+        or any(chan.producer is CpAsync and chan.buffers for chan in kernel._ws_chans.values())
+    ):
         text = function.get_asm(print_generic_op_form=True, enable_debug_info=False)
         kernel._ws_ir = KernelIR(zlib.compress(text.encode(), 1))
 
@@ -127,6 +133,12 @@ def here() -> Place | None:
         return Place(_mark(ops[len(ops) - 1]))
     region = _region(point.block)
     return None if region is None else Place(_mark(point.block.owner), region)
+
+
+def stage_index(index) -> int | ValueRef | None:
+    """The initial ring index can still be a constant, with no IR definition to mark."""
+    value = getattr(index, "value", None)
+    return value if type(value) is int else ref(value)
 
 
 def ref(value) -> ValueRef | None:

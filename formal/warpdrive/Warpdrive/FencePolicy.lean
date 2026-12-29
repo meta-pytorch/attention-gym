@@ -18,7 +18,8 @@ namespace Warpdrive.FencePolicy
 
 /-! ### Rule selection (`fences.py`, over `FenceRules`) -/
 
-/-- `default_access`. -/
+/-- `default_access` sees the proxy, so CpAsync defaults to a generic write. The selector is total;
+`Channel` rejects CpAsync as a consumer and CpAsync → Umma before deriving any fence. -/
 def defaultAccess : Mech → Side → Access
   | .tma, _ => ⟨.tma, true⟩
   | .umma, _ => ⟨.umma, false⟩
@@ -54,7 +55,7 @@ def Channel.emits (c : Channel) (side : Side) (m : Mech) : Bool :=
 /-- A generic access followed by a conflicting async-proxy access of the same SMEM.
 `RULES` lists no UMMA write of SMEM: `tcgen05.mma` reads its SMEM operands. -/
 def Crosses (m t : Access) : Prop :=
-  m.agent = .threads ∧ t.agent ≠ .threads ∧ (m.write = true ∨ t.write = true) ∧ t ≠ ⟨.umma, true⟩
+  m.agent = .threads ∧ (t.agent = .umma ∨ t.agent = .tma) ∧ (m.write = true ∨ t.write = true) ∧ t ≠ ⟨.umma, true⟩
 
 instance (m t : Access) : Decidable (Crosses m t) := by unfold Crosses; infer_instance
 
@@ -65,26 +66,26 @@ theorem mem_required {s : Storage} {k : Kind} {mine theirs : List Access} :
 /-- The SMEM rules are the generic → async conflicts, a UMMA write excepted. -/
 theorem pairRequires_smem (m t : Access) :
     pairRequires .smem .smemAsync m t = true ↔ Crosses m t := by
-  rcases m with ⟨_ | _ | _, _ | _⟩ <;> rcases t with ⟨_ | _ | _, _ | _⟩ <;> decide
+  rcases m with ⟨_ | _ | _ | _, _ | _⟩ <;> rcases t with ⟨_ | _ | _ | _, _ | _⟩ <;> decide
 
 theorem smem_kind {k : Kind} {m t : Access} (h : pairRequires .smem k m t = true) :
     k = .smemAsync := by
-  cases k <;> first | rfl | (revert h; rcases m with ⟨_ | _ | _, _ | _⟩ <;>
-    rcases t with ⟨_ | _ | _, _ | _⟩ <;> decide)
+  cases k <;> first | rfl | (revert h; rcases m with ⟨_ | _ | _ | _, _ | _⟩ <;>
+    rcases t with ⟨_ | _ | _ | _, _ | _⟩ <;> decide)
 
 private theorem crosses_commit (p x : Mech) :
     Crosses (defaultAccess p .producer) (defaultAccess x .consumer) ↔
-      (p = .threads ∨ p = .warps) ∧ (x = .umma ∨ x = .tma) := by
+      (p = .threads ∨ p = .warps ∨ p = .cpasync) ∧ (x = .umma ∨ x = .tma) := by
   cases p <;> cases x <;> decide
 
 private theorem crosses_release (x p : Mech) :
     Crosses (defaultAccess x .consumer) (defaultAccess p .producer) ↔
-      (x = .threads ∨ x = .warps) ∧ p = .tma := by
+      (x = .threads ∨ x = .warps ∨ x = .cpasync) ∧ p = .tma := by
   cases p <;> cases x <;> decide
 
 private theorem commit_core (p : Mech) (cs : List Mech) (valid : .tma ∉ cs) :
     .smemAsync ∈ required .smem [defaultAccess p .producer] (cs.map (defaultAccess · .consumer)) ↔
-      (p = .threads ∨ p = .warps) ∧ .umma ∈ cs := by
+      (p = .threads ∨ p = .warps ∨ p = .cpasync) ∧ .umma ∈ cs := by
   rw [mem_required]
   constructor
   · rintro ⟨m, hm, t, ht, req⟩
@@ -99,26 +100,29 @@ private theorem commit_core (p : Mech) (cs : List Mech) (valid : .tma ∉ cs) :
 
 private theorem release_core (p : Mech) (cs : List Mech) :
     .smemAsync ∈ required .smem (cs.map (defaultAccess · .consumer)) [defaultAccess p .producer] ↔
-      p = .tma ∧ (.threads ∈ cs ∨ .warps ∈ cs) := by
+      p = .tma ∧ (.threads ∈ cs ∨ .warps ∈ cs ∨ .cpasync ∈ cs) := by
   rw [mem_required]
   constructor
   · rintro ⟨m, hm, t, ht, req⟩
     obtain rfl := List.mem_singleton.mp ht
     obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hm
-    obtain ⟨eq | eq, tma⟩ := (crosses_release x p).mp ((pairRequires_smem _ _).mp req)
+    obtain ⟨eq | eq | eq, tma⟩ := (crosses_release x p).mp ((pairRequires_smem _ _).mp req)
     · exact ⟨tma, .inl (eq ▸ hx)⟩
-    · exact ⟨tma, .inr (eq ▸ hx)⟩
-  · rintro ⟨tma, hx | hx⟩
+    · exact ⟨tma, .inr (.inl (eq ▸ hx))⟩
+    · exact ⟨tma, .inr (.inr (eq ▸ hx))⟩
+  · rintro ⟨tma, hx | hx | hx⟩
     · exact ⟨_, List.mem_map.mpr ⟨_, hx, rfl⟩, _, List.mem_singleton.mpr rfl,
         (pairRequires_smem _ _).mpr ((crosses_release .threads p).mpr ⟨.inl rfl, tma⟩)⟩
     · exact ⟨_, List.mem_map.mpr ⟨_, hx, rfl⟩, _, List.mem_singleton.mpr rfl,
-        (pairRequires_smem _ _).mpr ((crosses_release .warps p).mpr ⟨.inr rfl, tma⟩)⟩
+        (pairRequires_smem _ _).mpr ((crosses_release .warps p).mpr ⟨.inr (.inl rfl), tma⟩)⟩
+    · exact ⟨_, List.mem_map.mpr ⟨_, hx, rfl⟩, _, List.mem_singleton.mpr rfl,
+        (pairRequires_smem _ _).mpr ((crosses_release .cpasync p).mpr ⟨.inr (.inr rfl), tma⟩)⟩
 
 /-- A commit fence is derived exactly for generic writers publishing SMEM to an MMA.
 `valid` is the constructor's "TMA is a producer mechanism" check. -/
 theorem commit_iff (c : Channel) (valid : .tma ∉ c.consumers) :
     .smemAsync ∈ (derived c).1 ↔ c.external ≠ some .producer ∧ c.smem = true ∧
-      (c.producer = .threads ∨ c.producer = .warps) ∧ .umma ∈ c.consumers := by
+      (c.producer = .threads ∨ c.producer = .warps ∨ c.producer = .cpasync) ∧ .umma ∈ c.consumers := by
   simp only [derived]
   split
   · rename_i early; simp [early.2]
@@ -131,13 +135,13 @@ theorem commit_iff (c : Channel) (valid : .tma ∉ c.consumers) :
       refine ⟨fun ⟨hp, hx⟩ => ⟨ext, ?_, hp, hx⟩, fun ⟨_, _, hp, hx⟩ => ⟨hp, hx⟩⟩
       cases stored : c.smem with
       | true => rfl
-      | false => exact absurd ⟨by rcases hp with hp | hp <;> simp [hp], stored⟩ late
+      | false => exact absurd ⟨by rcases hp with hp | hp | hp <;> simp [hp], stored⟩ late
 
 /-- A release fence is derived exactly for generic readers of a TMA-filled stage,
 whether or not the channel declares SMEM storage. -/
 theorem release_iff (c : Channel) :
     .smemAsync ∈ (derived c).2 ↔ c.external ≠ some .consumer ∧ c.producer = .tma ∧
-      (.threads ∈ c.consumers ∨ .warps ∈ c.consumers) := by
+      (.threads ∈ c.consumers ∨ .warps ∈ c.consumers ∨ .cpasync ∈ c.consumers) := by
   simp only [derived]
   split
   · rename_i early; simp [early.1]

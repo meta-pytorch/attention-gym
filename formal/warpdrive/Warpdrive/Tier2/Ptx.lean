@@ -809,11 +809,12 @@ def Body.instruction (b : Body) (guard : Option (Nat × Bool)) (op : String) (ar
         | _ => .op (.bad s!"guarded {op}")
 
 /-- Whether a nested block may declare the register `s`. The decoder reads the SMEM window and the special registers by
-name in every scope, so no declaration may take such a name. Of the names with a `%`, only those in `files` are known
-to be no special register. Next to a range `a<4>` in a block, `ptxas` takes `a02` for `a2`, though `a02` is declared
-around it. -/
+name in every scope, so no declaration may take such a name. Of the names with a `%`, only those in `files` and
+Warpdrive's numbered drain tags are known to be no special register. The latter are ordinary nested locals,
+not waivers for this checker. Next to a range `a<4>`, `ptxas` takes `a02` for `a2`, though `a02` is declared around it. -/
 def declarable (s : String) : Bool :=
-  identifier s && s != shmem && !twisted s && (!s.startsWith "%" || (({} : Names).find s).isSome)
+  let drain := s.dropRight (digits s).length == "%warpdrive_tmem_drain_" && !(digits s).isEmpty
+  identifier s && s != shmem && !twisted s && (!s.startsWith "%" || (({} : Names).find s).isSome || drain)
 
 /-- The names a nested block declares by `a`, or by `a<4>`: `a0` to `a3`. Of a range `a1<2>`, `ptxas` never finds `a10`: it
 looks for a range `a` with a register 10, also in the blocks around. -/

@@ -72,6 +72,7 @@ def Slot (s : Side) (i : Nat) : Prop :=
   (∀ b ∈ S.crew s, w.phase ≤ R.done s i b ∧ R.done s i b ≤ w.phase + 1 ∧ R.done s i b ≤ laps S.depth (R.shut s b) i) ∧
   (∃ b ∈ S.crew s, R.done s i b = w.phase) ∧
   match S.mech s with
+  | .cpasync => False  -- excluded by Plan.ok
   | .threads | .warps => w.debt = 0 ∧
       w.arrived = (S.crew s).countP (fun b => S.head s b == b && R.done s i b == w.phase + 1) ∧ R.fly s i = [] ∧
       ∀ b ∈ S.crew s, R.done s i b = laps S.depth (R.sent s b) i

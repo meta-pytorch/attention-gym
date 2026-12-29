@@ -38,6 +38,7 @@ def Means (t : Nat) (s : Side) (x : Cert.Event) (a : Act) : Prop :=
       | .umma => a = .commit (C.word s (x.epoch % C.depth))
       | .tma => ∃ b n, a = .copy b n (C.word s (x.epoch % C.depth))
       | .warps => ∃ n, a = .rally n
+      | .cpasync => False  -- no non-bulk copy instruction in this PTX fragment
   | .use s' e => s' = s ∧ C.Does t s e (x.epoch % C.depth) a
   | .fence (.run k) => C.once = true ∨ a = .fence k
   | .fence .bulkCommit => a = .group
@@ -163,6 +164,7 @@ theorem Plan.Shows.sends {tr : List Event} {i x s} (h : C.Shows l tr i x) (sd : 
   · split at h <;> rename_i e <;> (try (rw [e] at h2; cases h2))
     · subst h; exact ⟨rfl, rfl⟩
     · obtain ⟨b, n, rfl⟩ := h; exact ⟨rfl, rfl⟩
+    · exact h.elim
 
 namespace Plan.Ledger
 variable {tr : List Event} {fl fl' : List Flight} {es : List Cert.Event} {pos : Nat → Nat} {ph ph' : Side → Nat → Nat}

@@ -22,6 +22,10 @@ theorem start_good (F : C.Fit l k.threads) :
   | threads | warps => simp [laps_zero, List.countP_eq_zero]
   | umma => simp [laps_zero]
   | tma => simp [laps_zero]
+  | cpasync =>
+    change (C.crew s).mech = .cpasync at m
+    have h := F.engine (s := s) (by rw [m]; rfl)
+    simp [m] at h
 
 theorem start_holds (F : C.Fit l k.threads) (H : Closed C k T) {q : Nat → Lane}
     (q0 : ∀ t, (q t).pc = 0 ∧ (q t).syncs = 0 ∧ (q t).casts = 0 ∧ (q t).waited = [] ∧ (q t).loaded = false ∧

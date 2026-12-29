@@ -26,8 +26,8 @@ open FencePolicy (Agent Access Storage Kind Mech Side pairRequires)
 /-- What a theorem assumes beyond PTX, one flag per assumption; `{}` assumes none of them.
 `CertContract.md` gives each one's source, and `certify.py` turns on only what a channel needs. -/
 structure Policy where
-  /-- An asynchronous signal (a transaction count, `tcgen05.commit`) also carries what its issuer
-  had observed. PTX §8.9.1.1 rules this out for a transaction count. -/
+  /-- An asynchronous signal also carries what its issuer had observed. PTX §8.9.1.1 rules this out
+  for a transaction count and a `cp.async.mbarrier.arrive` and gives no such rule for `tcgen05.commit`. -/
   asyncRelay : Bool := false
   /-- `bar.warp.sync` orders the accesses of a warp's lanes before the arrival of its elected lane. -/
   electedLane : Bool := false
@@ -43,7 +43,7 @@ def Policy.all : Policy := ⟨true, true, true, true⟩
 
 /-- Signals of these mechanisms are effects of an asynchronous instruction, not instructions of the lane. -/
 def _root_.Warpdrive.FencePolicy.Mech.async : Mech → Bool
-  | .tma | .umma => true
+  | .tma | .umma | .cpasync => true
   | .threads | .warps => false
 
 /-! ## 1. One channel's view, as data -/
@@ -53,7 +53,8 @@ def _root_.Warpdrive.FencePolicy.Side.flip : Side → Side
   | .consumer => .producer
 
 /-- One kind of access to a channel's storage. A `threads` TMEM access is `tcgen05.ld/st`; a
-`tma` SMEM read is the source of a bulk store, a `tma` write the fill of a stage. -/
+`tma` SMEM read is the source of a bulk store, a `tma` write the fill of a stage.
+`cpAsync` is the SMEM destination write of a non-bulk `cp.async`: asynchronous, but generic proxy. -/
 structure Effect where
   storage : Storage
   access : Access
@@ -241,7 +242,8 @@ inductive Reach (V : View) : State → Prop where
 /-! ## 3. The guarantee -/
 
 /-- Generic-proxy SMEM accesses are the ones whose cross-CTA order needs a wide signal. -/
-def Effect.generic (e : Effect) : Bool := e.storage == .smem && e.access.agent == .threads
+def Effect.generic (e : Effect) : Bool :=
+  e.storage == .smem && (e.access.agent == .threads || e.access.agent == .cpAsync)
 def Effect.isFill (e : Effect) : Bool := e == ⟨.smem, .tma, true⟩
 def Effect.isBulkRead (e : Effect) : Bool := e == ⟨.smem, .tma, false⟩
 
@@ -284,13 +286,13 @@ def groups (tr : List Event) (u : Event) (t : Nat) : Nat :=
 def Drained (tr : List Event) (u f : Event) : Prop :=
   f.who = u.who ∧ u.time < f.time ∧ ∃ n, f.act = .fence (.bulkWait n) ∧ n < groups tr u f.time
 
-/-- An access made by the TMA or an MMA: an effect of an instruction of its lane. -/
+/-- An access made by `cp.async`, the TMA or an MMA: an effect of an instruction of its lane. -/
 def Event.async (e : Event) : Bool :=
   match e.act with
   | .use _ x => x.access.agent != .threads
   | _ => false
 
-/-- A signal delivered by the TMA or an MMA. -/
+/-- A hardware arrival, including `cp.async.mbarrier.arrive.noinc`. -/
 def Chan.asyncSignal (c : Chan) (f : Event) : Bool :=
   match f.act with
   | .close s => c.signals s f.who.role (·.async)
@@ -326,12 +328,14 @@ def Fenced (P : Policy) (tr : List Event) (k : Kind) (u f : Event) : Prop :=
       (∃ s, w.act = .use s ⟨.tmem, .threads, true⟩) ∧ u.time < w.time ∧ w.time < f.time))
 
 /-- Which accesses a signal of mechanism `m` can publish: MMAs complete only through
-`tcgen05.commit`, fills only through the transaction count. One elected lane issues a commit, which says
-nothing about the loads and stores of its warp's other lanes. The TMA does not reach TMEM. -/
+`tcgen05.commit`, which says nothing about the other lanes' loads and stores. TMA fills reach only
+SMEM and complete through the transaction count. PTX ISA 9.5 §§8.9.1.1, 9.7.15.16.18–19:
+`cp.async.mbarrier.arrive.noinc` publishes only the issuing lane's prior non-bulk copies. -/
 def publishes (m : Mech) (e : Effect) : Bool :=
   match e.access.agent with
   | .threads => m == .threads || m == .warps
   | .umma => m == .umma
+  | .cpAsync => m == .cpasync && e.storage == .smem && e.access.write
   | .tma => e.storage == .smem && if e.access.write then m == .tma else m == .threads || m == .warps
 
 /-- `u` is complete, and ordered before `v`, on rank `r`'s copy of the stage. -/

@@ -61,7 +61,7 @@ instruction prose, not consequences of §8.9.5. -/
 structure ProxyLaws where
   ordered : Access → Access → Bool → Bool → Prop
   /-- X1a: §§8.6, 9.7.15.4, 9.7.18.6.5. The generic lane fences before handoff. -/
-  explicitProxy : ∀ a b, a.agent = .threads → b.agent ≠ .threads → ordered a b true true
+  explicitProxy : ∀ a b, a.agent = .threads → (b.agent = .tma ∨ b.agent = .umma) → ordered a b true true
   /-- X1b: §9.7.10.28.2. Observing this copy's completion publishes its result. -/
   bulkCompletion : ∀ f, ordered fill rd f true
   /-- Extra hardware assumption, NOT stated in §9.7.18.6.5: observing the MMA's

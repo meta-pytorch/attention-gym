@@ -18,6 +18,7 @@ from attn_gym.warpdrive import (
     Cluster,
     ClusterLaunchControl,
     Consumer,
+    CpAsync,
     Instance,
     Producer,
     Ring,
@@ -59,7 +60,8 @@ def kernels() -> Iterator[WarpSpecialized]:
     yield JointGemm()
     for cluster in (Cluster(), Cluster(2, 2), Cluster(4, 2, pair=True)):
         yield PersistentGemm(cluster=cluster, schedule=ClusterLaunchControl())
-    yield probe_kernel({"ch": lambda: Slots(2, Threads, Warps)}, {"p": _producer, "c": _bound})
+    for producer in (Threads, CpAsync):
+        yield probe_kernel({"ch": lambda producer=producer: Slots(2, producer, Warps)}, {"p": _producer, "c": _bound})
     yield probe_kernel(
         {"ch": lambda: Ring(1, Tma(96, multicast="n"), Warps)},
         {"p": _producer, "c": _owners},
@@ -88,6 +90,7 @@ class Host:
         patch.setattr(channels, "_arm_if", inspect.unwrap(channels._arm_if))
         patch.setattr(cute.arch, "elect_one", self.elect_one)
         patch.setattr(cute.arch, "mbarrier_arrive", self.arrive)
+        patch.setattr(cute.arch, "cp_async_mbarrier_arrive_noinc", self.arrive)
         patch.setattr(channels, "mbarrier_arrive", self.arrive)
         patch.setattr(channels, "_arrive_local_or_remote", self.arrive)
         patch.setattr(cute.arch, "mbarrier_arrive_and_expect_tx", lambda bar, tx, dst=None: self.arrive(bar, dst))
@@ -161,7 +164,7 @@ def replay(op: WarpSpecialized, host: Host) -> Iterator[str]:
                         host.paid.clear()
                         for _ in r.warps:
                             if isinstance(mech, Tma):
-                                end._arm(end._full(j))
+                                end._arm(end._full(j), ch.scope.tx)
                             end._signal(j, fenced=False)  # TMA commit must not pay a second ticket
                         assert set(host.paid) == {(d, bar) for d in targets}, (name, side, src, j)
                         paid.update(host.paid)

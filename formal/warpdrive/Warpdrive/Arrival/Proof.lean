@@ -32,13 +32,13 @@ private theorem repeated (xs dests : List Nat) (d : Nat) :
   induction xs <;> simp_all [Nat.succ_mul, Nat.add_comm]
 
 private theorem credits_eq {r : Role} (ok : r.valid) :
-    credits r = r.span.warps * (if r.kind = .threads then 32 else 1) := by
-  cases h : r.kind <;> simp [credits, h] <;> simp [Role.valid, h] at ok <;> omega
+    credits r = r.span.warps * (if r.kind.perThread then 32 else 1) := by
+  cases h : r.kind <;> simp [credits, Kind.perThread, h] <;> simp [Role.valid, h] at ok <;> omega
 
 private theorem siteCount {size s} (ok : Admitted size s) (d : Nat) :
     (emit s.payer (recipients size s)).count d = if d ∈ s.targets then credits s.initial else 0 := by
   rw [emit, repeated, repeated, recipientsCount ok, credits_eq ok.initial, ok.width]
-  by_cases hit : d ∈ s.targets <;> by_cases all : s.payer.kind = .threads <;>
+  by_cases hit : d ∈ s.targets <;> by_cases all : s.payer.kind.perThread = true <;>
     simp [hit, ok.lanes, all]
 
 theorem arrivalContract : ArrivalContract := by

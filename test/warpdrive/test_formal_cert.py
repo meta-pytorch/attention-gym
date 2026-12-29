@@ -33,6 +33,7 @@ from test_warpdrive_fences import trace as trace_model
 from attn_gym import warpdrive as wd
 from attn_gym.warpdrive import (
     Consumer,
+    CpAsync,
     Producer,
     Ring,
     Slots,
@@ -49,6 +50,7 @@ from attn_gym.warpdrive import (
     fences,
     int_range,
     kernel_ir,
+    raw_use,
     role,
 )
 from attn_gym.warpdrive.channels import SIDES
@@ -87,7 +89,7 @@ for name, cls, args, dtypes in delta_rule.KERNELS:
 # channel that moves left is progress; one that moves right, or a refusal, means a kernel or the
 # emitter changed what the trace shows.
 CHANNELS = {
-    "gemm": ("", "ab", "acc", ""),
+    "gemm": ("acc", "ab", "", ""),
     "pgemm_clc_pair": ("acc work_ring", "ab", "work_cluster work_clc", ""),
     "fa4_fwd": ("p_last", "q kv s", "stats epi", ""),
     "fa4_fwd_clc_pair": ("p_last work_ring", "q kv s", "stats epi work_cluster work_clc", ""),
@@ -96,15 +98,15 @@ CHANNELS = {
     "sparse_mla": ("bitmask final_stats work_ring", "q qv p_ready o", "s stats work_cluster work_clc", "k v"),
     "gdn_bprop": ("", "v a tinv dm u z", "sched k q do dq dk dv", "gate beta state"),
     "gdn_bprop_summary": ("a_acc", "q k tinv do_prime a_tile trip dstate dstate_in", "dout gate", ""),
-    "gdn_prefill": ("gate", "tinv a", "ticket beta cg0 o", "kq state cg1 qs qs_scaled state_in slot0 slot1"),
+    "gdn_prefill": ("gate beta", "tinv a", "ticket v cg0 o", "kq state cg1 qs qs_scaled state_in slot0 slot1"),
     "gdn_recompute": ("", "k tinv", "v sched gate ckpt", ""),
     "gdn_summary": ("", "k tinv trip_m trip_h", "v gate", ""),
     "gdn_tinv": ("", "k", "acc gate tile", ""),
     "kda_bprop": (
         "da_diag dqk",
         "raw tinv a da dm",
-        "state decay qk_raw state_in dstate dq dk dgate sched",
-        "do beta dv",
+        "state beta decay qk_raw state_in dstate dq dk dgate sched",
+        "do dv",
     ),
     "kda_bprop_summary": ("", "raw dout tinv a trip", "beta dscale kk qk", ""),
     "kda_prefill": (
@@ -115,11 +117,8 @@ CHANNELS = {
     ),
     "kda_prep_prefill": ("", "rec", "raw sched o_smem o_acc", ""),
     "kda_recompute": ("", "restore tinv", "sched kk", "raw exchange beta ckpt"),
-    "kda_summary": ("", "kr tinv", "sched kk", "raw exchange beta"),
+    "kda_summary": ("", "kr tinv", "raw exchange beta sched kk", ""),
 }
-# Refused channels. compute1 loads V into registers and releases it with no proxy fence before the next TMA fill, by
-# design (gdn_prefill.py, at the ring): PTX orders the fill after those loads only with one.
-REFUSED = {"gdn_prefill": ["v"]}
 
 
 def traced(name: str):
@@ -253,7 +252,7 @@ def test_shipped_kernels(name, record_property):
     rest = [n for n in report.channels("conditional") if n not in relay]
     found = tuple(" ".join(names) for names in (report.channels("proved"), relay, rest, report.channels("uncovered")))
     assert found == CHANNELS[name], report.describe()
-    assert report.channels("refused") == REFUSED.get(name, []), report.describe()
+    assert not report.channels("refused"), report.describe()
     for verdict in report.verdicts.values():
         assert (verdict.status == "proved") == (not verdict.detail), verdict
 
@@ -303,6 +302,77 @@ def test_shipped_words_are_wired(name):
                     assert set(want) == {1}, (view.name, rank)
                     continue
                 assert paid == list(want), (view.name, rank)
+
+
+@pytest.mark.parametrize("name", ["gdn_prefill", "gdn_bprop"])
+def test_beta_copies(name):
+    kernel = traced(name)
+    uses = raw_use.scan(kernel)
+    assert uses is not None
+    copies = [site for site in uses.sites["Beta"] if site.access == ("cpAsync", True)]
+    assert all(s.address is not None for s in copies)
+    assert sum(s.extent + 1 for s in copies) == 8  # two fp32 values per lane, including zero-filled tails
+    cert = certify.certify(kernel)
+    if name == "gdn_bprop":
+        # The producer separately waits on EMPTY to read dBeta back, outside a channel handle.
+        assert "barrier pointer" in cert.uncovered["beta"]
+    else:
+        (beta,) = (v for v in cert.views if v.channel == "beta")
+        assert beta.effects("producer") == [certify.CP_ASYNC_WRITE] and not beta.premises
+        assert premises(certify.check(cert).verdicts["v"]) == ({"tma_fill_unverified"}, [])
+
+
+class CopyStage(Model):
+    """An unannotated non-bulk copy through h.data, with no whole-buffer tensor."""
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.smem_plan = SmemPlan()
+        self.ring = Ring(2, CpAsync, Threads, buffer=self.smem_plan.buffer("X", cutlass.Int32))
+
+    @role(warps=0)
+    @cute.jit
+    def store(self, ctx, *, ring: Producer):
+        with ring.produce() as h:
+            index = cute.arch.lane_idx() + (32 if cutlass.const_expr(self.mode == "past") else 0)
+            address = cute.local_tile(h.data, (1,), (index,)).iterator.toint()
+            inline_ptx("cp.async.ca.shared.global [$0], [$1], 4;", read_only_args=[address, cutlass.Int64(ctx.n)])
+            if cutlass.const_expr(self.mode == "store"):
+                raw_store(address)
+        return ring
+
+    @role(warps=1)
+    @cute.jit
+    def read(self, ctx, *, ring: Consumer):
+        with ring.consume() as h:
+            h.access(read=True)
+            if cutlass.const_expr(self.mode == "overwrite"):
+                h.access(write=True)
+        return ring
+
+
+@pytest.mark.parametrize(
+    "mode, status, keys",
+    [
+        ("copy", "proved", set()),
+        ("store", "refused", set()),
+        ("past", "conditional", {"raw_buffer"}),
+        ("overwrite", "conditional", {"async_relay"}),
+        ("no_ir", "conditional", {"raw_buffer"}),
+    ],
+)
+def test_copy_stage(mode, status, keys):
+    op = CopyStage(mode)
+    trace_model(op)
+    if mode == "no_ir":
+        op._ws_ir = None
+    cert = certify.certify(op)
+    verdict = certify.check(cert).verdicts["ring"]
+    assert (verdict.status, premises(verdict)[0]) == (status, keys), verdict.describe()
+    if mode == "store":
+        assert "smem write by threads" in verdict.describe()
+    elif mode == "copy":
+        assert any(o.effect == certify.CP_ASYNC_WRITE and not o.unseen for r in cert.views[0].roles for o in r.ops)
 
 
 class SmemReader(Model):
@@ -1356,7 +1426,7 @@ def test_a_refusal_leaves_the_other_channels_alone():
     ab = next(v for v in cert.views if v.channel == "ab")
     ab.roles[0].ops = [op for op in ab.roles[0].ops if op.kind != "take"]
     report = certify.check(cert)
-    assert (report.channels("refused"), report.channels("conditional")) == (["ab"], ["acc"])
+    assert (report.channels("refused"), report.channels("proved")) == (["ab"], ["acc"])
     assert "theorem ch_acc " in report.lean and "ch_ab" not in report.lean
 
 

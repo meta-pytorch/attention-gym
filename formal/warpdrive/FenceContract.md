@@ -16,7 +16,9 @@ and `_End._thread_arrive` at `0d725a16` (including #1227).
 | TMA fill → generic read | Observe that copy's completion | `bulkCompletion`, X1b: §9.7.10.28.2, “followed by an implicit generic-async proxy fence” |
 | Generic read → TMA refill | Each reader fences before **release** | `explicitProxy`, X1a, including a TMA channel without `buffer=` |
 
-`Threads` and `Warps` are generic. MMA operands require bound SMEM. Mixed consumers are
+`Threads` and `Warps` are generic. `CpAsync` writes through the generic proxy but completes asynchronously.
+Its CTA-local readers must be generic, so it derives neither proxy fence ([publication](CertContract.md#what-is-modeled)).
+MMA operands require bound SMEM. Mixed consumers are
 checked role by role; an MMA role does not inherit thread readers' release fences.
 Same-proxy and read/read pairs have no cross-proxy obligation. An external signal is raw;
 completion assumptions for the reverse direction are claimed only with both sides managed.
@@ -68,11 +70,11 @@ not necessarily on hardware. `dropRestrictedRelease` removes just the restricted
 and consumers can omit the needed fence; `missingMmaReuse` shows X1a and X1b alone do not order reuse.
 
 [The CPU test](../../test/warpdrive/test_formal_fence_spec.py)
-checks 72 ordered access pairs, two all-pairs kind orders, 190 `Ring` declarations and 270
-role plans by Lean reduction. Of the declarations, 174 select CTA, 10 full cluster and 6
+checks 72 ordered access pairs, two all-pairs kind orders, 214 `Ring` declarations and 298
+role plans by Lean reduction. Of the declarations, 198 select CTA, 10 full cluster and 6
 restricted cluster. The test calls `derived_fences`, `Channel.fences` and both real wait
-selectors with a synthetic paired placement. It separately checks 60,830 accepted `Slots`
-replacement/scope settings (1,580 explicit `cluster_smem`), 170 rejected restricted scopes
+selectors with a synthetic paired placement. It separately checks 62,918 accepted `Slots`
+replacement/scope settings (1,580 explicit `cluster_smem`), 194 rejected restricted scopes
 and the role/skip truth table in Python. Equivalent buffer names, sizes, placements, roles,
 wait modes and multicast modes collapse to the selector inputs; no GPU is involved.
 

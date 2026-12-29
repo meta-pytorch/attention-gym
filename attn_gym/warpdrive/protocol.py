@@ -538,7 +538,7 @@ class RoleTrace:
         count: int | None = 1,
         order: int | None = None,
         span: bool = False,
-        index: kernel_ir.ValueRef | None = None,
+        index: int | kernel_ir.ValueRef | None = None,
     ):
         """Record a channel op. ``count``: a skip's epochs (None if dynamic), else 1;
         ``order``: the end's acquires, waits and skips before it (an acquire or wait), or the

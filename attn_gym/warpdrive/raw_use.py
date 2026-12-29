@@ -1,4 +1,4 @@
-"""What a traced kernel does with its whole-buffer tensors, read off its IR.
+"""What a traced kernel does with its whole-buffer tensors and CpAsync stages, read off its IR.
 
 ``self.buffer(name)`` hands out a tensor over every stage of a buffer, and its accesses leave no trace event.
 ``scan(kernel)`` follows each buffer's address through the kernel's IR (``kernel_ir.py``) to every instruction that
@@ -243,6 +243,7 @@ _PARTITIONS = {
 }
 
 _READ, _WRITE, _MMA = ("threads", False), ("threads", True), ("umma", False)
+_CP_ASYNC = ("cpAsync", True)
 _BULK_COPIES = ("atom.tma_store", "atom.bulk_copy_s2g"), ("atom.tma_load", "atom.bulk_copy_g2s")  # out of SMEM, into it
 # Instructions of inline PTX that access SMEM: which bracketed operand is the address, how, and the bytes they touch:
 # a number, the groups that multiply to it in bits, or the operand that holds it.
@@ -251,6 +252,8 @@ _ASM_ACCESS = (
     (re.compile(r"st\.shared(?:::cta)?(?:\.v([248]))?\.[busf](8|16|32|64|128)"), 0, _WRITE, None),
     (re.compile(r"ldmatrix\.sync\.aligned\.m8n8\.x[124](?:\.trans)?\.shared\.b16"), 0, _READ, 16),
     (re.compile(r"stmatrix\.sync\.aligned\.m8n8\.x[124](?:\.trans)?\.shared\.b16"), 0, _WRITE, 16),
+    # The size, not the optional source size, includes bytes zero-filled on a predicated tail.
+    (re.compile(r"cp\.async\.(?:ca|cg)\.shared(?:::cta)?\.global(?:\.L2::(?:64|128|256)B)?"), 0, _CP_ASYNC, 2),
     # Bulk copies out of this CTA's SMEM. Copies into it complete elsewhere: unknown.
     (
         re.compile(
@@ -649,8 +652,17 @@ class _Scan:
             offset, unit = self.leaf(op.operands[1], op.types[0][1]), _element_bytes(op.types[0][0])
             known = isinstance(inputs[0], Linear) and offset is not None and unit is not None
             self.set(op.results[0], known and inputs[0].plus(offset, unit) or Lost(roots))
+        elif (
+            name == "cute.local_tile"
+            and len(inputs) == 3
+            and not _roots(*inputs[1:])
+            and op.types[0][1] == '!cute.tile<"[1:0]">'
+            and re.fullmatch(r"\(\d+\):\(\d+\)", _quoted(op.types[0][0]) or "")
+        ):
+            # A one-element tile of a vector starts at its coordinate, just like a slice.
+            self.set(op.results[0], self.moved_in(op.types[0][0], inputs[0], self.offset(op, coord=2)))
         elif name == "cute.slice" and not _roots(inputs[1]):
-            self.set(op.results[0], self.moved_in(op.types[0][0], inputs[0], self.offset(op, 0)))
+            self.set(op.results[0], self.moved_in(op.types[0][0], inputs[0], self.offset(op)))
         else:
             self.instruction(op, inputs, roots)
 
@@ -936,14 +948,14 @@ class _Scan:
         elif len(op.results) == 1 and (leaf := self.leaf(op.operands[0], op.types[0][0])) is not None:
             self.set(out, leaf)
 
-    def offset(self, op: Op, tensor: int) -> Linear | None:
-        """Byte offset that ``op``'s coordinate, its next operand, adds to its operand ``tensor``."""
+    def offset(self, op: Op, coord: int = 1) -> Linear | None:
+        """Byte offset that ``op``'s coordinate adds to its first operand."""
         kinds = op.types[0]
-        layout, unit = _layout(kinds[tensor]), _element_bytes(kinds[tensor])
-        coordinate = _quoted(kinds[tensor + 1])
+        layout, unit = _layout(kinds[0]), _element_bytes(kinds[0])
+        coordinate = _quoted(kinds[coord])
         if layout is None or unit is None or coordinate is None:
             return None
-        return _index(_tree(coordinate), *layout, unit, self.leaves.get(op.operands[tensor + 1], []))
+        return _index(_tree(coordinate), *layout, unit, self.leaves.get(op.operands[coord], []))
 
     def instruction(self, op: Op, inputs: list[Value], roots: frozenset[str]) -> None:
         name = op.name
@@ -951,7 +963,7 @@ class _Scan:
             self.barriers[op.results[0]] = self.locate(inputs[1])
         elif name in ("cute.memref.load", "cute.memref.load_vec", "cute.memref.store") and not _roots(*inputs[1:]):
             kind = op.types[0][0]
-            address = self.moved_in(kind, inputs[0], self.offset(op, 0))
+            address = self.moved_in(kind, inputs[0], self.offset(op))
             touched = _type_bytes(op.types[1][0]) if name == "cute.memref.load_vec" else _element_bytes(kind)
             self.use(op, address, _WRITE if name == "cute.memref.store" else _READ, _last_byte(touched), kind)
         elif name == "llvm.load":
@@ -964,6 +976,8 @@ class _Scan:
                 if _roots(inputs[k]):
                     if any(name in atom for name in _BULK_COPIES[write]):
                         access = "tma", write
+                    elif write and atom.startswith("!cute_nvgpu.atom.simt_async_copy<") and ", gmem" in tensors[0]:
+                        access = _CP_ASYNC
                     else:  # through registers
                         access = ("threads", write) if ", rmem" in tensors[2 - k] else None
                     kind = tensors[k - 1]
@@ -1050,7 +1064,7 @@ class _Scan:
                 return unknown
             if size is None:
                 size = int(match[1] or 1) * int(match[2]) // 8
-            elif size == 2:  # a bulk copy's own operand
+            elif size == 2:  # a copy's own operand
                 size = self.amount(op, operands[size]) if len(operands) > size else None
             return access, _last_byte(size), False
         return unknown
@@ -1413,11 +1427,13 @@ class RawUses:
             found.append(handle)
         return list(dict.fromkeys(found))
 
-    def _selects(self, ranges: dict, handle, index: ValueRef | None, stride: int, size: int, extent: int) -> bool:
+    def _selects(self, ranges: dict, handle, index: int | ValueRef | None, stride: int, size: int, extent: int) -> bool:
         """Whether an access is within ``handle``'s stage from its first byte to its last."""
-        start, name = 0, self.indices.get(index)
-        if handle.slot is not None:
-            inside, start = ranges[None], handle.slot * stride
+        start = 0
+        name = self.indices.get(index) if isinstance(index, ValueRef) else None
+        slot = handle.slot if handle.slot is not None else index
+        if type(slot) is int and 0 <= slot < handle.chan.n:
+            inside, start = ranges[None], slot * stride
         elif handle.chan.n == 1:  # its index is 0
             inside = next((span for key, span in ranges.items() if key is not None and key[0] == name), ranges[None])
         else:
@@ -1448,7 +1464,7 @@ def _scan(kernel, function: Op, marks: dict[int, Op]) -> RawUses:
         raise ParseError("an event has no place in the IR")
     refs = {ev.data["handle"].index for ev in events if ev.kind == "open"}
     refs |= {ev.data["index"] for ev in events if ev.kind == "op"}
-    indices = {ref: value(ref) for ref in refs - {None}}
+    indices = {ref: value(ref) for ref in refs if isinstance(ref, ValueRef)}
     aligned = {}
     for key, ref in kernel._ws_ir_values.items():
         found = re.search(r"smem, align<(\d+)>", marks[ref.mark].types[1][ref.number])

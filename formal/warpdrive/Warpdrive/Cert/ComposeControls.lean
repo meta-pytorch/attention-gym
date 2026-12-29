@@ -330,6 +330,33 @@ theorem miscounted : Wired solo ∧ ∃ st, Reach solo words (fun _ _ _ => 1) st
   obtain ⟨st, e, h⟩ := of_any h
   exact ⟨st, play_reach e, early_ungranted h⟩
 
+/-- Two independent noinc tickets. One landing is not enough to grant a wait, but the second is. -/
+def copies : View :=
+  let v := Cert.Controls.copied
+  { v with roles := v.roles.modify 0 fun r => { r with lanes := 2 } }
+
+theorem copy_tickets : copies.check {} = true ∧ Wired copies ∧ right copies .producer 0 0 = 2 ∧
+    ∃ st, Reach copies words (right copies) st ∧ st.done .producer 0 0 = 1 ∧ st.run.taken .consumer ⟨1, 0, 0⟩ = 1 := by
+  refine ⟨by decide +kernel, by decide, by decide, ?_⟩
+  have h : (play copies (right copies) [.lane ⟨0, 0, 0⟩ 3 [true], .lane ⟨0, 0, 1⟩ 3 [true], .land 0, .land 0,
+      .lane ⟨1, 0, 0⟩ 2 [true]]).any (fun st => st.done .producer 0 0 = 1 ∧ st.run.taken .consumer ⟨1, 0, 0⟩ = 1)
+      = true := by decide +kernel
+  obtain ⟨st, e, h⟩ := of_any h
+  exact ⟨st, play_reach e, of_decide_eq_true h⟩
+
+/-- The wide site pays per thread in both the host account and the instruction account. -/
+theorem copy_two_warps :
+    let wide := { copies with roles := copies.roles.modify 0 fun r => { r with lanes := 64 } }
+    right wide .producer 0 0 = 64 ∧ Arrival.programmed (sites wide .producer 0) 0 = 64 ∧
+    (Arrival.arrivals 1 (sites wide .producer 0)).count 0 = 64 := by decide +kernel
+
+/-- Counting a CpAsync warp like an elected commit grants a wait before the second lane even issues. -/
+theorem copy_miscounted : ∃ st, Reach copies words (fun _ _ _ => 1) st ∧ Ungranted copies st := by
+  have h : (play copies (fun _ _ _ => 1) [.lane ⟨0, 0, 0⟩ 3 [true], .land 0, .lane ⟨1, 0, 0⟩ 1 [true]]).any
+      (early copies ⟨0, 0, 1⟩) = true := by decide +kernel
+  obtain ⟨st, e, h⟩ := of_any h
+  exact ⟨st, play_reach e, early_ungranted h⟩
+
 /-- CTA 1 pays both FULL words but only its own consumer returns stages to it. -/
 def deaf : View where
   chan := { depth := 1, producers := [{ role := 0, mech := .threads }], consumers := [{ role := 1, mech := .threads }],

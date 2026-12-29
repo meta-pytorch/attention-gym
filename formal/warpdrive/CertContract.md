@@ -31,7 +31,7 @@ An uncached compile keeps a compressed copy of the kernel's IR for the emitter t
 | Status | Meaning |
 | --- | --- |
 | `proved` | `Certified {}` holds for the traced channel: no hardware assumption of `Policy`, only the [premises of every channel](#premises-of-every-channel). |
-| `conditional` | It holds if what the verdict names is also true: a [hardware assumption](#premises-a-verdict-names), which the theorem states as its policy, or something the trace cannot show, e.g. `epilogue runs tcgen05.wait::ld before its signal at gemm.py:162`. |
+| `conditional` | It holds if what the verdict names is also true: a [hardware assumption](#premises-a-verdict-names), which the theorem states as its policy, or something the trace cannot show, e.g. `mma passes the raw views it takes only to MMAs`. |
 | `refused` | The checker stopped at the operation named, with its role and source line. Either a bug or a shape the checker cannot follow, such as the same fence written in both arms of an `if`. |
 | `uncovered` | The model does not describe the channel; the verdict says why. |
 
@@ -51,6 +51,18 @@ nothing orders one against the other.
 - The [fence rules](Warpdrive/FenceRules.lean), the table `fences.py` uses: `smem_async`, `tmem_store`,
   `tmem_load`. Bulk-store commit and wait groups are added here.
 
+### Non-bulk copies
+
+`Ring(n, CpAsync, Threads)` publishes the issuing lane's prior `cp.async` copies to a successful acquire
+`mbarrier.try_wait` in the same CTA. Each lane sends one `cp.async.mbarrier.arrive.noinc` ticket, even
+if it issued no copies. The word counts lanes, not copies, warps or bytes. The arrival is asynchronous, but
+its SMEM writes use the generic proxy. `Agent.cpAsync` distinguishes those writes from `st.shared`, which
+this mechanism cannot publish even if the policy allows `asyncRelay`. The default policy gives no relay of
+prior acquires. `Warps` readers need `electedLane` for their return; an MMA or a TMA store cannot read the
+stage through the async proxy. See PTX ISA 9.5 [§8.9.1.1](https://docs.nvidia.com/cuda/archive/13.5.0/parallel-thread-execution/index.html#program-order-async-operations),
+[§9.7.15.16.18](https://docs.nvidia.com/cuda/archive/13.5.0/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-cp-async-mbarrier-arrive)
+and [§9.7.15.16.19](https://docs.nvidia.com/cuda/archive/13.5.0/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-test-wait-try-wait).
+
 ## Premises
 
 ### Premises a verdict names
@@ -58,26 +70,28 @@ nothing orders one against the other.
 A channel that rests on one of these is `conditional`, and its verdict carries the name. The first four are
 flags of `Policy` in [Spec.lean](Warpdrive/Cert/Spec.lean). The default policy `{}` has none of them, and the
 emitted theorem states the ones it uses: `Certified {asyncRelay := true, mmaReuse := true} ch_ab.view`.
-The emitter turns on only flags the checker refuses the channel without. Counts are of the 136 conditional
+The emitter turns on only flags the checker refuses the channel without. Counts are of the 139 conditional
 channels [below](#coverage).
 
 | Premise | Status | Channels |
 | --- | --- | ---: |
-| `async_relay`: an asynchronous signal (a TMA byte count, `tcgen05.commit`) also carries what its issuer had observed. | **Hardware assumption that PTX contradicts for a byte count.** §8.9.1.1: a complete-tx "is ordered only with respect to the memory operations performed by the same asynchronous instruction, and in particular it does not transitively establish ordering with respect to prior instructions from the issuing thread" ([OrderAudit.md](OrderAudit.md), X2). That sentence is not about `tcgen05.commit`, but we know of none that gives the relay for it either. | 67 |
-| `elected_lane_sync`: `bar.warp.sync` orders the accesses and fences of a warp's lanes before the arrival of its one elected lane. | Assumption, for every channel with a `Warps` side. The view gives each lane its own signal, but `_End._arrive` runs `sync_warp()` and one lane arrives. PTX ISA 9.5 §8.9.4 does **not** list `bar.warp.sync` as synchronizing ([FenceContract.md](FenceContract.md), elected lane). [WarpReturn.md](WarpReturn.md) proves the return only under `Ptx94.Laws`, which assumes it too. | 49 |
+| `async_relay`: an asynchronous signal (a TMA byte count, `tcgen05.commit`, `cp.async.mbarrier.arrive`) also carries what its issuer had observed. | **Hardware assumption that PTX contradicts for a byte count or a non-bulk copy arrival.** §8.9.1.1: a complete-tx "is ordered only with respect to the memory operations performed by the same asynchronous instruction, and in particular it does not transitively establish ordering with respect to prior instructions from the issuing thread" ([OrderAudit.md](OrderAudit.md), X2). That sentence is not about `tcgen05.commit`, but we know of none that gives the relay for it either. | 67 |
+| `elected_lane_sync`: `bar.warp.sync` orders the accesses and fences of a warp's lanes before the arrival of its one elected lane. | Assumption, for every channel with a `Warps` side. The view gives each lane its own signal, but `_End._arrive` runs `sync_warp()` and one lane arrives. PTX ISA 9.5 §8.9.4 does **not** list `bar.warp.sync` as synchronizing ([FenceContract.md](FenceContract.md), elected lane). [WarpReturn.md](WarpReturn.md) proves the return only under `Ptx94.Laws`, which assumes it too. | 53 |
 | `mma_reuse`: MMA completion orders its SMEM reads before a later write, generic or TMA, and a completed fill is visible to an MMA. | Hardware assumption, wider than in [FenceContract.md](FenceContract.md), which has only the generic write. | 65 |
 | `wait_st`: `tcgen05.wait::st` completes an earlier load of the same lane if a store came between them. | Hardware assumption, the one [`alias.py`](../../attn_gym/warpdrive/alias.py) makes. FA4's score slots need it. | 6 |
-| `tma_fill_unverified`: a copy fills each stage and completes its FULL barrier with the declared bytes. | Named unless the TMA check verified every fill of the channel. The check does not run on the layer's own cluster and CLC rings. A producer that issues no copy lands here. | 27 |
-| `raw_buffer`: a tensor from `self.buffer()` is used only as the accesses under the channel's handles say. | Named when a role that binds the channel, or the kernel before its roles run, takes the tensor of a buffer that may overlap the channel's, and the IR does not show [every access inside a lease](#whole-buffer-tensors). The verdict lists the accesses not shown. | 10 |
+| `tma_fill_unverified`: a copy fills each stage and completes its FULL barrier with the declared bytes. | Named unless the TMA check verified every fill of the channel. The check does not run on the layer's own cluster and CLC rings. A producer that issues no copy lands here. | 29 |
+| `raw_buffer`: a tensor from `self.buffer()` or a `CpAsync` ring is used only as the accesses under the channel's handles say. | Named when a role that binds the channel, or the kernel before its roles run, takes the tensor of a buffer that may overlap the channel's, and the IR does not show [every access inside a lease](#whole-buffer-tensors). The verdict lists the accesses not shown. | 12 |
 | `mma_extent`: an MMA whose descriptor starts in a stage reads nothing outside that stage. | The author. The scan shows where the descriptor starts; the IR does not say how far the MMA reads from there. Named for every channel whose stage an MMA reads through a tensor of `self.buffer()`. | 56 |
-| The others name a role and what it must do, e.g. that it only loads from a stage it does not annotate, that an MMA role passes raw views only to MMAs, or that a TMEM slot is the one of the stage held. | The author. | 50 |
+| The others name a role and what it must do, e.g. that it only loads from a stage it does not annotate, that an MMA role passes raw views only to MMAs, or that a TMEM slot is the one of the stage held. | The author. | 48 |
 
 **What strict PTX leaves.** Without `async_relay`, happens-before (`HB`) has no path through an asynchronous
-effect: only a fill's own bytes precede its count, and only an MMA's own accesses precede its commit. So the
+effect: only a TMA fill's own bytes precede its count, only prior non-bulk copies precede their noinc arrival,
+and only an MMA's own accesses precede its commit. So the
 checker orders two accesses of one side that conflict across laps only if some lane of the other side returns
 the stage with an ordinary arrival. (Two thread accesses of one lane need no such return. The checker asks for
 it anyway, since every role has at least a warp.) That fails for:
 
+- stores by readers on successive laps of a `CpAsync` ring (`copy_not_relay`);
 - the stores of two lanes in `Threads → Umma` (`async_relay_operands`), and FA4's score slots, which two reader
   lanes overwrite (`async_relay`);
 - every `Tma → Umma` ring, even with one lane per side: a refill follows the *completion* of the previous fill
@@ -102,6 +116,11 @@ every instruction that takes it. The access is shown to be in a lease if
 A shown access joins the operations of its handle in the view, so Lean checks its fences like those of an
 annotated one. One that is not shown keeps the premise. So does anything the scan does not know: an operation outside
 its tables, an address it cannot follow, or a kernel without IR. The scan is part of the trusted emitter.
+
+On a `CpAsync` ring it also follows unannotated stage views, even if nobody calls `self.buffer()`. It recognizes
+CuTe's `simt_async_copy` from GMEM, including the one-element `local_tile` destinations in GDN, and inline
+non-bulk `cp.async`. It checks the full destination extent, including bytes zero-filled on a tail. A generic
+producer store under the lease is refused; unknown accesses keep a premise. No proof covers the copied values.
 
 **Offsets have to be bounded.** The scan does not assume that a coordinate is in range. It computes the exact range of
 each integer ([`int_range.py`](../../attn_gym/warpdrive/int_range.py)) from constants, remainders, masks, trip counts and
@@ -146,16 +165,17 @@ stages may overlap, by name. If no channel binds Z, `z[n, 0]` with `n` out of ra
 `proved`; `Report.boundaries` does not mention Z either. Bounds of such an access rest on its author.
 
 The scan assumes the launch that `launch_config` does: `tid.x` is below the kernel's thread count, `tid.y` and `tid.z` are
-0, and a CTA's rank is below the cluster's size. An indexed `h.data` is not in the scan. It still rests on its author
-for coordinates in range.
+0, and a CTA's rank is below the cluster's size. Outside the buffers scanned above, an indexed `h.data` still
+rests on its author for coordinates in range.
 
-**The 10 that remain:**
+**The 12 that remain:**
 
 | Channel | Access not shown |
 | --- | --- |
 | `fa4_bwd` `q`, `do`; `fa4_bwd_2cta` `k`, `v` | A role that does not bind the channel writes a buffer that overlaps it. |
 | `fa4_fwd`, `fa4_fwd_clc_pair` `epi` | The copy's layout has a stride known only at run time. |
-| `gdn_prefill` `beta` | `cp.async` fills it, an agent that `Spec.lean` does not have. |
+| `kda_summary` `exchange` | Inline PTX in `cg0` outside its leases. |
+| `kda_bprop_summary` `tinv`, `a` | Tile and copy addresses the scan cannot place in a held stage. |
 | `kda_bprop` `decay` | Read outside every lease and by roles that do not bind it. |
 | `kda_bprop_summary` `kk` | Indexed with another ring's stage, which holds only because the two advance together. |
 | `kda_bprop_summary` `dout` | Read and written by a role that does not bind it. |
@@ -196,7 +216,7 @@ They hold for every depth, seat, lane count, rank, interleaving and order of del
   `counted_arrivals` derive it from [`arrivalContract`](ArrivalContract.md); `miscounted` shows a grant that fails
   without it.
 
-`test_shipped_words_are_wired` checks both for every view of the 19 kernels, 162 in all, against the counts that the
+`test_shipped_words_are_wired` checks both for every view of the 19 kernels, 166 in all, against the counts that the
 host programs. The exception is a TMA fill's word: the host programs one ticket and the bytes, and the machine counts
 fills. Two CTAs that fill one word are two payers there, so the step from "all bytes landed" to "both fills landed" is
 the byte-count premise.
@@ -236,11 +256,11 @@ They appear under `Report.boundaries`, so reverting the PR would **not** be refu
 
 One configuration per kernel, traced on CPU. `test_shipped_kernels` pins every channel's status and
 whether it needs `async_relay`, and checks that no channel assumes a flag it does not need. Before the
-assumptions were named, 93 of these channels were `proved`; 12 are now.
+assumptions were named, 93 of these channels were `proved`; 14 are now. Timings are the historical pre-rebase measurements.
 
 | Kernel | Channels | Proved | Conditional | … on `async_relay` | Refused | Uncovered | Lean (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `gemm` | 2 | 0 | 2 | 1 | 0 | 0 | 0.38 |
+| `gemm` | 2 | 1 | 1 | 1 | 0 | 0 | 0.38 |
 | `pgemm_clc_pair` | 5 | 2 | 3 | 1 | 0 | 0 | 0.67 |
 | `fa4_fwd` | 6 | 1 | 5 | 3 | 0 | 0 | 0.99 |
 | `fa4_fwd_clc_pair` | 9 | 2 | 7 | 3 | 0 | 0 | 1.34 |
@@ -249,23 +269,25 @@ assumptions were named, 93 of these channels were `proved`; 12 are now.
 | `sparse_mla` | 13 | 3 | 8 | 4 | 0 | 2 | 1.18 |
 | `gdn_bprop` | 16 | 0 | 13 | 6 | 0 | 3 | 1.26 |
 | `gdn_bprop_summary` | 11 | 1 | 10 | 8 | 0 | 0 | 1.14 |
-| `gdn_prefill` | 16 | 1 | 6 | 2 | 1 | 8 | 1.00 |
+| `gdn_prefill` | 16 | 2 | 6 | 2 | 0 | 8 | 1.00 |
 | `gdn_recompute` | 6 | 0 | 6 | 2 | 0 | 0 | 0.67 |
 | `gdn_summary` | 6 | 0 | 6 | 4 | 0 | 0 | 0.77 |
 | `gdn_tinv` | 4 | 0 | 4 | 1 | 0 | 0 | 0.56 |
-| `kda_bprop` | 19 | 2 | 14 | 5 | 0 | 3 | 1.51 |
+| `kda_bprop` | 19 | 2 | 15 | 5 | 0 | 2 | 1.51 |
 | `kda_bprop_summary` | 9 | 0 | 9 | 5 | 0 | 0 | 0.95 |
 | `kda_prefill` | 10 | 0 | 7 | 2 | 0 | 3 | 0.92 |
 | `kda_prep_prefill` | 5 | 0 | 5 | 1 | 0 | 0 | 0.69 |
 | `kda_recompute` | 8 | 0 | 4 | 2 | 0 | 4 | 0.62 |
-| `kda_summary` | 7 | 0 | 4 | 2 | 0 | 3 | 0.69 |
-| **Total** | **176** | **12** | **136** | **67** | **1** | **27** | |
+| `kda_summary` | 7 | 0 | 7 | 2 | 0 | 0 | 0.69 |
+| **Total** | **176** | **14** | **139** | **67** | **0** | **23** | |
 
-**The refused channel is `gdn_prefill`'s `v`.** `compute1` loads V with `ldmatrix` and releases the stage with
-`release_fence=()`, and the IR has no `fence.proxy.async` between them before the next TMA fill. The kernel's
-comment on `v` argues that no generic read is pending by then and cites CUTLASS's `PipelineTmaAsync`. The
-[fence rules](Warpdrive/FenceRules.lean) require the fence. The channel used to be conditional on "`compute1` runs `fence.proxy.async` before its signal",
-which is false. `test_shipped_kernels` pins the refusal.
+**Changes since the pre-rebase survey** (12 proved, 136 conditional, 1 refused, 27 uncovered):
+
+- GEMM `acc` is proved: the epilogue drains loads before releasing the stage (#1351).
+- GDN prefill `v` is no longer refused: readers fence before the TMA refill (#1323). It still needs
+  `tma_fill_unverified`. Its `beta` ring is proved: the IR places the copies under the `CpAsync` lease (#1372).
+  GDN backward uses the same copies but also waits on a raw EMPTY pointer to read dBeta, so `beta` remains uncovered.
+- KDA backward `beta` (#1353) and KDA summary `raw`, `exchange` and `beta` (#1385) moved from uncovered to conditional.
 
 Of the uncovered channels, most hand out a barrier pointer that could be used to wait. The rest have
 overridden counts, an `external=` side, or a `peek` whose wait runs on different paths. The most common
@@ -284,12 +306,12 @@ added after every return. The checker gets every assumption, so a refusal does n
 
 | Mutation | Must refuse | Refused | Redundant, still accepted |
 | --- | ---: | ---: | ---: |
-| Dropped wait | 566 | 566 (100%) | – |
-| Dropped return | 563 | 563 (100%) | – |
-| Access after return | 563 | 563 (100%) | – |
-| Dropped `fence.proxy.async` | 87 | 87 (100%) | 47 |
+| Dropped wait | 583 | 583 (100%) | – |
+| Dropped return | 580 | 580 (100%) | – |
+| Access after return | 580 | 580 (100%) | – |
+| Dropped `fence.proxy.async` | 89 | 89 (100%) | 52 |
 | Dropped `tcgen05.wait::st` | 31 | 31 (100%) | 37 |
-| Dropped `tcgen05.wait::ld` | 30 | 30 (100%) | 26 |
+| Dropped `tcgen05.wait::ld` | 31 | 31 (100%) | 26 |
 | Dropped bulk-store commit or wait | 40 | 40 (100%) | 46 |
 
 A redundant fence is one that this channel does not depend on: it serves another channel, or a later wait
@@ -302,21 +324,21 @@ with a missing fence, a read before the wait, a load after the release, shared T
 [Controls.lean](Warpdrive/Cert/Controls.lean) shows the statement itself can fail. Each mutant there reaches a
 race or a stray access from the initial state, even with every assumption: `dropped_wait`, `late_access`, `dropped_proxy_fence`,
 `dropped_load_wait`, `dropped_store_wait`, `dropped_bulk_wait`, `ownership_hole`, `narrow_scope` (issue 1227),
-`wrong_target`, `wrong_word`, `elected_commit`, `issuer_reuse`, `store_then_load`, `older_group_open` and
+`wrong_target`, `wrong_word`, `elected_commit`, `copy_not_store`, `issuer_reuse`, `store_then_load`, `older_group_open` and
 `newer_group_open`. In `issuer_reuse` an MMA role reuses its own stage with no consumer to wait for.
 `contract_discriminates` refutes the contract for a
 checker that skips the fences. `held_twice` reaches a second lap with two leases held and returned out of order, and
 `detours_reached` a retired lease, both arms of a branch and a bulk wait.
 
 Each flag of `Policy` has a control on one fixed view, which checks with the flag and reaches a race without it:
-`async_relay`, `async_relay_operands`, `async_relay_refill`, `elected_lane`, `mma_reuse`, and `wait_st` with
+`async_relay`, `async_relay_operands`, `async_relay_refill`, `copy_not_relay`, `elected_lane`, `mma_reuse`, and `wait_st` with
 `load_then_store`.
 
 [ComposeControls.lean](Warpdrive/Cert/ComposeControls.lean) runs the coupled machine: `wraps` completes three laps on two
 CTAs with arrivals landing out of order. `laps_with_accesses` runs two laps of a view that checks under `{}`, with stores,
 bulk stores, fences, both arms of each branch and a retired lease, and applies `coupled_race_free` to a bulk store and the
-next lap's store to its stage. `miscounted` and `unheard` each break one hypothesis and reach a wait that
-passes without its grant.
+next lap's store to its stage. `copy_tickets` runs a noinc handoff; `copy_two_warps` checks 64 tickets.
+`miscounted`, `copy_miscounted` and `unheard` each break one hypothesis and reach a wait that passes without its grant.
 
 ## Run
 
