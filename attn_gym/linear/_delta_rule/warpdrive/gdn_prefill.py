@@ -1734,7 +1734,7 @@ class GdnPrefillCompute(GdnPrefill):
         a_acc = c0.index if pair_half == 1 else c_idx1
 
         # ---- pair inverse: warps 0-1 own member 0, warps 2-3 member 1 ------------------
-        inv_tile = t_addr1 if (have_m1 and warp >= 2) else t_addr0
+        inv_tile = t_addr1 if warp >= 2 else t_addr0
         do_inv = have_m1 or warp < 2
         ti = flat_smem_tile(self.io_dtype, inv_tile, B_T)
         barrier = self.inverse
@@ -1749,16 +1749,20 @@ class GdnPrefillCompute(GdnPrefill):
         if do_inv:
             blockwise_16x16_to_32x32(ti, inverse_local_warp * 32, lane, B_T, dtype)
         barrier.sync(aligned=True, skip_fence="both", reason=BOTH_FENCES_COVERED)
-        blockwise_32x32_to_64x64(
-            ti,
-            inverse_local_warp,
-            lane,
-            barrier,
-            B_T,
-            dtype,
-            skip_fence="both",
-            reason=BOTH_FENCES_COVERED,
-        )
+        if do_inv:
+            blockwise_32x32_to_64x64(
+                ti,
+                inverse_local_warp,
+                lane,
+                self.inverse,
+                B_T,
+                dtype,
+                skip_fence="both",
+                reason=BOTH_FENCES_COVERED,
+                aligned=have_m1,
+            )
+        else:  # meet the barrier inside the correction; repeating it would race warps 0-1
+            self.inverse.sync(skip_fence="both", reason=BOTH_FENCES_COVERED)
         barrier.sync(aligned=True, skip_fence="before", reason=BEFORE_FENCE_COVERED)
 
         # ---- beta column scaling: Tinv[i, j] *= beta[j], member by member -------------
