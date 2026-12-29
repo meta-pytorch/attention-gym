@@ -425,14 +425,20 @@ def _phase_lap(
     """The first use of a one-way ring's barrier that the graph does not keep apart from the
     barrier's previous use, or None.
 
-    A wait tests one phase bit, which is the same two uses apart. Between epoch ``e`` and the
-    barrier's next epoch, both of these must follow from the program order and handoffs in ``preds``:
+    A wait tests one phase bit. For one physical barrier, let n be the distance between uses
+    (ring depth, or 1 for a fixed slot). The bit alone cannot distinguish the two zeros::
 
-    - Every wait of ``e`` passes before any producer signals the next epoch. A later wait could
-      find the bit flipped back, and the signal could count towards ``e``.
-    - Every wait of the next epoch starts after ``e`` completed, which a passed wait of ``e`` shows.
-      Otherwise it can pass on the bit left by the use before ``e``. Only rotating consumers can
-      break this: any other consumer waited for ``e`` itself.
+        phase 0 -- FULL(e) --> phase 1 -- FULL(e+n) --> phase 0
+                               ^                       ^
+                         wait(e) passes          wait(e+n) passes
+
+    The graph must already order both pairs below. These are checks, not edges we add::
+
+        every wait(e) passes  ----> any producer signals e+n   (no missed flip)
+        some  wait(e) passes  ----> each wait(e+n) starts      (no stale bit)
+
+    A passed wait witnesses completion of FULL(e). A returning consumer supplies its own
+    witness; a rotating consumer that skipped e needs one through another handoff.
     """
     one_way = {key: kinds for key, kinds in groups.items() if not channels[key[0]].empty}
     waits = {key: kinds["wait"] + kinds["peek"] for key, kinds in one_way.items()}

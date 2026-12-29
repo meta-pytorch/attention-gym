@@ -832,8 +832,8 @@ class GdnBprop(WarpSpecialized):
             if has_state:
                 # The state stage this chunk reads; the wait below owns it.
                 state.peek(skip_fence="after", reason=AFTER_FENCE_COVERED)
-                with kk_free.consume():
-                    pass
+                # No payload: cg0 signals after its KK loads finish. Only then can KS overwrite acc_a.
+                kk_free.wait().release()
                 with ks.produce():
                     mma_tmem_access(tmem, "acc_a", rows, write=True)
                     mma_ss(d["ks"], sdesc("State", 16), desc_k, acc_a, False)
