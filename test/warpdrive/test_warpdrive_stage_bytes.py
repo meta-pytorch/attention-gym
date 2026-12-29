@@ -260,6 +260,13 @@ def test_static_mismatch_is_rejected(nbytes, effect):
     )
 
 
+def test_mismatch_beyond_the_maximum_names_both_changes():
+    class TwoBoxesInOne(TwoBoxes):
+        tx = BOX
+
+    raises_protocol(r"declare Tma\(2048\) and pass bytes=2048", lambda: trace(TwoBoxesInOne(BOX)))
+
+
 class BranchedCopy(Boxes):
     """A static count whose second box depends on a branch."""
 

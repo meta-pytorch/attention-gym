@@ -1971,8 +1971,9 @@ class ProducerEnd(_End):
         ``Tma`` producer arms the stage's bytes here either way, once.
 
         ``bytes`` (``Tma`` producers): what this stage's copies land in each producing CTA's SMEM, at
-        most ``Tma.tx_bytes`` (the default). A Python int is checked against the copies; an ``Int32``,
-        which every lane must agree on, leaves the stage unverified (``tma.py``).
+        most ``Tma.tx_bytes`` (the default); half the pair's total when both CTAs of a pair complete one
+        barrier. A Python int is checked against the copies; an ``Int32``, which every lane must agree
+        on, leaves the stage unverified (``tma.py``).
 
         ``skip_fence="after"`` drops the tcgen05 thread-sync fence after the wait,
         ``"before"`` the ones before the handle's arrivals (TMA arming, a named wait, the

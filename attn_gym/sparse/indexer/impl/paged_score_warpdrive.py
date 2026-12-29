@@ -10,11 +10,12 @@ records each query's global candidate interval ``[0, visible)``. It selects noth
 
 Each CTA owns one query row and a strided subset of that row's M128 logical candidate
 tiles: tile ``c, c + C, c + 2C, ...`` for CTA ``c`` of ``C``. A tile covers
-``128 // page_size`` physical pages, each looked up in the block table and loaded by TMA,
-so the grid depends only on host shapes while every CTA past the visible prefix exits
-after its prologue. Pages past the visible prefix are never read: a tile's trailing page
-slot that starts beyond ``visible`` reloads the tile's last visible page instead, and its
-scores are not stored. Rows with ``visible <= topk`` write only their bounds.
+up to ``128 // page_size`` physical pages. TMA loads only pages with visible candidates,
+including the entire last such page. Skipped slots may contain stale data, even NaNs:
+UMMA computes each candidate row independently and the epilogue reduces heads and stores
+only for visible rows. Bounds depend only on metadata. The grid depends only on host shapes;
+CTAs past the visible prefix exit after the prologue. Rows with ``visible <= topk`` write only
+their bounds.
 
 Roles and channels of one work item ``(c, row, 0)``::
 
@@ -300,15 +301,24 @@ class PagedWarpdriveScore(IndexerScoreKernelBase):
                     slot = i % tiles_per_batch
                     if slot == 0:
                         page = self.batch_pages(params, share, i, lane, page)
-                    with k.produce() as h:
-                        for slot_page in cutlass.range_constexpr(self.pages_per_tile):
-                            physical = cute.arch.shuffle_sync(page, slot * self.pages_per_tile + slot_page)
-                            cute.copy(
-                                params.tma_k,
-                                tKgK[None, physical],
-                                h.view("K")[None, slot_page],
-                                tma_bar_ptr=h.barrier,
-                            )
+                    # Every visited tile has at least one visible candidate. Count whole TMA
+                    # boxes from warp-uniform row metadata, not the lanes' batched page IDs.
+                    if cutlass.const_expr(self.pages_per_tile == 1):
+                        pages = 1
+                    else:
+                        tile = share.first + i * share.stride
+                        remaining = share.visible - tile * _TILE_CANDIDATES
+                        pages = cutlass.min(self.pages_per_tile, cute.ceil_div(remaining, self.page_size))
+                    page_bytes = self.page_size * self.head_dim * (self.dtype.width // 8)
+                    with k.produce(bytes=pages * page_bytes) as h:
+                        first_lane = slot * self.pages_per_tile
+                        physical = cute.arch.shuffle_sync(page, first_lane)
+                        dst, barrier = h.view("K"), h.barrier
+                        cute.copy(params.tma_k, tKgK[None, physical], dst[None, 0], tma_bar_ptr=barrier)
+                        for slot_page in cutlass.range_constexpr(1, self.pages_per_tile):
+                            if slot_page < pages:
+                                physical = cute.arch.shuffle_sync(page, first_lane + slot_page)
+                                cute.copy(params.tma_k, tKgK[None, physical], dst[None, slot_page], tma_bar_ptr=barrier)
             work.advance()
         return q, k, work
 

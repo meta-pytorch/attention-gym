@@ -25,7 +25,8 @@ def test_paged_score_dtype_names():
         PagedWarpdriveScore("not-a-dtype", 128, 64, False, False)
 
 
-def test_paged_score_handoffs(requires_blackwell, tmp_path):
+@pytest.mark.parametrize("page_size", [32, 64, 128])
+def test_paged_score_handoffs(page_size, requires_blackwell, tmp_path):
     pytest.importorskip("cutlass.cute")
     from attn_gym.sparse.indexer.impl.paged_score_warpdrive import PagedWarpdriveScore, compile_paged_score
     from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
@@ -38,7 +39,7 @@ def test_paged_score_handoffs(requires_blackwell, tmp_path):
         read_ptx,
     )
 
-    op = PagedWarpdriveScore("bfloat16", 128, 64, False, False)
+    op = PagedWarpdriveScore("bfloat16", 128, page_size, False, False)
     with compile_target_scope(detect_compile_target()), capture_ptx(tmp_path) as out:
         compile_paged_score.__wrapped__(op)
     (path,) = out.glob("*.ptx")
@@ -46,6 +47,9 @@ def test_paged_score_handoffs(requires_blackwell, tmp_path):
     findings = check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
     findings += check_bulk_copies(ptx) + check_tmem_handoffs(ptx)
     assert not findings, "\n".join(f.describe() for f in findings)
+    checks = op.checks()
+    assert checks.channels["q"].tma == "verified", op.describe()
+    assert checks.channels["k"].tma == ("verified" if page_size == 128 else "unverified"), op.describe()
 
 
 @pytest.fixture
@@ -144,36 +148,40 @@ def test_compiled_heads_share_one_scorer_and_select_partial_page(dtype, score_ca
     assert info.currsize == 1 and info.hits + info.misses == 4
 
 
-def test_checked_score_slab_with_partial_last_page(requires_blackwell, native_paged_indexer_target):
-    """Exercise zero, one and 18 K-ring epochs; untouched score slots must remain NaN."""
+@pytest.mark.parametrize("page_size", [32, 64])
+def test_checked_score_slab_with_partial_last_page(page_size, requires_blackwell, native_paged_indexer_target):
+    """Exercise zero to 18 K-ring epochs and every final-tile page count."""
     pytest.importorskip("cutlass.cute")
     from attn_gym.sparse.indexer.impl.paged_score_warpdrive import get_paged_score_runner
     from attn_gym.warpdrive.cache.target import compile_target_scope, detect_compile_target
 
     # More rows than resident CTAs forces each active CTA to process its row's entire tile
-    # stream, including a second batch of shuffled page IDs after the first 16 tiles.
+    # stream, including another batch of shuffled page IDs after the first 16 tiles.
+    counts = (1, 33, 128, 2049, 2112, 2241)
     q, keys, w, table, cu, lengths = make_paged_indexer_test_inputs(
-        (1, 1, 1), (1, 33, 2241), compress_ratio=1, tail=1021
+        (1,) * len(counts), counts, page_size=page_size, compress_ratio=1, tail=1024 - len(counts)
     )
     q.zero_()
     q[:, 0, 0] = 1
     w.fill_(-1)
-    capacity = (table.shape[1] + 1) * 64
+    capacity = (table.shape[1] + 1) * page_size
     table = torch.nn.functional.pad(table, (0, 1), value=-1)
-    scores = torch.full((512, 2, capacity), torch.nan, device=q.device)
+    scores = torch.full((512, 2, capacity), torch.inf, device=q.device)
     bounds = cu.new_full((len(q), 2), -1)
     with compile_target_scope(detect_compile_target(q.device.index)):
         run = get_paged_score_runner(q, keys, w, table, cu, lengths, None, scores, bounds, 32, 1, checked=True)
     run(0, len(q))
     expected_bounds = torch.zeros_like(bounds)
-    expected_bounds[:3, 1] = lengths
+    expected_bounds[: len(counts), 1] = lengths
     torch.testing.assert_close(bounds, expected_bounds)
-    expected = torch.full_like(scores, torch.nan).view(-1, capacity)
-    for row, count in [(1, 33), (2, 2241)]:
+    expected = torch.full_like(scores, torch.inf).view(-1, capacity)
+    for row, count in enumerate(counts):
+        if count <= 32:
+            continue
         ids = torch.arange(count, device=q.device)
-        logical_keys = keys[table[row, ids // 64].long(), ids % 64, 0].float()
+        logical_keys = keys[table[row, ids // page_size].long(), ids % page_size, 0].float()
         expected[row, :count] = -logical_keys.relu() * (4 * 128) ** -0.5
-    torch.testing.assert_close(scores.view_as(expected), expected, equal_nan=True)
+    torch.testing.assert_close(scores.view_as(expected), expected)
 
 
 def test_strided_score_reuses_each_address_width(score_cache):

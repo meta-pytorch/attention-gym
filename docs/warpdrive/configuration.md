@@ -46,6 +46,7 @@ Persistence adds work scheduling and an SMEM-staged TMA-store epilogue.
 | `c_stages` (2) | 1–8 epilogue staging buffers |
 | `epi_tile_n` (32) | 16, 32 or 64 columns, dividing `tile_n`: 32–128-byte BF16 rows for the TMA-store box |
 | `early_release` (True) | Release the accumulator after its last subtile reaches registers, before SMEM staging/TMA store. False releases after staging and issuing that store |
+| `reuse_a` (False) | [Keep A in shared memory](examples.md#keep-a-across-output-tiles) while consecutive items share a tile row and K fits |
 | `schedule`, `mapping`, `cluster` | Work assignment and CTA grouping |
 | `roles=` | Overrides epilogue 0–3, load 4, MMA 5; budgets 160 / 40 / 40 |
 

@@ -59,6 +59,38 @@ Both wrappers require:
 `PersistentGemm` defaults to two accumulator stages: the next mainloop can use one while
 the epilogue drains the other. All stage choices must fit SMEM and TMEM.
 
+### Keep A across output tiles
+
+Pass `reuse_a=True` when a persistent worker visits several columns of the same tile row in
+succession. The choice is static; M, N and K stay dynamic. For example, with four M tiles
+and 76 CTA pairs, plain `Raster()` and `StaticPersistent()` step by 76 items, so each pair
+keeps the same row:
+
+```python
+from attn_gym.warpdrive import Raster
+
+a = torch.randn(1024, 640, device="cuda", dtype=torch.bfloat16)
+b = torch.randn(16384, 640, device="cuda", dtype=torch.bfloat16)
+d = persistent_gemm(a, b, cluster=CtaPair(), mapping=Raster(), max_ctas=152,
+                    tile_n=128, ab_stages=4, reuse_a=True)
+```
+
+Each CTA uses four 8 KiB B stages here. Of the 192 KiB input budget that leaves ten 16 KiB
+A tiles, enough for K up to 640. Larger K streams A and B by ring stage as usual. The default
+mapping (`Raster(swizzle=8)`) and dynamic schedules need not repeat a row. Reuse is off by
+default: check the actual assignment and benchmark the cost of a shallower pipeline.
+
+When A fits, the loader writes A by K tile instead of ring stage. A row change loads both
+operands; a repeat loads only B. Every CTA sees the same row changes and takes the same
+stages. [Variable bytes](channels.md#variable-bytes) counts the full destination tiles,
+including multicast contributions; the layer doubles the count for a pair. The TMA check
+reports these runtime counts as `unverified`.
+
+MMA waits for the stage carrying each new A tile before its first read. If a read happens
+at epoch `e`, the loader waits for its completion at `e + ab_stages`, including all multicast
+readers. The next write of that A tile is at least `ceil(K / 64)` epochs later. When that's
+less than a ring lap, the loader drains the ring with `ab.tail()` before changing rows.
+
 ### Choose the tile width
 
 **Do not copy a fixed `tile_n` into your kernel.** The launch ends with its busiest cluster, which
@@ -177,7 +209,7 @@ One compiled kernel handles dynamic `G`, `total_M`, `N`, `K` and routing. Option
 `max_ctas`, `tile_n`, `ab_stages`, `acc_stages`, `c_stages`, `epi_tile_n` and `roles`.
 
 <details markdown="1">
-<summary>How grouped work and ragged stores are handled</summary>
+<summary>How grouped work, loads and stores are handled</summary>
 
 **Finding work.** At most `active = min(total_M, G)` groups can be nonempty. The first tile
 of each needs one row; each additional tile needs `tile_m` more. The host therefore reserves
@@ -188,8 +220,16 @@ loading one group end per warp lane on a miss. A warp prefix sum of the 32 tile 
 and a ballot identify the group that owns the requested tile. Consecutive real-tile indices
 keep dropped entries from unbalancing static units' strided sequences.
 
-**Stopping stores at a group boundary.** A uses one descriptor plus `cute.domain_offset`;
-B is `(N, K, G)`, with group as a TMA coordinate. The output stores through a
+**Skipping empty A boxes.** A uses one descriptor plus `cute.domain_offset`. For each K tile,
+load only the 32-row boxes intersecting the group. A partial box counts in full. B is
+`(N, K, G)`, with group as a TMA coordinate. Both CTAs in a pair load their half of B even
+when the peer has no A rows. They pass the same [byte count](channels.md#variable-bytes) to
+`produce`: half the pair's combined A and B bytes. For 129 rows, for example, the leader loads
+four A boxes and the peer one. The runtime count leaves the TMA check `unverified`.
+
+**Stopping stores at a group boundary.** MMA reduces over K, not across rows. A skipped row
+can hold a stale NaN, and the last loaded box can include rows of the next group. Neither can
+affect a result in a different row. The output stores through a
 [ragged TMA](dropping-down.md#ragged-tma-clip-at-segment-ends) descriptor based at the
 output, which clips a store box at the group's end. Each item of a group ending before row
 128 (one store box) stores through its own copy of the descriptor, clipped at the group's end,

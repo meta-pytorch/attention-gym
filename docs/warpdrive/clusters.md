@@ -365,8 +365,9 @@ Examples and limits:
 - Same-placement TMA: each CTA arms its own barrier with unscaled bytes.
 - All/all requires group ONE. With pairs, leader/leader accepts either group in the channel
   check; descriptor legality remains yours.
-- `Tma.tx_bytes` and `bytes=` count bytes landing in **each CTA's SMEM per stage**. A copy delivers
-  its box to every CTA in its mask. The declaration derives releases; it does not issue copies.
+- `Tma.tx_bytes` bounds the bytes landing in **each CTA's SMEM per stage**. A copy delivers
+  its box to every CTA in its mask. For [unequal loads](channels.md#variable-bytes) completing on
+  one leader, pass half the pair's total to `bytes=`. The declaration derives releases; it does not issue copies.
 - The internal scheduler is separate: rank 0 explicitly fills each target's work buffer and
   arms unscaled work-item bytes, not ordinary multicast TMA.
 

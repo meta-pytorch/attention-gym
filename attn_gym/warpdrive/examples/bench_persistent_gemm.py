@@ -8,7 +8,8 @@ round median. Shared-GPU interference can still affect it.
 A variant label is ``mm`` (cuBLAS through ``torch.mm``) or ``single``/``pair`` (one CTA or a
 CTA pair) followed by options: ``_static``/``_clc``/``_atomic`` (schedule, default static;
 ``_clc3`` sets the broadcast ring depth), ``_n<tile_n>`` (default ``balanced_tile_n``),
-``_acc<stages>`` (default 2) and ``_late`` (release the accumulator after the last subtile's
+``_acc<stages>`` (default 2), ``_ab<stages>`` (default: fill SMEM), ``_raster`` (unswizzled
+mapping), ``_reuse`` (``reuse_a``) and ``_late`` (release the accumulator after the last subtile's
 TMA store is issued, rather than after its last TMEM load).
 """
 
@@ -23,6 +24,7 @@ from attn_gym.warpdrive import (
     AtomicPersistent,
     ClusterLaunchControl,
     CtaPair,
+    Raster,
     SingleCta,
     StaticPersistent,
 )
@@ -64,6 +66,12 @@ def parse_variant(label: str, m: int, n: int) -> PersistentGemm:
             config["tile_n"] = int(option[1:])
         elif option.startswith("acc"):
             config["acc_stages"] = int(option[3:])
+        elif option.startswith("ab"):
+            config["ab_stages"] = int(option[2:])
+        elif option == "raster":
+            config["mapping"] = Raster()
+        elif option == "reuse":
+            config["reuse_a"] = True
         elif option == "late":
             config["early_release"] = False
         else:

@@ -109,9 +109,10 @@ with ab.produce(bytes=boxes * box_bytes) as h:  # or ab.acquire(bytes=...)
 ```
 
 `bytes=` is a Python int from 1 to `tx_bytes`, or an `Int32` from 0 to `tx_bytes` that every lane agrees on.
-It counts what lands in each destination CTA, like `tx_bytes`: with multicast, include the boxes the other
-CTAs send here. When both CTAs of a pair complete the leader's barrier, the leader arms twice its own value,
-so both must load that much. Without `bytes=`, the stage arms `tx_bytes`.
+Count what lands in each destination CTA, including boxes sent by multicast. When both CTAs of a pair
+complete the leader's barrier, only the leader arms it, for `2 * n` bytes. If the CTAs load different amounts,
+compute the same `n` in both CTAs from their shared work item: **half the pair's combined bytes**.
+Each CTA's copies must still fit its own storage. Without `bytes=`, `n` defaults to `tx_bytes`.
 
 Too many bytes hang the reader; too few can release it before the data lands, or hang it. The
 [TMA check](guarantees.md#tma) covers this only in part:
@@ -132,7 +133,7 @@ multicast or pair-scoped stages when any acquire of the channel is conditional. 
 - When several CTAs fill one barrier, they must take the same stages in the same order, even an empty one.
 - Test both ends of the range on the GPU: an empty stage, a full one, and the first ragged one.
 
-The bytes a stage skips keep what an earlier stage left there, so the reader must not use them.
+Skipped bytes are stale or uninitialized. They must not affect any output, even if they contain NaNs.
 `bytes=` cannot be combined with a `tx` override.
 
 ## `cp.async` producers

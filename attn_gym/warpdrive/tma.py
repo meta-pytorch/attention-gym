@@ -627,8 +627,9 @@ def _bytes_message(role: str, use: TmaUse, copies: list, bar: int, got: int, wan
         detail = f" (the copies deliver {per_cta} bytes per CTA, but the layer arms {want // ctas} per CTA)"
     if overridden:
         fix = "fix the tx override or the copies"
-    elif rec.stage_bytes is not None and per_cta <= chan.producer.tx_bytes:
-        fix = f"pass bytes={per_cta} or fix the copies"
+    elif rec.stage_bytes is not None:
+        over = f"declare Tma({per_cta}) and " if per_cta > chan.producer.tx_bytes else ""
+        fix = f"{over}pass bytes={per_cta} or fix the copies"
     else:
         fix = f"declare Tma({per_cta}) or fix the copies"
     return (
