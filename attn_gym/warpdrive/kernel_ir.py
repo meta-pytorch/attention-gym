@@ -1,11 +1,11 @@
-"""The IR of a traced kernel, kept for ``certify`` to find whole-buffer accesses and unannotated CpAsync fills.
+"""The IR of a traced kernel, kept for ``certify`` to find raw accesses, CpAsync fills and matching branch guards.
 
 A ``self.buffer()`` tensor leaves no event when it is loaded, stored or handed to an instruction. The IR does show
 it, so a compile keeps the finished kernel function as text (``raw_use.py`` reads it), with the trace events and a
 few values located in it. Text, because reading a value through CuTeDSL's Python bindings can insert operations.
 
 Locations are discardable attributes on operations, set while tracing and removed once the text is taken, so
-lowering never sees them. All of it is optional: without a capture, ``certify`` keeps the ``raw_buffer`` premise.
+lowering never sees them. Without a capture, ``certify`` keeps the ``raw_buffer`` premise and treats branches as independent.
 """
 
 from __future__ import annotations
@@ -110,7 +110,11 @@ def _finish(kernel, function) -> None:
     function = function.operation
     if (
         kernel._ws_raw_buffers
-        or any(ev.kind == "raw_buffer" for role in kernel._ws_role_events for ev in role.events)
+        or any(
+            ev.kind == "raw_buffer" or (ev.kind == "op" and ev.data["op"] == "peek")
+            for role in kernel._ws_role_events
+            for ev in role.events
+        )
         or any(chan.producer is CpAsync and chan.buffers for chan in kernel._ws_chans.values())
     ):
         text = function.get_asm(print_generic_op_form=True, enable_debug_info=False)

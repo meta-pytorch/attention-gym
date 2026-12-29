@@ -617,6 +617,17 @@ theorem late_access : ¬ Leased (pairwise [.take .consumer, proxy, .close .consu
 statement does not refute it. The checker still refuses: the loop leaks a lease per trip. -/
 theorem dropped_return : (pairwise [.take .consumer, .use .consumer 0 load, proxy]).check .all = false := by decide +kernel
 
+/-- A preview and its adopting wait are one take, guarded together with the read and return.
+Splitting the guard, omitting the take or leaving the lease open at role exit must fail. -/
+theorem guarded_preview :
+    let withReader := fun body => { warp with roles := warp.roles.modify 1 fun r => { r with body } }
+    let take := Stmt.op (.take .consumer)
+    let release := ops [.use .consumer 0 load, proxy, .close .consumer 0]
+    (withReader (.branch (.seq take release) .skip)).check .all = true ∧
+    (withReader (.seq (.branch take .skip) (.branch release .skip))).check .all = false ∧
+    (withReader (.branch release .skip)).check .all = false ∧
+    (withReader take).check .all = false := by decide +kernel
+
 /-- Dropped `fence.proxy.async`: the refill races with a generic read of the previous lap. -/
 theorem dropped_proxy_fence : ¬ RaceFree .all (pairwise [.take .consumer, .use .consumer 0 load, .close .consumer 0]) :=
   racy_not_raceFree (ts := [fills 1, reads 0 3, reads 1 3, fills 2]) (i := 4) (j := 13) (r := 0) (by decide +kernel)

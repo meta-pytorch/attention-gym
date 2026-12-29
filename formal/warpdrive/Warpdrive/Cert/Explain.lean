@@ -59,10 +59,11 @@ def View.explain (P : Policy) (V : View) : List String :=
     | some s => [s!"-|-|{s}"]
     | none => []
   let faults := (List.range V.roles.length).flatMap fun r =>
-    if (Held.run P V.chan r (V.role r).body {}).isSome then [] else
-    match (V.role r).body.fault P V.chan r 0 {} with
-    | some (i, h) => [s!"{r}|{i}|{", ".intercalate (((h.producer ++ h.consumer).map Lease.show).filter (!·.isEmpty))}"]
-    | none => [s!"{r}|-|a loop or branch leaves different leases open on its paths"]
+    match Held.run P V.chan r (V.role r).body {} with
+    | some h => if h = {} then [] else [s!"{r}|-|the role exits with a lease still open"]
+    | none => match (V.role r).body.fault P V.chan r 0 {} with
+      | some (i, h) => [s!"{r}|{i}|{", ".intercalate (((h.producer ++ h.consumer).map Lease.show).filter (!·.isEmpty))}"]
+      | none => [s!"{r}|-|a loop or branch leaves different leases open on its paths"]
   if links.isEmpty && faults.isEmpty then [s!"-|-|the channel's seats or depth are malformed"] else links ++ faults
 
 /-! ## The assumptions a channel needs -/

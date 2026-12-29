@@ -199,8 +199,9 @@ def View.seated (P : Policy) (V : View) : Bool :=
     distinct (V.chan.seats s) && (V.chan.seats s).all fun x =>
       0 < x.stride && x.first < x.stride && (P.electedLane || x.mech != .warps)
 
+/-- Loops and branches balance their leases at joins. A role must also return all leases on exit. -/
 def View.check (P : Policy) (V : View) : Bool :=
   V.seated P && V.links P && (List.range V.roles.length).all fun r =>
-    (Held.run P V.chan r (V.role r).body {}).isSome
+    decide (Held.run P V.chan r (V.role r).body {} = some {})
 
 end Warpdrive.Cert

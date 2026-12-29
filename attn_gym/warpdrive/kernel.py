@@ -848,7 +848,7 @@ class WarpSpecialized(metaclass=_KernelType):
         self._ws_epoch_seqs = {}  # (owned-epoch channel, role) -> RoleTrace.epoch_sequence
         self._ws_raw_barriers = {}  # barriers handed out by barrier_ptr(): last site by name
         self._ws_raw_buffers = {}  # buffers handed out by buffer() outside the roles: (channels, last site) by name
-        self._ws_ir = None  # kernel_ir.KernelIR of a kernel that handed out a buffer
+        self._ws_ir = None  # optional kernel_ir.KernelIR for channel certificates
         self._ws_ir_values = {}  # where the IR defines ("smem", buffer) tensors and ("full", channel) barrier pointers
 
     def _bind_stream(

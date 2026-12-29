@@ -1384,14 +1384,15 @@ class RawUses:
         op = self.marks[place.mark]
         return op.block if place.region is None else op.regions[place.region]
 
-    def runs_once_in(self, site: Site, place: Place) -> bool:
-        """Whether ``site`` is in the block of ``place`` or under branches in it, not in a loop."""
-        block, home = site.op.block, self.block(place)
-        while block is not home:
-            if block.parent is None or block.parent.name != "scf.if":
-                return False
-            block = block.parent.block
-        return True
+    def same_trip(self, site: Site, place: Place) -> bool:
+        """Whether only branches, not loop boundaries, separate the two blocks."""
+
+        def trip(block: Block) -> Block:
+            while block.parent is not None and block.parent.name == "scf.if":
+                block = block.parent.block
+            return block
+
+        return trip(site.op.block) is trip(self.block(place))
 
     def region(self, place: Place) -> tuple[float, float]:
         """Where the region that holds ``place`` starts and ends."""

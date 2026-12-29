@@ -96,7 +96,7 @@ CHANNELS = {
     "fa4_bwd": ("", "k v q do s dp ds", "lse dpsum dq dkv", ""),
     "fa4_bwd_2cta": ("", "k kt v q qt do s dp", "lse dpsum dq dkv", "ds"),
     "sparse_mla": ("bitmask final_stats work_ring", "q qv p_ready o", "s stats work_cluster work_clc", "k v"),
-    "gdn_bprop": ("", "v a tinv dm u z", "sched k q do dq dk dv", "gate beta state"),
+    "gdn_bprop": ("", "v a tinv dm u z", "sched k q do state dq dk dv", "gate beta"),
     "gdn_bprop_summary": ("a_acc", "q k tinv do_prime a_tile trip dstate dstate_in", "dout gate", ""),
     "gdn_prefill": ("gate beta", "tinv a", "ticket v cg0 o", "kq state cg1 qs qs_scaled state_in slot0 slot1"),
     "gdn_recompute": ("", "k tinv", "v sched gate ckpt", ""),
@@ -253,6 +253,8 @@ def test_shipped_kernels(name, record_property):
     found = tuple(" ".join(names) for names in (report.channels("proved"), relay, rest, report.channels("uncovered")))
     assert found == CHANNELS[name], report.describe()
     assert not report.channels("refused"), report.describe()
+    if name == "gdn_bprop":  # The MMA read between peek and wait is checked, not a raw_buffer premise.
+        assert premises(report.verdicts["state"]) == ({"mma_reuse", "mma_extent", "tma_fill_unverified"}, [])
     for verdict in report.verdicts.values():
         assert (verdict.status == "proved") == (not verdict.detail), verdict
 
@@ -430,6 +432,87 @@ class SmemReader(Model):
                     else:
                         h.access(read=True)
         return ring
+
+
+class GuardedPeek(Model):
+    """A preview, a whole-buffer read and the adopting wait in separate branches of one trip."""
+
+    def __init__(self, mode: str):
+        self.mode = mode
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", cutlass.Int32, align=128)
+        self.ring = Ring(1, Threads, Threads, buffer=x)
+
+    def layouts(self):
+        return {"X": cute.make_layout((32, 1))}
+
+    @role(warps=0)
+    @cute.jit
+    def store(self, ctx, *, ring: Producer):
+        for i in cutlass.range(ctx.n, unroll=1):
+            if i > 0:
+                with ring.produce() as h:
+                    h.access(write=True)
+        return ring
+
+    @role(warps=1)
+    @cute.jit
+    def read(self, ctx, *, ring: Consumer):
+        for i in cutlass.range(ctx.n, unroll=1):
+            active = i > 0
+            read = i == 0 if cutlass.const_expr(self.mode == "other read") else active
+            adopt = i > 1 if cutlass.const_expr(self.mode == "other wait") else active
+            if active:
+                ring.peek().access()
+            if cutlass.const_expr(self.mode != "annotated only"):
+                if read:
+                    self.buffer("X")[0, 0]
+            if cutlass.const_expr(self.mode == "opposite arm"):
+                if active:
+                    pass
+                else:
+                    ring.wait().release()
+            elif cutlass.const_expr(self.mode == "inner loop"):
+                for _ in cutlass.range(ctx.n, unroll=1):
+                    if active:
+                        ring.wait().release()
+            elif adopt:
+                ring.wait().release()
+        return ring
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "same guard",
+        "annotated only",
+        "other read",
+        "other wait",
+        "opposite arm",
+        "inner loop",
+        "missing IR",
+        "drop peek",
+        "drop wait",
+        "drop return",
+    ],
+)
+def test_guarded_peek(mode):
+    op = GuardedPeek(mode)
+    trace_model(op)
+    if mode == "missing IR":
+        op._ws_ir = None
+    if mode.startswith("drop "):
+        # Mutate the trace: the handle API won't let us release without a wait or leak a handle.
+        reader = next(role for role in op._ws_role_events if role.name == "read")
+        kind = {"drop peek": "peek", "drop wait": "open", "drop return": "close"}[mode]
+        (event,) = (ev for ev in reader.events if (ev.data["op"] if ev.kind == "op" else ev.kind) == kind)
+        reader.events.remove(event)
+    cert = certify.certify(op)
+    (view,) = cert.views  # the checker, not a coverage exclusion, must catch a stray preview
+    if mode in ("same guard", "annotated only"):
+        assert certify.check(cert).verdicts["ring"].status == "proved"
+    else:
+        assert certify.decide([view]) == {view.name}
 
 
 class TmemReader(Model):

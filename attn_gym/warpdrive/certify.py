@@ -329,14 +329,13 @@ class _Translator:
         self.assumed: dict[int, dict[str, None]] = {v: {} for v in range(len(self.slots))}  # premises, by view
         self.tmem, self.unleased = self._attribute_tmem()
         self.described: set[str] = set()  # channels whose stages an MMA reads through a whole-buffer descriptor
+        self.guards: dict[str, dict[tuple, tuple]] = {}  # equivalent branch regions by role
         self.raw_uses, self.loose = self._attribute_raw_uses()
 
     def certificate(self) -> Certificate:
         bodies = [(ri, [] if ri.raw else self._body(ri, role)) for ri, role in self.roles]
         views = []
         for v, (chan, _) in enumerate(self.slots):
-            if stray := next((site for _, ops in bodies if (site := _stray_peek(ops, v))), None):
-                self.uncovered[chan.name] = f"the wait after the peek at {stray} runs on different paths"
             if why := self._skewed(chan):
                 self.uncovered[chan.name] = why
             views.append(self._view(v, bodies))
@@ -422,12 +421,16 @@ class _Translator:
             for b in chan.buffers.values()
         ]
         taken = [key for key in dict.fromkeys(taken) if key[0] not in self.uncovered]
-        if not taken:
+        previewers = {
+            ri.name for ri, role in self.roles if any(e.kind == "op" and e.data["op"] == "peek" for e in role.events)
+        }
+        if not taken and not previewers:
             return {}, {}
         uses = raw_use.scan(self.kernel)
         if uses is None:
             return {}, {key: ["the kernel's IR was not kept"] for key in taken}
         traces = [(ri, _Trace(uses, role)) for ri, role in self.roles]
+        self.guards = {ri.name: trace.guards() for ri, trace in traces if ri.name in previewers}
         placed: dict[str, list[tuple[int, Op]]] = {}
         loose: dict[tuple[str, str], list[str]] = {}
         for channel, buffer in taken:
@@ -685,7 +688,7 @@ class _Translator:
         cluster = self.kernel.cluster
         bound = {id(ri) for side in SIDES for ri, s in chan.bound(side) if s in (None, slot)}
         roles = [
-            Role(ri.name, cluster.ctas(ri.cta), ri.num_threads, _project(ops, v))
+            Role(ri.name, cluster.ctas(ri.cta), ri.num_threads, _project(ops, v, self.guards.get(ri.name, {})))
             for ri, ops in bodies
             if id(ri) in bound
         ]
@@ -817,6 +820,19 @@ class _Trace:
         start, end = role.span
         self.span = (uses.position(start), uses.position(end))
 
+    def guards(self) -> dict[tuple, tuple]:
+        """Sibling branches testing the same SSA value and taking the same arm in one parent block."""
+        first, guards = {}, {}
+        for ev in self.events:
+            if not ev.where or ev.where[-1][1] != "if":
+                continue
+            block = self.uses.block(ev.place)
+            branch = block.parent
+            if branch.name == "scf.if":
+                key = (branch.block, branch.operands[0], branch.regions.index(block))
+                guards[ev.where[-1]] = first.setdefault(key, ev.where[-1])
+        return guards
+
     def runs(self, site: raw_use.Site) -> bool:
         return self.span[0] < site.op.position < self.span[1]
 
@@ -830,8 +846,8 @@ class _Trace:
         return bisect.bisect(self.places, at), self.regions[max(holding)] if holding else ()
 
     def held(self, k: int, site: raw_use.Site) -> list[tuple]:
-        """The stages ``site`` may touch before event ``k``: each open handle with its stage's index, and, for a peek in
-        the site's own trip, the handle of the wait that adopts it with the index it peeked at."""
+        """Candidate stages before event ``k``: open handles and same-trip previews with their peeked indices.
+        A sibling branch need not have taken the preview: Lean checks that the use has a lease on every path."""
         out: list[tuple] = []
         peeks: dict[tuple, object] = {}
         for ev in self.events[:k]:
@@ -848,7 +864,7 @@ class _Trace:
         for (chan, slot), ev in peeks.items():
             waits = (e.data["handle"] for e in self.events[k:] if e.kind == "open" and not e.data["handle"].producer)
             wait = next((h for h in waits if (h.chan.name, h.slot) == (chan, slot)), None)
-            if wait is not None and self.uses.runs_once_in(site, ev.place):
+            if wait is not None and self.uses.same_trip(site, ev.place):
                 out.append((wait, ev.data["index"]))
         return out
 
@@ -901,31 +917,47 @@ def _effects(ev) -> list[Effect]:
     return [Effect(d["storage"][0], d["agent"], w) for w, used in ((False, d["read"]), (True, d["write"])) if used]
 
 
-def _stray_peek(ops: list[Op], v: int) -> str | None:
-    """Site of a peek in view ``v`` that some path leaves without the wait that adopts it, or
-    repeats. A region must leave a preview outstanding exactly when one was on entry."""
-    entered: list[tuple[tuple, str | None]] = [((), None)]  # (enclosing regions, preview's site on entry)
+def _fold_peeks(ops: list[Op]) -> list[Op]:
+    """Bind each preview to its next consumer wait, taking the epoch only once.
+
+    Each branch and loop must leave a preview outstanding exactly when one was on entry. A loop
+    may adopt one and preview the next. If this invariant fails, keep both takes: the unmatched
+    preview has no handle that can return it, so Lean refuses the leak.
+    """
+    entered: list[tuple[tuple, bool]] = [((), False)]
     preview = None
+    pairs: dict[Op, Op] = {}
     for op in [*ops, Op("fence", site="", where=())]:
         while op.where[: len(entered[-1][0])] != entered[-1][0]:
             _, before = entered.pop()
-            if (before is None) != (preview is None):
-                return before or preview
+            if before != (preview is not None):
+                return ops
         while len(op.where) >= len(entered):
-            entered.append((op.where[: len(entered)], preview))
-        if op.kind == "take" and op.view == v:
-            if op.handle is None and preview is not None:
-                return op.site
-            preview = op.site if op.handle is None else None
-    return preview
+            entered.append((op.where[: len(entered)], preview is not None))
+        if op.kind == "take" and op.side == "consumer":
+            if op.handle is None:
+                if preview is not None:
+                    return ops
+                preview = op
+            elif preview is not None:
+                pairs[preview] = op
+                preview = None
+    if preview is not None:
+        return ops
+    waits = set(pairs.values())
+    return [replace(op, handle=pairs[op].handle) if op in pairs else op for op in ops if op not in waits]
 
 
-def _project(ops: list[Op], v: int) -> list[Op]:
+def _project(ops: list[Op], v: int, guards: dict[tuple, tuple]) -> list[Op]:
     """View ``v``'s operations, each handle resolved to its position among the lane's open leases.
 
     A fence outside every lease completes nothing a signal owes, so it is dropped. An access after
     its lease closed gets the first free position, which the checker refuses.
     """
+    ops = [op for op in ops if op.view == v or op.kind == "fence"]
+    if any(op.kind == "take" and op.handle is None for op in ops):
+        # Only consecutive arms in this projection coalesce; no operation moves across a branch.
+        ops = _fold_peeks([replace(op, where=tuple(guards.get(r, r) for r in op.where)) for op in ops])
     held: dict[str, list] = {s: [] for s in SIDES}
     out = []
     for op in ops:
@@ -933,17 +965,11 @@ def _project(ops: list[Op], v: int) -> list[Op]:
             if any(held.values()):
                 out.append(op)
             continue
-        if op.view != v:
-            continue
         leases = held[op.side]
         if op.kind == "take":
-            if op.handle is not None and None in leases:  # the wait a peek already made
-                leases[leases.index(None)] = op.handle
-                continue
             leases.append(op.handle)
         else:
-            known = op.handle if op.handle in leases else None
-            op.lease = leases.index(known) if known in leases else len(leases)
+            op.lease = leases.index(op.handle) if op.handle in leases else len(leases)
             if op.kind != "use":
                 del leases[op.lease : op.lease + 1]
         same = (

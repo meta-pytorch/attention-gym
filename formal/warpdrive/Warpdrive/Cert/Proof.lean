@@ -403,8 +403,7 @@ theorem init {V : View} (ok : V.check P = true) : Inv P V V.init := by
       rcases Nat.lt_or_ge p.role V.roles.length with l | l
       · exact l
       · simp [View.live, View.role, List.getD, List.getElem?_eq_none l] at live
-    obtain ⟨h1, e⟩ := Option.isSome_iff_exists.mp (ok.2 p.role l)
-    exact .cons (Held.le_refl _) e .nil
+    exact .cons (Held.le_refl _) (of_decide_eq_true (ok.2 p.role l)) .nil
   · exact .nil
 
 /-- One step that logs at most one event and touches only `p`'s leases of side `sd`. -/
