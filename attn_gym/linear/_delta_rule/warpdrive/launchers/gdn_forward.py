@@ -12,7 +12,7 @@ from attn_gym._backends.arch import (
 )
 from attn_gym._backends.device import on_tensor_device
 from attn_gym.linear._delta_rule.paged_state import PagedState
-from attn_gym.linear._delta_rule.warpdrive.drivers.gdn import gdn_forward
+from attn_gym.linear._delta_rule.warpdrive.drivers.gdn import ForwardLaunch, gdn_forward
 
 
 def validate_available(q: torch.Tensor) -> None:
@@ -76,4 +76,4 @@ def run_forward(
         )
 
 
-__all__ = ["run_forward", "validate_available"]
+__all__ = ["ForwardLaunch", "run_forward", "validate_available"]

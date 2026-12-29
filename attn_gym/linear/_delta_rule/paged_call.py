@@ -14,14 +14,16 @@ its output's aliasing and autograd version.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 from torch._higher_order_ops.effects import _EffectType
 
 from attn_gym.linear._delta_rule.paged_state import (
     PagedState,
-    overlaps_any,
     validate_paged_output_alignment,
     validate_paged_output_storage,
+    validate_pool_aliasing,
     validate_state_pool,
 )
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoints_from_op_args, validate_state_checkpoints
@@ -77,20 +79,26 @@ def paged_output_rows(out: torch.Tensor, like: torch.Tensor, dtype: torch.dtype)
     return rows.as_strided(rows.shape, (batch * tokens * token_stride, *strides))
 
 
+class PagedChunkArgs(NamedTuple):
+    """The tensor arguments of a paged GDN or KDA call, in public argument order."""
+
+    q: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor
+    gate: torch.Tensor
+    beta: torch.Tensor
+    state_cache: torch.Tensor
+    state_indices: torch.Tensor
+    cu_seqlens: torch.Tensor | None
+    has_initial_state: torch.Tensor | None
+    state_checkpoints: StateCheckpoints | None
+    out: torch.Tensor | None
+
+
 def validate_paged_chunk_call(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    gate: torch.Tensor,
-    beta: torch.Tensor,
-    state_cache: torch.Tensor,
-    state_indices: torch.Tensor,
-    *,
-    cu_seqlens: torch.Tensor | None,
-    has_initial_state: torch.Tensor | None,
-    state_checkpoints: StateCheckpoints | None,
+    args: PagedChunkArgs,
     replay_state: ReplayState | None,
-    out: torch.Tensor | None,
+    *,
     warpdrive_operator: bool = False,
 ) -> ReplayState | None:
     """Validate the state, checkpoints, replay state and caller-owned ``out`` of a paged chunk call
@@ -98,6 +106,7 @@ def validate_paged_chunk_call(
     The replay pack checks the replay buffers and routes before the plan kernel reads them.
     Without replay, the registered warpdrive operator checks the state and checkpoints itself.
     Check the caller's output here, before any forward can change the pool."""
+    q, k, v, gate, beta, state_cache, state_indices, cu_seqlens, has_initial_state, state_checkpoints, out = args
     if warpdrive_operator:
         # The operator receives the checkpoints flattened, so their container is checked here.
         if state_checkpoints is not None and (
@@ -193,12 +202,12 @@ def validate_paged_operator_call(
         commit_boundary=commit_boundary,
     )
     validate_paged_output_alignment(rows)
-    if overlaps_any(state_cache, (q, k, value, gate, beta, cu_seqlens, *paged_state.routing)):
-        raise ValueError("the paged state pool must not alias read-only inputs")
+    validate_pool_aliasing(state_cache, (q, k, value, gate, beta, cu_seqlens, *paged_state.routing))
     return paged_state, rows
 
 
 __all__ = [
+    "PagedChunkArgs",
     "check_paged_operator_call",
     "paged_output_rows",
     "validate_paged_chunk_call",

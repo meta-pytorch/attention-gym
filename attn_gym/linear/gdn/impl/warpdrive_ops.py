@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+from types import ModuleType
 
 import torch
 from torch import Tensor
@@ -70,7 +71,7 @@ torch.library.define(
 
 
 @functools.cache
-def _forward_backend() -> object:
+def _forward_backend() -> ModuleType:
     """Lazily import the optional forward launcher."""
     try:
         return importlib.import_module("attn_gym.linear._delta_rule.warpdrive.launchers.gdn_forward")
@@ -87,9 +88,11 @@ def _backward_backend() -> object:
         raise ImportError("the warpdrive GDN backend requires CUDA and attn-gym[linear]") from error
 
 
-def validate_warpdrive_available(q: Tensor) -> None:
-    """Fail before caller-side setup when the optional backend cannot run."""
-    _forward_backend().validate_available(q)
+def validate_warpdrive_available(q: Tensor) -> ModuleType:
+    """Return the forward launcher after checking that it can run on this device."""
+    backend = _forward_backend()
+    backend.validate_available(q)
+    return backend
 
 
 def _state_shape(q: Tensor, value: Tensor, rows) -> tuple:
@@ -128,14 +131,14 @@ def _packed_fwd_cuda(
         output_final_state,
         device_plan,
     )
-    validate_warpdrive_available(q)
+    backend = validate_warpdrive_available(q)
     q, k, value = (normalize_tma_tensor(tensor) for tensor in (q, k, value))
     if initial_state is not None:
         initial_state = normalize_tma_tensor(initial_state)
     gate, beta = (normalize_scalar_rows(tensor) for tensor in (gate, beta))
     cu_seqlens = normalize_cu_seqlens(cu_seqlens)
     entry_states = q.new_empty(_state_shape(q, value, entry_rows), dtype=torch.float32)
-    output, final_state = _forward_backend().run_forward(
+    output, final_state = backend.run_forward(
         q,
         k,
         value,
@@ -180,7 +183,7 @@ def _packed_fwd_paged_cuda(
     check_packed_forward(
         "GDN", q, k, value, gate, beta, None, cu_seqlens, scale, False, batch_invariant, False, device_plan
     )
-    validate_warpdrive_available(q)
+    backend = validate_warpdrive_available(q)
     paged_state, out = validate_paged_operator_call(
         q,
         k,
@@ -200,7 +203,7 @@ def _packed_fwd_paged_cuda(
     q, k, value = (normalize_tma_tensor(tensor) for tensor in (q, k, value))
     gate, beta = (normalize_scalar_rows(tensor) for tensor in (gate, beta))
     cu_seqlens = normalize_cu_seqlens(cu_seqlens)
-    _forward_backend().run_forward(
+    backend.run_forward(
         q,
         k,
         value,

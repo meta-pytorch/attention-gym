@@ -15,9 +15,10 @@ INVALID_LAUNCH = r"cudaErrorInvalidValue|CUDA Error Code: 1\b"
 
 
 def record_work_counts(monkeypatch: pytest.MonkeyPatch, driver) -> list[torch.Tensor]:
-    """Record the work-item count each uncut or split table launch of a GDN or KDA ``driver``
-    module (``run_warmup_forward``/``run_warmup_backward``) leaves in its count cell, copied on the
-    launch stream right after the launch: the cell is part of the call's scratch."""
+    """Record work counts from the shared forward and the given driver's backward. Copy the count
+    on the launch stream right after the launch: the cell is part of the call's scratch."""
+    from attn_gym.linear._delta_rule.warpdrive.drivers import forward
+
     counts = []
 
     def recording(run):
@@ -34,16 +35,17 @@ def record_work_counts(monkeypatch: pytest.MonkeyPatch, driver) -> list[torch.Te
 
         return launch
 
-    for name in ("run_warmup_forward", "run_warmup_backward"):
-        monkeypatch.setattr(driver, name, recording(getattr(driver, name)))
+    monkeypatch.setattr(forward, "run_warmup_forward", recording(forward.run_warmup_forward))
+    monkeypatch.setattr(driver, "run_warmup_backward", recording(driver.run_warmup_backward))
     return counts
 
 
 def poison_chain_scratch(monkeypatch: pytest.MonkeyPatch, driver) -> list[tuple[str, set[str]]]:
-    """Fill every buffer a chain forward or backward of a GDN or KDA ``driver`` module must write before it reads
-    with 0xFF bytes (NaN, -1). Returns a record of each chain the driver sets up: its direction, and which piece states
-    the forward keeps for its backward, or the backward reads from its forward (these stay intact)."""
-    bind, allocate, chains = driver.chain_launch, driver.chain_buffers, []
+    """Poison scratch in the shared forward and the given driver's backward with 0xFF (NaN, -1).
+    Record each chain's direction and saved piece states. Leave backward inputs intact."""
+    from attn_gym.linear._delta_rule.warpdrive.drivers import forward as fwd
+
+    bind, allocate, chains = fwd.chain_launch, driver.chain_buffers, []
 
     def forward(compiled, table, scratch, *args, **kwargs):
         kept = {name: kwargs[name] for name in ("state_m", "state_x") if name in kwargs}
@@ -60,7 +62,7 @@ def poison_chain_scratch(monkeypatch: pytest.MonkeyPatch, driver) -> list[tuple[
         chains.append(("backward", saved))
         return buffers
 
-    monkeypatch.setattr(driver, "chain_launch", forward)
+    monkeypatch.setattr(fwd, "chain_launch", forward)
     monkeypatch.setattr(driver, "chain_buffers", backward)
     return chains
 

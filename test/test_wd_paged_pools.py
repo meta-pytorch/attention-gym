@@ -219,8 +219,9 @@ def test_bf16_pool_replays_changed_routes_without_copying(
     mask[1] = False
     storage, pool = strided_state_pool(6, 2, 128, 128, prefix=8, suffix=8, dtype=torch.bfloat16)
     original_storage = storage.clone()
-    driver = importlib.import_module(f"attn_gym.linear._delta_rule.warpdrive.drivers.{variant}")
-    run = driver.run_warmup_forward
+    from attn_gym.linear._delta_rule.warpdrive.drivers import forward
+
+    run = forward.run_warmup_forward
     signature = inspect.signature(run)
     launches = []
 
@@ -234,7 +235,7 @@ def test_bf16_pool_replays_changed_routes_without_copying(
             launches.append(state_in.data_ptr())
         return run(*args, **kwargs)
 
-    monkeypatch.setattr(driver, "run_warmup_forward", check_pool)
+    monkeypatch.setattr(forward, "run_warmup_forward", check_pool)
 
     def paged(state_pool: torch.Tensor) -> torch.Tensor:
         return _paged(variant, inputs, state_pool, routes, cu_seqlens, mask)

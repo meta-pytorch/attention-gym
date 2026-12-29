@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import importlib
 from collections.abc import Callable
+from types import ModuleType
 
 import torch
 
@@ -76,16 +77,11 @@ def _forward_backend():
         raise ImportError("the warpdrive KDA backend requires CUDA and attn-gym[linear]") from error
 
 
-def _backend(q: torch.Tensor):
-    """Import and preflight the optional backend before launching asynchronous work."""
+def validate_warpdrive_available(q: torch.Tensor) -> ModuleType:
+    """Return the forward launcher after checking that it can run on this device."""
     backend = _forward_backend()
     backend.validate_available(q)
     return backend
-
-
-def validate_warpdrive_available(q: torch.Tensor) -> None:
-    """Fail before caller-side setup when the optional backend cannot run."""
-    _backend(q)
 
 
 def _normalize_operands(q, k, value, gate, beta, cu_seqlens, *states):
@@ -178,7 +174,7 @@ def _packed_fwd_cuda(
         q, k, value, gate, beta, cu_seqlens, initial_state
     )
     entry_states = torch.empty(_entry_state_shape(q, value, entry_rows), dtype=torch.float32, device=q.device)
-    output, final_state = _backend(q).run_forward(
+    output, final_state = validate_warpdrive_available(q).run_forward(
         q,
         k,
         value,
@@ -249,7 +245,7 @@ def _packed_fwd_paged_cuda(
         commit_boundary=commit_boundary,
     )
     q, k, value, gate, beta, cu_seqlens = _normalize_operands(q, k, value, gate, beta, cu_seqlens)
-    _backend(q).run_forward(
+    validate_warpdrive_available(q).run_forward(
         q,
         k,
         value,

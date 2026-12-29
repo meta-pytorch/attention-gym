@@ -19,6 +19,7 @@ from attn_gym.linear.kda.api import (
     chunk_kda,
     copy_replay_tails,
     paged_chunk_kda,
+    paged_chunk_kda_plan,
     recurrent_kda,
     recurrent_kda_decode,
 )
@@ -65,6 +66,7 @@ __all__ = sorted(  # noqa: PLE0605 -- backend exports resolve lazily
         "mask_inactive_token_gradients",
         "mask_inactive_tokens",
         "paged_chunk_kda",
+        "paged_chunk_kda_plan",
         "recurrent_kda",
         "recurrent_kda_decode",
         *_BACKEND_EXPORTS,
