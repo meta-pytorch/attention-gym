@@ -133,7 +133,7 @@ def audited_tma_channels() -> dict[str, set[str]]:
         f"{_DELTA}.gdn_prefill.GdnPrefillGmem": {"kq", "v", "tinv"},  # also loads inverse tiles
         f"{_DELTA}.gdn_recompute.GdnRecompute": {"k", "v", "tinv"},
         f"{_DELTA}.gdn_summary.GdnSummary": {"k", "tinv", "v"},  # one tiled load of each per chunk
-        f"{_DELTA}.gdn_tinv.GdnTinv": {"k"},  # two interleaved K tiles per pair, including ragged members
+        f"{_DELTA}.gdn_tinv.GdnTinv": {"k"},  # one interleaved K tile per member of the pair, including TMA zero fill
         f"{_DELTA}.kda_bprop.KdaBprop": {"raw", "do", "state"},
         f"{_DELTA}.kda_bprop_summary.KdaBpropSummary": {"raw", "dout"},  # Q/K/gate share raw; dO has its own stage
         f"{_DELTA}.kda_prefill.KdaPrefill": {"input_tiles"},
@@ -142,6 +142,11 @@ def audited_tma_channels() -> dict[str, set[str]]:
         f"{_DELTA}.kda_prep_prefill.KdaPrepPrefill": {"raw", "rec"},
         f"{_DELTA}.kda_recompute.KdaRecompute": {"raw"},
         f"{_DELTA}.kda_summary.KdaSummary": {"raw"},  # K, gate, and optional V share one stage
+        # Stages that load only what their item needs: ``produce(bytes=)`` with a runtime count.
+        "attn_gym.sparse.indexer.impl.paged_score_warpdrive.PagedWarpdriveScore": {"k"},
+        "attn_gym.sparse.indexer.impl.paged_score_mxfp8.PagedMXFP8Score": {"k"},
+        "attn_gym.warpdrive.examples.grouped_gemm.GroupedGemm": {"ab"},
+        "attn_gym.warpdrive.examples.persistent_gemm.PersistentGemm": {"ab"},
     }
 
 
