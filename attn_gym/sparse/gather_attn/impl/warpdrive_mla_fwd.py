@@ -222,7 +222,9 @@ class SparseMlaFwdKernel(WarpSpecialized):
         self.v = Ring(4, Warps, Umma, buffer={"V": v, "Vt": vt}, commit_fence=())
         self.qv = Ring(2, Tma(64 * 256 * 2), Umma, buffer=qv)
         self.bitmask = Ring(2, Threads, Threads, buffer=mask)
-        self.s = Ring(2, Umma, Threads, release_fence="tmem_load")
+        # The two S slots let QK run one block ahead. Before either slot wraps, _values
+        # waits for both CTAs to publish that block's P, including the last P of an item.
+        self.s = Ring(2, Umma, Threads, empty=False, release_fence="tmem_load")
         self.p_ready = Ring(1, Threads, Umma, buffer=prob)
         self.o = Slots(2, Umma, Threads, release_fence=("tmem_load", "tmem_store"))
         self.stats = Ring(2, Threads, Threads, buffer=scale)
@@ -753,6 +755,7 @@ class SparseMlaFwdKernel(WarpSpecialized):
                     n=64,
                     nheads=self.nheads,
                     store_p=self.store_p,
+                    releases=s,
                 )
                 running_sum = _accumulate_row_sum(r, running_sum * acc_scale, 64)
                 # Neither warp may overwrite its half of scratch before the other warp has read it.
@@ -895,6 +898,7 @@ def _exp_and_store_p(
     n: cutlass.Constexpr[int],
     nheads: cutlass.Constexpr[int],
     store_p: cutlass.Constexpr[bool],
+    releases: Consumer | None = None,
     skip_fence: cutlass.Constexpr[str | None] = None,
     reason: cutlass.Constexpr[str | None] = None,
 ) -> Producer:
@@ -902,9 +906,10 @@ def _exp_and_store_p(
     _center_scale_exp2(r, safe_max, scale_log2, n)
     rP = cute.make_rmem_tensor_like(r, BFloat16)
     rP.store(r.load().to(BFloat16))
-    with p_ready.produce(skip_fence=skip_fence, reason=reason) as ph:
-        ph.access(write=True)
-        cute.copy(st, st.retile(rP), tP[None, None, None, 0])
+    ph = p_ready.acquire(skip_fence=skip_fence, reason=reason)
+    ph.access(write=True)
+    cute.copy(st, st.retile(rP), tP[None, None, None, 0])
+    ph.commit(releases=releases)
     if const_expr(store_p):  # noqa: SIM102 (static, then dynamic)
         if head < nheads:
             gP = cute.local_tile(p.saved_p[batch, token, head, None], (n,), (2 * block + half,))

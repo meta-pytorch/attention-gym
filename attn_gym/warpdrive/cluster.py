@@ -309,7 +309,7 @@ class Scope:
 
     ``pair``: the channel crosses CTAs; False when it is CTA-local.
     ``full_ctas``: the CTAs with a consumer, which wait on full barriers. ``empty_ctas``: the CTAs
-    with a producer. Both are empty for a local channel.
+    with a producer waiting on EMPTY (none for a one-way channel). Both are empty for a local channel.
     ``full_counts``/``empty_counts``: arrival counts per CTA rank, per slot.
     ``tx``: bytes a TMA-like producer arms on each full barrier, unless ``acquire(bytes=)`` says fewer. The barrier completes once the
     copies of ``tx_ctas`` CTAs land (2 in an MMA pair, where the leader arms for both CTAs).
@@ -319,7 +319,7 @@ class Scope:
     when every signalling CTA uses the same mask, else ``{rank: mask}``.
     ``tail``: producers drain the empty barriers before exit. A consumer in another CTA signals
     them asynchronously (``tcgen05.commit`` multicast), and a CTA must not exit with such
-    arrivals in flight. With ``exit_release = False`` the kernel sets it on every cross-CTA channel.
+    arrivals in flight. With ``exit_release = False`` the kernel sets it on every two-way cross-CTA channel.
     """
 
     pair: bool
@@ -342,7 +342,8 @@ class Scope:
         def ctas(cs):
             return "+".join(f"rank {c}" for c in cs)
 
-        return f"cross-CTA: full in {ctas(self.full_ctas)}, empty in {ctas(self.empty_ctas)}"
+        empty = f"empty in {ctas(self.empty_ctas)}" if self.empty_ctas else "one-way"
+        return f"cross-CTA: full in {ctas(self.full_ctas)}, {empty}"
 
 
 def _masks(targets: dict) -> int | dict:
@@ -378,16 +379,16 @@ def derive_scope(chan, cluster) -> Scope:
                     )
         return tuple(sorted(ctas))
 
-    full_ctas, empty_ctas = participants("consumer"), participants("producer")
+    full_ctas, producers = participants("consumer"), participants("producer")
     # A barrier can reach a peer without the data reaching it. Even a leader-local
     # barrier can guard an MMA reading both CTAs. The scheduler uses explicit st.async.
     if cluster.size > 1 and chan.buffers and not internal and chan.external != "producer":
         reads = set(full_ctas)
         if Umma in chan.mechanisms("consumer"):
             reads.update(c for rank in full_ctas for c in cluster.group(rank))
-        writes = set(empty_ctas)
+        writes = set(producers)
         if tma is not None:
-            writes = {c for rank in empty_ctas for c in cluster.reach(rank, tma.multicast)}
+            writes = {c for rank in producers for c in cluster.reach(rank, tma.multicast)}
         if missing := reads - writes:
             raise ProtocolError(
                 f"channel {chan.name}: consumers would read unwritten CTA-local SMEM in CTAs {sorted(missing)}; "
@@ -465,8 +466,15 @@ def derive_scope(chan, cluster) -> Scope:
             empty_targets=dict(self_targets) if chan.empty else {},
         )
 
-    if not chan.empty:
-        raise ProtocolError(f"channel {chan.name} crosses CTAs; empty=False requires CTA-local handoffs")
+    # The only remote signal on a one-way channel is the leader's commit. Each target's
+    # own FULL wait drains it, including on the final trip.
+    if not chan.empty and (
+        not cluster.pair or chan.producer is not Umma or chan.consumer not in THREAD_SIDES or chan.override
+    ):
+        raise ProtocolError(
+            f"channel {chan.name} crosses CTAs; empty=False requires Umma -> Threads/Warps "
+            "within an MMA pair with no overrides"
+        )
 
     if chan.per_role:
         raise ProtocolError(
@@ -491,12 +499,12 @@ def derive_scope(chan, cluster) -> Scope:
         unit = {r: tuple(ranks) for r in ranks}
     tx, tx_ctas = None, 1
     if tma is not None and not internal:
-        full_targets, empty_targets, tx_ctas = _tma_targets(chan, cluster, full_ctas, empty_ctas, unit)
+        full_targets, empty_targets, tx_ctas = _tma_targets(chan, cluster, full_ctas, producers, unit)
         tx = tma.tx_bytes * tx_ctas
     else:
-        full_targets = {p: tuple(c for c in full_ctas if c in unit[p]) for p in empty_ctas}
+        full_targets = {p: tuple(c for c in full_ctas if c in unit[p]) for p in producers}
         # A consumer releases every producing CTA whose signals reach the CTAs it reads.
-        empty_targets = {c: tuple(p for p in empty_ctas if p in unit[c]) for c in full_ctas}
+        empty_targets = {c: tuple(p for p in producers if p in unit[c]) for c in full_ctas} if chan.empty else {}
         if tma is not None:  # the internal work ring: unscaled work-item bytes
             tx = tma.tx_bytes
 
@@ -506,9 +514,9 @@ def derive_scope(chan, cluster) -> Scope:
     return Scope(
         True,
         full_ctas,
-        empty_ctas,
+        producers if chan.empty else (),
         counts(chan.producer, chan.producers, full_targets),
-        counts(chan.consumer, chan.consumers, empty_targets),
+        counts(chan.consumer, chan.consumers, empty_targets) if chan.empty else {c: [] for c in ranks},
         tx,
         tail=tail,
         full_mask=_masks(full_targets),

@@ -953,6 +953,21 @@ def test_publishes_a_stage_only_after_its_copies_land(tmp_path, rope):
         assert {f.rule for f in weaker} == {"cp-async"}
 
 
+def test_pair_requires_score_load_completion_before_p_ready():
+    """Each softmax group must finish its own score loads before publishing P."""
+    from attn_gym.testing.warpdrive import raises_protocol
+    from attn_gym.warpdrive import Ring, Threads, Umma
+
+    class UnfencedScores(SparseMlaFwdKernel):
+        def __init__(self):
+            super().__init__(128, False, False, False, False, False, None)
+            self.s = Ring(2, Umma, Threads, empty=False)
+
+    raises_protocol(
+        "p_ready.commit.*releases=s.*tmem_load", lambda: compile_sparse_mla_fwd.__wrapped__(UnfencedScores())
+    )
+
+
 def test_ldred_rowmax_matches_software_and_emits_hw_load(tmp_path):
     """SM103 hardware LdRed row-max matches SM100 software max across full, partial-negative, and empty masks."""
     from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope, detect_compile_target
@@ -967,8 +982,10 @@ def test_ldred_rowmax_matches_software_and_emits_hw_load(tmp_path):
             compile_sparse_mla_fwd.__wrapped__(op)
         ptx = read_ptx(next(out.glob("*.ptx")))
         assert ptx.count("tcgen05.ld.red") == expected_count
-        # S EMPTY frees TMEM for QK, not the previous iteration's SMEM stats.
-        findings = check_cluster_arrivals(ptx, count_only_offsets={op.barrier_offset("s", "empty")})
+        assert op.checks().liveness == "unverified"
+        with pytest.raises(ValueError, match="no EMPTY barrier"):
+            op.barrier_offset("s", "empty")
+        findings = check_cluster_arrivals(ptx)
         assert not findings, "\n".join(f.describe() for f in findings)
 
     op_bad = SparseMlaFwdKernel.get_or_build(64, False, False, False, False, False, None, use_ldred_rowmax=True)
