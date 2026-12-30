@@ -178,7 +178,7 @@ def _descriptor_type(space: cute.AddressSpace):
 
 
 @cutlass.dsl_user_op
-def _shared_descriptor(atom: cute.CopyAtom, *, loc=None, ip=None) -> cutlass.Int64:
+def tma_descriptor_addr(atom: cute.CopyAtom, *, loc=None, ip=None) -> cutlass.Int64:
     """The generic address of ``atom``'s shared descriptor (a kernel parameter). Takes the atom, not
     its ``RaggedTma``: CuTeDSL 4.7's ``dsl_user_op`` turns a ``NamedTuple`` argument into a plain tuple."""
     exec_atom = _cute_nvgpu_ir.atom_make_exec_tma(atom._trait.value, loc=loc, ip=ip)
@@ -274,7 +274,7 @@ def segment_descriptors(rts: tuple, segment_end, key, moves_rows=True) -> tuple:
     edge = rts[0].edge
     if cutlass.const_expr(any(rt.edge != edge for rt in rts)):
         raise ValueError(f"segment_descriptors needs ragged TMAs of one edge: {rts}")
-    addrs = tuple(_shared_descriptor(rt.atom) for rt in rts)
+    addrs = tuple(tma_descriptor_addr(rt.atom) for rt in rts)
     if moves_rows and segment_end < edge:
         addrs = _write_descriptors(rts, segment_end, key)
     return tuple(descriptor_at(addr) for addr in addrs)
