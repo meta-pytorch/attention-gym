@@ -18,6 +18,7 @@ from attn_gym.linear._delta_rule.warpdrive import (
     gdn_recompute,
     gdn_summary,
     gdn_tinv,
+    umma,
     work_tables,
 )
 
@@ -26,6 +27,14 @@ needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 
 def reached_compiler(*args, **kwargs):
     raise RuntimeError("reached the compiler")
+
+
+@pytest.mark.parametrize(("arch", "compact"), [("sm_100a", False), ("sm_103a", False), ("sm_107a", True)])
+def test_compact_bprop_targets_only_long_rubin_loops(compile_for, arch, compact):
+    compile_for(arch)
+    assert umma.compact_bprop(128, 128) is compact
+    for rows, width in ((64, 64), (64, 128), (128, 64), (128, 16)):
+        assert not umma.compact_bprop(rows, width)
 
 
 def test_dtype_names_are_exact():

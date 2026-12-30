@@ -21,7 +21,7 @@ import cutlass
 from cutlass import Int32, Int64, cute
 from cutlass._mlir.dialects import llvm, nvvm
 
-from attn_gym.warpdrive.compat import inline_ptx
+from attn_gym.warpdrive.compat import inline_ptx, target_arch
 
 from .ptx import elect_sync
 
@@ -85,12 +85,25 @@ def desc_opaque(value):
     return inline_ptx("mov.b64 $0, $1;", write_only_types=[Int64], read_only_args=[value])
 
 
+def _box_offset(k, intra: int, per_box: int, box: int):
+    """Descriptor advance (16-byte units) of K step ``k``: ``intra`` bytes per step inside
+    a swizzle box of ``per_box`` steps, ``box`` bytes per box. Only K-major operands cross
+    boxes, whose 32/64/128-byte rows hold a power of two steps."""
+    assert intra % 16 == 0 and box % 16 == 0
+    if box == intra * per_box:
+        return k * (intra >> 4)
+    assert per_box > 0 and per_box & (per_box - 1) == 0
+    offset = (k & (per_box - 1)) * (intra >> 4)
+    return offset + (k >> (per_box.bit_length() - 1)) * (box >> 4)
+
+
 @dataclass(frozen=True)
 class MmaDesc:
     """Static geometry of one tcgen05 MMA and its per-K-step operand advance.
 
     ``atranspose``/``btranspose`` select MN-major operands; ``k_subtile`` is the K extent of one
-    swizzle box (the whole K for MN-major operands). Byte strides are in bytes."""
+    swizzle box (the whole K for MN-major operands). Strides are in bytes; descriptor offsets
+    are in 16-byte units for both static and dynamic K steps."""
 
     M: int
     N: int
@@ -173,6 +186,12 @@ class MmaDesc:
             return self.K // self.tile_k_hw
         return (self.swz_b_bytes // self.bpe_b) // self.tile_k_hw
 
+    def smem_offset_A(self, k):
+        return _box_offset(k, self.smem_advance_A_intra, self.sps_A, self.smem_subtile_A)
+
+    def smem_offset_B(self, k):
+        return _box_offset(k, self.smem_advance_B_intra, self.sps_B, self.smem_subtile_B)
+
     @property
     def tmem_advance_A(self) -> int:
         """TMEM columns per K step of a 16-bit TMEM A operand (two values per column)."""
@@ -239,8 +258,8 @@ def mma_ss(
     k_count = desc.num_k_steps if cutlass.const_expr(k_count is None) else k_count
     for kk in cutlass.range_constexpr(k_count):
         k = k_start + kk
-        inc_a = (desc.smem_advance_A_intra * (k % desc.sps_A) + desc.smem_subtile_A * (k // desc.sps_A)) >> 4
-        inc_b = (desc.smem_advance_B_intra * (k % desc.sps_B) + desc.smem_subtile_B * (k // desc.sps_B)) >> 4
+        inc_a = desc.smem_offset_A(k)
+        inc_b = desc.smem_offset_B(k)
         acc = accumulate if cutlass.const_expr(kk == 0) else cutlass.Boolean(True)
         if elect_sync():
             _mma_ss_ptx(tmem_d, desc_a_base + inc_a, desc_b_base + inc_b, desc.idesc, acc)
@@ -260,7 +279,7 @@ def mma_ts(desc: cutlass.Constexpr, tmem_a, desc_b_base, tmem_d, accumulate):
     stepping the B descriptor across its swizzle boxes. ``accumulate`` applies to the first
     step; later steps always accumulate."""
     for k in cutlass.range_constexpr(desc.num_k_steps):
-        inc_b = (desc.smem_advance_B_intra * (k % desc.sps_B) + desc.smem_subtile_B * (k // desc.sps_B)) >> 4
+        inc_b = desc.smem_offset_B(k)
         acc = accumulate if cutlass.const_expr(k == 0) else cutlass.Boolean(True)
         if elect_sync():
             _mma_ts_ptx(tmem_d, tmem_a + k * desc.tmem_advance_A, desc_b_base + inc_b, desc.idesc, acc)
@@ -298,45 +317,64 @@ def mma_ts_op(
         )
 
 
+def compact_bprop(rows: int, width: int) -> bool:
+    """Roll the 128 × 128 state loops on Rubin, not the short chunk products.
+
+    On SM107 with CuTeDSL 4.8, nearly half the warp samples in both backward kernels
+    had no instruction ready (BF16, 1 × 2048 × 208 heads, 36c56c4b). KDA's state
+    products span one head dimension in M and reduce over the other in K. Keep
+    rectangular states unrolled until measured separately.
+    """
+    return rows == width == 128 and target_arch() == "sm_107"
+
+
+@cute.jit
+def _mma_ss_op_step(desc: cutlass.Constexpr, desc_a, desc_b, tmem_d, acc, issue):
+    if issue:
+        nvvm.tcgen05_mma(
+            nvvm.Tcgen05MMAKind.F16,
+            nvvm.CTAGroupKind.CTA_1,
+            _tmem_ptr(tmem_d),
+            Int64(desc_a).ir_value(),
+            Int64(desc_b).ir_value(),
+            Int32(desc.idesc).ir_value(),
+            cutlass.Boolean(acc).ir_value(),
+        )
+
+
 @cute.jit
 def mma_ss_op(desc: cutlass.Constexpr, desc_a_base, desc_b_base, tmem_d, accumulate, issue):
     """``mma_ss`` (every K step) issued through the NVVM ``tcgen05.mma`` op, the upstream
     wrapper's lowering, from the lanes where ``issue`` holds (an ``elect_sync()`` taken once at
-    role entry): a constant ``accumulate`` and the always-accumulating later steps fold into the
-    instruction's predicate instead of a per-MMA ``setp``."""
+    role entry). In the unrolled loop, constant accumulation flags fold into the instruction's
+    predicate. The rolled loop computes the flag from the K step instead."""
+    if cutlass.const_expr(compact_bprop(desc.M, desc.K)):
+        for k in cutlass.range(desc.num_k_steps, unroll=1):
+            inc_a = desc.smem_offset_A(k)
+            inc_b = desc.smem_offset_B(k)
+            acc = cutlass.Boolean(accumulate) or k > 0
+            _mma_ss_op_step(desc, desc_a_base + Int64(inc_a), desc_b_base + Int64(inc_b), tmem_d, acc, issue)
+        return
     for k in cutlass.range_constexpr(desc.num_k_steps):
-        inc_a = (desc.smem_advance_A_intra * (k % desc.sps_A) + desc.smem_subtile_A * (k // desc.sps_A)) >> 4
-        inc_b = (desc.smem_advance_B_intra * (k % desc.sps_B) + desc.smem_subtile_B * (k // desc.sps_B)) >> 4
+        inc_a = desc.smem_offset_A(k)
+        inc_b = desc.smem_offset_B(k)
         acc = accumulate if cutlass.const_expr(k == 0) else cutlass.Boolean(True)
-        if issue:
-            nvvm.tcgen05_mma(
-                nvvm.Tcgen05MMAKind.F16,
-                nvvm.CTAGroupKind.CTA_1,
-                _tmem_ptr(tmem_d),
-                Int64(desc_a_base + inc_a).ir_value(),
-                Int64(desc_b_base + inc_b).ir_value(),
-                Int32(desc.idesc).ir_value(),
-                cutlass.Boolean(acc).ir_value(),
-            )
+        _mma_ss_op_step(desc, desc_a_base + inc_a, desc_b_base + inc_b, tmem_d, acc, issue)
 
 
 @cute.jit
 def mma_ts_all_op(desc: cutlass.Constexpr, tmem_a, desc_b_base, tmem_d, accumulate, issue):
     """Every K step of a TMEM x SMEM MMA through ``mma_ts_op``, stepping the B descriptor
-    across its swizzle boxes (the upstream ``num_subtiles_B x sps_B`` loop). ``accumulate``
-    applies to the first step; later steps always accumulate."""
-    for kk in cutlass.range_constexpr(desc.num_k_steps):
-        box = kk // desc.sps_B
-        acc = accumulate if cutlass.const_expr(kk == 0) else cutlass.Boolean(True)
-        mma_ts_op(
-            desc,
-            tmem_a + box * desc.sps_B * desc.tmem_advance_A,
-            desc_b_base + box * (desc.smem_subtile_B >> 4),
-            tmem_d,
-            kk - box * desc.sps_B,
-            acc,
-            issue,
-        )
+    across its swizzle boxes. Only the first step uses the caller's accumulation flag."""
+    if cutlass.const_expr(compact_bprop(desc.M, desc.K)):
+        for k in cutlass.range(desc.num_k_steps, unroll=1):
+            inc_b = desc.smem_offset_B(k)
+            acc = cutlass.Boolean(accumulate) or k > 0
+            mma_ts_op(desc, tmem_a + k * desc.tmem_advance_A, desc_b_base + Int64(inc_b), tmem_d, 0, acc, issue)
+        return
+    for k in cutlass.range_constexpr(desc.num_k_steps):
+        acc = accumulate if cutlass.const_expr(k == 0) else cutlass.Boolean(True)
+        mma_ts_op(desc, tmem_a + k * desc.tmem_advance_A, desc_b_base + desc.smem_offset_B(k), tmem_d, 0, acc, issue)
 
 
 @cute.jit
