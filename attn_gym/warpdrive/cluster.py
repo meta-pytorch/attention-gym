@@ -353,8 +353,6 @@ def _masks(targets: dict) -> int | dict:
 
 def derive_scope(chan, cluster) -> Scope:
     """Derive ``chan``'s scope from the placement of its bound role instances."""
-    if not chan.empty and cluster.size != 1:
-        raise ProtocolError(f"channel {chan.name}: empty=False requires a single CTA")
     internal = chan.internal
     from attn_gym.warpdrive.channels import THREAD_SIDES, CpAsync, Tma, Umma, arrivals
 
@@ -412,6 +410,11 @@ def derive_scope(chan, cluster) -> Scope:
         return out
 
     if chan.local_only or (same and not crosses):
+        if not chan.empty and cluster.size > 1 and "full_mask" in (chan.override or {}):
+            raise ProtocolError(
+                f"channel {chan.name}: empty=False takes no full_mask override in a cluster; "
+                "a commit could reach a CTA where nothing waits"
+            )
         self_targets = {c: (c,) for c in ranks}
         tx = tma.tx_bytes if tma is not None else None
         if chan.local_only:
@@ -435,7 +438,7 @@ def derive_scope(chan, cluster) -> Scope:
             full = chan.slot_counts("producer")
             empty = chan.slot_counts("consumer")
             full_map = {c: full for c in ranks}
-            empty_map = {c: empty if chan.empty else [] for c in ranks}
+            empty_map = {c: empty for c in ranks}
 
         def local_mask(side, signalers):
             commits = [ri for ri, _ in signalers if chan.mechanism(side, ri.role) is Umma]
@@ -448,7 +451,7 @@ def derive_scope(chan, cluster) -> Scope:
             (),
             (),
             full_map,
-            empty_map,
+            empty_map if chan.empty else {c: [] for c in ranks},
             tx,
             # No producer tail: on Blackwell and Rubin a CTA does not finish exiting while its
             # own tcgen05.commit arrivals are pending. NVIDIA's CuTeDSL team describes this as
@@ -461,6 +464,9 @@ def derive_scope(chan, cluster) -> Scope:
             full_targets=self_targets,
             empty_targets=dict(self_targets) if chan.empty else {},
         )
+
+    if not chan.empty:
+        raise ProtocolError(f"channel {chan.name} crosses CTAs; empty=False requires CTA-local handoffs")
 
     if chan.per_role:
         raise ProtocolError(

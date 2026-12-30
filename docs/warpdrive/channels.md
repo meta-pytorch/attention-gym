@@ -216,9 +216,14 @@ the next **write**, every overlapping read must have completed and the writer mu
 observed its completion. Check both across branches, loop iterations and work items.
 [Verified liveness](guarantees.md#liveness) is not a proof of storage safety.
 
-`Ring` and `Slots` support `empty=False` in a single CTA with mbarriers. The restriction
-includes CTA-local channels in a cluster. Cross-CTA handoffs need a separate way to ensure
-remote accesses and arrivals finish before a peer exits; there is no EMPTY tail to wait on.
+`Ring` and `Slots` support `empty=False` on [CTA-local](clusters.md#which-channels-cross-ctas)
+mbarriers, including inside a cluster. In a cluster, both sides must run in the same CTAs and
+you cannot override `full_mask`: every commit must reach only its own CTA. Remote arrivals
+must land before the peer exits, and a one-way channel has no EMPTY tail to drain them.
+
+Cluster liveness is `unverified`: the layer does not check phase laps. `releases=` still checks
+this role's reads, not the route back to the writer or its [memory scope](clusters.md#memory-scope).
+
 Use `Threads`, `Warps` or `Umma`, or an [external producer](dropping-down.md) with explicit
 FULL counts.
 Consumer waits and probes still work. Close every handle, even a notification that carries

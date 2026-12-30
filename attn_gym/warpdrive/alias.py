@@ -1591,13 +1591,15 @@ def check(view: AccessView) -> AliasReport:
             if warp_pairs := _conflicts(a, b):
                 res.pairs += 1
                 res.record(_order(a, b, warp_pairs, get_graph, raw_epochs))
+    if kernel.cluster.size > 1:
+        # Keep one-way hazards, but never certify a path that may cross CTAs.
+        for kind, names in pairs:
+            results.setdefault((kind, names), AliasResult(names, kind))
+        for res in results.values():
+            res.unverified.append(f"Paths between CTAs in {type(kernel.cluster).__name__} kernels are not modeled")
+        return AliasReport(list(results.values()), unbound)
     for kind, (x, y) in pairs:
         res = results.setdefault((kind, (x, y)), AliasResult((x, y), kind))
-        if kernel.cluster.size > 1:
-            res.unverified.append(
-                f"{type(kernel.cluster).__name__} kernels are not modeled: the diagnostic covers single-CTA kernels"
-            )
-            continue
         # The overlap's sides: two names, or one buffer through each channel binding it.
         if x == y:
             sides = [(x, c) for c in dict.fromkeys(kernel._ws_results.smem[x].channels)]
