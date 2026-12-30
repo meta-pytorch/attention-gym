@@ -85,15 +85,20 @@ def merge_attention(
         lse: Log-sum-exp as returned by public ``flex_attention`` with
             ``return_aux=AuxRequest(lse=True)``.
         other_lse: Log-sum-exp in the same domain as ``lse``.
+
+    A row whose LSE is ``-inf`` in both inputs (no visible key in either set) returns zero
+    output and ``-inf`` LSE, as ``flex_attention`` does for a fully masked row.
     """
     lse = lse.unsqueeze(-1)
     other_lse = other_lse.unsqueeze(-1)
     max_lse = torch.maximum(lse, other_lse)
+    # Shift rows masked in both inputs by zero instead of -inf, which would give -inf - -inf = NaN.
+    max_lse = max_lse.masked_fill(torch.isneginf(max_lse), 0)
     exp_lse = torch.exp(lse - max_lse)
     exp_other_lse = torch.exp(other_lse - max_lse)
     denom = exp_lse + exp_other_lse
     return (
-        (out * exp_lse + other_out * exp_other_lse) / denom,
+        (out * exp_lse + other_out * exp_other_lse) / denom.masked_fill(denom == 0, 1),
         (max_lse + torch.log(denom)).squeeze(-1),
     )
 

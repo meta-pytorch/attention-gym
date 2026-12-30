@@ -52,3 +52,33 @@ def test_flex_attention_aux_lse_matches_natural_logsumexp_cuda():
 
     assert out.is_cuda
     torch.testing.assert_close(aux.lse.float(), expected_lse, atol=1e-5, rtol=1e-5)
+
+
+def test_merge_attention_keeps_rows_masked_in_both_inputs_empty():
+    # flex_attention returns zero output and -inf LSE for a fully masked row. A row masked in
+    # both inputs must stay that way after the merge, as attention over the concatenated KV does.
+    torch.manual_seed(0)
+    q = torch.randn(1, 2, 4, 8)
+    k_prefix, v_prefix = torch.randn(1, 2, 3, 8), torch.randn(1, 2, 3, 8)
+    k_response, v_response = torch.randn(1, 2, 5, 8), torch.randn(1, 2, 5, 8)
+    prefix_out, prefix_lse = _attention_with_lse(q, k_prefix, v_prefix)
+    response_out, response_lse = _attention_with_lse(q, k_response, v_response)
+    # Row 1 is masked only in the prefix, row 3 in both inputs.
+    prefix_out[:, :, 1:4:2] = 0
+    prefix_lse[:, :, 1:4:2] = float("-inf")
+    response_out[:, :, 3] = 0
+    response_lse[:, :, 3] = float("-inf")
+
+    merged_out, merged_lse = merge_attention(prefix_out, prefix_lse, response_out, response_lse)
+
+    torch.testing.assert_close(merged_out[:, :, 3], torch.zeros_like(merged_out[:, :, 3]))
+    assert torch.isneginf(merged_lse[:, :, 3]).all()
+    torch.testing.assert_close(merged_out[:, :, 1], response_out[:, :, 1])
+    torch.testing.assert_close(merged_lse[:, :, 1], response_lse[:, :, 1])
+    expected_out, expected_lse = _attention_with_lse(
+        q[:, :, ::2],
+        torch.cat([k_prefix, k_response], dim=-2),
+        torch.cat([v_prefix, v_response], dim=-2),
+    )
+    torch.testing.assert_close(merged_out[:, :, ::2], expected_out)
+    torch.testing.assert_close(merged_lse[:, :, ::2], expected_lse)
