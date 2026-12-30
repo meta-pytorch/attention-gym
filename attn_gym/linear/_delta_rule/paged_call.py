@@ -14,9 +14,13 @@ its output's aliasing and autograd version.
 
 from __future__ import annotations
 
+from numbers import Real
+
 import torch
 from torch._higher_order_ops.effects import _EffectType
 
+from attn_gym.linear._delta_rule.gate import RawInputs
+from attn_gym.linear._delta_rule.gate import gate_transform as apply_gate_transform
 from attn_gym.linear._delta_rule.paged_state import (
     PagedState,
     overlaps_any,
@@ -26,7 +30,7 @@ from attn_gym.linear._delta_rule.paged_state import (
 )
 from attn_gym.linear._delta_rule.state_checkpoints import state_checkpoints_from_op_args, validate_state_checkpoints
 from attn_gym.linear._delta_rule.validation import validate_paged_state
-from attn_gym.linear.types import ReplayState, StateCheckpoints
+from attn_gym.linear.types import GateTransform, ReplayState, StateCheckpoints
 
 torch.library.define("attn_gym::validate_paged_output", "(Tensor out, Tensor?[] operands) -> ()")
 torch.library.impl("attn_gym::validate_paged_output", ("CPU", "CUDA"), validate_paged_output_storage)
@@ -37,11 +41,27 @@ def _validate_paged_output_fake(out: torch.Tensor, operands: list[torch.Tensor |
     return None
 
 
+def _validate_paged_pool_aliases(pool: torch.Tensor, operands: list[torch.Tensor | None]) -> None:
+    if overlaps_any(pool, operands):
+        raise ValueError("the paged state pool must not alias read-only inputs")
+
+
+torch.library.define("attn_gym::validate_paged_pool_aliases", "(Tensor pool, Tensor?[] operands) -> ()")
+torch.library.impl("attn_gym::validate_paged_pool_aliases", ("CPU", "CUDA"), _validate_paged_pool_aliases)
+
+
+@torch.library.register_fake("attn_gym::validate_paged_pool_aliases")
+def _validate_paged_pool_aliases_fake(pool: torch.Tensor, operands: list[torch.Tensor | None]) -> None:
+    return None
+
+
 _validate_paged_output_op = torch.ops.attn_gym.validate_paged_output.default
+_validate_paged_pool_aliases_op = torch.ops.attn_gym.validate_paged_pool_aliases.default
 # Compiled graphs drop an operator without outputs or mutations; an ordered effect keeps the check,
 # and unlike a declared mutation it hands the check the real tensors rather than functionalized
 # copies. It reads every operand, so it runs before any operator that writes one.
 torch.library._register_effectful_op(_validate_paged_output_op, _EffectType.ORDERED)
+torch.library._register_effectful_op(_validate_paged_pool_aliases_op, _EffectType.ORDERED)
 
 
 def paged_output_rows(out: torch.Tensor, like: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -92,12 +112,18 @@ def validate_paged_chunk_call(
     replay_state: ReplayState | None,
     out: torch.Tensor | None,
     warpdrive_operator: bool = False,
+    raw_inputs: RawInputs | None = None,
 ) -> ReplayState | None:
     """Validate the state, checkpoints, replay state and caller-owned ``out`` of a paged chunk call
     (operands already validated) and return the replay state as a ``ReplayState``.
     The replay pack checks the replay buffers and routes before the plan kernel reads them.
     Without replay, the registered warpdrive operator checks the state and checkpoints itself.
     Check the caller's output here, before any forward can change the pool."""
+    if raw_inputs is not None:
+        if not warpdrive_operator:
+            raise ValueError("internal raw_inputs path requires the warpdrive backend without replay_state")
+        if torch.compiler.is_compiling():
+            _validate_paged_pool_aliases_op(state_cache, [q, k, v, gate, beta, *raw_inputs[:2]])
     if warpdrive_operator:
         # The operator receives the checkpoints flattened, so their container is checked here.
         if state_checkpoints is not None and (
@@ -120,9 +146,61 @@ def validate_paged_chunk_call(
         )
     if out is not None:
         rows = paged_output_rows(out, v, q.dtype)
-        operands = [q, k, v, gate, beta, cu_seqlens, *paged_state.operands, *(replay_state or ())]
+        extra = (*(raw_inputs or ())[:2], *(replay_state or ()))
+        operands = [q, k, v, gate, beta, cu_seqlens, *paged_state.operands, *extra]
         _validate_paged_output_op(rows, operands)
     return replay_state
+
+
+def validate_raw_prefill_params(
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    *,
+    kind: GateTransform,
+    lower_bound: float | None,
+) -> RawInputs:
+    """Validate raw-prefill gate parameter Python types and build the internal ``RawInputs`` tuple."""
+    if not isinstance(A_log, torch.Tensor) or not isinstance(dt_bias, torch.Tensor):
+        raise TypeError("A_log and dt_bias must be tensors")
+    if kind is GateTransform.BOUNDED:
+        if not isinstance(lower_bound, Real) or isinstance(lower_bound, bool):
+            raise TypeError("lower_bound must be a real scalar")
+        return RawInputs(A_log, dt_bias, float(lower_bound))
+    return RawInputs(A_log, dt_bias, None)
+
+
+def prepare_raw_prefill_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_gate: torch.Tensor,
+    raw_beta: torch.Tensor,
+    raw_inputs: RawInputs,
+    state_cache: torch.Tensor,
+    out: torch.Tensor | None,
+    *,
+    kind: GateTransform,
+    batch_invariant: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Validate gate parameters and aliasing, then normalize Q/K and activate raw gate and beta."""
+    A_log, dt_bias, lower_bound = raw_inputs
+    if raw_beta.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise TypeError("raw_beta must have dtype float16, bfloat16, or float32")
+    raw_operands = [q, k, v, raw_gate, raw_beta, A_log, dt_bias]
+    _validate_paged_pool_aliases_op(state_cache, raw_operands)
+    if out is not None:
+        _validate_paged_output_op(paged_output_rows(out, v, q.dtype), raw_operands)
+    from attn_gym.linear.kda.fwd.triton.l2norm_fwd import l2norm
+
+    gate = apply_gate_transform(
+        raw_gate,
+        A_log,
+        dt_bias,
+        kind=kind,
+        lower_bound=lower_bound,
+        kernel_options={"batch_invariant": batch_invariant},
+    )
+    return l2norm(q), l2norm(k), gate, raw_beta.float().sigmoid()
 
 
 def check_paged_operator_call(
@@ -174,6 +252,7 @@ def validate_paged_operator_call(
     checkpoint_slots: torch.Tensor | None,
     *,
     commit_boundary: bool = False,
+    raw_inputs: RawInputs | None = None,
 ) -> tuple[PagedState, torch.Tensor]:
     """Validate a raw paged forward operator's real operands before any is normalized into a copy:
     ``check_paged_operator_call``, then the alignment of ``out`` and the pool's aliasing, which read
@@ -193,7 +272,8 @@ def validate_paged_operator_call(
         commit_boundary=commit_boundary,
     )
     validate_paged_output_alignment(rows)
-    if overlaps_any(state_cache, (q, k, value, gate, beta, cu_seqlens, *paged_state.routing)):
+    read_only = (q, k, value, gate, beta, cu_seqlens, *(raw_inputs or ())[:2], *paged_state.routing)
+    if overlaps_any(state_cache, read_only):
         raise ValueError("the paged state pool must not alias read-only inputs")
     return paged_state, rows
 

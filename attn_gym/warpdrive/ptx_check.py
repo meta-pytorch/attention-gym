@@ -880,7 +880,7 @@ def _dealloc_handshake(instrs, labels, i: int, addresses: dict) -> bool:
                 hit = guard and (guard[0], guard[1] == taken) in facts
                 work += [(k, ready or bool(hit), fenced, facts) for k in _next(instrs, labels, j, taken)]
             continue
-        if op.startswith("tcgen05.dealloc.cta_group::2."):
+        if op.startswith("tcgen05.dealloc.") and ".cta_group::2." in op:  # .exclusive may come first
             if not fenced or guard:
                 return False
             freed = True

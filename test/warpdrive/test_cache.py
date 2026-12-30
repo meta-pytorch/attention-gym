@@ -691,9 +691,12 @@ def test_bad_fork_check_precedes_cached_target_lookup(monkeypatch):
     (
         ("sm_90a", (10, 0), (9, 0)),
         ("sm_100a", (9, 0), (10, 0)),
+        ("sm_100f", (9, 0), (10, 0)),
         ("sm_103a", (10, 0), (10, 3)),
+        ("sm_103f", (10, 0), (10, 3)),
         (None, (10, 3), (10, 3)),
         (None, None, None),
+        ("sm_100af", (10, 0), ValueError),
         ("native", (10, 0), ValueError),
     ),
 )

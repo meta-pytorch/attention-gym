@@ -16,6 +16,7 @@ import cutlass
 from cutlass import Float32, cute
 
 from .common import RCP_LN2
+from .gdn_raw import natural_log_gate
 from .ptx import fmul2, opaque_f32_zero, shfl_idx, shfl_up
 
 
@@ -35,14 +36,15 @@ def log2_cumsum(g0, g1, lane):
 
 
 @cute.jit
-def chunk_log2_cumsum(gate: cute.Tensor, head, start, end, lane):
-    """``log2_cumsum`` of the chunk of ``(token, head)`` natural-log ``gate`` starting at token
-    ``start``; tokens at or past ``end`` add nothing (their loads clamp to token ``end - 1``)."""
+def chunk_log2_cumsum(gate: cute.Tensor, head, start, end, lane, raw_params=None):
+    """``log2_cumsum`` of the chunk of ``(token, head)`` natural-log ``gate`` (raw with the head's
+    ``gdn_raw.gate_params``) starting at token ``start``; tokens at or past ``end`` add nothing (their loads
+    clamp to token ``end - 1``)."""
     toks = [start + lane + 32 * col for col in range(2)]
     valid = [t < end for t in toks]
     raw = [gate[cutlass.min(t, end - 1), head] for t in toks]
     zero = Float32(0.0)
-    g = [raw[i].to(Float32) if valid[i] else zero for i in range(2)]
+    g = [natural_log_gate(raw[i], raw_params) if valid[i] else zero for i in range(2)]
     return log2_cumsum(g[0], g[1], lane)
 
 

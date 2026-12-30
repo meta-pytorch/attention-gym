@@ -54,10 +54,10 @@ Roles and channels (8 warps)::
 
 Each chunk's GEMMs and compute steps form one serial chain (KV -> restage -> KS -> Y -> U ->
 dU -> KV), and the kernel's speed is that chain's latency. The six TMEM handoffs use one-way
-``sig`` barriers: each region is reused only after a later handoff in that same chain (see
-``SIGNALS`` for the ordering arguments). A second full/empty handshake adds latency without
-adding ordering. The decay factors are computed after ``y`` is published so they fill the U
-GEMM's latency, as upstream's schedule does.
+rings: each region is reused only after a later handoff in that same chain (see the ring
+declarations). A second full/empty handshake adds latency without adding ordering. The decay
+factors are computed after ``y`` is published so they fill the U GEMM's latency, as upstream's
+schedule does.
 
 Upstream's table invariant holds: an item with ``write_start > 0`` has ``compute_start <
 write_start`` (the split tables' warmups are at least one chunk); otherwise its first checkpoint
@@ -79,7 +79,6 @@ from attn_gym.linear._delta_rule.wd_support import (
     standalone_dtype,
 )
 from attn_gym.warpdrive import (
-    Barriers,
     Consumer,
     Local,
     OneShot,
@@ -139,7 +138,6 @@ from .ptx import (
     swizzle_xor_128b,
 )
 from .ragged import make_ragged_tmas
-from .raw_signals import RawSignals
 from .tmem_tiles import lane_half, load_tmem, store_operand, store_tmem, tmem_tile
 from .umma import SWIZZLE_128B, MmaDesc, desc_opaque, instr_desc, mma_ts_step, smem_desc
 from .work_item import WorkItem
@@ -150,24 +148,6 @@ V_STAGES = 2
 TINV_STAGES = 3
 GATE_STAGES = 3
 SCHED_STAGES = 2
-
-# Producer -> consumer, with the later handoff that licenses reuse:
-#   state_in: compute -> MMA. Restaged after the previous KV completes, hence after KS read it.
-#   y: compute -> MMA. Rewritten after the previous KV, which follows U reading Y.
-#   du: compute -> MMA. Rewritten after the previous KV reading dU completes.
-#   ks: MMA -> compute. Rewritten after the next state_in, published after compute read KS
-#       and completed Y -> U -> dU -> KV -> state for the previous chunk.
-#   u: MMA -> compute. Rewritten after the next y, whose publication follows that same chain.
-#   state: MMA -> compute. Rescaled/restaged after KV completion; the next KV waits for du,
-#       published after the rescale's TMEM-store fence.
-# KS/U loads precede the same warp's Y/dU TMEM stores; the tcgen05.ld -> st pipeline and the
-# wait::st before publication order those reads before the accumulators are reused (a register
-# dependency alone would not order memory). No separate tcgen05.wait::ld belongs on this chain;
-# a path that publishes without those stores and their wait cannot reuse this argument.
-# Each item's final state wait drains KV before the next item can seed or reuse any columns.
-# Parities belong to the physical CTA and carry across items, including conditional KS steps.
-SIGNALS = (("state_in", 128), ("y", 128), ("du", 128), ("ks", 1), ("u", 1), ("state", 1))
-SIG = RawSignals([name for name, _ in SIGNALS])
 
 
 @dataclass(frozen=True)
@@ -236,10 +216,28 @@ class GdnRecompute(WarpSpecialized):
         self.v = Ring(V_STAGES, Tma(self.v_stage_bytes), Threads, buffer=v_buf)
         self.sched = Ring(SCHED_STAGES, Warps, Warps, buffer=sched_buf)
         self.gate = Ring(GATE_STAGES, Threads, Threads, buffer=gate_buf)
-        # One-way TMEM signals: reuse is ordered by the later signal in the same serial
-        # recurrence, not by a second full/empty handshake (see SIGNALS).
-        self.sig = Barriers(len(SIGNALS), counts=[count for _, count in SIGNALS])
         self.ckpt = Ring(1, Warps, Threads, commit_fence="smem_async", buffer=ckpt_buf)
+        # Producer -> consumer, with the later handoff that licenses reuse:
+        #   state_in: compute -> MMA. Restaged after the previous KV completes, hence after KS read it.
+        #   y: compute -> MMA. Rewritten after the previous KV, which follows U reading Y.
+        #   du: compute -> MMA. Rewritten after the previous KV reading dU completes.
+        #   ks: MMA -> compute. Rewritten after the next state_in, published after compute read KS
+        #       and completed Y -> U -> dU -> KV -> state for the previous chunk.
+        #   u: MMA -> compute. Rewritten after the next y, whose publication follows that same chain.
+        #   state: MMA -> compute. Rescaled/restaged after KV completion; the next KV waits for du,
+        #       published after the rescale's TMEM-store fence.
+        # KS/U loads precede the same warp's Y/dU TMEM stores; the tcgen05.ld -> st pipeline and the
+        # wait::st before publication order those reads before the accumulators are reused (a register
+        # dependency alone would not order memory). No separate tcgen05.wait::ld belongs on this chain;
+        # a path that publishes without those stores and their wait cannot reuse this argument.
+        # Each item's final state wait drains KV before the next item can seed or reuse any columns.
+        # Parities belong to the physical CTA and carry across items, including conditional KS steps.
+        self.state_in = Ring(1, Threads, Umma, empty=False, commit_fence="tmem_store")
+        self.y = Ring(1, Threads, Umma, empty=False, commit_fence="tmem_store")
+        self.du = Ring(1, Threads, Umma, empty=False, commit_fence="tmem_store")
+        self.ks = Ring(1, Umma, Threads, empty=False)
+        self.u = Ring(1, Umma, Threads, empty=False)
+        self.state = Ring(1, Umma, Threads, empty=False)
         self.tmem_plan = (
             TmemPlan()
             .region("state", d_k)
@@ -396,24 +394,30 @@ class GdnRecompute(WarpSpecialized):
         *,
         k: Consumer,
         tinv: Consumer,
-        sig: Barriers,
+        state_in: Consumer,
+        y: Consumer,
+        du: Consumer,
+        ks: Producer,
+        u: Producer,
+        state: Producer,
         sched: Consumer,
         work: WorkCursor,
         tmem: Tmem,
     ):
-        ph = Int32(0)
+        chain = (state_in, y, du, ks, u, state)
         while work.valid:
             unit, _, _ = work.item
             total = params.count[0]
             row = unit
             while row < total:
-                k, tinv, ph = self.mma_item(params, WorkItem(params.items, row), k, tinv, sig, ph, tmem)
+                k, tinv, chain = self.mma_item(params, WorkItem(params.items, row), k, tinv, chain, tmem)
                 row, sched = self._next_row(sched)
             work.advance()
-        return k, tinv, sched, work
+        return k, tinv, *chain, sched, work
 
     @cute.jit
-    def mma_item(self, params: RecomputeParams, it: WorkItem, k, tinv, sig, ph, tmem):
+    def mma_item(self, params: RecomputeParams, it: WorkItem, k, tinv, chain, tmem):
+        state_in, y, du, ks, u, state = chain
         io, d_k, d_v = self.io_dtype, self.d_k, self.d_v
         ks_desc = MmaDesc(
             M=d_v,
@@ -459,8 +463,9 @@ class GdnRecompute(WarpSpecialized):
             desc_kt = desc_opaque(smem_desc(k_addr, BOX_BYTES, 1024, SWIZZLE_128B))
             # ---- KS = state(fp16) @ K^T ----------------------------------------------
             if have_state:
-                ph = SIG.wait(sig, ph, "state_in")
+                sh = state_in.wait()
                 tmem.access("state_in", read=True, by="umma")
+                ksh = ks.acquire()
                 tmem.access("ks", write=True, by="umma")
                 for box in cutlass.range_constexpr(d_k // BOX):
                     for kk in cutlass.range_constexpr(ks_desc.steps_per_subtile):
@@ -472,24 +477,26 @@ class GdnRecompute(WarpSpecialized):
                             kk,
                             cutlass.Boolean(box > 0 or kk > 0),
                         )
-                with cute.arch.elect_one():
-                    SIG.commit(sig, "ks")
+                ksh.commit()
+                sh.release()
             # ---- U = Y @ Tinv^T -----------------------------------------------------
             th = tinv.wait()
             th.access(read=True, by="umma")
-            ph = SIG.wait(sig, ph, "y")
+            yh = y.wait()
             tmem.access("y", read=True, by="umma")
+            uh = u.acquire()
             tmem.access("u", write=True, by="umma")
             t_addr = params.sTinv.iterator.toint() + th.index * BOX_BYTES
             desc_t = desc_opaque(smem_desc(t_addr, 16, 1024, SWIZZLE_128B))
             for kk in cutlass.range_constexpr(B_T // 16):
                 mma_ts_step(u_desc, y_col, desc_t, u_col, kk, cutlass.Boolean(kk > 0))
-            with cute.arch.elect_one():
-                SIG.commit(sig, "u")
+            uh.commit()
+            yh.release()
             th.release()
             # ---- state += dU @ K (accumulate onto the rescaled state) ----------------
-            ph = SIG.wait(sig, ph, "du")
+            dh = du.wait()
             tmem.access("du", read=True, by="umma")
+            kvh = state.acquire()
             tmem.access("state", read=True, write=True, by="umma")
             for kk in cutlass.range_constexpr(B_T // 16):
                 mma_ts_step(
@@ -500,10 +507,10 @@ class GdnRecompute(WarpSpecialized):
                     kk,
                     cutlass.Boolean(True) if cutlass.const_expr(kk > 0) else have_state,
                 )
-            with cute.arch.elect_one():
-                SIG.commit(sig, "state")
+            kvh.commit()
+            dh.release()
             kh.release()
-        return k, tinv, ph
+        return k, tinv, (state_in, y, du, ks, u, state)
 
     # ---- compute (warps 0-3): state restage, checkpoints, Y and the decayed U ------------
 
@@ -515,33 +522,37 @@ class GdnRecompute(WarpSpecialized):
         *,
         v: Consumer,
         gate: Consumer,
-        sig: Barriers,
+        state_in: Producer,
+        y: Producer,
+        du: Producer,
+        ks: Consumer,
+        u: Consumer,
+        state: Consumer,
         ckpt: Producer,
         sched: Consumer,
         work: WorkCursor,
         tmem: Tmem,
         me: Local,
     ):
-        ph = Int32(0)
+        chain = (state_in, y, du, ks, u, state)
         while work.valid:
             unit, _, _ = work.item
             total = params.count[0]
             row = unit
             while row < total:
-                v, gate, ckpt, ph = self.compute_item(
+                v, gate, ckpt, chain = self.compute_item(
                     params,
                     WorkItem(params.items, row),
                     v,
                     gate,
                     ckpt,
-                    sig,
-                    ph,
+                    chain,
                     tmem,
                     me,
                 )
                 row, sched = self._next_row(sched)
             work.advance()
-        return v, gate, ckpt, sched, work
+        return v, gate, ckpt, *chain, sched, work
 
     @cute.jit
     def _state_row(self, tid):
@@ -559,11 +570,11 @@ class GdnRecompute(WarpSpecialized):
         v,
         gate,
         ckpt,
-        sig,
-        ph,
+        chain,
         tmem,
         me,
     ):
+        state_in, y, du, ks, u, state = chain
         io, d_v = self.io_dtype, self.d_v
         tid, lane = me.tid, me.lane
         # Each 16-row half of these 64-token tiles is one ld/st fragment.
@@ -596,12 +607,13 @@ class GdnRecompute(WarpSpecialized):
             cs = gh.data
             cumprod_total = cs[B_T - 1, 1]
             if local > 0:
-                # KV of the previous chunk complete: the state columns are this group's
-                # until the next du publication (see the ``state`` signal).
-                ph = SIG.wait(sig, ph, "state")
+                # Completion only: restage also runs on the seed, which has no preceding KV.
+                # The next du publication hands the state columns back to the MMA.
+                with state.consume():
+                    pass
             # ---- state: restage as the KS operand, checkpoint, rescale --------------
             if valid_state:
-                ckpt = self.restage(params, it, chunk, cumprod_total, ckpt, sig, tmem, me)
+                ckpt, state_in = self.restage(params, it, chunk, cumprod_total, ckpt, state_in, tmem, me)
             cumprod_vals = [cs[(lane % 4) * 2 + ((kv // 4) * 8 + kv % 2), 1] for kv in range(n_vals)]
             # ---- Y = V - fp16(KS * cumprod) ----------------------------------------------
             vh = v.wait()
@@ -617,11 +629,12 @@ class GdnRecompute(WarpSpecialized):
                         trans=True,
                     )
             if valid_state:
-                ph = SIG.wait(sig, ph, "ks")
+                ksh = ks.wait()
                 tmem.access("ks", read=True)
                 acc = []
                 for half in cutlass.range_constexpr(dv_halves):
                     acc += load_tmem(lane_half(ks_tile, half))
+                ksh.release()
                 new = []
                 for half in cutlass.range_constexpr(dv_halves):
                     for j in cutlass.range_constexpr(16):
@@ -644,11 +657,11 @@ class GdnRecompute(WarpSpecialized):
                         lo = w & Int32(0xFFFF) if tok < n_valid else Int32(0)
                         masked.append(w if tok + 1 < n_valid else lo)
                 words = masked
+            yh = y.acquire()
             tmem.access("y", write=True)
             for half in cutlass.range_constexpr(dv_halves):
                 store_tmem(lane_half(y_tile, half), words[half * 16 : half * 16 + 16])
-            cute.arch.fence_view_async_tmem_store()
-            SIG.before_sync_and_arrive(sig, "y")
+            yh.commit()
             # ---- decayed U -> the KV GEMM operand ------------------------------------
             # The decay factors fill the U GEMM's latency (upstream's schedule).
             last = cs[B_T - 1, 0]
@@ -659,11 +672,13 @@ class GdnRecompute(WarpSpecialized):
                 decay.append(cute.math.exp2(d0, fastmath=True))
                 decay.append(cute.math.exp2(d1, fastmath=True))
             gh.release()
-            ph = SIG.wait(sig, ph, "u")
+            uh = u.wait()
             tmem.access("u", read=True)
             acc = []
             for half in cutlass.range_constexpr(dv_halves):
                 acc += load_tmem(lane_half(u_tile, half))
+            uh.release()
+            dh = du.acquire()
             tmem.access("du", write=True)
             for half in cutlass.range_constexpr(dv_halves):
                 pack = []
@@ -676,28 +691,29 @@ class GdnRecompute(WarpSpecialized):
                     )
                     pack.append(fp32_to_fp16(s0, s1, dtype=io))
                 store_tmem(lane_half(du_tile, half), pack)
-            cute.arch.fence_view_async_tmem_store()
-            SIG.before_sync_and_arrive(sig, "du")
+            dh.commit()
             # The V release retains its proxy fence before the TMA ring refills this stage.
             vh.release()
         if n_local > 0:
-            ph = SIG.wait(sig, ph, "state")  # the item's last KV: the columns are free again
-        return v, gate, ckpt, ph
+            with state.consume():  # the item's last KV: the columns are free again
+                pass
+        return v, gate, ckpt, (state_in, y, du, ks, u, state)
 
     @cute.jit
-    def restage(self, params: RecomputeParams, it: WorkItem, chunk, scale, ckpt, sig, tmem, me):
+    def restage(self, params: RecomputeParams, it: WorkItem, chunk, scale, ckpt, state_in, tmem, me):
         """fp16 state into ``state_in``, the chunk's checkpoint, then ``state *= scale``."""
         io = self.io_dtype
         warp = me.warp
         state = tmem_tile(tmem, "state", warp, self.d_k)
         operand = tmem_tile(tmem, "state_in", warp, self.d_k // 2, Int32)
         n_ld = self.d_k // 32
+        tmem.access("state", read=True)
         vals = load_tmem(state, 32)
         vecs = [vals[32 * i : 32 * (i + 1)] for i in range(n_ld)]
+        sh = state_in.acquire()
         tmem.access("state_in", write=True)
         store_operand(operand, vals, io, 32)
-        cute.arch.fence_view_async_tmem_store()
-        SIG.before_sync_and_arrive(sig, "state_in")
+        sh.commit()
         if chunk >= it.write_start:
             row, row_valid = self._state_row(me.tid)
             with ckpt.produce() as h:
@@ -714,10 +730,11 @@ class GdnRecompute(WarpSpecialized):
                             box, in_box = col // BOX, col % BOX
                             off = box * self.d_v * BOX + row * BOX + swizzle_xor_128b(row, in_box)
                             st_shared_v4(base + off * 2, packs)
+        tmem.access("state", write=True)
         for i in cutlass.range_constexpr(n_ld):
             store_tmem(cute.local_tile(state, (32, 32), (i, 0)), scale_pairs(vecs[i], scale))
         cute.arch.fence_view_async_tmem_store()
-        return ckpt
+        return ckpt, state_in
 
     @cute.jit
     def zero_checkpoint(self, params: RecomputeParams, ckpt, tid):
@@ -735,6 +752,7 @@ class GdnRecompute(WarpSpecialized):
         """``state_in[batch, head]`` (fp32 or bf16) into the state columns."""
         state = tmem_tile(tmem, "state", me.warp, self.d_k)
         row, _ = self._state_row(me.tid)
+        tmem.access("state", write=True)
         src = params.state_in[it.batch, it.head, row, None]
         dtype = src.element_type
         vw = 16 // (dtype.width // 8)

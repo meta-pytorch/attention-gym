@@ -11,7 +11,7 @@ from cutlass import Boolean, Float32, Int32, cute
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.tensor import _Tensor as TENSOR_CLASS  # indexes every tensor (bounds.py)
-from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.cutlass_dsl import CuTeDSL, T, dsl_user_op
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
@@ -37,6 +37,16 @@ if not cutedsl_version_matches(f">={MIN_CUTEDSL_VERSION}"):
         "earlier versions elect inside a cp.async.bulk copy, so a bulk copy issued in "
         "cute.arch.elect_one() runs a nested elect.sync and hangs"
     )
+
+
+def target_arch() -> str:
+    """The base architecture CuTeDSL compiles for, e.g. ``sm_107`` for an ``sm_107a`` target.
+
+    That is the compile's ``GPUArch`` option, else ``CUTE_DSL_ARCH``, else the detected GPU, else
+    ``sm_100``. CuTeDSL keys its SMEM and TMEM capacities by this name.
+    """
+    arch = CuTeDSL._get_dsl().get_arch_enum()
+    return f"sm_{arch.major}{arch.minor}"
 
 
 def _remote(ptr: cute.Pointer, rank: ir.Value, loc, ip) -> ir.Value:

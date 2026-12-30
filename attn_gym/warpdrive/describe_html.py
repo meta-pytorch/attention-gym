@@ -5,8 +5,8 @@ placement; channel chips show stages and signal mechanisms. Wire colours match e
 side's mechanism, and double wires cross CTAs. Badges show scope, fences, overrides,
 sharing and compile results. Non-handoff synchronization uses dotted hub spokes; raw
 code uses dashed nodes. Below the graph, the inspector explains the selected role or
-channel (what completes FULL and EMPTY, who waits for what), a table lists which role
-fills and frees each channel, and a panel lists streams and aliases.
+channel (what completes each barrier, who waits for what), a table lists each channel's
+writers and readers, and a panel lists streams and aliases.
 
 Layout runs here: cycle breaking, longest-path ranks, virtual nodes for long edges,
 barycenter ordering and constrained vertical placement. The page needs no layout library
@@ -20,6 +20,7 @@ import html
 import inspect
 import itertools
 import statistics
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from attn_gym.warpdrive.channels import (
@@ -350,7 +351,7 @@ def _chip_box(cid: str, names: list[str], lines, kernel) -> _Box:
     parts.append("</g>")
     counts = dict(channel_barriers(ch, kernel.cluster))
     handshake = {"slots": ch.n, "kind": kind, "writers": [], "readers": []}  # ends: _handoffs
-    for side, word in (("producer", "full"), ("consumer", "empty")):
+    for side, word in _barrier_sides(ch):
         handshake[word] = _side(ch, side, counts["named"] if ch.named else counts[word])
     details = {
         "title": label,
@@ -361,11 +362,18 @@ def _chip_box(cid: str, names: list[str], lines, kernel) -> _Box:
     return _Box(cid, "chip", w, h, "".join(parts), details, chan=ch)
 
 
-def _chip_guide(ch, grouped: bool, override_differs: bool | None) -> dict[str, str]:
+def _barrier_sides(ch: Channel) -> Iterator[tuple[str, str]]:
+    yield "producer", "full"
+    if ch.empty:
+        yield "consumer", "empty"
+
+
+def _chip_guide(ch: Channel, grouped: bool, override_differs: bool | None) -> dict[str, str]:
     """The inspector's sentences: what the channel is and what completes each barrier."""
     stage = f"{ch.n} independently addressed slots" if ch.fixed else f"{ch.n}-stage ring"
     guide = {"Channel": stage + " per channel" * grouped}
-    for side, heading in (("producer", "FULL when"), ("consumer", "EMPTY when")):
+    for side, word in _barrier_sides(ch):
+        heading = f"{word.upper()} when"
         if ch.external == side:
             guide[heading] = "raw code signals it."
             continue
@@ -380,6 +388,8 @@ def _chip_guide(ch, grouped: bool, override_differs: bool | None) -> dict[str, s
             guide[heading] += f" {note[0].upper()}{note[1:]}."
         if any(slot is not None for _, slot in ch.bound(side)):
             guide[heading] += " An instance bound to one slot signals only that slot."
+    if not ch.empty:
+        guide["Reuse"] = "One-way channel: readers do not signal back. Order reuse separately."
     if ch.commit_fence:
         guide["Before commit"] = " ".join(_FENCE_REASON[f] for f in ch.commit_fence)
     if ch.release_fence:
@@ -394,7 +404,7 @@ def _chip_guide(ch, grouped: bool, override_differs: bool | None) -> dict[str, s
 _FENCE_REASON = {
     "tmem_load": "Finish TMEM reads before a later writer can overwrite those columns.",
     "tmem_store": "Finish TMEM stores before the next user accesses those columns.",
-    "smem_async": ("Order shared-memory accesses across the generic and async proxies before signalling."),
+    "smem_async": "Order shared-memory accesses across the generic and async proxies.",
 }
 
 
@@ -501,27 +511,34 @@ def _handoffs(boxes: dict[str, _Box], links: list[_Wire]) -> None:
             names.append(end.details["title"])
         if end.kind != "role":
             continue
-        side, mine, theirs = ("producer", "full", "empty") if fills else ("consumer", "empty", "full")
         ch = chip.chan
+        if fills:
+            side, mine, theirs, verb = "producer", "full", "empty", "fills"
+        else:
+            side, mine, theirs, verb = "consumer", "empty", "full", "frees" if ch.empty else "reads"
         bound = [(ri.role, slot) for ri, slot in ch.bound(side) if ri.name == end.details["title"]]
-        row = {
-            "chip": w.chip,
-            "verb": "fills" if fills else "frees",
-            "slots": [slot for _, slot in bound if slot is not None],  # empty: every slot
-            "waits": {"word": theirs.upper(), **handshake[theirs]},
-            "signals": {
+        signals = None
+        if mine in handshake:
+            signals = {
                 "word": mine.upper(),
                 "by": _signal_name(ch, side, ch.mechanism(side, bound[0][0]), bound[0][0]),
                 "color": w.color,
                 "count": handshake[mine]["count"],
-            },
+            }
+        row = {
+            "chip": w.chip,
+            "verb": verb,
+            "color": w.color,
+            "slots": [slot for _, slot in bound if slot is not None],  # empty: every slot
+            "waits": {"word": theirs.upper(), **handshake[theirs]} if theirs in handshake else None,
+            "signals": signals,
         }
         if row not in end.details["handoffs"]:
             end.details["handoffs"].append(row)
 
 
 def _matrix(boxes: dict[str, _Box]) -> str:
-    """Roles by channels: which role fills each channel and which frees it.
+    """Roles by channels: which role writes each channel and which reads it.
 
     Rows follow warp order; columns follow the graph left to right. Cells pick the channel.
     """
@@ -545,7 +562,7 @@ def _matrix(boxes: dict[str, _Box]) -> str:
         cells = "".join(
             "<td>"
             + "".join(
-                f'<button type="button" class="use {row["verb"]} {row["signals"]["color"]}" '
+                f'<button type="button" class="use {row["verb"]} {row["color"]}" '
                 f'data-pick="{c.id}">{row["verb"]}</button>'
                 for row in d["handoffs"]
                 if row["chip"] == c.id
@@ -561,7 +578,7 @@ def _matrix(boxes: dict[str, _Box]) -> str:
             f"<small>{_esc(facts)}</small></th>{cells}</tr>"
         )
     return (
-        '<section id="matrix"><p class="figlabel">Roles × channels · who fills, who frees</p>'
+        '<section id="matrix"><p class="figlabel">Roles × channels · writers and readers</p>'
         f'<div class="matrix-scroll"><table><thead><tr><td></td>{head}</tr></thead>'
         f"<tbody>{''.join(body)}</tbody></table></div></section>"
     )

@@ -11,6 +11,7 @@ from attn_gym._backends.arch import cuda_runs_sm100_kernels
 from attn_gym.linear import chunk_kda
 from attn_gym.linear._delta_rule.warpdrive.drivers import kda, plan
 from attn_gym.testing.kda import clone_kda_inputs, cumulative_sequence_offsets, make_gaussian_kda_inputs
+from attn_gym.testing.warpdrive import poison_chain_scratch
 
 pytestmark = pytest.mark.skipif(not cuda_runs_sm100_kernels(), reason="warpdrive KDA requires an SM100-family GPU")
 
@@ -51,26 +52,11 @@ def test_skipped_summaries_are_never_read(mode, with_final, monkeypatch):
     state = torch.randn(len(lengths), HEADS, 128, 128, device="cuda")
     args = ((*inputs, state), lengths, torch.randn_like(inputs[2]), torch.randn_like(state) if with_final else None)
     clean = _grads(*args)
-    saved_buffers = []
-    allocate = kda.chain_buffers
-
-    def poison(*args, backward, scratch=None, **saved):
-        buffers = allocate(*args, backward=backward, scratch=scratch, **saved)
-        if backward:
-            saved_buffers.append(set(saved))
-            for name in ("state_h", "state_m", "state_x", "state_g", "state_dx_end"):
-                if buffers[name] is not None and saved.get(name) is None:
-                    buffers[name].fill_(torch.nan)
-        else:
-            # A forward writes every piece state it saves and never reads the summaries it skips.
-            for name in {"state_h", "state_m", *saved}:
-                buffers[name].fill_(torch.nan)
-        return buffers
-
-    monkeypatch.setattr(kda, "chain_buffers", poison)
+    chains = poison_chain_scratch(monkeypatch, kda)
     poisoned = _grads(*args)
-    expected = {"entries": {"state_x"}, "chain": {"state_x", "state_m"}, "rebuild": set()}
-    assert saved_buffers == [expected[mode]]
+    saved = {"entries": {"state_x"}, "chain": {"state_x", "state_m"}, "rebuild": set()}[mode]
+    forward = [] if mode == "entries" else [("forward", saved)]  # an uncut forward stores the entries
+    assert chains == [*forward, ("backward", saved)]
     for got, want in zip(poisoned, clean, strict=True):
         assert torch.isfinite(want).all()
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))

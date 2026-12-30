@@ -25,7 +25,7 @@ import cutlass
 from cutlass import Float32, Int32, cute
 from cutlass.cute.nvgpu import tcgen05
 
-from .kda_common import load_state, warp_arrive
+from .kda_common import load_state, publish_tmem
 from .ptx import fmul2, fp32_to_fp16, ld_global_v, ld_shared_f32, opaque_f32_zero
 from .tmem_tiles import tmem_instruction, tmem_tile
 
@@ -170,8 +170,11 @@ def seed_kda(
         tiles = [(half, p) if coalesced else (half * parts + p, 0) for p in range(parts)]
         for part, coord in enumerate(tiles):
             store_sin(cute.local_tile(sin, (tile_k // 2, tile_v), coord), regs[None, part], io)
-        cute.arch.fence_view_async_tmem_store()
-        warp_arrive(ready[half])
+        # The seed substitutes for the usual left producer. The right producer owns every epoch.
+        if cutlass.const_expr(half == 0):
+            publish_tmem(ready[0])
+        else:
+            ready[1].commit()
         for part, (kb, vb) in enumerate(tiles):
             fragment = regs[None, part]
             # Four registers hold two rows of one pair, or four columns of one row.

@@ -20,9 +20,8 @@ from dataclasses import dataclass
 import cutlass
 from cutlass import Int32, Int64, cute
 from cutlass._mlir.dialects import llvm, nvvm
-from cutlass.cutlass_dsl import CuTeDSL
 
-from attn_gym.warpdrive.compat import inline_ptx
+from attn_gym.warpdrive.compat import inline_ptx, target_arch
 
 from .ptx import elect_sync
 
@@ -326,11 +325,7 @@ def compact_bprop(rows: int, width: int) -> bool:
     products span one head dimension in M and reduce over the other in K. Keep
     rectangular states unrolled until measured separately.
     """
-    if rows != 128 or width != 128:
-        return False
-    # The compiler target can differ from the device tracing the kernel.
-    arch = CuTeDSL._get_dsl().get_arch_enum()
-    return (arch.major, arch.minor) == (10, 7)
+    return rows == width == 128 and target_arch() == "sm_107"
 
 
 @cute.jit

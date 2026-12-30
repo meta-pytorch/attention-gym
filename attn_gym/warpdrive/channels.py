@@ -1,7 +1,7 @@
 """Channels (rings and fixed slots), turnstiles, and their device-side ends and handles.
 
-A channel is a full/empty mbarrier pair per stage or slot. Each side names how it signals, which
-fixes the arrivals its barrier expects:
+By default a channel has a full/empty mbarrier pair per stage or slot. ``empty=False`` keeps
+only full. Each signalling side names how it signals, which fixes the arrivals its barrier expects:
 
 * ``Tma(tx_bytes, multicast=...)``: one elected ``arrive.expect_tx``; the TMA engine completes
   the phase.
@@ -235,7 +235,7 @@ class RoundRobin:
 
 
 SYNC_KINDS = ("mbarrier", "named")
-WAIT_KINDS = ("suspend", "spin")
+WAIT_KINDS = ("suspend", "spin", "spin_loop")
 SIDES = ("producer", "consumer")
 SIDE_COUNTS = {"producer": "full_counts", "consumer": "empty_counts"}  # each side's override key
 
@@ -243,6 +243,11 @@ SIDE_COUNTS = {"producer": "full_counts", "consumer": "empty_counts"}  # each si
 @dataclass
 class Channel:
     """Shared declaration for ``Ring`` and ``Slots``.
+
+    ``empty=False``: a one-way channel. Acquire advances without waiting; release runs the
+    local fences but sends no signal. The author must order the next write and prevent phase
+    laps through another handoff. Single CTA, mbarriers, managed consumer, no TMA or CpAsync
+    producer. There is no producer probe, tail or span on either side.
 
     ``producer_role``/``consumer_roles``: optional names of the roles allowed on each side,
     checked against the role annotations.
@@ -312,7 +317,8 @@ class Channel:
     ``wait``: how this channel's blocking acquires, waits, span begins and previews poll their
     mbarrier. ``"suspend"`` (the default) is CuTeDSL's ``mbarrier.try_wait.parity`` with a
     suspend-time hint, which ptxas lowers to a ``NANOSLEEP.SYNCS`` fallback; ``"spin"`` retries
-    a hint-less ``try_wait`` (the C++ ``ClusterBarrier::wait`` loop). Spinning can shorten a
+    a hint-less ``try_wait`` with a peeled first probe. ``"spin_loop"`` keeps that same probe
+    inside the loop (one static site instead of two). Spinning can shorten a
     serial handoff chain whose waits are usually satisfied quickly, but it competes for issue
     slots with co-resident warps, so measure per channel. Probes and named channels are
     unaffected; producer tails always spin.
@@ -341,6 +347,7 @@ class Channel:
     turnstile: str | None = None
     external: str | None = None
     wait: str = "suspend"
+    empty: bool = field(default=True, kw_only=True)
     name: str = field(default="", init=False)
     fixed: bool = field(default=False, init=False)
     producers: list = field(default_factory=list, init=False)  # (RoleInstance, slot | None)
@@ -429,12 +436,19 @@ class Channel:
                     raise ValueError(
                         f"{side}_sharing=RoundRobin(...) is CTA-local; multicast mask overrides are not supported"
                     )
+        if type(self.empty) is not bool:
+            raise ValueError(f"empty must be a bool, got {self.empty!r}")
+        if not self.empty:
+            if self.named or self.external == "consumer" or isinstance(self.producer, Tma) or self.producer is CpAsync:
+                raise ValueError("empty=False needs a managed consumer and thread or Umma mbarrier publication")
+            if {"empty_counts", "empty_mask"}.intersection(self.override or {}):
+                raise ValueError("empty=False has no EMPTY counts or mask to override")
         if self.sync not in SYNC_KINDS:
             raise ValueError(f"channel sync must be one of {SYNC_KINDS}, got {self.sync!r}")
         if self.wait not in WAIT_KINDS:
             raise ValueError(f"channel wait must be one of {WAIT_KINDS}, got {self.wait!r}")
         if self.wait != "suspend" and self.sync == "named":
-            raise ValueError("wait='spin' selects an mbarrier wait; named channels have none")
+            raise ValueError(f"wait={self.wait!r} selects an mbarrier wait; named channels have none")
         if self.per_role:
             self._check_per_role()
         if self.turnstile is not None and not (self.named and self.rotates):
@@ -1001,9 +1015,13 @@ class Handle(_Stage):
         skip = fence_skip(skip_fence, reason, f"{self.describe()} {op}", allowed)
         return self._skip if skip is None else skip
 
-    def commit(self, signal: bool = True, wait: bool = False, *, skip_fence=None, reason=None):
+    def commit(self, signal: bool = True, wait: bool = False, *, releases=None, skip_fence=None, reason=None):
         """Producer: publish the stage by signalling full. ``signal=False``: the caller signals
         the full barrier itself, with the derived (or overridden) counts.
+
+        ``releases=end`` (or a tuple of consumer ends) checks that this publication completes
+        this role's annotated reads of their latest one-way stages. It adds no arrival and
+        does not prove a later writer waits. See ``alias.check_releases``.
 
         ``wait=True`` (named channels only) makes the commit a rendezvous: the producer threads
         also wait on the full barrier. When it returns every producer and consumer thread has
@@ -1019,7 +1037,22 @@ class Handle(_Stage):
         if wait and not signal:
             raise ProtocolError("commit(wait=True) signals the full barrier; drop signal=False")
         skip = self._close_skip(skip_fence, reason, "commit", FENCE_SKIPS if wait else ("before",))
-        self._close(True, "commit" if signal else "commit(raw signal)")
+        close = self._close(True, "commit" if signal else "commit(raw signal)")
+        if releases is not None:
+            if not signal or isinstance(self.rec.chan.producer, Tma) or self.rec.chan.producer is CpAsync:
+                raise ProtocolError("releases= needs a managed thread or Umma publication")
+            if skip is not None and skip.covers("before"):
+                raise ProtocolError("releases= cannot skip the publication's before fence")
+            ends = releases if isinstance(releases, tuple) else (releases,)
+            if not ends:
+                raise ProtocolError("releases= needs at least one consumer end")
+            for end in ends:
+                if not isinstance(end, ConsumerEnd) or end._trace is not self._end._trace or end._chan.empty:
+                    raise ProtocolError("releases= needs this role's consumer end of an empty=False channel")
+                end._check_current()
+                if end._chan.fixed or end._rec.resets or end._rec.previews:
+                    raise ProtocolError("releases= needs an ordered ring without raw state or outstanding previews")
+            close.data["releases"] = tuple(end._chan for end in ends)
         if wait:
             self.rec.rendezvous = True
             trace = self._end._trace
@@ -1046,8 +1079,11 @@ class Handle(_Stage):
 
     def release(self, signal: bool = True, *, skip_fence=None, reason=None):
         """Consumer: hand the stage back by signalling empty. ``signal=False``: the caller
-        signals the empty barrier itself, with the derived (or overridden) counts.
+        signals the empty barrier itself, with the derived (or overridden) counts. With
+        ``empty=False``, release only closes the handle and runs its local fences.
         ``skip_fence="before"`` and ``reason`` as for ``commit``."""
+        if not self._end._chan.empty and not signal:
+            raise ProtocolError("release(signal=False) needs an EMPTY barrier; use release() with empty=False")
         skip = self._close_skip(skip_fence, reason, "release")
         self._close(False, "release" if signal else "release(raw signal)")
         if signal:
@@ -1067,16 +1103,17 @@ class Handle(_Stage):
                 "commit or retire, consumer handles release"
             )
         trace.closed(self.rec, op, last_trip=once == "last", hint=hint)
-        if op in ("commit", "release") and self.rec.held_across is not None:
+        signals = op == "commit" or (op == "release" and self.rec.chan.empty)
+        if signals and self.rec.held_across is not None:
             self._end._hold_error(self.rec, *self.rec.held_across)
         trace.record(self._end._chan.name, op, self._label, order=self.rec.order)
         close = trace.event(
             "close",
             handle=self.rec,
-            signal=op in ("commit", "release"),
+            signal=signals,
             retire=op == "retire",
             once=once,
-            fenced=True,  # consume_unread clears this if it elides the release fences
+            fenced=op in ("commit", "release"),  # consume_unread may elide the release fences
         )
         if producer and isinstance(self._end._chan.producer, Tma):
             stage_closed(trace, self.rec)
@@ -1546,6 +1583,8 @@ class _End:
         return self._bars + index
 
     def _empty(self, index):
+        if not self._chan.empty:
+            raise ProtocolError(f"{self._chan.name}: empty=False has no EMPTY barrier")
         return self._bars + (self._chan.n + index)
 
     def _handed_full(self, index, handle_rec=None, carried: bool = False):
@@ -1647,6 +1686,10 @@ class _End:
         if isinstance(mech, Tma):
             return  # completed by the TMA transaction count
         fence = chan.fences(side, self._role) if fenced else ()
+        if not producer and not chan.empty:
+            # The read may still need completion before a later signal, even without an arrival.
+            _fence(fence)
+            return
         if chan.named:
             _fence(fence)
             before_sync(self._trace, skip)
@@ -1773,7 +1816,7 @@ class _End:
         producer = isinstance(self, ProducerEnd)
         # Raw code drives the other side of an external channel, so it may not wait for the
         # hand-back at all.
-        if (producer and isinstance(chan.producer, Tma)) or chan.external is not None:
+        if (producer and isinstance(chan.producer, Tma)) or (chan.empty and chan.external is not None):
             return
         steps = self._rec.steps.get(key, [])
         step = len(steps) if step is None else step
@@ -1794,6 +1837,11 @@ class _End:
             apart = sum(n for n, block in steps[held.order : step] if block in enclosing)
             if apart < lap:
                 continue
+            if not chan.empty:
+                raise ProtocolError(
+                    f"{trace.role_name}: {chan.name}.{op}() at {user_site()} reuses a one-way stage "
+                    f"still held by {held.what} at {held.site}; close it first"
+                )
             where = (op, user_site(), apart)
             if held.closed_at is not None:  # it signals in a later trip of this loop
                 if not held.closed_op.endswith("(raw signal)"):
@@ -1919,6 +1967,8 @@ class _End:
     def _span(self, slot, op: str, skip) -> Span:
         """Take the next stage for ``span``, without waiting for it."""
         chan, producer = self._chan, isinstance(self, ProducerEnd)
+        if not chan.empty:
+            raise ProtocolError(f"{chan.name}.span() is not supported with empty=False")
         if chan.named or (producer and isinstance(chan.producer, Tma)):
             kind = "a named-barrier channel" if chan.named else "a Tma producer"
             raise ProtocolError(
@@ -1944,6 +1994,8 @@ class _End:
         index, phase, label = self._next(slot)
         chan, producer = self._chan, isinstance(self, ProducerEnd)
         self._trace.record(chan.name, op, label, order=self._rec.taken(slot) - 1)
+        if producer and not chan.empty:
+            return index, phase, label
         if chan.named:
             self._check_turn("producer" if producer else "consumer", op)
             barriers = chan.empty_barriers if producer else chan.full_barriers
@@ -1968,7 +2020,8 @@ class ProducerEnd(_End):
     ) -> Handle:
         """Wait until the stage is empty; returns a handle to commit or retire. ``token``: this
         end's ``try_acquire()`` of the same stage; the wait runs only if that probe failed. A
-        ``Tma`` producer arms the stage's bytes here either way, once.
+        ``Tma`` producer arms the stage's bytes here either way, once. With ``empty=False``,
+        acquire advances without waiting and takes no probe token.
 
         ``bytes`` (``Tma`` producers): what this stage's copies land in each producing CTA's SMEM, at
         most ``Tma.tx_bytes`` (the default); half the pair's total when both CTAs of a pair complete one
@@ -2041,6 +2094,8 @@ class ProducerEnd(_End):
         """Wait until every stage this end filled has been released. The layer emits this at
         role exit when the channel's ``scope.tail`` is set.
         ``skip_fence="after"`` and ``reason`` as for ``acquire``."""
+        if not self._chan.empty:
+            raise ProtocolError(f"{self._chan.name}.tail() has no EMPTY to wait for with empty=False")
         if self._chan.named:
             raise ProtocolError(f"{self._chan.name}.tail() needs empty mbarriers, not sync='named'")
         skip = fence_skip(skip_fence, reason, f"{self._chan.name}.tail", ("after",))
@@ -2264,8 +2319,17 @@ def _parity_wait(bar, phase, mode: str, scope: str):
     ``"spin"`` by retrying a hint-less ``try_wait`` (``Channel.wait``)."""
     if mode == "spin":
         _spin_wait(bar, phase, scope)
+    elif mode == "spin_loop":
+        _spin_loop(bar, phase, scope)
     else:
         mbarrier_wait(bar, phase, scope=scope)
+
+
+@cute.jit
+def _spin_loop(bar, phase, scope: cutlass.Constexpr):
+    # Keep one probe site on the KDA recurrence paths.
+    while not mbarrier_try_wait(bar, phase, scope=scope):
+        pass
 
 
 @cute.jit

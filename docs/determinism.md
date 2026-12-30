@@ -149,7 +149,7 @@ fixed. Neither deterministic algorithms nor `autotune=False` alone enforces this
 | --- | --- | --- |
 | [Chunk KDA/GDN](linear.md#batch-invariance), including paged and staged calls | Triton tuning and dense vs. packed lowering; warpdrive piece plans; summary splits | Output, state, per-sequence gradients and summaries. No approximate split schedules. |
 | Recurrent KDA/GDN | The scan tile and reduction order | Output and state. Use FP32 state to match a single scan across calls. |
-| Fused KDA/GDN decode | Normalization, update and readout reductions | Output and updated slots, including GDN speculative checkpoints. |
+| Fused KDA/GDN decode | Normalization, update and readout reductions | Output and updated slots, including GDN and KDA speculative checkpoints. |
 | `l2norm` | Backward reduction tile | Forward already uses a fixed order; the option also pins the input gradient. |
 | `gate_transform` and `bound_gate` | No batch-dependent forward reduction | Already pointwise, including the input gradient. Shared parameter gradients sum across the batch. |
 | [Short convolution](linear.md#stateful-short-convolution), including paged and decode | Boundary handling and history copies can change signed zeros | CuTeDSL output, history and per-request input/history gradients with built-in activations, not the shared weight gradient. |

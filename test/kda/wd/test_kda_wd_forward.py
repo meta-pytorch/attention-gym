@@ -6,7 +6,9 @@ import torch
 pytest.importorskip("cutlass.cute", reason="the warpdrive backend requires CuTeDSL")
 
 from attn_gym._backends.arch import cuda_runs_sm100_kernels
+from attn_gym.linear._delta_rule.warpdrive.drivers.forward import chain_scratch
 from attn_gym.linear._delta_rule.warpdrive.launchers.forward import run_forward
+from attn_gym.linear._delta_rule.warpdrive.scratch import torch_views
 from attn_gym.linear._delta_rule.warpdrive.work_tables import (
     WORK_ITEM_FIELDS,
     build_split_table,
@@ -236,14 +238,13 @@ def test_chain_forward_keeps_piece_order_with_a_row_per_cta(monkeypatch) -> None
     lengths, heads, slots = (992, 992), 2, 6
     num_sm = torch.cuda.get_device_properties(0).multi_processor_count
     monkeypatch.setattr(kda.ForwardPlan, "build", lambda *args: kda.ForwardPlan(kda.PieceTable(slots), 1, num_sm))
-    tables = []
-    allocate = kda.chain_buffers
+    launch, scratch = kda.chain_launch, []
 
-    def record(*args, **kwargs):
-        tables.append(allocate(*args, **kwargs))
-        return tables[-1]
+    def record(compiled, table, buffer, *args, **kwargs):
+        scratch.append(buffer)
+        return launch(compiled, table, buffer, *args, **kwargs)
 
-    monkeypatch.setattr(kda, "chain_buffers", record)
+    monkeypatch.setattr(kda, "chain_launch", record)
     q, k, value, gate, beta = make_kda_test_inputs(sum(lengths), heads=heads)
     chunk_kda(
         q,
@@ -254,8 +255,9 @@ def test_chain_forward_keeps_piece_order_with_a_row_per_cta(monkeypatch) -> None
         cu_seqlens=cumulative_sequence_offsets(lengths),
         kernel_options={"backend": "warpdrive"},
     )
-    (chain,) = tables
+    specs = chain_scratch(kda.chain_scratch_specs, q.shape[1], len(lengths), slots, heads, 128, 128, False, False).specs
+    chain = dict(zip(specs, torch_views(*scratch, tuple(specs.values())), strict=True))
     piece_order = [[slot, head] for slot in range(slots) for head in range(heads)]
-    for name, count in (("work_items", "main_count"), ("work_items_summary", "summary_count")):
-        rows = chain[name][: chain[count].item(), :2]
+    for name, row_table in (("work_items", "main_rows"), ("work_items_summary", "summary_rows")):
+        rows = chain[name][: chain[row_table][-1].item(), :2]  # the last entry counts the table's rows
         assert rows.tolist() == piece_order, name

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from attn_gym.linear._delta_rule.gate import gate_transform
 from attn_gym.linear._delta_rule.replay import copy_replay_tails
-from attn_gym.linear.gdn import chunk_gdn, paged_chunk_gdn, recurrent_gdn, recurrent_gdn_decode
+from attn_gym.linear.gdn import chunk_gdn, paged_chunk_gdn, paged_gdn_prefill, recurrent_gdn, recurrent_gdn_decode
 from attn_gym.linear.kda import (
     KernelOptions,
     active_token_mask,
@@ -19,11 +19,13 @@ from attn_gym.linear.kda import (
     mask_inactive_token_gradients,
     mask_inactive_tokens,
     paged_chunk_kda,
+    paged_kda_prefill,
     recurrent_kda,
     recurrent_kda_decode,
 )
 from attn_gym.linear.short_conv import causal_conv1d, causal_conv1d_decode, paged_causal_conv1d
 from attn_gym.linear.types import (
+    DecodeKernelOptions,
     GateTransform,
     Impl,
     RecurrentKernelOptions,
@@ -43,6 +45,7 @@ if TYPE_CHECKING:
 KDA_OPS = [
     "chunk_kda",
     "paged_chunk_kda",
+    "paged_kda_prefill",
     "recurrent_kda",
     "recurrent_kda_decode",
 ]
@@ -50,12 +53,14 @@ KDA_OPS = [
 GDN_OPS = [
     "chunk_gdn",
     "paged_chunk_gdn",
+    "paged_gdn_prefill",
     "recurrent_gdn",
     "recurrent_gdn_decode",
 ]
 
 # Model-agnostic building blocks.
 GENERIC_OPS = [
+    "DecodeKernelOptions",
     "GateTransform",
     "Impl",
     "KernelOptions",

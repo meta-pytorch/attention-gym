@@ -33,7 +33,9 @@ class CompileTarget:
         """The capability code is generated for: ``configured_arch`` if set, else the device's."""
         if self.configured_arch is None:
             return self.capability
-        arch = self.configured_arch.removeprefix("sm_").removesuffix("a")
+        arch = self.configured_arch.removeprefix("sm_")
+        if arch.endswith(("a", "f")):
+            arch = arch[:-1]
         if not arch.isdecimal() or len(arch) < 2:
             raise ValueError(f"invalid configured CUDA architecture {self.configured_arch!r}")
         return divmod(int(arch), 10)

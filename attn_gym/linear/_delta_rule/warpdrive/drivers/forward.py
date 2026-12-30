@@ -12,12 +12,19 @@ from typing import NamedTuple
 import torch
 
 from attn_gym._backends.cuda_graph_if import GraphIf
+from attn_gym.linear._delta_rule.gate import RawInputs
 from attn_gym.linear._delta_rule.triton.paged_state import gather_paged_states, scatter_paged_states
 from attn_gym.linear.types import StateCheckpoints
 
 from .. import work_tables
 from ..scratch import Spec, host_layout, torch_views
 from .plan import ForwardPlan, PieceTable, split_scratch, work_table
+
+
+def _allocation(specs: dict[str, Spec | None]) -> tuple[int, bool]:
+    """The bytes that hold ``specs``, and whether a buffer's element offsets pass int32."""
+    nbytes, _ = host_layout(tuple(specs.values()))
+    return nbytes, any(math.prod(spec[0]) > 2**31 for spec in specs.values() if spec)
 
 
 class WarmupScratch(NamedTuple):
@@ -49,9 +56,45 @@ def warmup_scratch(
     ideal, rows, *_ = split_scratch(split, tokens, num_seqs, heads_out, num_sm, n_tiles, b_t)
     work_table(rows)  # rejects a table past int32
     specs = scratch_specs(tokens, num_seqs, heads_out, rows, tiles_per_head, split, *static)
-    nbytes, _ = host_layout(tuple(specs.values()))
-    int64 = any(math.prod(spec[0]) > 2**31 for spec in specs.values() if spec)
-    return WarmupScratch(n_tiles, ideal, rows, specs, nbytes, int64)
+    return WarmupScratch(n_tiles, ideal, rows, specs, *_allocation(specs))
+
+
+class ChainScratch(NamedTuple):
+    """The allocation behind a chain forward's scratch."""
+
+    specs: dict[str, Spec | None]
+    nbytes: int
+    int64: bool  # a buffer's element offsets pass int32
+
+
+@functools.lru_cache(maxsize=256)
+def chain_scratch(
+    scratch_specs: Callable,
+    tokens: int,
+    num_seqs: int,
+    piece_slots: int,
+    heads_out: int,
+    dim_v: int,
+    dim_k: int,
+    saved: bool,
+    paged: bool,
+    *static,
+) -> ChainScratch:
+    """Size the bundle's ``scratch_specs(..., *static)``, memoized like ``warmup_scratch``. A ``paged``
+    chain's seeds follow the launch's own buffers: the driver gathers into them and passes them as
+    an operand (NOTE [Paged piece chain])."""
+    work_table(piece_slots * heads_out)  # rejects a table past int32
+    specs = scratch_specs(tokens, num_seqs, piece_slots, heads_out, dim_v, dim_k, saved, *static)
+    if paged:
+        specs["seeds"] = (num_seqs, heads_out, dim_v, dim_k), torch.float32
+    return ChainScratch(specs, *_allocation(specs))
+
+
+def chain_seeds(scratch: torch.Tensor, sized: ChainScratch) -> torch.Tensor:
+    """The seeds, the last buffer of a paged chain's ``scratch``."""
+    shape, dtype = sized.specs["seeds"]
+    offset, strides = host_layout(tuple(sized.specs.values()))[1][-1]
+    return scratch.view(dtype).as_strided(shape, strides, offset // dtype.itemsize)
 
 
 def run_warmup_forward(
@@ -158,11 +201,9 @@ def capture_device_plan(
 
 
 def chain_launch(
-    run_chain_forward: Callable,
-    launch: Callable,
+    compiled: Callable,
     table: PieceTable,
-    chain: dict,
-    slots: torch.Tensor,
+    scratch: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -174,26 +215,30 @@ def chain_launch(
     final_state: torch.Tensor | None,
     *,
     scale: float,
+    state_m: torch.Tensor | None = None,
+    state_x: torch.Tensor | None = None,
     pool: torch.Tensor | None,
     checkpoints: StateCheckpoints | None,
     state_indices: torch.Tensor | None,
     has_initial_state: torch.Tensor | None,
     commit_boundary: bool,
+    raw_inputs: RawInputs | None,
 ) -> Callable[[], None]:
-    """Bind the allocation-free chain launch, including the paged gather and scatter.
+    """Bind the allocation-free launch of a bundle's ``build_chain_forward``, including the paged gather
+    and scatter. ``state_m`` and ``state_x`` are the piece states a caller keeps (``saved_state_views``).
 
     NOTE [Paged piece chain]: the state chain consumes the gathered dense FP32 seeds before
     the prefill writes final states (or complete boundaries in commit mode) into the same buffer.
     The scatter publishes those states through the routes and zeroes null routes' output rows.
     """
-    heads_out = gate.shape[1]
-    num_seqs = cu_seqlens.shape[0] - 1
 
     def run() -> None:
         if pool is not None:
             gather_paged_states(pool, state_indices, has_initial_state, seed)
-        run_chain_forward(
-            launch,
+        compiled(
+            table.slots,
+            table.span_budget,
+            float(scale),
             q,
             k,
             v,
@@ -201,19 +246,17 @@ def chain_launch(
             beta,
             o,
             cu_seqlens,
-            chain,
+            scratch,
+            state_m,
+            state_x,
             seed,
             final_state,
-            slots,
-            piece_slots=table.slots,
-            span_budget=table.span_budget,
-            heads_out=heads_out,
-            num_seqs=num_seqs,
-            scale=scale,
-            checkpoints=checkpoints,
-            checkpoint_routes=state_indices if checkpoints is not None else None,
+            checkpoints,
+            state_indices if checkpoints is not None else None,
+            raw_inputs,
         )
         if pool is not None:
-            scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state, commit_boundary)
+            rows = o.select(0, 0)
+            scatter_paged_states(final_state, rows, cu_seqlens, state_indices, pool, has_initial_state, commit_boundary)
 
     return run

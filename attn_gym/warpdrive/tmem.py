@@ -4,9 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from attn_gym.warpdrive.compat import target_arch
 from attn_gym.warpdrive.protocol import ProtocolError, ProtocolLog, teardown_skip
 
-TMEM_COLS = 512
+# The most columns an ordinary tcgen05.alloc takes, on every target; it needs a power of two.
+SHARED_TMEM_COLS = 512
+# Rubin has 64 more, which only tcgen05.alloc.exclusive reaches: it waits until no other CTA
+# holds TMEM on the SM. CuTeDSL emits that form for allocations above 512 columns.
+RUBIN_TMEM_COLS = 576
 
 
 @dataclass
@@ -23,7 +28,8 @@ class TmemPlan:
     """Named TMEM column regions; ``alias`` places a region inside each slot of another.
 
     Offsets are assigned in declaration order and aliases take no new columns. The layer
-    allocates the smallest power-of-two column count (>= 32) covering the plan.
+    allocates the smallest power-of-two column count (>= 32) covering the plan. On Rubin a plan
+    of 513 to 576 columns allocates all 576, exclusively: no other CTA on the SM holds TMEM.
     """
 
     def __init__(self):
@@ -70,10 +76,14 @@ class TmemPlan:
 
     @property
     def alloc_cols(self) -> int:
-        cols = 1 << (max(32, self._next) - 1).bit_length()
-        if cols > TMEM_COLS:
-            raise ValueError(f"TMEM plan needs {self._next} > {TMEM_COLS} columns")
-        return cols
+        """Columns to allocate on the target architecture; raises when the plan does not fit."""
+        if self._next <= SHARED_TMEM_COLS:
+            return 1 << (max(32, self._next) - 1).bit_length()
+        arch = target_arch()
+        capacity = RUBIN_TMEM_COLS if arch == "sm_107" else SHARED_TMEM_COLS
+        if self._next > capacity:
+            raise ValueError(f"TMEM plan needs {self._next} > {capacity} columns on {arch}")
+        return capacity
 
     def describe(self) -> str:
         lines = []

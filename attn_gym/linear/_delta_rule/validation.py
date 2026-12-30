@@ -7,7 +7,7 @@ import math
 import sys
 from collections.abc import Iterable, Mapping
 from numbers import Real
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import torch
 
@@ -16,17 +16,24 @@ from attn_gym._cu_seqlens import validate_cu_seqlens, validate_packed_offsets
 from attn_gym.linear._delta_rule.constants import DEFAULT_CHUNK_SIZE as _CHUNK_SIZE
 from attn_gym.linear._delta_rule.paged_state import (
     PagedState,
+    overlaps_any,
     validate_has_initial_state,
     validate_state_indices,
     validate_state_pool,
 )
 from attn_gym.linear._delta_rule.tape import inherit_option
-from attn_gym.linear.types import ReplayState, StateCheckpoints
+from attn_gym.linear.types import Backend, ReplayState, SpecDecodeCheckpoints, StateCheckpoints
 from attn_gym.types import KernelOptionSpec, validate_kernel_options
 
 SUPPORTED_ACTIVATION_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 # Probed without importing, so selecting a backend never loads the optional CuTeDSL kernels.
 _CUTEDSL_INSTALLED = importlib.util.find_spec("cutlass") is not None
+_TVM_FFI_INSTALLED = importlib.util.find_spec("tvm_ffi") is not None
+
+
+def warpdrive_installed() -> bool:
+    """CuTeDSL and its separately packaged TVM-FFI launch runtime are both required."""
+    return _CUTEDSL_INSTALLED and _TVM_FFI_INSTALLED
 
 
 def validate_delta_rule_inputs(
@@ -148,15 +155,15 @@ def resolve_chunk_kernel_options(
 
 
 # NOTE [Default chunk backend]
-# With CuTeDSL installed, auto selects warpdrive on SM100 and SM103, and on SM107 with
-# CuTeDSL 4.8+. Other supported GPUs use Triton. The choice is independent of shape and Q/K/V
+# With CuTeDSL and TVM-FFI installed, auto selects warpdrive on SM100 and SM103, and on SM107
+# with CuTeDSL 4.8+. Other supported GPUs use Triton. The choice is independent of shape and Q/K/V
 # dtype, though the warpdrive plan follows the packed shape. Explicit requests are never rerouted.
 # See "Chunk backend selection" in docs/linear.md.
 def resolve_chunk_backend(backend: str, q: torch.Tensor) -> Literal["fused", "warpdrive"]:
     """Leave explicit requests unchanged; resolve ``"auto"`` as in NOTE [Default chunk backend]."""
     if backend != "auto":
         return backend
-    warpdrive = _CUTEDSL_INSTALLED and q.is_cuda and cuda_runs_sm100_kernels(q.device)
+    warpdrive = warpdrive_installed() and q.is_cuda and cuda_runs_sm100_kernels(q.device)
     return "warpdrive" if warpdrive else "fused"
 
 
@@ -176,7 +183,43 @@ def resolve_scale(scale: float | None, key_dim: int) -> float:
     return scale
 
 
-def validate_decode_inputs(
+def unpack_spec_decode(
+    spec_decode: SpecDecodeCheckpoints | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Validate and unpack caller-supplied speculative decode metadata before dispatch."""
+    if spec_decode is None:
+        return None, None
+    if not isinstance(spec_decode, SpecDecodeCheckpoints):
+        raise TypeError("spec_decode must be a SpecDecodeCheckpoints or None")
+    cu_seqlens, checkpoint_slots = spec_decode
+    if not isinstance(cu_seqlens, torch.Tensor) or not isinstance(checkpoint_slots, torch.Tensor):
+        raise TypeError("spec_decode must contain tensor cu_seqlens and checkpoint_slots")
+    return cu_seqlens, checkpoint_slots
+
+
+def resolve_decode_scale(scale: float | None, state_cache: torch.Tensor) -> float:
+    """Resolve Python scale type/default for decode; range checks live in ``validate_decode_op``."""
+    if scale is None:
+        key_dim = state_cache.shape[3] if state_cache.ndim == 4 and state_cache.shape[3] > 0 else 1
+        return key_dim**-0.5
+    if not isinstance(scale, Real) or isinstance(scale, bool):
+        raise TypeError("scale must be a real scalar or None")
+    return float(scale)
+
+
+def allocate_decode_out(packed_qkv: torch.Tensor, state_cache: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+    """Allocate the decode output buffer when the caller omits ``out``; validation lives in the op."""
+    if out is not None:
+        return out
+    if packed_qkv.ndim == 2 and state_cache.ndim == 4 and packed_qkv.shape[0] > 0:
+        _, heads, value_dim, _ = state_cache.shape
+        if heads > 0 and value_dim > 0:
+            return packed_qkv.new_empty((1, packed_qkv.shape[0], heads, value_dim))
+    # Invalid operand shapes will be rejected by ``validate_decode_op`` before ``out`` is checked.
+    return packed_qkv.new_empty(())
+
+
+def validate_decode_op(
     packed_qkv: torch.Tensor,
     raw_gate: torch.Tensor,
     raw_beta: torch.Tensor,
@@ -185,19 +228,23 @@ def validate_decode_inputs(
     state_cache: torch.Tensor,
     state_indices: torch.Tensor,
     has_initial_state: torch.Tensor | None,
+    out: torch.Tensor,
     *,
-    op_name: str,
+    scalar_gate: bool,
+    use_lower_bound: bool,
+    lower_bound: float,
+    scale: float,
+    backend: str,
     cu_seqlens: torch.Tensor | None = None,
     checkpoint_slots: torch.Tensor | None = None,
-) -> tuple[int, int, int, int]:
-    """Validate the family-independent fused-decode contract.
+    op_name: str,
+) -> int:
+    """Validate all decode operands, output buffer and option conflicts once, in CUDA and fake.
 
-    Family-specific checks (packed channel layout, gate/beta/dt_bias shapes) stay with the
-    caller. ``cu_seqlens`` and ``checkpoint_slots`` (supplied together) select speculative
-    decode: ``packed_qkv`` holds ``N = len(cu_seqlens) - 1`` ragged rows and ``state_indices``
-    one read slot per row. Returns ``(tokens, heads, value_dim, key_dim)`` from the pool and
-    buffer; ``tokens`` is the batch size for ordinary decode.
+    Returns the validated number of key heads.
     """
+    if backend not in get_args(Backend):
+        raise ValueError(f"backend must be one of {get_args(Backend)}, got {backend!r}")
     if packed_qkv.ndim != 2 or packed_qkv.shape[0] < 1 or packed_qkv.stride(1) != 1:
         raise ValueError("packed_qkv must have shape [B, C] and be contiguous within each token")
     if state_cache.ndim != 4:
@@ -234,8 +281,8 @@ def validate_decode_inputs(
         raise TypeError("state_cache must be contiguous within each [H, V, K] slot")
     if state_cache.stride(0) < heads * key_dim * value_dim:
         raise ValueError("state_cache slots must not overlap")
-    if state_indices.shape != (batch,) or state_indices.dtype != torch.int32 or not state_indices.is_contiguous():
-        raise ValueError(f"state_indices must be contiguous int32 with shape ({batch},)")
+    if state_indices.shape != (batch,) or state_indices.dtype != torch.int32:
+        raise ValueError(f"state_indices must be int32 with shape ({batch},)")
     validate_has_initial_state(has_initial_state, batch, packed_qkv.device)
     if key_dim > 256:
         raise ValueError(f"{op_name} requires K in [1, 256], got {key_dim}")
@@ -248,26 +295,62 @@ def validate_decode_inputs(
     if any(tensor.dtype not in SUPPORTED_ACTIVATION_DTYPES for tensor in activation_tensors):
         supported = ", ".join(str(dtype) for dtype in SUPPORTED_ACTIVATION_DTYPES)
         raise TypeError(f"decode activation inputs must use one of {supported}")
-    return tokens, heads, value_dim, key_dim
 
+    if raw_beta.shape != (1, tokens, heads) or raw_beta.stride(2) != 1:
+        raise ValueError(f"raw_beta must have shape {(1, tokens, heads)} with contiguous heads")
+    if scalar_gate:
+        qk_channels = packed_qkv.shape[1] - heads * value_dim
+        key_heads = qk_channels // (2 * key_dim)
+        if qk_channels <= 0 or key_heads < 1 or qk_channels != 2 * key_heads * key_dim or heads % key_heads != 0:
+            raise ValueError(
+                f"packed_qkv must have shape [T, 2*HK*{key_dim} + {heads}*{value_dim}] with HK a "
+                f"positive divisor of {heads} value heads, got {tuple(packed_qkv.shape)}"
+            )
+        if raw_gate.shape != (1, tokens, heads) or raw_gate.stride(2) != 1:
+            raise ValueError(f"raw_gate must have shape {(1, tokens, heads)} with contiguous heads")
+        if dt_bias.shape != (heads,) or dt_bias.dtype != torch.float32 or not dt_bias.is_contiguous():
+            raise ValueError(f"dt_bias must be contiguous float32 with shape ({heads},)")
+    else:
+        key_heads = heads
+        expected_channels = heads * (2 * key_dim + value_dim)
+        if packed_qkv.shape[1] != expected_channels:
+            raise ValueError(
+                f"packed_qkv must have shape ({tokens}, {expected_channels}), got {tuple(packed_qkv.shape)}"
+            )
+        if raw_gate.shape != (1, tokens, heads, key_dim) or raw_gate.stride()[2:] != (key_dim, 1):
+            raise ValueError(f"raw_gate must have shape {(1, tokens, heads, key_dim)} and dense [H, K] rows")
+        if dt_bias.shape != (heads, key_dim) or dt_bias.dtype != torch.float32 or not dt_bias.is_contiguous():
+            raise ValueError(f"dt_bias must be contiguous float32 with shape ({heads}, {key_dim})")
 
-def resolve_decode_out(
-    packed_qkv: torch.Tensor,
-    out: torch.Tensor | None,
-    expected_shape: tuple[int, ...],
-) -> torch.Tensor:
-    """Allocate the decode output or validate a caller-owned buffer."""
-    if out is None:
-        return packed_qkv.new_empty(expected_shape)
-    if out.shape != expected_shape:
-        raise ValueError(f"out must have shape {expected_shape}, got {tuple(out.shape)}")
+    if scale != scale or scale <= 0 or scale > sys.float_info.max:  # noqa: PLR0124 - compile-safe NaN check
+        raise ValueError(f"scale must be finite and positive, got {scale}")
+    if use_lower_bound and (
+        lower_bound != lower_bound  # noqa: PLR0124 - compile-safe NaN check
+        or lower_bound < -sys.float_info.max
+        or lower_bound > 0
+    ):
+        raise ValueError(f"lower_bound must be finite and nonpositive, got {lower_bound}")
+
+    expected_out = (1, tokens, heads, value_dim)
+    if out.shape != expected_out:
+        raise ValueError(f"out must have shape {expected_out}, got {tuple(out.shape)}")
     if out.dtype != packed_qkv.dtype:
         raise TypeError(f"out must use packed_qkv.dtype ({packed_qkv.dtype}), got {out.dtype}")
-    if out.device != packed_qkv.device:
+    if out.device != device:
         raise ValueError("out must be on packed_qkv.device")
     if not out.is_contiguous():
         raise ValueError("out must be contiguous")
-    return out
+    return key_heads
+
+
+def validate_decode_aliases(
+    op_name: str, output: torch.Tensor, state_cache: torch.Tensor, *read_only_inputs: torch.Tensor | None
+) -> None:
+    """Check storage overlap on real tensors, inside the registered decode op."""
+    if overlaps_any(output, (*read_only_inputs, state_cache)):
+        raise ValueError(f"out must not alias any {op_name} input")
+    if overlaps_any(state_cache, read_only_inputs):
+        raise ValueError(f"state_cache must not alias {op_name} read-only inputs")
 
 
 def validate_paged_state(
@@ -367,15 +450,17 @@ def validate_chunk_grid_y(chunks: int, op: str) -> None:
 
 __all__ = [
     "SUPPORTED_ACTIVATION_DTYPES",
+    "allocate_decode_out",
     "has_dense_token_rows",
     "replay_pack_capacity",
     "require_inference_only",
     "resolve_chunk_backend",
     "resolve_chunk_kernel_options",
-    "resolve_decode_out",
+    "resolve_decode_scale",
     "resolve_scale",
+    "unpack_spec_decode",
     "validate_chunk_grid_y",
-    "validate_decode_inputs",
+    "validate_decode_op",
     "validate_delta_rule_inputs",
     "validate_has_initial_state",
     "validate_paged_state",

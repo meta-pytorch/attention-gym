@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 
 from cutlass import Boolean, Uint8, cute
 
-from attn_gym.warpdrive.compat import TENSOR_CLASS
+from attn_gym.warpdrive.compat import TENSOR_CLASS, SmemAllocator, target_arch
 from attn_gym.warpdrive.protocol import ProtocolError
 
 
@@ -183,6 +183,23 @@ def _swizzle_preserves_alignment(swizzle, block: int, elem: int, align: int, ori
         lo += (n - 1) * min(0, step)
         hi += (n - 1) * max(0, step)
     return 0 <= lo and hi < limit
+
+
+def check_smem_capacity(buffers: dict[str, SmemBuffer], resolved: dict[str, ResolvedBuffer], layer_bytes: int) -> None:
+    """Raise if the plan and the layer's own ``layer_bytes`` cannot fit one CTA on the target.
+
+    CuTeDSL compiles such a kernel and its launch then fails with CUDA_ERROR_INVALID_VALUE. The sum
+    omits alignment padding, buffers of unknown size and what the kernel allocates later, so a
+    kernel that passes can still exceed the limit.
+    """
+    plan_bytes = sum(r.nbytes or 0 for name, r in resolved.items() if buffers[name].overlaps is None)
+    arch = target_arch()
+    capacity = SmemAllocator.capacity_in_bytes(arch)
+    if plan_bytes + layer_bytes > capacity:
+        raise ValueError(
+            f"SMEM plan needs at least {plan_bytes + layer_bytes} > {capacity} bytes per CTA on {arch} "
+            f"({plan_bytes} in buffers, {layer_bytes} for barriers and layer state)"
+        )
 
 
 def allocate(smem, buf: SmemBuffer, layout, resolved: dict) -> ResolvedBuffer:

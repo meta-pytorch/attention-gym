@@ -239,7 +239,7 @@ def test_checked_kda_summary_leaves_dead_endpoints_unwritten(entries: bool) -> N
     assert torch.equal(h.view(torch.int32), expected_h.view(torch.int32))
     assert torch.equal(m.view(torch.int32), expected_m.view(torch.int32))
     checks = op.checks()
-    assert checks.liveness not in (None, "error", "possible deadlock"), op.describe()
+    assert checks.liveness not in (None, "error", "possible deadlock", "possible phase lap"), op.describe()
     assert "missing fence" not in checks.fences.values(), op.describe()
 
 

@@ -800,7 +800,7 @@ VALUE_ERRORS = {
         lambda: TmemPlan().region("S", 128, 2).alias("P", of="S", offset=96, cols=64),
         "exceeds S",
     ),
-    "tmem_cols": (lambda: TmemPlan().region("S", 128, 5).alloc_cols, "needs 640 > 512"),
+    "tmem_cols": (lambda: TmemPlan().region("S", 128, 5).alloc_cols, "needs 640 > "),
     "gemm_tile_n": (lambda: Gemm(tile_n=48), "multiple of 32"),
     "pgemm_epi": (lambda: PersistentGemm(epi_tile_n=128), "epi_tile_n must be one of"),
     "pgemm_tile_n": (

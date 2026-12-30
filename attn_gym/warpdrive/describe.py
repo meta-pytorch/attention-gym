@@ -49,7 +49,7 @@ class KernelChecks:
     keyed by ``(name, overlapped name)`` (``name ~ overlapped name`` in ``describe()``).
     ``fences`` maps each explicit fence to its status, keyed by ``(channel, "commit_fence"``
     or ``"release_fence")``. Both are empty before compilation or with ``alias_check="off"``.
-    ``liveness`` is ``"error"`` or ``"possible deadlock"`` with a finding, None before
+    ``liveness`` is ``"error"``, ``"possible deadlock"`` or ``"possible phase lap"`` with a finding, None before
     compilation or with ``liveness_check="off"``. ``unbound_buffers`` names the buffers role bodies
     take through ``self.buffer()`` without binding every channel that binds them or a buffer that
     may overlap them: inspection findings, never raised; empty before compilation or with
@@ -75,7 +75,14 @@ def kernel_checks(kernel) -> KernelChecks:
             epochs = NOT_CHECKED if ownership is None else ownership.verdict
         channels[name] = ChannelChecks(tma, epochs)
     rep = results.alias
-    aliases = {} if rep is None else {r.names: r.status for r in rep.results}
+    aliases = {}
+    if rep is not None:
+        # SMEM and TMEM may use the same names. Keep both reports, but expose the worse verdict.
+        severity = {"no hazard found": 0, "unverified": 1, "potential hazard": 2}
+        for result in rep.results:
+            verdict = result.status
+            if result.names not in aliases or severity[verdict] > severity[aliases[result.names]]:
+                aliases[result.names] = verdict
     fence_rep = results.fences
     fences = {} if fence_rep is None else {(r.channel, r.key): r.status for r in fence_rep.results}
     live = results.liveness
@@ -282,6 +289,8 @@ def channel_barriers(ch, cluster) -> list[tuple[str, str]]:
         armers = [r for r, targets in sc.full_targets.items() if targets]
         armed = sc.pair and (sc.tx_ctas > 1 or armers == [0])
         full += f", tx {sc.tx} B" + (" (leader-armed)" if armed else "")
+    if not ch.empty:
+        return [("full", full), ("empty", "none (one-way)")]
     empty = fmt_per_cta(sc.empty_counts, empty_ranks, by_rank=sc.pair, pair=pair)
     return [("full", full), ("empty", empty)]
 
@@ -346,6 +355,8 @@ def _channels(kernel) -> str:
             break_on_hyphens=False,
         )
         details = [("signal", channel_signal(ch)), *channel_barriers(ch, kernel.cluster)]
+        if not ch.empty:
+            details.append(("reuse", "local close only; order the next writer separately"))
         if ch.exclusive:
             owners = ", ".join(r.name for r, _ in ch.consumers)
             counts = (
@@ -353,6 +364,8 @@ def _channels(kernel) -> str:
                 if ch.empty_counts_overridden
                 else "counts are one consumer's"
             )
+            if not ch.empty:
+                counts = "no return signal"
             details.append(
                 (
                     "owners",
@@ -538,7 +551,10 @@ def _tmem(kernel) -> str:
     plan = kernel.tmem_plan
     if plan is None:
         return ""
-    head = f"TMEM: {plan.used_cols} columns used, {plan.alloc_cols} allocated"
+    if not any(r.uses_tmem for r in kernel._ws_roles):
+        return f"TMEM: unused (no Tmem roles)\n{plan.describe()}"
+    allocated = kernel._ws_results.tmem_cols or plan.alloc_cols  # before a compile: on this process's target
+    head = f"TMEM: {plan.used_cols} columns used, {allocated} allocated"
     return f"{head}\n{plan.describe()}"
 
 
