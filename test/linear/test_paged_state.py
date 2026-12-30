@@ -24,7 +24,8 @@ def test_gather_treats_nonzero_byte_masks_as_resumed() -> None:
     assert torch.equal(out, torch.stack([pool[2], zero, zero, pool[1]]).float())
 
 
-def test_scatter_stores_routes_and_zeroes_null_route_rows(monkeypatch) -> None:
+@pytest.mark.parametrize("packed", [False, True], ids=["rows", "packed"])
+def test_scatter_stores_routes_and_zeroes_null_route_rows(monkeypatch, packed: bool) -> None:
     heads, dim_v, dim_k = 2, 32, 17
     lengths = (5, 700, 0, 3)
     cu_seqlens = cumulative_sequence_offsets(lengths)
@@ -47,6 +48,6 @@ def test_scatter_stores_routes_and_zeroes_null_route_rows(monkeypatch) -> None:
         return kernel
 
     monkeypatch.setattr(_move_state_tile, "run", check_null_loop_width)
-    scatter_paged_states(final_state, output, cu_seqlens, routes, pool, None)
+    scatter_paged_states(final_state, output.unsqueeze(0) if packed else output, cu_seqlens, routes, pool, None)
     assert torch.equal(output, expected_output)
     assert torch.equal(pool, expected_pool)
