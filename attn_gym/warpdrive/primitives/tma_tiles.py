@@ -111,6 +111,16 @@ def stage_boxes(ring, stage, box):
     return boxes_at(dtype, base, box, stage_elems // cute.size(box), min(1024, ring.iterator.alignment))
 
 
+def tma_box(box, layout):
+    """Move a box's swizzle to its pointer so the TMA destination has a static byte count."""
+    return cute.make_tensor(cute.recast_ptr(box.iterator, layout.inner, box.element_type), layout.outer)
+
+
+def tma_stage_boxes(ring, stage, layout):
+    """The swizzled TMA destinations of one compact ring stage."""
+    return (tma_box(box, layout) for box in stage_boxes(ring, stage, layout))
+
+
 @cute.jit
 def tma_load(atom, gmem: cute.Tensor, smem: cute.Tensor, barrier, desc=None, *, multicast=None):
     """TMA the box ``gmem`` (a tile of ``atom``'s coordinate view) into ``smem``, completing

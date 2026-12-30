@@ -64,6 +64,7 @@ COMPILE = {
     "kda_prep_prefill": "compile_kda_prep_prefill",
     "kda_recompute": "compile_kda_recompute",
     "kda_summary": "compile_kda_summary",
+    "mamba2_prefill": "compile_mamba2_prefill",
 }
 # Audit forward and backward at each supported (decay, solve) operand precision.
 TF32_FP16 = {"precision": OperandDtypes("tf32", "fp16")}
@@ -505,6 +506,17 @@ KERNELS = [
     ),
 ]
 KERNELS += [
+    ("mamba2_prefill", "Mamba2Prefill", ("bf16", "fp32", 128, 64, 1, False, True, False), {}),
+    ("mamba2_prefill", "Mamba2Prefill", ("bf16", "fp32", 128, 64, 1, True, True, False), {}),
+    ("mamba2_prefill", "Mamba2Prefill", ("fp16", "fp32", 64, 128, 1, True, False, False), {}),
+    ("mamba2_prefill", "Mamba2Prefill", ("bf16", "fp32", 128, 64, 2, True, True, False), {}),
+    # Paged, with the in-kernel D skip and silu(z) gate.
+    (
+        "mamba2_prefill",
+        "Mamba2Prefill",
+        ("bf16", "bf16", 128, 64, 1, True, True, True),
+        {"has_skip": True, "has_out_gate": True},
+    ),
     ("gdn_prefill", "GdnPrefillCompute", ("bf16", "bf16", 128, 128, 1, True, True, False), {}),
     ("gdn_prefill", "GdnPrefillCompute", ("bf16", "bf16", 128, 64, 2, True, True, False), {}),
     (
@@ -879,6 +891,7 @@ SEEDED_KERNELS = {
     ),
     "kda_recompute": ("KdaRecompute", (*KDA, False, 152), KDA_TF32),
     "kda_summary": ("KdaSummary", (*KDA, 152), {"beta_dtype": "fp32", **TF32}),
+    "mamba2_prefill": ("Mamba2Prefill", ("bf16", "fp32", 128, 64, 1, True, True, False), {}),
     "attn_gym.warpdrive.examples.fa4_bwd": ("FlashAttentionBackward2Cta", (), {}),
 }
 # Waits that complete a handoff: (module, the wait, the line after it).
@@ -899,6 +912,7 @@ SEEDED_RINGS = [
     ("kda_summary", "sin_l", "commit_fence", WAIT_ST, "sh.commit()"),
     ("kda_summary", "sin_r", "commit_fence", WAIT_ST, "sh.commit()"),
     ("kda_prep_prefill", "o_acc", "release_fence", WAIT_LD, "oh.commit()"),
+    ("mamba2_prefill", "slot1", "commit_fence", WAIT_ST, "dh.commit()"),
 ]
 
 
