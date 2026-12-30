@@ -191,6 +191,35 @@ Selection with NaN/Inf scores is unspecified and may differ across backends.
 ::: attn_gym.sparse.indexer.lightning_indexer
 
 
+## Candidate indices
+
+`lightning_indexer` can return visible candidate positions for `sparse_lightning_indexer`:
+
+```python
+from attn_gym.sparse import IndexerAuxRequest, lightning_indexer
+
+indices, aux = lightning_indexer(
+    q, k, weights, 512, candidate_topk_blocks=2048, candidate_block_size=8,
+    causal=True, cu_seqlens=cu_seqlens, cu_seqlens_k=cu_seqlens_k,
+    return_aux=IndexerAuxRequest(candidate_indices=True),
+    impl="reference",
+)
+candidate_indices = aux.candidate_indices
+```
+
+`indices` remains the unrestricted position Top-K. Candidate positions (not raw-token offsets or
+page IDs) are grouped into blocks of `candidate_block_size`; grouping restarts at each packed
+document's position zero. A block scores by its maximum visible score, the newest visible block
+is pinned when `causal=True`, and the best blocks expand to their visible positions in
+`aux.candidate_indices` (unique, ascending, `-1` padded; `causal=False` pins no block). The
+reference materializes `[B, T, S]` scores and candidate output; use for small inputs.
+
+`return_aux` controls whether auxiliary data is returned. `IndexerAuxRequest(candidate_indices=True)`
+requests candidate positions; with the default `candidate_topk_blocks=0`, the candidate tensor is
+empty. A nonzero `candidate_topk_blocks` requires that request.
+
+Candidate output is reference-only (`impl="fused"` raises `NotImplementedError`).
+
 ## Indexer selection during paged decode
 
 `paged_lightning_indexer` scores new queries against cached completed-block keys.
@@ -587,3 +616,29 @@ python benchmarks/sparse/paged_sparse_decode_benchmark.py \
 ```
 
 ::: attn_gym.sparse.paged_decode.paged_sparse_decode
+
+## Candidate-restricted indexer
+
+`sparse_lightning_indexer` rescores an explicit candidate set with its own queries, keys, and weights:
+
+```python
+from attn_gym.sparse import sparse_lightning_indexer
+
+indices = sparse_lightning_indexer(
+    q, k, weights, candidate_indices, 512, cu_seqlens=cu_seqlens,
+    cu_seqlens_k=cu_seqlens_k, impl="reference",
+)
+# q: [B, T, H, D], k: [B, S, D], weights: [B, T, H]
+# candidate_indices: [B, T, C] int32/int64, -1 padded; indices: [B, T, 512] int32
+```
+
+`candidate_indices` are document-local when packed and already encode the producer's causal and
+compression visibility; the consumer has no `causal` or `compress_ratio` arguments, like
+`gather_attn`. They are a set (duplicates collapse; negative or out-of-range values are ignored);
+pass the producer's packed offsets. The consumer does not accept MXFP8 `scales`; `q`, `k`, and
+`weights` must share a floating-point dtype. It defaults to `impl="fused"`; only
+`impl="reference"` is implemented currently, and it validates and ignores `kernel_options`. Selection is
+nondifferentiable; the reference returns valid indices ascending with `-1` padding and
+materializes `[B, T, S]` scores.
+
+::: attn_gym.sparse.indexer.sparse_lightning_indexer
