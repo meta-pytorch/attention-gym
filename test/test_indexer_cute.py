@@ -288,7 +288,8 @@ def test_cute_score_compiles_once_across_shapes(heads, dim, packed):
                 assert_indexer_selection(actual, q, k, w, 16, True)
         info = impl._compile_scores.cache_info()
         assert info.currsize == 1
-        assert info.hits + info.misses == len(shapes)
+        expected_calls = len(shapes) if packed else sum(tokens > 16 for _, tokens in shapes)
+        assert info.hits + info.misses == expected_calls
     finally:
         impl._compile_scores.cache_clear()
 
