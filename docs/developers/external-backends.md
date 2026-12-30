@@ -1,7 +1,7 @@
 # External Backends
 
-External packages can provide fused implementations of `chunk_kda` and `chunk_gdn` for other
-PyTorch device types. Register them through the public `attn_gym.backends` module; the
+External packages can provide fused implementations of `chunk_kda`, `chunk_gdn`, and `chunk_mamba2`
+for other PyTorch device types. Register them through the public `attn_gym.backends` module; the
 `attn_gym._backends` package remains private. Other operations do not yet consult this registry.
 
 ## Policy & Non-Goals
@@ -71,9 +71,10 @@ Handlers are invoked with a fixed call shape after shared semantic validation:
 
 - **`chunk_gdn`:** `handler(q, k, v, gate, beta, initial_state, *, cu_seqlens, scale, output_final_state, kernel_options)`
 - **`chunk_kda`:** `handler(q, k, v, gate, beta, initial_state, *, cu_seqlens, scale, output_final_state, fastmath, kernel_options)`
+- **`chunk_mamba2`:** `handler(x, dt, A, B, C, D, z, initial_state, *, dt_bias, dt_softplus, dt_limit, cu_seqlens, output_final_state, kernel_options)`
 
-`scale` is resolved to a float, `gate` / `beta` / `initial_state` arrive uncast, and
-`kernel_options` is the original mapping or `None` (not a CUDA-normalized options object).
+Tensor inputs arrive uncast (`dt` is the raw step size for Mamba2), KDA/GDN `scale` is resolved
+to a float, and `kernel_options` is the original mapping or `None` (not a CUDA-normalized options object).
 For example, a plugin may accept `{"neuron_lnc": 2}` even though the built-in CUDA validator
 rejects that key. The handler must return the same `(output, final_state)` tuple as the public
 operation and implement its mathematical, state, and autograd contracts. Built-in `"cuda"` cannot
