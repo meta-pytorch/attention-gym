@@ -174,7 +174,14 @@ def _assert_padded(actual, topk):
 def test_candidate_indices_match_expected(tokens, ratio, causal, capacity, block_size, topk):
     q, k, w = _inputs(tokens=tokens, ratio=ratio, seed=1)
     out = _candidates(
-        q, k, w, topk, candidate_topk_blocks=capacity, index_block_size=block_size, causal=causal, compress_ratio=ratio
+        q,
+        k,
+        w,
+        topk,
+        candidate_topk_blocks=capacity,
+        candidate_block_size=block_size,
+        causal=causal,
+        compress_ratio=ratio,
     )
     assert torch.equal(out[1], _expected_candidates(q, k, w, capacity, block_size, causal, ratio))
     flat = lightning_indexer(q, k, w, topk, causal=causal, compress_ratio=ratio, impl="reference")
@@ -185,10 +192,10 @@ def test_pinned_partial_block_and_unrestricted_indices():
     q = torch.ones(1, 8, 1, 1, dtype=torch.float64)
     w = torch.ones(1, 8, 1, dtype=torch.float64)
     k = torch.tensor([100.0, 1.0, 1.0, 1.0, 99.0, 98.0, 97.0, 96.0], dtype=torch.float64).view(1, 8, 1)
-    source = _candidates(q, k, w, 3, candidate_topk_blocks=1, index_block_size=4, causal=True)
+    source = _candidates(q, k, w, 3, candidate_topk_blocks=1, candidate_block_size=4, causal=True)
     assert source[1][0, 1].tolist() == [0, 1, -1, -1] and source[1][0, 7].tolist() == [4, 5, 6, 7]
     assert source[0][0, 7].tolist() == [0, 4, 5]
-    noncausal = _candidates(q, k, w, 3, candidate_topk_blocks=1, index_block_size=4, causal=False)
+    noncausal = _candidates(q, k, w, 3, candidate_topk_blocks=1, candidate_block_size=4, causal=False)
     assert noncausal[1][0, 7].tolist() == [0, 1, 2, 3]
 
 
@@ -203,7 +210,7 @@ def test_packed_candidate_output():
     k = torch.randn(1, k_offsets[-1] + 2, 8, generator=g, dtype=torch.float64).abs() + 0.05
     k[:, k_offsets[-1] :] = float("nan")
     cu_q, cu_k = torch.tensor(q_offsets, dtype=torch.int32), torch.tensor(k_offsets, dtype=torch.int32)
-    opts = dict(candidate_topk_blocks=capacity, index_block_size=block_size, causal=True)
+    opts = dict(candidate_topk_blocks=capacity, candidate_block_size=block_size, causal=True)
     source = _candidates(q, k, w, topk, cu_seqlens=cu_q, cu_seqlens_k=cu_k, **opts)
     expected = ([], [])
     for i, n in enumerate(lengths):
@@ -230,18 +237,18 @@ def test_candidate_output_shape_and_default_return():
     q, k, w = _inputs(tokens=8, seed=12)
     assert isinstance(lightning_indexer(q, k, w, 3, causal=True, impl="reference"), torch.Tensor)
     request = IndexerAuxRequest(candidate_indices=True)
-    indices, aux = _source(q, k, w, 3, candidate_topk_blocks=2, index_block_size=2, causal=True, return_aux=request)
+    indices, aux = _source(q, k, w, 3, candidate_topk_blocks=2, candidate_block_size=2, causal=True, return_aux=request)
     assert isinstance(aux, IndexerAux)
     assert indices.shape == (2, 8, 3) and aux.candidate_indices.shape == (2, 8, 4)
     assert indices.dtype == aux.candidate_indices.dtype == torch.int32
     _, no_candidates = _source(q, k, w, 3, causal=True, return_aux=IndexerAuxRequest())
     assert no_candidates.candidate_indices is None
-    zero = _candidates(q, k, w, 0, candidate_topk_blocks=2, index_block_size=2, causal=True)
-    none = _candidates(q, k, w, 3, candidate_topk_blocks=0, index_block_size=2, causal=True)
+    zero = _candidates(q, k, w, 0, candidate_topk_blocks=2, candidate_block_size=2, causal=True)
+    none = _candidates(q, k, w, 3, candidate_topk_blocks=0, candidate_block_size=2, causal=True)
     assert zero[0].shape == (2, 8, 0) and zero[1].shape == (2, 8, 4)
     assert none[0].shape == (2, 8, 3) and none[1].shape == (2, 8, 0)
     with pytest.raises(ValueError, match="requires return_aux"):
-        _source(q, k, w, 3, candidate_topk_blocks=2, index_block_size=2, causal=True)
+        _source(q, k, w, 3, candidate_topk_blocks=2, candidate_block_size=2, causal=True)
 
 
 def test_candidate_validation():
@@ -253,7 +260,7 @@ def test_candidate_validation():
             lightning_indexer(q, k, w, 2, cu_seqlens=cu, cu_seqlens_k=cu, impl="reference", **kwargs)
 
     check(ValueError, "non-negative", candidate_topk_blocks=-1)
-    check(ValueError, "positive", candidate_topk_blocks=2, index_block_size=0)
+    check(ValueError, "positive", candidate_topk_blocks=2, candidate_block_size=0)
     check(TypeError, "causal must be a bool", causal=None)
     check(TypeError, "compress_ratio must be a Python int", compress_ratio=None)
     with pytest.raises(NotImplementedError):
@@ -315,7 +322,7 @@ def test_empty_candidates_and_zero_topk():
 
 def test_candidate_output_matches_consumer_oracle():
     q, k, w = _inputs(tokens=8, batch=1, seed=17)
-    _, candidates = _candidates(q, k, w, 3, causal=True, candidate_topk_blocks=2, index_block_size=2)
+    _, candidates = _candidates(q, k, w, 3, causal=True, candidate_topk_blocks=2, candidate_block_size=2)
     actual = _sparse(q, k, w, candidates, 3)
     expected = _oracle(q, k, w, candidates, 3)
     assert actual.reshape(-1, 3).tolist() == [row + [-1] * (3 - len(row)) for row in expected]
@@ -333,7 +340,7 @@ def test_packed_candidate_handoff():
         3,
         causal=True,
         candidate_topk_blocks=1,
-        index_block_size=2,
+        candidate_block_size=2,
         cu_seqlens=cu_q,
         cu_seqlens_k=cu_k,
     )
@@ -359,6 +366,9 @@ def test_argument_validation():
         sparse_lightning_indexer(q, k, w, candidates.float(), 2)
     with pytest.raises(ValueError, match="non-negative"):
         sparse_lightning_indexer(q, k, w, candidates, -1)
-    assert sparse_lightning_indexer(q, k, w, candidates, 2).shape == (2, 8, 2)
     with pytest.raises(NotImplementedError):
-        sparse_lightning_indexer(q, k, w, candidates, 2, impl="fused")
+        sparse_lightning_indexer(q, k, w, candidates, 2)
+    assert sparse_lightning_indexer(q, k, w, candidates, 2, impl="reference").shape == (2, 8, 2)
+    assert sparse_lightning_indexer(
+        q, k, w, candidates, 2, impl="reference", kernel_options={"batch_invariant": True}
+    ).shape == (2, 8, 2)

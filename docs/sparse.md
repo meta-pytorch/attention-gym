@@ -199,7 +199,7 @@ Selection with NaN/Inf scores is unspecified and may differ across backends.
 from attn_gym.sparse import IndexerAuxRequest, lightning_indexer
 
 indices, aux = lightning_indexer(
-    q, k, weights, 512, candidate_topk_blocks=2048, index_block_size=8,
+    q, k, weights, 512, candidate_topk_blocks=2048, candidate_block_size=8,
     causal=True, cu_seqlens=cu_seqlens, cu_seqlens_k=cu_seqlens_k,
     return_aux=IndexerAuxRequest(candidate_indices=True),
     impl="reference",
@@ -208,7 +208,7 @@ candidate_indices = aux.candidate_indices
 ```
 
 `indices` remains the unrestricted position Top-K. Candidate positions (not raw-token offsets or
-page IDs) are grouped into blocks of `index_block_size`; grouping restarts at each packed
+page IDs) are grouped into blocks of `candidate_block_size`; grouping restarts at each packed
 document's position zero. A block scores by its maximum visible score, the newest visible block
 is pinned when `causal=True`, and the best blocks expand to their visible positions in
 `aux.candidate_indices` (unique, ascending, `-1` padded; `causal=False` pins no block). The
@@ -632,11 +632,13 @@ indices = sparse_lightning_indexer(
 # candidate_indices: [B, T, C] int32/int64, -1 padded; indices: [B, T, 512] int32
 ```
 
-`candidate_indices` are document-local when packed and already visibility-filtered by their
-producer; they are a set (duplicates collapse; negative or out-of-range values are ignored).
-Pass the producer's packed offsets. The consumer does not accept MXFP8 `scales`; `q`, `k`, and
-`weights` must share a floating-point dtype. It defaults to `impl="reference"`; fused execution
-is not implemented yet. Selection is nondifferentiable; the reference returns valid indices
-ascending with `-1` padding and materializes `[B, T, S]` scores.
+`candidate_indices` are document-local when packed and already encode the producer's causal and
+compression visibility; the consumer has no `causal` or `compress_ratio` arguments, like
+`gather_attn`. They are a set (duplicates collapse; negative or out-of-range values are ignored);
+pass the producer's packed offsets. The consumer does not accept MXFP8 `scales`; `q`, `k`, and
+`weights` must share a floating-point dtype. It defaults to `impl="fused"`; only
+`impl="reference"` is implemented currently, and it ignores `kernel_options`. Selection is
+nondifferentiable; the reference returns valid indices ascending with `-1` padding and
+materializes `[B, T, S]` scores.
 
 ::: attn_gym.sparse.indexer.sparse_lightning_indexer

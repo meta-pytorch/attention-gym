@@ -6,23 +6,23 @@ from torch import Tensor
 from .common import score_and_select, visible_bounds
 
 
-def _candidate_indices(masked_scores, starts, ends, candidate_topk_blocks, index_block_size, causal):
+def _candidate_indices(masked_scores, starts, ends, candidate_topk_blocks, candidate_block_size, causal):
     """Return visible positions of the selected candidate blocks, padded to capacity."""
     device, candidates = masked_scores.device, masked_scores.shape[-1]
     starts = starts.unsqueeze(0).expand(masked_scores.shape[0], -1, -1)
     ends = ends.unsqueeze(0).expand(masked_scores.shape[0], -1, -1)
     visible_counts = ends - starts
-    num_blocks = (candidates + index_block_size - 1) // index_block_size
-    block_ids = ((torch.arange(candidates, device=device) - starts) // index_block_size).clamp(0, num_blocks - 1)
+    num_blocks = (candidates + candidate_block_size - 1) // candidate_block_size
+    block_ids = ((torch.arange(candidates, device=device) - starts) // candidate_block_size).clamp(0, num_blocks - 1)
     width = max(num_blocks, candidate_topk_blocks)
     block_scores = masked_scores.new_full((*masked_scores.shape[:-1], width), float("-inf"))
     block_scores.scatter_reduce_(-1, block_ids, masked_scores, reduce="amax", include_self=True)
     if causal:
-        last_block = ((visible_counts - 1).clamp_min(0) // index_block_size).clamp(max=num_blocks - 1)
+        last_block = ((visible_counts - 1).clamp_min(0) // candidate_block_size).clamp(max=num_blocks - 1)
         block_scores.scatter_(-1, last_block, float("inf"))
     top_values, blocks = block_scores.topk(candidate_topk_blocks, dim=-1)
     blocks = torch.where(top_values > float("-inf"), blocks, num_blocks).sort(dim=-1).values
-    local = blocks.unsqueeze(-1) * index_block_size + torch.arange(index_block_size, device=device)
+    local = blocks.unsqueeze(-1) * candidate_block_size + torch.arange(candidate_block_size, device=device)
     valid = (blocks.unsqueeze(-1) < num_blocks) & (local < visible_counts.unsqueeze(-1))
     return torch.where(valid, local, -1).to(torch.int32).flatten(-2)
 
@@ -39,7 +39,7 @@ def launch(
     q_scale: Tensor | None = None,
     k_scale: Tensor | None = None,
     candidate_topk_blocks: int = 0,
-    index_block_size: int = 8,
+    candidate_block_size: int = 8,
     return_candidate_indices: bool = False,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """Multi-head weighted ReLU Top-K, reference implementation.
@@ -62,7 +62,7 @@ def launch(
         q_scale: Optional E8M0 per-32-element scales, [B, T, H, D/32].
         k_scale: Optional E8M0 per-32-element scales, [B, S, D/32].
         candidate_topk_blocks: Optional candidate-block capacity.
-        index_block_size: Candidate positions covered by one candidate block.
+        candidate_block_size: Candidate positions covered by one candidate block.
         return_candidate_indices: Whether to also return candidate positions.
 
     Returns:
@@ -70,7 +70,7 @@ def launch(
     """
     batch, queries = q.shape[:2]
     candidates = k.shape[1]
-    candidate_width = candidate_topk_blocks * index_block_size if return_candidate_indices else None
+    candidate_width = candidate_topk_blocks * candidate_block_size if return_candidate_indices else None
     output = torch.full((batch, queries, topk), -1, dtype=torch.int32, device=q.device)
     candidate_output = None
     if candidate_width is not None:
@@ -106,7 +106,7 @@ def launch(
         else:
             indices, masked_scores = result
             candidate_output[:, rows, :] = _candidate_indices(
-                masked_scores, starts[rows], ends[rows], candidate_topk_blocks, index_block_size, causal
+                masked_scores, starts[rows], ends[rows], candidate_topk_blocks, candidate_block_size, causal
             )
         output[:, rows, : indices.shape[-1]] = indices
     return output if candidate_output is None else (output, candidate_output)

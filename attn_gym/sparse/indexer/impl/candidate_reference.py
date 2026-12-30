@@ -34,4 +34,7 @@ def launch(q, k, weights, candidate_indices, topk, cu_seqlens, cu_seqlens_k):
         q, k, causal=False, compress_ratio=1, cu_seqlens=cu_seqlens, cu_seqlens_k=cu_seqlens_k
     )
     eligible = _candidate_mask(candidate_indices, starts, ends, k.shape[1])
-    return _sort_and_pad(score_and_select(q, k, weights, topk, eligible, starts), topk, k.shape[1])
+    selected = score_and_select(
+        q, k, weights, topk, eligible, starts, deterministic=torch.are_deterministic_algorithms_enabled()
+    )
+    return _sort_and_pad(selected, topk, k.shape[1])

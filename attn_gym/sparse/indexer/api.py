@@ -29,7 +29,7 @@ class IndexerAux:
     """Optional candidate-block outputs returned by :func:`lightning_indexer`.
 
     Attributes:
-        candidate_indices: Contiguous INT32 ``[B, T, candidate_topk_blocks * index_block_size]``
+        candidate_indices: Contiguous INT32 ``[B, T, candidate_topk_blocks * candidate_block_size]``
             visible positions with ``-1`` padding, or None when not requested.
     """
 
@@ -48,7 +48,7 @@ class IndexerAuxRequest:
 
 
 class IndexerKernelOptions(TypedDict, total=False):
-    """Fused ``lightning_indexer`` options, validated and then ignored by ``Impl.REFERENCE``."""
+    """Fused indexer options, validated and then ignored by ``Impl.REFERENCE``."""
 
     backend: Literal["cute", "triton"]
     """See :func:`lightning_indexer` for default selection and backend requirements."""
@@ -110,7 +110,7 @@ def lightning_indexer(
     cu_seqlens: Tensor | None = ...,
     cu_seqlens_k: Tensor | None = ...,
     candidate_topk_blocks: int = ...,
-    index_block_size: int = ...,
+    candidate_block_size: int = ...,
     scales: tuple[Tensor, Tensor] | None = ...,
     impl: Impl | str = ...,
     kernel_options: IndexerKernelOptions | None = ...,
@@ -130,7 +130,7 @@ def lightning_indexer(
     cu_seqlens: Tensor | None = ...,
     cu_seqlens_k: Tensor | None = ...,
     candidate_topk_blocks: int = ...,
-    index_block_size: int = ...,
+    candidate_block_size: int = ...,
     scales: tuple[Tensor, Tensor] | None = ...,
     impl: Impl | str = ...,
     kernel_options: IndexerKernelOptions | None = ...,
@@ -149,7 +149,7 @@ def lightning_indexer(
     cu_seqlens: Tensor | None = None,
     cu_seqlens_k: Tensor | None = None,
     candidate_topk_blocks: int = 0,
-    index_block_size: int = 8,
+    candidate_block_size: int = 8,
     scales: tuple[Tensor, Tensor] | None = None,
     impl: Impl | str = Impl.FUSED,
     kernel_options: IndexerKernelOptions | None = None,
@@ -213,8 +213,8 @@ def lightning_indexer(
             is pinned when ``causal=True`` and the best blocks expand to visible
             positions. Zero returns an empty candidate tensor when requested. Reference only.
 
-        index_block_size: Positive number of candidate positions per block,
-            default 8; candidate output width is ``candidate_topk_blocks * index_block_size``.
+        candidate_block_size: Positive number of candidate positions per block,
+            default 8; candidate output width is ``candidate_topk_blocks * candidate_block_size``.
 
         scales: Optional ``(q_scale, k_scale)`` tuple or :class:`BlockScales` for MXFP8.
             Both tensors are E8M0 (``torch.float8_e8m0fnu``), shaped [B, T, H, D // 32]
@@ -241,7 +241,7 @@ def lightning_indexer(
 
         return_aux: If None (default), return only ``indices``. With an ``IndexerAuxRequest``,
             return ``(indices, IndexerAux)``; set ``candidate_indices=True`` to include
-            contiguous INT32 ``[B, T, candidate_topk_blocks * index_block_size]``
+            contiguous INT32 ``[B, T, candidate_topk_blocks * candidate_block_size]``
             candidate positions with ``-1`` padding.
 
     Returns:
@@ -290,7 +290,7 @@ def lightning_indexer(
     selected_impl = resolve_impl(impl)
     q_scale, k_scale = unpack_block_scales(scales)
     _check_argument_types(q, k, weights, topk, causal, compress_ratio, cu_seqlens, cu_seqlens_k)
-    validate_candidate_config(candidate_topk_blocks, index_block_size)
+    validate_candidate_config(candidate_topk_blocks, candidate_block_size)
     want_candidates = return_aux is not None and return_aux.candidate_indices
     if candidate_topk_blocks != 0 and not want_candidates:
         raise ValueError("candidate_topk_blocks requires return_aux=IndexerAuxRequest(candidate_indices=True).")
@@ -327,7 +327,7 @@ def lightning_indexer(
             q_scale,
             k_scale,
             candidate_topk_blocks,
-            index_block_size,
+            candidate_block_size,
             return_candidate_indices=want_candidates,
         )
         if return_aux is None:
@@ -356,10 +356,13 @@ def sparse_lightning_indexer(
     *,
     cu_seqlens: Tensor | None = None,
     cu_seqlens_k: Tensor | None = None,
-    impl: Impl | str = Impl.REFERENCE,
+    impl: Impl | str = Impl.FUSED,
+    kernel_options: IndexerKernelOptions | None = None,
 ) -> Tensor:
     """Rescore an explicit candidate subset and return its best ``topk`` positions.
 
+    Candidate indices must already encode the producer's causal and compression visibility;
+    this consumer has no ``causal`` or ``compress_ratio`` arguments, like :func:`gather_attn`.
     Candidate indices must be valid for each query and form a set: duplicates collapse
     and negative or out-of-range entries are ignored. ``q``, ``k``, and ``weights`` must
     share a floating-point dtype; MXFP8 ``scales`` are not accepted.
@@ -371,7 +374,9 @@ def sparse_lightning_indexer(
             ``-1`` padded; document-local when packed.
         topk: Non-negative output width.
         cu_seqlens, cu_seqlens_k: Optional packed offsets matching the producer.
-        impl: Defaults to ``Impl.REFERENCE``; ``Impl.FUSED`` raises ``NotImplementedError``.
+        impl: Defaults to ``Impl.FUSED``; only ``Impl.REFERENCE`` is implemented currently.
+        kernel_options: Fused backend override, see :class:`IndexerKernelOptions`;
+            the reference implementation ignores these options.
 
     Returns:
         Contiguous ``[B, T, topk]`` INT32 positions (document-local when packed), with
@@ -382,6 +387,7 @@ def sparse_lightning_indexer(
     if not isinstance(candidate_indices, torch.Tensor):
         raise TypeError(f"candidate_indices must be a torch.Tensor, got {type(candidate_indices).__name__}.")
     check_candidate_indexer(q, k, weights, candidate_indices, topk, cu_seqlens, cu_seqlens_k)
+    validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="sparse_lightning_indexer")
     if selected_impl is not Impl.REFERENCE:
         raise NotImplementedError("sparse_lightning_indexer currently implements only impl='reference'.")
     from .impl import candidate_reference

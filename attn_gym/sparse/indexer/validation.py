@@ -95,8 +95,8 @@ def _check_int_option(name: str, value: object, minimum: int) -> None:
         raise ValueError(f"{name} must be {'positive' if minimum else 'non-negative'}, got {value}.")
 
 
-def validate_candidate_config(candidate_topk_blocks: int, index_block_size: int) -> None:
-    _check_int_option("index_block_size", index_block_size, 1)
+def validate_candidate_config(candidate_topk_blocks: int, candidate_block_size: int) -> None:
+    _check_int_option("candidate_block_size", candidate_block_size, 1)
     _check_int_option("candidate_topk_blocks", candidate_topk_blocks, 0)
 
 
