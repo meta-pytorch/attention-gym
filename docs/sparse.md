@@ -637,7 +637,7 @@ compression visibility; the consumer has no `causal` or `compress_ratio` argumen
 `gather_attn`. They are a set (duplicates collapse; negative or out-of-range values are ignored);
 pass the producer's packed offsets. The consumer does not accept MXFP8 `scales`; `q`, `k`, and
 `weights` must share a floating-point dtype. It defaults to `impl="fused"`; only
-`impl="reference"` is implemented currently, and it ignores `kernel_options`. Selection is
+`impl="reference"` is implemented currently, and it validates and ignores `kernel_options`. Selection is
 nondifferentiable; the reference returns valid indices ascending with `-1` padding and
 materializes `[B, T, S]` scores.
 

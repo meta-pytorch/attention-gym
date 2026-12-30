@@ -105,8 +105,9 @@ def launch(
             indices = result
         else:
             indices, masked_scores = result
-            candidate_output[:, rows, :] = _candidate_indices(
-                masked_scores, starts[rows], ends[rows], candidate_topk_blocks, candidate_block_size, causal
-            )
+            if candidate_topk_blocks:
+                candidate_output[:, rows, :] = _candidate_indices(
+                    masked_scores, starts[rows], ends[rows], candidate_topk_blocks, candidate_block_size, causal
+                )
         output[:, rows, : indices.shape[-1]] = indices
     return output if candidate_output is None else (output, candidate_output)

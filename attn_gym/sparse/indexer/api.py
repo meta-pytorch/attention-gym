@@ -333,10 +333,8 @@ def lightning_indexer(
         if return_aux is None:
             return result
         if want_candidates:
-            indices, candidate_indices = result
-        else:
-            indices, candidate_indices = result, None
-        return indices, IndexerAux(candidate_indices=candidate_indices)
+            return result[0], IndexerAux(candidate_indices=result[1])
+        return result, IndexerAux()
     if want_candidates:
         raise NotImplementedError("candidate outputs are currently implemented only with impl='reference'.")
     if not q.is_cuda:
@@ -376,18 +374,18 @@ def sparse_lightning_indexer(
         cu_seqlens, cu_seqlens_k: Optional packed offsets matching the producer.
         impl: Defaults to ``Impl.FUSED``; only ``Impl.REFERENCE`` is implemented currently.
         kernel_options: Fused backend override, see :class:`IndexerKernelOptions`;
-            the reference implementation ignores these options.
+            the reference implementation validates and ignores these options.
 
     Returns:
         Contiguous ``[B, T, topk]`` INT32 positions (document-local when packed), with
         ``-1`` padding; valid reference indices are ascending. Selection is nondifferentiable.
     """
     selected_impl = resolve_impl(impl)
+    validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="sparse_lightning_indexer")
     _check_operand_types(q, k, weights, topk, cu_seqlens, cu_seqlens_k)
     if not isinstance(candidate_indices, torch.Tensor):
         raise TypeError(f"candidate_indices must be a torch.Tensor, got {type(candidate_indices).__name__}.")
     check_candidate_indexer(q, k, weights, candidate_indices, topk, cu_seqlens, cu_seqlens_k)
-    validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="sparse_lightning_indexer")
     if selected_impl is not Impl.REFERENCE:
         raise NotImplementedError("sparse_lightning_indexer currently implements only impl='reference'.")
     from .impl import candidate_reference
