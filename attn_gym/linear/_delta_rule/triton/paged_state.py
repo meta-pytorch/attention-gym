@@ -96,8 +96,9 @@ def gather_paged_states(
 ) -> None:
     """Gather into contiguous ``out[N,H,V,K]``, converting to its dtype. A non-positive route
     or a zero entry in the optional bool/uint8 ``has_initial_state`` mask gathers zeros."""
-    size = out.shape[1:].numel()
-    grid = (len(state_indices) * cdiv(size, _BLOCK),)
+    num_seqs, heads, dim_v, dim_k = out.shape
+    size = heads * dim_v * dim_k
+    grid = (num_seqs * cdiv(size, _BLOCK),)
     _move_state_tile[grid](
         state_cache, state_indices, has_initial_state, out, None, None, state_cache.stride(0), (), size, 1, 1, _BLOCK
     )
@@ -114,10 +115,12 @@ def scatter_paged_states(
 ) -> None:
     """Apply paged routes to an unpaged forward's results: store ``final_state[i]`` (contiguous
     ``[N, H, V, K]``) into slot ``state_indices[i]`` of ``state_cache``, converted to its dtype,
-    and zero the ``[T, H, V]`` output rows of sequences with a null route. Leave resumed slots
+    and zero null routes' rows in the ``[T, H, V]`` or ``[1, T, H, V]`` output. Leave resumed slots
     untouched for empty sequences, or in boundary mode for any sequence without a full chunk."""
-    size = final_state.shape[1:].numel()
-    grid = (len(state_indices) * cdiv(size, _BLOCK),)
+    num_seqs, heads, dim_v, dim_k = final_state.shape
+    features = heads * dim_v
+    size = features * dim_k
+    grid = (num_seqs * cdiv(size, _BLOCK),)
     _move_state_tile[grid](
         state_cache,
         state_indices,
@@ -126,10 +129,10 @@ def scatter_paged_states(
         cu_seqlens,
         output,
         state_cache.stride(0),
-        output.stride(),
+        output.stride()[-3:],
         size,
-        output.shape[2],
-        output.shape[1:].numel(),
+        dim_v,
+        features,
         _BLOCK,
         DEFAULT_CHUNK_SIZE if commit_boundary else 1,
     )

@@ -256,7 +256,6 @@ def chain_launch(
             raw_inputs,
         )
         if pool is not None:
-            rows = o.select(0, 0)
-            scatter_paged_states(final_state, rows, cu_seqlens, state_indices, pool, has_initial_state, commit_boundary)
+            scatter_paged_states(final_state, o, cu_seqlens, state_indices, pool, has_initial_state, commit_boundary)
 
     return run
