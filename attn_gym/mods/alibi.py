@@ -14,8 +14,15 @@ def generate_alibi_bias(H: int) -> _score_mod_signature:
         alibi_bias: alibi bias score_mod
     """
 
+    # The paper's slopes for a head count that is not a power of two: the closest lower power of
+    # two P gets the slopes 2^(-8(h+1)/P), and the remaining heads take every other slope of 2P.
+    closest = 1 << (H.bit_length() - 1)
+
     def alibi_mod(score, b, h, q_idx, kv_idx):
-        scale = torch.exp2(-((h + 1) * 8.0 / H))
+        scale = torch.exp2(-((h + 1) * 8.0 / closest))
+        if closest != H:
+            extra_scale = torch.exp2(-((2 * (h - closest) + 1) * 8.0 / (2 * closest)))
+            scale = torch.where(h < closest, scale, extra_scale)
         bias = (kv_idx - q_idx) * scale
         return score + bias
 
