@@ -1,0 +1,50 @@
+{
+  "description": "Exact Bedrock model IDs for this action. Promote smoke-only models only after a successful trusted-main Attention Gym smoke run.",
+  "models": [
+    {
+      "id": "global.anthropic.claude-sonnet-5",
+      "use": "Same model as the Claude Code triage"
+    },
+    {
+      "id": "global.anthropic.claude-opus-5",
+      "use": "@claude mention bot model"
+    },
+    {
+      "id": "global.anthropic.claude-sonnet-4-6",
+      "use": "AI lint"
+    },
+    {
+      "id": "global.anthropic.claude-opus-4-6-v1",
+      "use": "Autorevert advisor"
+    },
+    {
+      "id": "global.openai.gpt-6.1-sol",
+      "use": "Default for first-pass and distributed issue triage and Auto PR Triage"
+    },
+    {
+      "id": "us.openai.gpt-6.1-sol",
+      "use": "GPT-6.1 Sol pinned to US regions"
+    },
+    {
+      "id": "global.openai.gpt-6-astra",
+      "use": "Largest OpenAI model; about 5x the cost of 6.1 Sol"
+    },
+    {
+      "id": "global.openai.gpt-5.6-sol",
+      "use": "Previous-generation comparison"
+    },
+    {
+      "id": "global.openai.gpt-5.6-terra",
+      "use": "Mid-tier, low cost"
+    },
+    {
+      "id": "global.openai.gpt-5.6-luna",
+      "use": "Cheapest OpenAI model; simple classification"
+    },
+    {
+      "id": "global.openai.gpt-6.3-astra",
+      "use": "Manual fixed-prompt smoke candidate; not yet verified in Attention Gym",
+      "smoke_only": true
+    }
+  ]
+}
