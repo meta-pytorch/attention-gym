@@ -4,8 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Low-precision (FP8 / MXFP8) attention primitives and KV cache."""
+"""Low-precision (FP8 / MXFP8) attention primitives, FlashAttention glue, and KV cache."""
 
+from attn_gym.lowp.api import fp8_attention, mxfp8_attention, sdpa_mxfp8
+from attn_gym.lowp.impl.flash_attn_glue import FlashAttnFP8Caps, detect_flash_attn_fp8_caps
 from attn_gym.lowp.kv_cache import LowPrecisionKVCache
 from attn_gym.lowp.quant import (
     dequantize_fp8,
@@ -40,6 +42,7 @@ __all__ = [
     "SF_VEC_SIZE",
     "BwdMode",
     "FP8Tensor",
+    "FlashAttnFP8Caps",
     "KVVLayout",
     "LowPAttentionKernelOptions",
     "LowPFp8AttentionKernelOptions",
@@ -55,7 +58,11 @@ __all__ = [
     "ScaleRule",
     "dequantize_fp8",
     "dequantize_mxfp8",
+    "detect_flash_attn_fp8_caps",
+    "fp8_attention",
     "hadamard_transform",
+    "mxfp8_attention",
     "quantize_fp8",
     "quantize_mxfp8",
+    "sdpa_mxfp8",
 ]
