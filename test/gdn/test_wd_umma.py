@@ -118,7 +118,7 @@ def launch(a: cute.Tensor, b: cute.Tensor, d: cute.Tensor, ts: cutlass.Constexpr
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("ts", [False, True], ids=["ss", "ts"])
-def test_umma_gemm_matches_torch(dtype, ts, monkeypatch, traced_compiles):
+def test_umma_gemm_matches_torch(dtype, ts, monkeypatch):
     gen = torch.Generator(device="cuda").manual_seed(0)
     a = torch.randn(M, K, device="cuda", generator=gen).to(dtype)
     b = torch.randn(N, K, device="cuda", generator=gen).to(dtype)

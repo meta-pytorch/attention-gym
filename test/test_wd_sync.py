@@ -817,19 +817,22 @@ def test_kernel_ptx_and_reports(requires_blackwell, tmp_path, case):
         assert fastmath or ".ftz" not in ptx
 
 
-@pytest.mark.parametrize("family", ["gdn", "kda"])
-def test_compact_bprop_ptx(requires_blackwell, traced_compiles, tmp_path, monkeypatch, family):
-    """Trace the rolled state loops even on Blackwell CI, without caching a forced schedule."""
-    from attn_gym.linear._delta_rule.warpdrive import gdn_bprop, kda_bprop, umma
+@pytest.mark.parametrize(("family", "instruction"), [("gdn", "tcgen05.ld."), ("kda", "tcgen05.mma.")])
+def test_compact_bprop_ptx(requires_blackwell, compile_for, tmp_path, family, instruction):
+    """Rubin rolls the dS loads or long MMA reductions without losing the handoff fences."""
+    from attn_gym.linear._delta_rule.warpdrive import gdn_bprop, kda_bprop
 
-    if family == "gdn":
-        op = gdn_bprop.GdnBprop("bf16", 128, False, False, False, gate_dtype_name="fp32")
-        build, policy = gdn_bprop.compile_gdn_bprop, gdn_bprop
-    else:
-        op = kda_bprop.KdaBprop("bf16", "fp32", 128, 128, False, False, False, 152, beta_dtype="fp32", **TF32_BF16)
-        build, policy = kda_bprop.compile_kda_bprop, umma
-    monkeypatch.setattr(policy, "compact_bprop", lambda rows, width: rows == width == 128)
-    _check(tmp_path, build, op)
+    def sites(arch: str) -> int:
+        compile_for(arch)
+        if family == "gdn":
+            op = gdn_bprop.GdnBprop("bf16", 128, False, False, False, gate_dtype_name="fp32")
+            build = gdn_bprop.compile_gdn_bprop
+        else:
+            op = kda_bprop.KdaBprop("bf16", "fp32", 128, 128, False, False, False, 152, beta_dtype="fp32", **TF32_BF16)
+            build = kda_bprop.compile_kda_bprop
+        return _check(tmp_path / arch, build, op).count(instruction)
+
+    assert 0 < sites("sm_107a") < sites("sm_100a")
 
 
 def test_kda_bprop_summary_tf32_state_term_handoffs(requires_blackwell):
