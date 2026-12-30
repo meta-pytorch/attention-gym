@@ -12,7 +12,7 @@ import cutlass
 from cutlass import cute
 from cutlass._mlir import ir
 from kernel_ptx import compile_ptx
-from protocol_probe import compile_probe
+from protocol_probe import compile_probe, trace_probe
 
 from attn_gym.testing.warpdrive import alias_section
 from attn_gym.warpdrive import (
@@ -160,10 +160,10 @@ def test_named_commit_wait_has_its_own_after_fence(monkeypatch, opening, closing
 
 
 def trace(op: WarpSpecialized) -> list[str]:
-    """Compile ``op`` uncached, returning the fence-check warnings."""
+    """Trace ``op``, returning the fence-check warnings."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        compile_probe.__wrapped__(op)
+        trace_probe(op)
     return [str(w.message) for w in caught if "fence check" in str(w.message)]
 
 

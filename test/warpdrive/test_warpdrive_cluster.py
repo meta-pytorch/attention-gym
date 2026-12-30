@@ -1216,10 +1216,11 @@ def test_local_only_per_rank_per_slot_liveness_and_fences_rank_filter():
     from types import SimpleNamespace
 
     from attn_gym.warpdrive import Ring, Slots, Threads
-    from attn_gym.warpdrive.alias import Access, RoleEvents
+    from attn_gym.warpdrive.alias import Access
     from attn_gym.warpdrive.cluster import PEERS, derive_scope
     from attn_gym.warpdrive.fences import FenceResult, _counterparts
     from attn_gym.warpdrive.kernel import RoleInstance
+    from attn_gym.warpdrive.protocol import RoleEvents
 
     def _ri(name: str, cta: str) -> RoleInstance:
         return RoleInstance(name, name, 0, 0, 1, None, lambda: None, [], cta=cta)

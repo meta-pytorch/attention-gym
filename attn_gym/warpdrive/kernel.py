@@ -21,7 +21,7 @@ from cutlass import Int32, Uint32, cute, pipeline
 from cutlass._mlir.dialects import llvm, nvvm
 
 from attn_gym.warpdrive import alias, fences, liveness, named, ownership, tracing
-from attn_gym.warpdrive.alias import AliasReport, RoleEvents
+from attn_gym.warpdrive.alias import AliasReport
 from attn_gym.warpdrive.bounds import indexing, set_checking
 from attn_gym.warpdrive.cache._key import canonical_key, module_source_digest
 from attn_gym.warpdrive.cache.jit import fast_key
@@ -75,6 +75,7 @@ from attn_gym.warpdrive.protocol import (
     OptOut,
     ProtocolError,
     ProtocolLog,
+    RoleEvents,
     RoleTrace,
     compiling,
     current_trace,
@@ -847,7 +848,6 @@ class WarpSpecialized(metaclass=_KernelType):
         self._ws_log = ProtocolLog() if self.trace_protocol else None
         # What a trace records for _finish_trace's checks.
         self._ws_role_events = []  # RoleEvents of every dispatched role
-        self._ws_epoch_seqs = {}  # (owned-epoch channel, role) -> RoleTrace.epoch_sequence
         self._ws_raw_barrier_access = ""
 
     def _bind_stream(
@@ -1806,7 +1806,7 @@ class WarpSpecialized(metaclass=_KernelType):
         results = self._ws_results
         results.opt_outs = take_opt_outs()
         results.named_users = named.check(self, self._ws_role_events)
-        results.ownership = ownership.check(self, self._ws_epoch_seqs)
+        results.ownership = ownership.check(self, self._ws_role_events)
         if self.liveness_check not in liveness.MODES:
             raise ValueError(f"liveness_check must be one of {liveness.MODES}, got {self.liveness_check!r}")
         if self.liveness_check != "off":
@@ -1937,20 +1937,14 @@ class WarpSpecialized(metaclass=_KernelType):
         # One trace stands for every instance: they differ only in the instance index, which
         # the layer applies itself (round-robin offsets, warp indices); a body that branches on
         # it has dynamic regions, which the checks treat as they do any other.
-        uses = trace.uses_per_item()
         for j, ri in enumerate(unit):
-            for chan, n in uses.items():
-                self._ws_results.uses[(ri.name, chan)] = n
-            for chan_name, ch in self._ws_chans.items():
-                if ch.owned_epochs and any(b is ri for b, _ in ch.producers + ch.consumers):
-                    self._ws_epoch_seqs[(chan_name, ri.name)] = (
-                        "raw role: its waits are not visible" if r.raw else trace.epoch_sequence(chan_name)
-                    )
             # The role's regions are live now; the diagnostic keeps plain data only.
             events = RoleEvents.from_trace(trace, ri)
             if instance is not None:
                 events.events = [_for_instance(ev, j) for ev in events.events]
             self._ws_role_events.append(events)
+            for chan, n in events.uses_per_item().items():
+                self._ws_results.uses[(ri.name, chan)] = n
 
     def _issues_tcgen05(self, r: RoleInstance) -> bool:
         """Whether ``r`` issues tcgen05 operations: it takes ``tmem: Tmem`` (tcgen05.ld/st, or

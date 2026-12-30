@@ -20,9 +20,8 @@ from cutlass import Int32, cute
 from cutlass._mlir import ir
 
 from attn_gym.warpdrive import bounds
-from attn_gym.warpdrive.alias import RoleEvents
 from attn_gym.warpdrive.channels import _named_arrive, _named_sync
-from attn_gym.warpdrive.protocol import ProtocolError, current_trace, fence_skip
+from attn_gym.warpdrive.protocol import ProtocolError, RoleEvents, current_trace, fence_skip
 from attn_gym.warpdrive.thread_sync import after_sync, before_sync
 from attn_gym.warpdrive.tracing import wait_range
 

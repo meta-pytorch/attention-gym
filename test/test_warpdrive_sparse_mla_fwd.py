@@ -159,11 +159,14 @@ def _assert_varlen_docs(qlens, klens, q, kv, idx, qr, kr, sink, causal, scale, o
         ok += sk
 
 
-def _assert_checked_op(op, *, expected_tma, allowed_aliases, allowed_fences, alias_ok):
+def _assert_checked_op(op, *, expected_tma, allowed_aliases, unverified_reuse, allowed_fences, alias_ok):
     checks = op.checks()
     assert checks.liveness in ("verified", "unverified"), op.describe()
     assert {name: c.tma for name, c in checks.channels.items() if c.tma} == expected_tma, checks
-    assert set(checks.aliases) <= allowed_aliases and all(v in alias_ok for v in checks.aliases.values()), checks
+    # Require the audited reuse gaps even where the declared overlap set can vary.
+    aliases = checks.aliases.copy()
+    assert aliases.pop((unverified_reuse, unverified_reuse)) == "unverified", checks
+    assert set(aliases) <= allowed_aliases and all(v in alias_ok for v in aliases.values()), checks
     assert set(checks.fences) <= allowed_fences and all(
         v in ("covered", "verified", "unverified") for v in checks.fences.values()
     ), checks
@@ -234,6 +237,7 @@ def test_batched(h, rope, top_k, causal, sink_dtype, tape, checked, monkeypatch)
                 op,
                 expected_tma={},
                 allowed_aliases=aliases,
+                unverified_reuse="Qv",
                 allowed_fences={("kv", "commit_fence"), ("s", "release_fence"), ("o", "release_fence")}
                 | ({("k", "commit_fence")} if rope else set()),
                 alias_ok=("verified", "unverified", "no hazard found"),
@@ -248,7 +252,9 @@ def test_batched(h, rope, top_k, causal, sink_dtype, tape, checked, monkeypatch)
             if rope:
                 expected["qr"] = "verified"
             assert {name: c.tma for name, c in checks.channels.items() if c.tma} == expected, checks
-            aliases = {("Vt", "V"): "unverified"}
+            aliases = {("Vt", "V"): "unverified", ("O", "O"): "unverified", ("Qv", "Qv"): "unverified"}
+            if rope:
+                aliases[("Qr", "Qr")] = "unverified"
             if op.tma_output:
                 aliases[("O_write", "Qv")] = "unverified"
             assert checks.aliases == aliases
@@ -265,6 +271,7 @@ def test_batched(h, rope, top_k, causal, sink_dtype, tape, checked, monkeypatch)
                 op,
                 expected_tma={"qv": "verified", "q": "verified"} if rope else {"qv": "verified"},
                 allowed_aliases={("Vt", "V")},
+                unverified_reuse="S",
                 allowed_fences=fences,
                 alias_ok=("verified", "unverified"),
             )

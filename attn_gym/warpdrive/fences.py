@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from attn_gym.warpdrive import alias
-from attn_gym.warpdrive.protocol import PTX, Event, ProtocolError
+from attn_gym.warpdrive.protocol import PTX, Event, ProtocolError, RoleEvents
 
 FENCE_KINDS = ("tmem_store", "tmem_load", "smem_async")
 SIDE_FENCES = {"producer": "commit_fence", "consumer": "release_fence"}
@@ -251,17 +251,16 @@ def _counterparts(kernel, roles, s: alias.Access, rec, other: str, theirs, pairs
 
 def _check_handoff(s: alias.Access, rec, other: str, matches, res: FenceResult):
     fenced, uncertain = set(), set()
+    close = s.role.close_after(rec, s.index)
+    if close is None:
+        res.unverified.append(f"{s.describe()}: {rec.chan.name} is never closed in this trace")
+        return
     where = s.role.events[s.index].where
-    for ev in s.role.events[s.index + 1 :]:
+    for ev in s.role.events[s.index + 1 : close + 1]:
         # Nested regions and another span's last-only signal need not execute here.
         covered = ev.data.get("handle") is rec or (where[: len(ev.where)] == ev.where and ev.data.get("once") != "last")
         (fenced if covered else uncertain).update(event_fences(ev))
-        if ev.kind != "close" or ev.data["handle"] is not rec:
-            continue
-        break
-    else:
-        res.unverified.append(f"{s.describe()}: {rec.chan.name} is never closed in this trace")
-        return
+    ev = s.role.events[close]
     if ev.data["retire"]:
         return
     managed = ev.data["signal"]
@@ -345,7 +344,7 @@ def _check_side(view: alias.AccessView, chan, side: str, pairs) -> FenceResult:
     return res
 
 
-def _tmem_uses_in_held_spans(role: alias.RoleEvents, chan) -> list[str]:
+def _tmem_uses_in_held_spans(role: RoleEvents, chan) -> list[str]:
     """A span waits in its counted loop's first trip (``begin(i)``) and signals in the last (an
     in-loop ``commit(i)``/``release(i)``) or after the loop, so it holds the stage across the whole
     loop, though the trace opens and closes it in every trip's body. A TMEM access, annotated or

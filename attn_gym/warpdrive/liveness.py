@@ -19,7 +19,7 @@ import warnings
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from attn_gym.warpdrive.protocol import ProtocolError
+from attn_gym.warpdrive.protocol import ProtocolError, RoleEvents
 
 MODES = ("strict", "warn", "off")
 MAX_NODES = 10_000
@@ -96,7 +96,7 @@ def report(result: Liveness | None, mode: str, kernel_name: str) -> None:
     warnings.warn(f"warpdrive: {message}", stacklevel=3)
 
 
-def check(kernel, roles: list) -> Liveness:
+def check(kernel, roles: list[RoleEvents]) -> Liveness:
     try:
         channels = _channels(kernel)
         barrier_users = defaultdict(set)
@@ -220,7 +220,7 @@ def _events(role, channels: dict[str, Channel], barrier_users: dict) -> list:
                 if name not in channels:
                     raise Unsupported(f"turnstile or unmanaged channel {name}: {site}")
                 ch = channels[name]
-                stage = (name, d["slot"], d["order"])
+                stage = ev.stage_key
                 match kind:
                     case "try_wait" | "try_acquire" | "tail" if not ch.empty:
                         raise Unsupported(f"{name}.{kind} on a one-way ring: {site}")
@@ -272,12 +272,10 @@ def _ops(channels: dict[str, Channel], events: dict[str, list], trips: int) -> l
             visited += 1
             if max(visited, len(ops)) >= MAX_NODES:
                 raise Unsupported(f"node budget exceeded ({MAX_NODES})")
-            d = ev.data
-            name, kind = d["chan"], d["op"]
+            kind = ev.data["op"]
+            key = ev.end
+            name, slot, _ = key
             ch = channels[name]
-            slot = d["slot"] if ch.fixed else None
-            producer = kind in ("acquire", "commit", "tail", "rendezvous", "tma pointer")
-            key = (name, slot, producer)
             first, stride = ch.walks.get(role, (0, 1))
             epoch = next_epoch.setdefault(key, first)
             match kind:
@@ -289,14 +287,14 @@ def _ops(channels: dict[str, Channel], events: dict[str, list], trips: int) -> l
                     continue
                 case "acquire" | "wait":
                     # A handle closes in the region that opened it, so within one trip.
-                    taken[(*key, d["order"])] = epoch
+                    taken[ev.stage_key] = epoch
                     next_epoch[key] += stride
                 case "peek":
                     pass  # looks at the next epoch without taking it
                 case "tma pointer":
-                    kind, epoch = "fill", taken[(*key, d["order"])]
+                    kind, epoch = "fill", taken[ev.stage_key]
                 case _:  # commit, release, rendezvous: the epoch its handle took
-                    epoch = taken[(*key, d["order"])]
+                    epoch = taken[ev.stage_key]
             ops.append(Op(role, kind, name, slot, epoch, ev.site))
     return ops
 

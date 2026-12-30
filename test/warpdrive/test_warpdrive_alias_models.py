@@ -1,4 +1,4 @@
-"""Compile small single-CTA kernels to test alias-ordering verdicts; never launch them.
+"""Trace small single-CTA kernels to test alias-ordering verdicts; never launch them.
 
 FA4 mutants are in test_warpdrive_alias.py.
 """
@@ -13,12 +13,13 @@ pytest.importorskip("cutlass.cute")
 
 import cutlass
 from cutlass import cute
-from protocol_probe import compile_probe, compile_quietly
+from protocol_probe import compile_probe, compile_quietly, trace_probe
 from test_warpdrive_thread_sync import _ld, _st
 
 from attn_gym.testing.warpdrive import alias_section, raises_protocol, status
 from attn_gym.warpdrive import (
     Consumer,
+    CpAsync,
     Producer,
     Ring,
     RoundRobin,
@@ -38,8 +39,8 @@ from attn_gym.warpdrive import (
     role,
     unchecked,
 )
-from attn_gym.warpdrive.alias import RoleEvents, completion
-from attn_gym.warpdrive.protocol import Event
+from attn_gym.warpdrive.alias import completion
+from attn_gym.warpdrive.protocol import Event, RoleEvents
 
 
 def record_arch_calls(monkeypatch, labels: dict[str, str]) -> list[str]:
@@ -93,32 +94,35 @@ class Model(WarpSpecialized):
 class CrossWarpPOverS(Model):
     def __init__(self, barrier: str):
         self.barrier = barrier
+        self.done = Ring(1, Threads, Threads, commit_fence="tmem_load")
         self.s = Slots(1, Umma, Threads, release_fence="tmem_store")
         self.tmem_plan = TmemPlan().region("S", 128).alias("P", of="S", offset=64, cols=64)
 
     @role(warps=8)
     @cute.jit
-    def mma(self, ctx, *, s: Producer, tmem: Tmem):
+    def mma(self, ctx, *, s: Producer, done: Consumer, tmem: Tmem):
         for _ in cutlass.range(ctx.n, unroll=1):
             with s.produce(0):
                 tmem.view("S", write=True, by="umma")  # the pointer an S = Q K^T MMA writes
-        return s
+            done.wait().release()
+        return s, done
 
     @role(warps=range(8))
     @cute.jit
-    def softmax(self, ctx, *, s: Consumer, tmem: Tmem):
+    def softmax(self, ctx, *, s: Consumer, done: Producer, tmem: Tmem):
         for _ in cutlass.range(ctx.n, unroll=1):
             with s.consume(0):
                 if cutlass.const_expr(self.barrier == "access_branch"):
                     if ctx.n > 1:
-                        self.softmax_accesses(ctx, tmem)
+                        done = self.softmax_accesses(ctx, tmem, done)
                 else:
-                    self.softmax_accesses(ctx, tmem)
-        return s
+                    done = self.softmax_accesses(ctx, tmem, done)
+        return s, done
 
     @cute.jit
-    def softmax_accesses(self, ctx, tmem):
+    def softmax_accesses(self, ctx, tmem, done):
         tmem.access("S", read=True)  # every warp loads S on its 32 lanes
+        done.acquire().commit()  # completes the loads; still needs a sync before the stores
         if cutlass.const_expr(self.barrier == "branch"):
             if ctx.n > 1:
                 named_barrier(3, 256)
@@ -130,6 +134,7 @@ class CrossWarpPOverS(Model):
         # Warpgroup g writes P columns [32 g, 32 g + 32): the other warpgroup's warp on
         # the same lanes reads those S columns.
         tmem.access("P", write=True, cols=lambda w: range(32 * (w // 4), 32 * (w // 4) + 32))
+        return done
 
 
 def test_cross_warp_p_over_s_needs_a_barrier():
@@ -139,9 +144,7 @@ def test_cross_warp_p_over_s_needs_a_barrier():
     text = alias_section(op)
     assert status(op, "P ~ S") == "unverified"
     found = re.search(
-        r"softmax read S\[0\] by threads @ .*and softmax write P\[0\] by threads @ .*: warps "
-        r"(\d) and (\d) touch the same TMEM lanes and columns in one handle with no applicable "
-        r"named_barrier",
+        r"softmax read S.*then softmax write P.*: warps (\d) and (\d) touch the same TMEM lanes and columns",
         text,
     )
     assert found and abs(int(found[1]) - int(found[2])) == 4, text  # same lanes, other group
@@ -492,7 +495,7 @@ def test_commit_fence_tuple_covers_both_stores(monkeypatch, fences, tmem_ok, sme
         declared = (fences,) if isinstance(fences, str) else fences
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        compile_probe.__wrapped__(op)  # traced, not cached
+        trace_probe(op)  # traced, not cached
     assert emitted == list(declared)
     text = alias_section(op)
     assert status(op, "dS ~ dP") == ("no hazard found" if tmem_ok else "unverified"), text
@@ -517,7 +520,7 @@ def test_raw_commit_emits_no_commit_fences(monkeypatch):
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # the raw variant is unverified
-        compile_probe.__wrapped__(Op(("tmem_store", "smem_async")))
+        trace_probe(Op(("tmem_store", "smem_async")))
     assert emitted == []
 
 
@@ -570,7 +573,7 @@ def test_tma_refilled_stage_is_proxy_fenced_before_release(monkeypatch, producer
     names = ("fence_view_async_shared", "mbarrier_arrive")
     emitted = record_arch_calls(monkeypatch, {name: name for name in names})
     op = ReadsTmaFilledStage(producer, consumer, **fence)
-    compile_probe.__wrapped__(op)  # traced, not cached
+    trace_probe(op)  # traced, not cached
     assert emitted.count("fence_view_async_shared") == fenced
     if fenced:  # the fence precedes the consumer's arrival on the empty barrier
         assert emitted[emitted.index("fence_view_async_shared") + 1] == "mbarrier_arrive"
@@ -660,7 +663,7 @@ def test_thread_written_smem_for_umma_is_proxy_fenced_before_commit(
     names = ("fence_view_async_shared", "mbarrier_arrive")
     emitted = record_arch_calls(monkeypatch, {name: name for name in names})
     op = WritesStageForUmma(producer, consumer, smem, **fence)
-    compile_probe.__wrapped__(op)  # traced, not cached
+    trace_probe(op)  # traced, not cached
     assert emitted.count("fence_view_async_shared") == fenced
     if fenced:  # the full-barrier arrival must follow the fence
         assert emitted[emitted.index("fence_view_async_shared") + 1] == "mbarrier_arrive"
@@ -738,7 +741,7 @@ def test_tmem_load_release_fence_waits_for_loads_before_the_release(monkeypatch,
     emitted = record_arch_calls(monkeypatch, {**FENCE_CALLS, "mbarrier_arrive": "arrive"})
     op = LoadsUmmaStage(consumer, release_fence=fence)
     kinds = (fence,) if isinstance(fence, str) else fence or ()
-    compile_probe.__wrapped__(op)
+    trace_probe(op)
     assert emitted == [*kinds, "arrive"]
 
 
@@ -1307,6 +1310,397 @@ class ConditionalRelay(Model):
 
 
 HAZARD, UNVERIFIED, SAFE = "potential hazard", "unverified", "no hazard found"
+
+
+class SameRegion(Model):
+    """The MMA warp issues two products. Neither nesting their handles nor committing the
+    first product completes it before an operand read. Its two readers also need their own sync."""
+
+    def __init__(self):
+        self.tmem_plan = (
+            TmemPlan()
+            .region("nested", 32)
+            .region("operand", 32)
+            .region("acc", 32)
+            .region("shared", 32)
+            .region("store", 32)
+        )
+        self.a = Ring(1, Umma, Threads, release_fence=("tmem_load", "tmem_store"))
+        self.c = Ring(2, Umma, Threads)
+
+    @role(warps=0)
+    @cute.jit
+    def mma(self, ctx, *, a: Producer, c: Producer, tmem: Tmem):
+        with a.produce():
+            tmem.access("nested", write=True, by="umma")
+            with c.produce():
+                tmem.access("nested", read=True, by="umma")
+            tmem.access("operand", write=True, by="umma")
+            tmem.access("acc", write=True, by="umma")
+            tmem.access("shared", write=True, by="umma")
+            tmem.access("store", write=True, by="umma")
+            tmem.access("store", write=True)
+        with c.produce():
+            tmem.access("operand", read=True, by="umma")
+            tmem.access("acc", read=True, write=True, by="umma")
+        return a, c
+
+    @role(warps=1)
+    @cute.jit
+    def reader(self, ctx, *, a: Consumer, c: Consumer, tmem: Tmem):
+        with a.consume():
+            tmem.access("shared", read=True, lanes=range(32))
+        c.wait().release()
+        c.wait().release()
+        return a, c
+
+    @role(warps=2)
+    @cute.jit
+    def writer(self, ctx, *, a: Consumer, tmem: Tmem):
+        with a.consume():
+            tmem.access("shared", write=True, lanes=range(32))
+        return a
+
+
+def test_same_region_needs_completion():
+    op = SameRegion()
+    compile_quietly(op)
+    assert op.checks().aliases == {
+        ("nested", "nested"): HAZARD,
+        ("operand", "operand"): HAZARD,
+        ("store", "store"): HAZARD,
+        ("acc", "acc"): UNVERIFIED,  # the trace doesn't give the accumulator shapes
+        ("shared", "shared"): HAZARD,  # fan-out readers do not order each other
+    }, alias_section(op)
+
+
+class RoleBarrier(Model):
+    """Read each region just before or after the sync. Only stores completed before it are ordered."""
+
+    def __init__(self):
+        self.tmem_plan = (
+            TmemPlan().region("early", 32).region("late", 32).region("ready", 32).region("mma", 32).region("load", 32)
+        )
+        self.a = Ring(1, Threads, Threads, commit_fence="tmem_store")
+
+    @role(warps=range(2))
+    @cute.jit
+    def mma(self, ctx, *, a: Producer, tmem: Tmem):
+        with a.produce():
+            tmem.access("early", write=True, warps=(0,))
+            tmem.access("load", write=True, warps=(0,))
+            named_barrier(3, 64)  # before the store wait
+            tmem.access("load", read=True, warps=(1,), lanes=range(32))
+            tmem.access("late", write=True, warps=(0,))
+            tmem.access("ready", write=True, warps=(0,))
+        tmem.access("early", read=True, by="umma", warps=(1,))
+        tmem.access("late", read=True, by="umma", warps=(0,))
+        tmem.access("mma", write=True, by="umma", warps=(0,))
+        named_barrier(3, 64)  # after the store wait, but cannot complete the MMA
+        tmem.access("ready", read=True, by="umma", warps=(0, 1))
+        tmem.access("mma", read=True, warps=(1,))
+        return a
+
+    @role(warps=2)
+    @cute.jit
+    def drain(self, ctx, *, a: Consumer):
+        a.wait().release()
+        return a
+
+
+def test_role_barrier_orders_only_completed_stores():
+    op = RoleBarrier(alias_check="strict")
+    compile_quietly(op)
+    assert op.checks().aliases == {
+        ("early", "early"): UNVERIFIED,
+        ("late", "late"): UNVERIFIED,
+        ("load", "load"): UNVERIFIED,
+        ("ready", "ready"): SAFE,
+        ("mma", "mma"): UNVERIFIED,
+    }, alias_section(op)
+
+
+class SignalBeforeCompletion(Model):
+    """a's thread arrivals cannot complete the MMA write. q replies on a before waiting for c,
+    so its reply cannot order the write before the next MMA reads X as an operand."""
+
+    def __init__(self):
+        self.tmem_plan = TmemPlan().region("X", 32)
+        self.a = Ring(1, Threads, Threads)
+        self.c = Ring(2, Umma, Threads)
+
+    @role(warps=0)
+    @cute.jit
+    def p(self, ctx, *, a: Producer, c: Producer, tmem: Tmem):
+        with a.produce(), c.produce():
+            tmem.access("X", write=True, by="umma")
+        with a.produce(), c.produce():
+            tmem.access("X", read=True, by="umma")
+        return a, c
+
+    @role(warps=1)
+    @cute.jit
+    def q(self, ctx, *, a: Consumer, c: Consumer):
+        for _ in cutlass.range_constexpr(2):
+            a.wait().release()
+        for _ in cutlass.range_constexpr(2):
+            c.wait().release()
+        return a, c
+
+
+class SharedBarrier(Model):
+    """A barrier that both roles join orders the store and the load; the graph has no such edge."""
+
+    def __init__(self):
+        self.tmem_plan = TmemPlan().region("X", 32)
+        self.a = Ring(1, Threads, Threads, commit_fence="tmem_store")
+
+    @role(warps=0)
+    @cute.jit
+    def p(self, ctx, *, a: Producer, tmem: Tmem):
+        with a.produce():
+            tmem.access("X", write=True)
+        named_barrier(3, 64)
+        return a
+
+    @role(warps=4)
+    @cute.jit
+    def q(self, ctx, *, a: Consumer, tmem: Tmem):
+        named_barrier(3, 64)
+        tmem.access("X", read=True)
+        a.wait().release()
+        return a
+
+
+class ConsumerRoundTrip(Model):
+    """Changing only the name of the load must not change what the refill can relay."""
+
+    def __init__(self, producer):
+        self.a = Ring(1, producer, Threads, release_fence="tmem_store")
+        self.tmem_plan = TmemPlan().region("X", 32).alias("Y", of="X", offset=0, cols=32)
+
+    @role(warps=0)
+    @cute.jit
+    def p(self, ctx, *, a: Producer):
+        a.acquire().commit()
+        a.acquire().commit()
+        return a
+
+    @role(warps=range(1, 3))
+    @cute.jit
+    def q(self, ctx, *, a: Consumer, tmem: Tmem):
+        with a.consume():
+            tmem.access("X", write=True, warps=(1,))
+        with a.consume():
+            tmem.access("X", read=True, warps=(2,), lanes=range(32, 64))
+            tmem.access("Y", read=True, warps=(2,), lanes=range(32, 64))
+        return a
+
+
+def test_only_thread_publication_relays_a_consumers_release():
+    for producer, expected in [(Threads, SAFE), (CpAsync, UNVERIFIED)]:
+        op = ConsumerRoundTrip(producer)
+        compile_quietly(op)
+        assert op.checks().aliases["Y", "X"] == expected
+        if producer is CpAsync:
+            assert op.checks().aliases["X", "X"] == expected
+
+
+class CopyRelay(Model):
+    """``load`` waits for X on ``a`` and fills a TMA stage, whose arrival is all that ``q`` waits for before
+    it reads Y. The commit signals nothing, so what counts is that the copy follows the wait: it does if
+    the wait comes ``"before"`` the acquire, may if ``"inside"`` the handle, and does not ``"after"`` the
+    commit. With "refill", the acquire itself waits for the reader's release."""
+
+    def __init__(self, wait: str):
+        self.wait = wait
+        self.tmem_plan = TmemPlan().region("X", 32).alias("Y", of="X", offset=0, cols=32)
+        self.a = Ring(1, Umma, Threads)
+        self.ld = Ring(1, Tma(128), Threads, release_fence="tmem_load")
+
+    @role(warps=0)
+    @cute.jit
+    def p(self, ctx, *, a: Producer, ld: Consumer, tmem: Tmem):
+        if cutlass.const_expr(self.wait == "refill"):
+            with ld.consume():
+                tmem.access("X", read=True)
+        else:
+            with a.produce():
+                tmem.access("X", write=True, by="umma")
+        ld.wait().release()
+        return a, ld
+
+    @role(warps=1)
+    @cute.jit
+    def load(self, ctx, *, a: Consumer, ld: Producer):
+        if cutlass.const_expr(self.wait == "refill"):
+            ld.acquire().commit()
+        elif cutlass.const_expr(self.wait == "before"):
+            a.wait().release()
+        stage = ld.acquire()
+        if cutlass.const_expr(self.wait == "inside"):
+            a.wait().release()
+        stage.commit()
+        if cutlass.const_expr(self.wait == "after"):
+            a.wait().release()
+        return a, ld
+
+    @role(warps=2)
+    @cute.jit
+    def q(self, ctx, *, ld: Consumer, tmem: Tmem):
+        if cutlass.const_expr(self.wait == "refill"):
+            ld.wait().release()
+            ld.wait().release()
+            tmem.access("Y", write=True, by="umma")
+        elif cutlass.const_expr(self.wait == "inside"):
+            ld.peek()
+            tmem.access("Y", read=True)
+            ld.wait().release()
+        else:
+            with ld.consume():
+                tmem.access("Y", read=True)
+        return ld
+
+
+class ReorderedCopies(Model):
+    """Every trip, ``load`` takes stage 0, waits for X, fills stage 1 and only then commits stage 0, whose
+    copy may be older than the wait. ``q`` reads X after stage 0 alone."""
+
+    def __init__(self):
+        self.tmem_plan = TmemPlan().region("X", 32)
+        self.a = Ring(1, Umma, Threads)
+        self.ld = Ring(2, Tma(128), Threads)
+        self.b = Ring(1, Threads, Umma, commit_fence="tmem_load")
+
+    @role(warps=0)
+    @cute.jit
+    def p(self, ctx, *, a: Producer, b: Consumer, tmem: Tmem):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with a.produce():
+                tmem.access("X", write=True, by="umma")
+            b.wait().release()
+        return a, b
+
+    @role(warps=1)
+    @cute.jit
+    def load(self, ctx, *, a: Consumer, ld: Producer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            first = ld.acquire()
+            a.wait().release()
+            ld.acquire().commit()
+            first.commit()
+        return a, ld
+
+    @role(warps=2)
+    @cute.jit
+    def q(self, ctx, *, ld: Consumer, b: Producer, tmem: Tmem):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            ld.wait().release()
+            tmem.access("X", read=True)
+            ld.wait().release()
+            b.acquire().commit()
+        return ld, b
+
+
+class StageOrder(Model):
+    """q reads after stage 0 alone. That orders X exactly when p writes before committing stage 0.
+    Test both ways the second stage can overtake the first: commit first, or wait first (span)."""
+
+    def __init__(self, span: bool = False):
+        self.span = span
+        self.tmem_plan = TmemPlan().region("X", 32)
+        if span:
+            self.tmem_plan.alias("Y", of="X", offset=0, cols=32)
+        self.a = Ring(2, Umma, Threads, release_fence="tmem_load")
+
+    @role(warps=0)
+    @cute.jit
+    def p(self, ctx, *, a: Producer, tmem: Tmem):
+        if cutlass.const_expr(self.span):
+            span = a.span()
+            second = a.acquire()
+            for i in cutlass.range(2):
+                span.begin(i)
+            span.commit()
+            tmem.access("X", write=True, by="umma")
+            second.commit()
+        else:
+            first = a.acquire()
+            a.acquire().commit()
+            tmem.access("X", write=True, by="umma")
+            first.commit()
+        return a
+
+    @role(warps=1)
+    @cute.jit
+    def q(self, ctx, *, a: Consumer, tmem: Tmem):
+        with a.consume():
+            tmem.access("Y" if self.span else "X", read=True)
+        a.wait().release()
+        return a
+
+
+class OvertakenSpanUnequalCounts(StageOrder):
+    """As above on ``q``'s side, after a loop whose two traced trips leave ``p`` more commits than ``q`` waits. The
+    last stage ``q`` takes is neither its last wait nor ``p``'s last commit, which follows the write."""
+
+    @role(warps=0)
+    @cute.jit
+    def p(self, ctx, *, a: Producer, tmem: Tmem):
+        for _ in cutlass.range(1):
+            a.acquire().commit()
+        first = a.acquire()
+        a.acquire().commit()
+        tmem.access("X", write=True, by="umma")
+        first.commit()
+        return a
+
+    @role(warps=1)
+    @cute.jit
+    def q(self, ctx, *, a: Consumer, tmem: Tmem):
+        a.wait().release()
+        span = a.span()
+        second = a.wait()
+        tmem.access("Y", read=True)
+        for i in cutlass.range(2):
+            span.begin(i)
+        span.release()
+        second.release()
+        return a
+
+
+class TwoWayReuse(Model):
+    """``p`` writes X under ``a`` and ``q`` reads it there. With ``raw``, ``p`` signals ``a`` by hand. Otherwise
+    ``p`` drains ``a`` with ``tail()`` and writes X again under ``b``."""
+
+    def __init__(self, raw: bool):
+        self.raw = raw
+        self.tmem_plan = TmemPlan().region("X", 32)
+        self.a = Ring(1, Umma, Threads, release_fence="tmem_load")
+        self.b = Ring(1, Umma, Threads)
+
+    @role(warps=0)
+    @cute.jit
+    def p(self, ctx, *, a: Producer, b: Producer, tmem: Tmem):
+        first = a.acquire()
+        tmem.access("X", write=True, by="umma")
+        first.commit(signal=not self.raw)
+        if cutlass.const_expr(not self.raw):
+            a.tail()
+        with b.produce():
+            if cutlass.const_expr(not self.raw):
+                tmem.access("X", write=True, by="umma")
+        return a, b
+
+    @role(warps=1)
+    @cute.jit
+    def q(self, ctx, *, a: Consumer, b: Consumer, tmem: Tmem):
+        with a.consume():
+            tmem.access("X", read=True)
+        b.wait().release()
+        return a, b
+
+
 CHANNEL = r"no channel path orders them \[channel\]"
 VERDICTS = {  # id: (model, pair, status, evidence regex in the alias section)
     "pitched_slots_ordered": (lambda: PitchedSlots(0), "Y ~ X", SAFE, ""),
@@ -1424,6 +1818,24 @@ VERDICTS = {  # id: (model, pair, status, evidence regex in the alias section)
         UNVERIFIED,
         ACROSS_CHANNELS,
     ),
+    # One TMEM region outside any single two-way handoff is examined like a declared alias.
+    "region_signal_before_completion": (SignalBeforeCompletion, "X ~ X", HAZARD, r"\[pipelined\]"),
+    "region_shared_barrier": (SharedBarrier, "X ~ X", UNVERIFIED, "ordering outside channel paths"),
+    "region_reordered_commits": (StageOrder, "X ~ X", SAFE, ""),
+    "region_raw_signal": (lambda: TwoWayReuse(raw=True), "X ~ X", UNVERIFIED, "only a raw signal"),
+    "region_reused_after_tail": (lambda: TwoWayReuse(raw=False), "X ~ X", UNVERIFIED, "ordering outside channel paths"),
+    "copy_refill": (lambda: CopyRelay("refill"), "Y ~ X", SAFE, ""),
+    "copy_after_wait": (lambda: CopyRelay("before"), "Y ~ X", SAFE, ""),
+    "copy_maybe_after_wait": (lambda: CopyRelay("inside"), "Y ~ X", UNVERIFIED, "whether a TMA copy was issued"),
+    "copy_before_wait": (lambda: CopyRelay("after"), "Y ~ X", HAZARD, CHANNEL),
+    "span_overtaken": (lambda: StageOrder(span=True), "Y ~ X", HAZARD, CHANNEL),
+    "span_overtaken_unequal": (
+        lambda: OvertakenSpanUnequalCounts(span=True),
+        "Y ~ X",
+        UNVERIFIED,
+        "per traced work item",
+    ),
+    "copies_reordered_in_loop": (ReorderedCopies, "X ~ X", UNVERIFIED, ""),
     # Y over X, both bound to one-stage a: ordering decides, as for one buffer.
     "overlap_one_slot_ordered": (lambda: SlotsSharingOneBuffer("ordered", 1, overlap=True), "Y ~ X", SAFE, ""),
     "overlap_one_slot_unordered": (
@@ -1552,13 +1964,13 @@ class Handoff(Model):
 
 @pytest.mark.parametrize("handoff", ["branch", "loop"])
 def test_skippable_handoff_does_not_order_unconditional_tmem(handoff):
-    raises_protocol("no channel path orders them", lambda: compile_probe(Handoff(handoff, alias_check="strict")))
+    raises_protocol("no channel path orders them", lambda: trace_probe(Handoff(handoff, alias_check="strict")))
 
 
 @pytest.mark.parametrize("handoff", ["always", "same_branch"])
 def test_handoff_on_the_access_path_orders_tmem(handoff):
     op = Handoff(handoff, alias_check="strict")
-    compile_probe(op)
+    trace_probe(op)
     assert op.checks().aliases == {("Y", "X"): "no hazard found"}
 
 
@@ -1586,24 +1998,24 @@ class RelayedHandoff(Handoff):
 
 
 def test_skippable_wait_does_not_publish_an_access_through_a_relay():
-    raises_protocol("no channel path orders them", lambda: compile_probe(RelayedHandoff(alias_check="strict")))
+    raises_protocol("no channel path orders them", lambda: trace_probe(RelayedHandoff(alias_check="strict")))
 
 
 def test_descending_columns_conflict_at_column_zero():
     op = Handoff("none", range(31, -1, -1), alias_check="strict")
-    raises_protocol("no channel path orders them", lambda: compile_probe(op))
+    raises_protocol("no channel path orders them", lambda: trace_probe(op))
 
 
 def test_empty_footprint_does_not_conflict():
     op = Handoff("none", range(0, 8, -1), alias_check="strict")
-    compile_probe(op)
+    trace_probe(op)
     assert op.checks().aliases == {("Y", "X"): "no hazard found"}
 
 
 def test_non_range_footprint_callback_raises():
     op = Handoff("none", {4: range(32)}.get, alias_check="strict")
     with pytest.raises(TypeError, match="TMEM lanes/cols footprint must be a range"):
-        compile_probe(op)
+        trace_probe(op)
 
 
 class HoistedStore(Handoff):
@@ -1623,7 +2035,7 @@ class HoistedStore(Handoff):
 
 def test_write_before_conditional_publish_orders_guarded_read():
     op = HoistedStore(alias_check="strict")
-    compile_probe(op)
+    trace_probe(op)
     assert op.checks().aliases == {("Y", "X"): "no hazard found"}
 
 
@@ -1655,9 +2067,9 @@ class SpanReadAfterLoop(Handoff):
 
 def test_span_read_after_counted_loop_is_ordered():
     op = SpanReadAfterLoop(alias_check="strict")
-    compile_probe(op)
+    trace_probe(op)
     assert op.checks().aliases == {("Y", "X"): "no hazard found"}
-    raises_protocol("no channel path orders them", lambda: compile_probe(SpanReadAfterLoop(True, alias_check="strict")))
+    raises_protocol("no channel path orders them", lambda: trace_probe(SpanReadAfterLoop(True, alias_check="strict")))
 
 
 # Role-body self.buffer() calls outside a buffer's binding channels are listed as inspection findings.
@@ -1746,7 +2158,7 @@ STALE = rf"'{RAW_BUFFER_REASON}' -> nothing \(stale opt-out\?\)"
 )
 def test_unbound_buffer_listing(mode, alias_check, expected, opt_out):
     op = UnboundBufferReader(mode, alias_check)
-    _, warned = compile_quietly(op, compile_probe.__wrapped__)
+    _, warned = compile_quietly(op)
     assert warned == [], warned
     assert op.checks().unbound_buffers == expected[:1], op.describe()
     text = op.describe()
