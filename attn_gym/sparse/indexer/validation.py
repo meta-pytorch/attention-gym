@@ -88,6 +88,20 @@ def _check_backend(backend: str) -> None:
         raise ValueError(f"unknown indexer backend {backend!r}")
 
 
+def validate_seqused_k(seqused_k: Tensor | None, cu_seqlens: Tensor | None, device: torch.device) -> None:
+    if seqused_k is None:
+        return
+    if cu_seqlens is None:
+        raise ValueError("seqused_k requires packed cu_seqlens and cu_seqlens_k.")
+    expected = cu_seqlens.shape[0] - 1
+    if seqused_k.ndim != 1 or seqused_k.shape[0] != expected:
+        raise ValueError(f"seqused_k must have shape [{expected}], got {list(seqused_k.shape)}.")
+    if seqused_k.dtype != torch.int32:
+        raise TypeError(f"seqused_k must have dtype int32, got {seqused_k.dtype}.")
+    if not seqused_k.is_contiguous() or seqused_k.device != device:
+        raise ValueError("seqused_k must be contiguous and on q.device.")
+
+
 def check_indexer(
     q: Tensor,
     k: Tensor,

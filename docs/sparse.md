@@ -83,9 +83,10 @@ The score for a query/candidate pair is
 Weights may be negative. Without packed offsets, `k` holds `S = T // compress_ratio`
 candidates, each summarizing `compress_ratio` consecutive tokens (a trailing partial window
 forms no candidate). For packed documents, pass paired `cu_seqlens` and `cu_seqlens_k`:
-compression and causal positions restart per document, and output indices are document-local.
-With causal selection, query `t` considers only candidates `s < (t + 1) // compress_ratio`, those
-whose tokens all lie at positions `<= t` (candidates `0..t` with the default ratio of 1);
+output indices are document-local. Without `seqused_k`, compression and causal positions
+restart per document; causal selection then lets query `t` consider only candidates
+`s < (t + 1) // compress_ratio`, those whose tokens all lie at positions `<= t`
+(candidates `0..t` with the default ratio of 1);
 rows with fewer than `topk` candidates contain `-1` padding. `compress_ratio != 1` requires
 `causal=True`. Mask padding before gathering: a raw PyTorch index of `-1` selects the last
 position rather than an invalid position. `topk=0` returns an empty last dimension.
@@ -190,6 +191,28 @@ Selection with NaN/Inf scores is unspecified and may differ across backends.
 
 ::: attn_gym.sparse.indexer.lightning_indexer
 
+
+## Packed query chunks and `seqused_k`
+
+`lightning_indexer` can score a packed query chunk against a candidate pool containing
+cached history using `seqused_k`:
+
+```python
+from attn_gym.sparse import lightning_indexer
+
+indices = lightning_indexer(
+    q, k, weights, 512, causal=True,
+    cu_seqlens=cu_seqlens, cu_seqlens_k=cu_seqlens_k, seqused_k=seqused_k,
+    impl="reference",
+)
+```
+
+`seqused_k` (contiguous `int32` `[N]` on `q.device`, packed only) holds each sequence's raw token
+count through the end of the current query rows. With `n` query rows, `seqused_k >= n` and row `i`
+is at position `seqused_k - n + i`; an interior context-parallel chunk passes its chunk end, not
+the full sequence length. Visibility is capped by `seqused_k // compress_ratio` and the candidate
+pool capacity. Values and offsets are caller invariants. `seqused_k` is reference-only
+(`impl="fused"` raises `NotImplementedError`).
 
 ## Indexer selection during paged decode
 
