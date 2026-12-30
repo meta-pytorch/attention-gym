@@ -42,11 +42,13 @@ def _natten_window(
     # neighborhood bounds as direct comparisons, which are equivalent for valid token indices.
     q_x, q_y = q_xy
     kv_x, kv_y = kv_xy
-    radius_x, radius_y = kernel_w // 2, kernel_h // 2
-    center_x = q_x.clamp(radius_x, canvas_w - 1 - radius_x)
-    center_y = q_y.clamp(radius_y, canvas_h - 1 - radius_y)
-    horizontal = (center_x - radius_x <= kv_x) & (kv_x <= center_x + radius_x)
-    vertical = (center_y - radius_y <= kv_y) & (kv_y <= center_y + radius_y)
+    # As in NATTEN, an even kernel 2r covers r keys before the center and r - 1 after it.
+    left_x, right_x = kernel_w // 2, (kernel_w - 1) // 2
+    left_y, right_y = kernel_h // 2, (kernel_h - 1) // 2
+    center_x = q_x.clamp(left_x, canvas_w - 1 - right_x)
+    center_y = q_y.clamp(left_y, canvas_h - 1 - right_y)
+    horizontal = (center_x - left_x <= kv_x) & (kv_x <= center_x + right_x)
+    vertical = (center_y - left_y <= kv_y) & (kv_y <= center_y + right_y)
     return horizontal & vertical
 
 

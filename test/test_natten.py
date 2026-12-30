@@ -14,6 +14,9 @@ from attn_gym.masks.natten import morton_decode, morton_encode
         pytest.param(7, 7, 5, 3, id="wide-kernel"),
         pytest.param(7, 7, 3, 5, id="tall-kernel"),
         pytest.param(7, 7, 3, 3, id="square-control"),
+        pytest.param(8, 8, 4, 4, id="even-kernel"),
+        pytest.param(7, 6, 2, 4, id="even-anisotropic-kernel"),
+        pytest.param(9, 7, 4, 3, id="mixed-parity-kernel"),
     ],
 )
 def test_natten_row_major_neighborhood(canvas_w: int, canvas_h: int, kernel_w: int, kernel_h: int) -> None:
