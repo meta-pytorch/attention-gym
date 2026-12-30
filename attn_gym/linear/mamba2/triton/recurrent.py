@@ -20,7 +20,12 @@ import triton.language as tl
 
 from attn_gym._backends.triton.utils import LOG2_E, configure_triton_allocator
 from attn_gym.linear._delta_rule.triton.paged_state import resolve_paged_state
-from attn_gym.linear.mamba2.triton.chunk_fwd import has_dt_limit, sequence_span, transform_dt
+from attn_gym.linear.mamba2.triton.chunk_fwd import (
+    gated,
+    has_dt_limit,
+    sequence_span,
+    transform_dt,
+)
 
 configure_triton_allocator()
 
@@ -128,7 +133,7 @@ def mamba2_recurrent_kernel(
         if HAS_Z:
             gate = tl.load(z + token * z_stride_t + head * z_stride_h + offs_p, mask=mask_p)
             gate = gate.to(tl.float32)
-            y_t *= gate * tl.sigmoid(gate)
+            y_t = gated(y_t, gate)
         tl.store(
             y + token * y_stride_t + head * y_stride_h + offs_p,
             y_t.to(y.dtype.element_ty),
