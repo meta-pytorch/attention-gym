@@ -33,6 +33,11 @@ class _GatherAttnFunction(torch.autograd.Function):
         batch_invariant: bool,
         rescale_threshold: float | None = None,
     ) -> tuple[Tensor, Tensor]:
+        if batch_invariant and not bwd_recompute_p and (sliding_window_size or kv_indices.shape[-1]):
+            raise ValueError(
+                f"gather_attn runs on the {backend!r} backend with batch_invariant=True here, which has no "
+                "backward and cannot honor kernel_options['bwd_recompute_p']=False. Omit it"
+            )
         output, lse, state = _gather_attn_fwd_op(
             query,
             sparse_kv,

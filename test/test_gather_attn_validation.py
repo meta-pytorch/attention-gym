@@ -328,16 +328,19 @@ def test_operator_checks_its_operands(case, fake):
     "case,match",
     [
         ("value-width", "equal key/value widths"),
-        ("batch-invariant-cute", "requires backend='triton'"),
+        ("batch-invariant-cute", "needs bfloat16 inputs"),
     ],
 )
-def test_public_rejects_inputs_no_fused_backend_runs(inputs, case, match):
+def test_public_rejects_inputs_no_fused_backend_runs(inputs, case, match, monkeypatch):
+    from attn_gym.sparse import _warpdrive_routing
+
     call = {name: tensor.cuda() for name, tensor in inputs.items()}
     options = {}
     if case == "value-width":
         call["local_v"] = torch.ones(1, 1, 4, 2, device="cuda")
         call["sparse_v"] = torch.ones(1, 1, 2, 2, device="cuda")
     else:
+        monkeypatch.setattr(_warpdrive_routing, "device_runs_sm100_kernels", lambda *args: True)
         options = {"backend": "cute", "batch_invariant": True}
     with pytest.raises(ValueError, match=match):
         gather_attn(**call, kernel_options=options)
