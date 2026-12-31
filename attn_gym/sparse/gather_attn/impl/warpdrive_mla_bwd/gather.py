@@ -290,86 +290,105 @@ def umma_gemm(
             cute.gemm(atom, acc, tCrA[None, None, k_start + kb], tCrB[None, None, kb], acc)
 
 
+def strip_worker_mode(t: cute.Tensor) -> tuple[cute.Tensor, Int64]:
+    """Drop a leading deterministic worker mode, returning ``(slice_view, worker_stride)``."""
+    return cute.make_tensor(t.iterator, cute.make_layout(t.shape[1:], stride=t.stride[1:])), Int64(t.stride[0])
+
+
 @cute.jit
-def _scatter_fp32x4_2half_nodup(
+def offset_worker_slice(t: cute.Tensor, worker_idx: Int32, worker_stride: Int64) -> cute.Tensor:
+    """Advance ``t``'s base pointer to ``worker_idx``'s private FP32 accumulator slice."""
+    return cute.make_tensor(t.iterator + Int64(worker_idx) * worker_stride, t.layout)
+
+
+@cute.jit
+def _scatter_fp32x4_nodup(
     md_cur: cute.Tensor,
     tSR_r: cute.Tensor,
-    tdVcdV: cute.Tensor,
-    rIdxTopK: cute.Tensor,
+    tCoord: cute.Tensor,
+    rIdx: cute.Tensor,
     seqlen_k: Int32,
     col_base: cutlass.Constexpr[int],
-    col_w_stride: cutlass.Constexpr[int],
+    col_w_stride: cutlass.Constexpr[int] = 0,
 ) -> None:
-    """Scatter a 2-half FP32x4 tile directly via GPU-scope vector atomic adds."""
-    rows_per_thread = cute.size(rIdxTopK.shape[0])
+    """Scatter a 1-half or 2-half FP32x4 tile directly via GPU-scope vector atomic adds."""
+    rows_per_thread = cute.size(rIdx.shape[0])
+    is_2half = cute.rank(tSR_r) == 4
     for j in cutlass.range_constexpr(rows_per_thread):
-        gmem_n_idx = rIdxTopK[j]
+        gmem_n_idx = rIdx[j]
         if (gmem_n_idx >= Int32(0)) & (gmem_n_idx < seqlen_k):
-            col_s = tdVcdV[0, j, 0][1]
-            for w in cutlass.range_constexpr(2):
-                offset = col_base + col_w_stride * w + col_s
+            col_s = tCoord[0, j, 0][1]
+            if const_expr(is_2half):
+                for w in cutlass.range_constexpr(2):
+                    offset = col_base + col_w_stride * w + col_s
+                    red_add_f32x4(
+                        elem_pointer(md_cur, (gmem_n_idx, offset)),
+                        tSR_r[0, j, 0, w],
+                        tSR_r[1, j, 0, w],
+                        tSR_r[2, j, 0, w],
+                        tSR_r[3, j, 0, w],
+                    )
+            else:
                 red_add_f32x4(
-                    elem_pointer(md_cur, (gmem_n_idx, offset)),
-                    tSR_r[0, j, 0, w],
-                    tSR_r[1, j, 0, w],
-                    tSR_r[2, j, 0, w],
-                    tSR_r[3, j, 0, w],
+                    elem_pointer(md_cur, (gmem_n_idx, col_base + col_s)),
+                    tSR_r[0, j, 0],
+                    tSR_r[1, j, 0],
+                    tSR_r[2, j, 0],
+                    tSR_r[3, j, 0],
                 )
 
 
 @cute.jit
-def scatter_fp32x4_2half(
+def scatter_fp32x4(
     md_cur: cute.Tensor,
     sBuf: cute.Tensor,
     tSR_r: cute.Tensor,
-    tdVcdV: cute.Tensor,
-    rIdxTopK: cute.Tensor,
+    tCoord: cute.Tensor,
+    rIdx: cute.Tensor,
     rDupInfo: cute.Tensor | None,
     sEpiDupInfo: cute.Tensor | None,
     cta_has_dup: Int32,
     seqlen_k: Int32,
     col_base: cutlass.Constexpr[int],
-    col_w_stride: cutlass.Constexpr[int],
-    stage_parity: cutlass.Constexpr[int],
+    stage_base,
     tile_n: cutlass.Constexpr[int],
     deterministic: cutlass.Constexpr[bool],
+    col_w_stride: cutlass.Constexpr[int] = 0,
 ) -> None:
-    """Scatter a 2-half FP32x4 tile to ``md_cur``, merging in-CTA duplicate keys when deterministic."""
-    rows_per_thread = cute.size(rIdxTopK.shape[0])
+    """Scatter a 1-half or 2-half FP32x4 tile to ``md_cur``, merging in-CTA duplicate keys when deterministic."""
+    rows_per_thread = cute.size(rIdx.shape[0])
+    is_2half = cute.rank(tSR_r) == 4
     if const_expr(deterministic):
         if cta_has_dup != Int32(0):
             for j in cutlass.range_constexpr(rows_per_thread):
-                gmem_n_idx = rIdxTopK[j]
-                r_self = tdVcdV[0, j, 0][0]
+                gmem_n_idx = rIdx[j]
+                r_self = tCoord[0, j, 0][0]
                 info = rDupInfo[j]
                 owner = info & Int32(DUP_OWNER_MASK)
                 if (gmem_n_idx >= Int32(0)) & (gmem_n_idx < seqlen_k) & (owner == r_self):
-                    col_s = tdVcdV[0, j, 0][1]
-                    for w in cutlass.range_constexpr(2):
-                        a = tSR_r[0, j, 0, w]
-                        b = tSR_r[1, j, 0, w]
-                        c = tSR_r[2, j, 0, w]
-                        d = tSR_r[3, j, 0, w]
+                    col_s = tCoord[0, j, 0][1]
+                    num_halves = 2 if const_expr(is_2half) else 1
+                    for w in cutlass.range_constexpr(num_halves):
+                        if const_expr(is_2half):
+                            a, b, c, d = tSR_r[0, j, 0, w], tSR_r[1, j, 0, w], tSR_r[2, j, 0, w], tSR_r[3, j, 0, w]
+                            stage_out = (cute.size(sBuf, mode=[2]) // 2) * w + stage_base
+                            offset = col_base + col_w_stride * w + col_s
+                        else:
+                            a, b, c, d = tSR_r[0, j, 0], tSR_r[1, j, 0], tSR_r[2, j, 0], tSR_r[3, j, 0]
+                            stage_out = stage_base
+                            offset = col_base + col_s
                         q = info >> Int32(DUP_NEXT_SHIFT)
-                        stage_out = (cute.size(sBuf, mode=[2]) // 2) * w + stage_parity
                         while q < Int32(tile_n):
                             a = a + sBuf[q, col_s, stage_out]
                             b = b + sBuf[q, col_s + Int32(1), stage_out]
                             c = c + sBuf[q, col_s + Int32(2), stage_out]
                             d = d + sBuf[q, col_s + Int32(3), stage_out]
                             q = sEpiDupInfo[q] >> Int32(DUP_NEXT_SHIFT)
-                        offset = col_base + col_w_stride * w + col_s
-                        red_add_f32x4(
-                            elem_pointer(md_cur, (gmem_n_idx, offset)),
-                            a,
-                            b,
-                            c,
-                            d,
-                        )
+                        red_add_f32x4(elem_pointer(md_cur, (gmem_n_idx, offset)), a, b, c, d)
         else:
-            _scatter_fp32x4_2half_nodup(md_cur, tSR_r, tdVcdV, rIdxTopK, seqlen_k, col_base, col_w_stride)
+            _scatter_fp32x4_nodup(md_cur, tSR_r, tCoord, rIdx, seqlen_k, col_base, col_w_stride)
     else:
-        _scatter_fp32x4_2half_nodup(md_cur, tSR_r, tdVcdV, rIdxTopK, seqlen_k, col_base, col_w_stride)
+        _scatter_fp32x4_nodup(md_cur, tSR_r, tCoord, rIdx, seqlen_k, col_base, col_w_stride)
 
 
 def _make_cpasync_row_copy(dtype: type[cutlass.Numeric], num_threads: int) -> tuple[int, int, cute.TiledCopy]:
@@ -487,12 +506,11 @@ class CpAsyncGather2Cta:
     @cute.jit
     def load_index_topk(self, n_block_group: Int32) -> None:
         """Load the interleaved (and optionally non-interleaved) top-k key indices for ``n_block_group``."""
+        rows_per_copy = self.num_threads // self.gmem_threads_per_row
+        col_thr, row_thr = cute.idx2crd(self.thread_idx, (self.gmem_threads_per_row, rows_per_copy))
+        row_base = cute.crd2idx((row_thr, col_thr), (rows_per_copy, self.gmem_threads_per_row))
         for i in cutlass.range_constexpr(self.topk_indices_per_thread):
-            row = (
-                i * self.num_threads
-                + (self.thread_idx % self.gmem_threads_per_row) * (self.num_threads // self.gmem_threads_per_row)
-                + (self.thread_idx // self.gmem_threads_per_row)
-            )
+            row = Int32(i * self.num_threads) + row_base
             self.rTopkHalf[i] = self.mIndexTopk[n_block_group * self.tile_n + row]
             if const_expr(self.emit_bitmask):
                 row_ni = i * self.num_threads + self.thread_idx
@@ -612,8 +630,10 @@ class CpAsyncGatherWholeRow:
         """Prefetch top-k key indices for ``n_block`` into double-buffer slot ``buf``."""
         rows_per_copy = self.num_threads // self.gmem_threads_per_row
         row_groups = self.tile_n // rows_per_copy
-        lane_in_group = self.thread_idx % self.gmem_threads_per_row
-        row = (lane_in_group % row_groups) * rows_per_copy + self.thread_idx // self.gmem_threads_per_row
+        rg, _, row_in_wave = cute.idx2crd(
+            self.thread_idx, (row_groups, self.gmem_threads_per_row // row_groups, rows_per_copy)
+        )
+        row = cute.crd2idx((row_in_wave, rg), (rows_per_copy, row_groups))
         self.rTopk[buf] = self.mIndexTopk[n_block * self.tile_n + row]
 
     @cute.jit
