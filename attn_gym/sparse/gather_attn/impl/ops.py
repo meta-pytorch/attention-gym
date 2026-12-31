@@ -18,19 +18,20 @@ from . import cute
 from .routing import query_map_offset_dtype, require_grouped_schedule, uses_grouped_schedule
 
 # Inductor's on-disk cache keys a graph by operator name, not by what the fake returns, so changing
-# an output's dtype or layout needs a new name. v2 returns CuTe's LSE as a token-major view.
+# an output's dtype or layout needs a new name. v2 returns CuTe's LSE as a token-major view;
+# v3 adds native CuTe centered stats and token-major dQ strides; v4 omits saved index/cu_seqlens when unwindowed.
 torch.library.define(
-    "attn_gym::_gather_attn_fwd_v2",
+    "attn_gym::_gather_attn_fwd_v4",
     "(Tensor query, Tensor sparse_kv, Tensor? local_kv, Tensor kv_indices, "
     "Tensor? attention_sink, Tensor? cu_seqlens, Tensor? cu_seqlens_k, "
     "int sliding_window_size, bool share_kv, float scale, bool needs_backward, "
     "str backend, bool bwd_recompute_p=True, Tensor? query_rope=None, "
     "Tensor? sparse_rope=None, Tensor? local_rope=None, Tensor? sparse_v=None, "
-    "Tensor? local_v=None, *, bool autotune, bool batch_invariant=False) "
+    "Tensor? local_v=None, *, bool autotune, bool batch_invariant=False, float? rescale_threshold=None) "
     "-> (Tensor, Tensor, Tensor?[])",
 )
 torch.library.define(
-    "attn_gym::_gather_attn_bwd",
+    "attn_gym::_gather_attn_bwd_v3",
     "(Tensor query, Tensor sparse_kv, Tensor? local_kv, Tensor kv_indices, "
     "Tensor?[] state, Tensor? attention_sink, "
     "Tensor? cu_seqlens, Tensor? cu_seqlens_k, Tensor output, Tensor lse, "
@@ -57,6 +58,8 @@ def check_inputs(
     local_rope: Tensor | None = None,
     sparse_v: Tensor | None = None,
     local_v: Tensor | None = None,
+    *,
+    allow_empty_work: bool = False,
 ) -> None:
     """Check the operand contract both implementations share, reading metadata only.
 
@@ -94,7 +97,7 @@ def check_inputs(
     if query.ndim != 4:
         raise ValueError("query must have shape [batch, heads, sequence_length, head_dim].")
     batch, heads, sequence_length, head_dim = query.shape
-    if min(batch, heads, sequence_length, head_dim) <= 0:
+    if min(heads, head_dim) <= 0 or (not allow_empty_work and min(batch, sequence_length) <= 0):
         raise ValueError("query dimensions must all be positive.")
     if not query.is_floating_point():
         raise TypeError("Gather attention inputs must have a floating-point dtype.")
@@ -283,6 +286,7 @@ def _check_forward_operands(
     *,
     autotune: bool,
     batch_invariant: bool = False,
+    rescale_threshold: float | None = None,
 ) -> None:
     """Run both operand checks on the forward operator's full argument list."""
     check_inputs(
@@ -310,6 +314,27 @@ def _check_forward_operands(
             "gather_attn runs on the 'triton' backend here, which always recomputes probabilities in backward and "
             "cannot honor kernel_options['bwd_recompute_p']=False. Omit it, or set 'backend' to 'cute'"
         )
+    if rescale_threshold is not None:
+        if backend == "triton":
+            raise ValueError(
+                "gather_attn runs on the 'triton' backend here, which cannot honor "
+                f"kernel_options['rescale_threshold']={rescale_threshold!r}. Omit it, or set 'backend' to 'cute'"
+            )
+        if rescale_threshold > 0.0:
+            if needs_backward:
+                raise ValueError(
+                    "gather_attn runs on the 'cute' backend with autograd recording here, which requires exact "
+                    f"per-block rescaling and cannot honor kernel_options['rescale_threshold']={rescale_threshold!r}. "
+                    "Omit it, or pass 0.0"
+                )
+            if (sliding_window_size or kv_indices.shape[-1]) and not cute._can_delay_rescale(
+                query, local_kv, sparse_kv, cu_seqlens
+            ):
+                raise ValueError(
+                    "gather_attn runs on the 'cute' backend here, which cannot honor "
+                    f"kernel_options['rescale_threshold']={rescale_threshold!r} (delayed rescaling requires "
+                    "1 <= H <= 64 or eligible gather4 inference for 65 <= H <= 128). Omit it, or pass 0.0"
+                )
     # The kernels index unexpanded pools by query head, so a wrong flag reads past one-head pools.
     if share_kv != (sparse_kv.shape[1] == 1):
         raise ValueError(f"share_kv must be True exactly when sparse_kv has one KV head, got {share_kv}.")
@@ -337,6 +362,7 @@ def gather_attn_forward(
     *,
     autotune: bool,
     batch_invariant: bool = False,
+    rescale_threshold: float | None = None,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     """Run the forward operator on operands that passed ``_check_forward_operands``."""
     with on_tensor_device(query):
@@ -365,6 +391,7 @@ def gather_attn_forward(
                 scale,
                 needs_backward,
                 bwd_recompute_p,
+                rescale_threshold=rescale_threshold,
                 query_rope=query_rope,
                 sparse_rope=sparse_rope,
                 local_rope=local_rope,
@@ -485,6 +512,7 @@ def _gather_attn_bwd_cuda(
                 query,
                 local_kv,
                 sparse_kv,
+                kv_indices,
                 attention_sink,
                 cu_seqlens,
                 cu_seqlens_k,
@@ -556,8 +584,8 @@ def _gather_attn_bwd_cuda(
         )
 
 
-torch.library.impl("attn_gym::_gather_attn_fwd_v2", "CUDA", _gather_attn_fwd_cuda)
-torch.library.impl("attn_gym::_gather_attn_bwd", "CUDA", _gather_attn_bwd_cuda)
+torch.library.impl("attn_gym::_gather_attn_fwd_v4", "CUDA", _gather_attn_fwd_cuda)
+torch.library.impl("attn_gym::_gather_attn_bwd_v3", "CUDA", _gather_attn_bwd_cuda)
 
 
 def _gather_attn_fwd_metadata(
@@ -582,6 +610,7 @@ def _gather_attn_fwd_metadata(
     *,
     autotune: bool,
     batch_invariant: bool = False,
+    rescale_threshold: float | None = None,
 ) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     batch, heads, tokens, head_dim = query.shape
     sparse_tokens = sparse_kv.shape[2]
@@ -603,7 +632,8 @@ def _gather_attn_fwd_metadata(
                 else [None, None]
             )
         else:
-            width = max((sliding_window_size + kv_indices.shape[2] + 127) // 128 * 128, 128)
+            effective_window = min(sliding_window_size, tokens)
+            width = max((effective_window + kv_indices.shape[2] + 127) // 128 * 128, 128)
             prefix = (batch, tokens) if cu_seqlens is None else (tokens,)
             residual = query.new_empty((batch, tokens, heads, head_dim))
             if cu_seqlens is None:
@@ -630,28 +660,31 @@ def _gather_attn_fwd_metadata(
                 else:
                     kv_rope = query.new_empty((tokens + sparse_tokens, 1, query_rope.shape[-1]))
             empty_pool = local_kv is None and sparse_tokens == 0
+            no_window = local_kv is None and sliding_window_size == 0
             state = [
                 kv,
-                kv_indices.new_empty((*prefix, width), dtype=torch.int32),
-                cu_q,
-                cu_kv,
+                None if no_window else kv_indices.new_empty((*prefix, width), dtype=torch.int32),
+                None if no_window else cu_q,
+                None if no_window else cu_kv,
                 None if bwd_recompute_p or empty_pool else query.new_empty((*prefix, heads, width)),
                 None
                 if bwd_recompute_p or empty_pool
                 else query.new_empty((*prefix, width // 128, heads), dtype=torch.float32),
                 None if empty_pool else residual,
                 kv_rope,
+                None if empty_pool else query.new_empty((*prefix, heads), dtype=torch.float32),
+                None if empty_pool else query.new_empty((*prefix, heads), dtype=torch.float32),
             ]
     return output, _lse_buffer(query, backend), state
 
 
-@torch.library.register_fake("attn_gym::_gather_attn_fwd_v2")
+@torch.library.register_fake("attn_gym::_gather_attn_fwd_v4")
 def _gather_attn_fwd_fake(*args, **kwargs) -> tuple[Tensor, Tensor, list[Tensor | None]]:
     _check_forward_operands(*args, **kwargs)
     return _gather_attn_fwd_metadata(*args, **kwargs)
 
 
-@torch.library.register_fake("attn_gym::_gather_attn_bwd")
+@torch.library.register_fake("attn_gym::_gather_attn_bwd_v3")
 def _gather_attn_bwd_fake(
     query: Tensor,
     sparse_kv: Tensor,
@@ -678,11 +711,23 @@ def _gather_attn_bwd_fake(
     autotune: bool,
     batch_invariant: bool = False,
 ) -> tuple[Tensor | None, ...]:
+    empty_pool = local_kv is None and sparse_kv.shape[2] == 0
+    empty_keys = sliding_window_size == 0 and kv_indices.shape[-1] == 0
+    grad_query = query.new_empty(query.shape) if empty_pool or empty_keys else _output_buffer(query, backend)
+    grad_query_rope = (
+        None
+        if query_rope is None
+        else (
+            query_rope.new_empty(query_rope.shape)
+            if empty_pool or empty_keys or _empty_rope(query_rope)
+            else _output_buffer(query_rope, backend)
+        )
+    )
     return (
-        query.new_empty(query.shape),
+        grad_query,
         sparse_kv.new_empty(sparse_kv.shape),
         None if local_kv is None else local_kv.new_empty(local_kv.shape),
-        None if query_rope is None else query_rope.new_empty(query_rope.shape),
+        grad_query_rope,
         None if sparse_rope is None else sparse_rope.new_empty(sparse_rope.shape),
         None if local_rope is None else local_rope.new_empty(local_rope.shape),
         None if attention_sink is None else attention_sink.new_empty(attention_sink.shape),
@@ -691,5 +736,5 @@ def _gather_attn_bwd_fake(
     )
 
 
-_gather_attn_fwd_op = torch.ops.attn_gym._gather_attn_fwd_v2.default
-_gather_attn_bwd_op = torch.ops.attn_gym._gather_attn_bwd.default
+_gather_attn_fwd_op = torch.ops.attn_gym._gather_attn_fwd_v4.default
+_gather_attn_bwd_op = torch.ops.attn_gym._gather_attn_bwd_v3.default

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, overload
 
@@ -36,13 +37,14 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
     """Fused ``gather_attn`` backend options, validated and then ignored by ``Impl.REFERENCE``.
 
     ``autotune`` applies to the Triton kernels, whose candidates differ in floating-point
-    order. CuTe has one schedule and ignores it.
+    order. CuTe selects a schedule without tuning.
     """
 
     backend: Literal["cute", "triton"]
-    """Override the backend; omit it to prefer eligible CuTe calls, otherwise Triton.
-    Deterministic mode selects Triton automatically, including paired RoPE backward. Explicit
-    requests are honored; execution failures are never retried on another backend."""
+    """Override the backend; omit it to prefer eligible CuTe calls, otherwise Triton. Changes
+    rounding across backends. Both backends support deterministic backward (bitwise-deterministic
+    warpdrive reduction for CuTe, output-owned reduction for Triton). Explicit requests are
+    honored; execution failures are never retried on another backend."""
 
     bwd_recompute_p: bool
     """Defaults to ``True``: CuTe backward recomputes attention probabilities. ``False`` saves
@@ -50,6 +52,26 @@ class GatherAttnKernelOptions(TuningOptions, total=False):
     gradients differently. Triton always recomputes, so a call that autograd records raises for
     ``False`` there, including when Triton is the automatic choice. Without autograd nothing is
     saved on either backend."""
+
+    rescale_threshold: float
+    """Maximum rise in log2 units before eligible CuTe inference rescales its accumulator.
+    Changes rounding. Accepts finite nonnegative float64-range numbers
+    (``0.0 <= T <= sys.float_info.max``).
+
+    Omit to default to 6.0 (FlashMLA) on eligible CuTe MLA inference (``1 <= H <= 64`` on
+    1-CTA, and ``65 <= H <= 128`` on gather4 with CuTeDSL 4.8+ and eligible layouts)
+    and 0.0 elsewhere. Pass 0.0 on CuTe for exact per-block rescaling (and the sequential
+    two-CTA QK reduction for ``65 <= H <= 128``). Triton rejects any explicit value (including
+    when chosen automatically or under ``batch_invariant=True``), and CuTe rejects explicit
+    positive values when autograd records the call or when ``65 <= H <= 128`` gather4 delayed
+    rescaling is ineligible (older CuTeDSL or unsupported layout). ``Impl.REFERENCE`` validates
+    and ignores the option.
+
+    In a GB300 prototype sweep, 6.0 matched FA4's 8.0 throughput while giving four times
+    the BF16 headroom. In a power-of-two sweep with m equal same-sign payloads at integer
+    rise T, the finite limit was BF16max / (m * 2**T) (first overflowing powers of two at
+    T=6: 2**122 for one payload and 2**112 for 1024).
+    """
 
     batch_invariant: bool
     """Use fixed Triton forward arithmetic, independent of batching and packing.
@@ -62,6 +84,7 @@ KERNEL_OPTION_SPEC: KernelOptionSpec = {
     **TUNING_OPTION_SPEC,
     "backend": (("cute", "triton"), None),
     "bwd_recompute_p": (bool, True),
+    "rescale_threshold": (float, None),
     "batch_invariant": (bool, False),
 }
 
@@ -121,9 +144,9 @@ def _select_backend(
     query_rope: Tensor | None = None,
 ) -> str:
     """Choose a CUDA backend after public input validation; paired metadata is guarded."""
-    # Metadata and determinism remain guarded by Dynamo. Only environment capabilities
-    # are constant for a compiled graph; tape shapes specialize to the selected backend.
-    if torch.are_deterministic_algorithms_enabled() or num_keys == 0:
+    # Metadata remains guarded by Dynamo. Only environment capabilities are constant for a
+    # compiled graph; tape shapes specialize to the selected backend.
+    if num_keys == 0:
         return "triton"
 
     return "cute" if cute.is_supported(query, attention_sink, share_kv, query_rope) else "triton"
@@ -334,6 +357,13 @@ def gather_attn(
     """
     selected_impl = resolve_impl(impl)
     options = validate_kernel_options(kernel_options, KERNEL_OPTION_SPEC, op_name="gather_attn")
+    # Only user values need checking. Converting the spec's default here makes
+    # Dynamo lift an unused symbolic float even for Triton and training graphs.
+    if kernel_options is not None and "rescale_threshold" in kernel_options:
+        threshold = options["rescale_threshold"]
+        if not 0.0 <= threshold <= sys.float_info.max:
+            raise ValueError("kernel_options['rescale_threshold'] must be finite and non-negative")
+        options["rescale_threshold"] = float(threshold)
 
     query_latent, query_rope = _split_input(query, "query")
     paired = query_rope is not None
@@ -439,6 +469,7 @@ def gather_attn(
             local_rope=local_rope,
             backend=backend,
             bwd_recompute_p=options["bwd_recompute_p"],
+            rescale_threshold=options["rescale_threshold"],
             autotune=options["autotune"],
             batch_invariant=options["batch_invariant"],
             local_v=local_v,

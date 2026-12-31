@@ -1,4 +1,4 @@
-"""FA4 must remain the selected training backend inside a compiled gather_attn call."""
+"""Native warpdrive CuTe must remain the selected training backend inside a compiled gather_attn call."""
 
 from collections import Counter
 from functools import wraps
@@ -21,14 +21,17 @@ pytestmark = pytest.mark.usefixtures("fresh_compile_cache")
 
 
 @pytest.fixture
-def fa4_launches(monkeypatch):
-    """Observe real FA4 launches, not just metadata that would qualify for that backend."""
+def cute_launches(monkeypatch):
+    """Observe real warpdrive MLA launches, not just metadata that would qualify for that backend."""
     skip_unsupported("cute")
-    import flash_attn.cute.interface as fa4
+    from attn_gym.sparse.gather_attn.impl import warpdrive_mla_bwd, warpdrive_mla_fwd
 
     counts = Counter()
-    for name in ("_flash_attn_fwd", "_flash_attn_bwd_sparse_mla"):
-        original = getattr(fa4, name)
+    for mod, name in (
+        (warpdrive_mla_fwd, "sparse_mla_fwd"),
+        (warpdrive_mla_bwd, "sparse_mla_bwd"),
+    ):
+        original = getattr(mod, name)
 
         def observe(fn, label):
             @wraps(fn)
@@ -39,7 +42,7 @@ def fa4_launches(monkeypatch):
 
             return call
 
-        monkeypatch.setattr(fa4, name, observe(original, name))
+        monkeypatch.setattr(mod, name, observe(original, name))
     return counts
 
 
@@ -52,7 +55,7 @@ def fa4_launches(monkeypatch):
         pytest.param(0, False, False, 4, False, "cute", id="dsv4-batched-saved-p"),
     ],
 )
-def test_compiled_training_uses_fa4(fa4_launches, rope_dim, packed, with_sink, window, recompute, backend):
+def test_compiled_training_uses_cute(cute_launches, rope_dim, packed, with_sink, window, recompute, backend):
     from torch._dynamo.testing import CompileCounterWithBackend
 
     counter = CompileCounterWithBackend("inductor")
@@ -69,7 +72,7 @@ def test_compiled_training_uses_fa4(fa4_launches, rope_dim, packed, with_sink, w
             batch=1 if packed else 2,
             local=window != 0,
         )
-        options = {"bwd_recompute_p": recompute}
+        options = {"bwd_recompute_p": recompute, "rescale_threshold": 0.0}
         if backend is not None:
             options["backend"] = backend
         kwargs = {"sliding_window_size": window, "scale": 0.0625}
@@ -77,15 +80,15 @@ def test_compiled_training_uses_fa4(fa4_launches, rope_dim, packed, with_sink, w
         expected, ref_aux = gather_attn(
             **ref_inputs.kwargs(), **kwargs, impl="reference", return_aux=AuxRequest(lse=True)
         )
-        before = fa4_launches.copy()
+        before = cute_launches.copy()
         actual, aux = compiled(**inputs.kwargs(), **kwargs, kernel_options=options, return_aux=AuxRequest(lse=True))
         grad = torch.randn_like(actual)
         leaves = inputs.differentiable()
         ref_leaves = ref_inputs.differentiable()
         actual_grads = torch.autograd.grad(actual, leaves, grad)
         expected_grads = torch.autograd.grad(expected, ref_leaves, grad.double())
-        assert fa4_launches["_flash_attn_fwd"] > before["_flash_attn_fwd"]
-        assert fa4_launches["_flash_attn_bwd_sparse_mla"] > before["_flash_attn_bwd_sparse_mla"]
+        assert cute_launches["sparse_mla_fwd"] > before["sparse_mla_fwd"]
+        assert cute_launches["sparse_mla_bwd"] > before["sparse_mla_bwd"]
         assert_numerics(actual, expected, "output")
         for i, (got, ref) in enumerate(zip(actual_grads, expected_grads, strict=True)):
             assert_numerics(got, ref, f"gradient {i}")
@@ -101,7 +104,7 @@ def test_compiled_training_uses_fa4(fa4_launches, rope_dim, packed, with_sink, w
 
 
 @pytest.mark.parametrize("window", [0, 7])
-def test_compiled_aliases_use_fa4(fa4_launches, window):
+def test_compiled_aliases_use_cute(cute_launches, window):
     """One KV pool and one offsets tensor may fill both roles, as model callers do."""
     inputs = make_inputs(heads=64, latent_dim=512, rope_dim=64, seq_len=33, topk=16, with_docs=True, with_sink=False)
     q, kv, indices, cu = inputs.query, inputs.sparse_kv, inputs.kv_indices, inputs.cu_seqlens
@@ -127,11 +130,11 @@ def test_compiled_aliases_use_fa4(fa4_launches, window):
     grad = torch.randn_like(latent(q))
     ref_grads = torch.autograd.grad(expected, ref_inputs.differentiable(), grad.double())
     expected_grads = (*ref_grads[:2], ref_grads[2] + ref_grads[4], ref_grads[3] + ref_grads[5])
-    before = fa4_launches.copy()
+    before = cute_launches.copy()
     actual = torch.compile(operation, fullgraph=True)(q, kv, indices, cu)
     actual_grads = torch.autograd.grad(actual, tensor_leaves((q, kv)), grad)
-    assert fa4_launches["_flash_attn_fwd"] > before["_flash_attn_fwd"]
-    assert fa4_launches["_flash_attn_bwd_sparse_mla"] > before["_flash_attn_bwd_sparse_mla"]
+    assert cute_launches["sparse_mla_fwd"] > before["sparse_mla_fwd"]
+    assert cute_launches["sparse_mla_bwd"] > before["sparse_mla_bwd"]
     assert_numerics(actual, expected, "aliased output")
     for i, (got, ref) in enumerate(zip(actual_grads, expected_grads, strict=True)):
         assert_numerics(got, ref, f"aliased gradient {i}")
@@ -147,7 +150,7 @@ def test_compiled_aliases_use_fa4(fa4_launches, window):
     ],
 )
 @pytest.mark.parametrize("permuted", [False, True], ids=["compact", "dense-permuted"])
-def test_fa4_operator_contracts(fa4_launches, rope_dim, packed, recompute, with_local, permuted):
+def test_cute_operator_contracts(cute_launches, rope_dim, packed, recompute, with_local, permuted):
     """Check real/fake tape metadata, including bare inputs (None) and empty RoPE pairs (0)."""
     from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_bwd_op, _gather_attn_fwd_op
 
@@ -185,7 +188,7 @@ def test_fa4_operator_contracts(fa4_launches, rope_dim, packed, recompute, with_
         torch.library.opcheck(
             _gather_attn_fwd_op,
             (*args, needs_backward, "cute", recompute, *ropes),
-            {"autotune": True},
+            {"autotune": True, "rescale_threshold": 0.0 if needs_backward else None},
         )
     out, lse, tape = _gather_attn_fwd_op(*args, True, "cute", recompute, *ropes, autotune=True)
     grad = torch.randn_like(out).transpose(-1, -2).contiguous().transpose(-1, -2)
@@ -214,8 +217,60 @@ def test_fa4_operator_contracts(fa4_launches, rope_dim, packed, recompute, with_
     )
 
 
+@torch.no_grad()
+def test_cute_delayed_rescale_inference(cute_launches):
+    """Fullgraph, fake metadata and changed-input replay exercise the gather4 inference launch."""
+    from attn_gym.sparse.gather_attn.impl.ops import _gather_attn_fwd_op
+    from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd_gather4 import (
+        GATHER4_AVAILABLE,
+        compile_sparse_mla_fwd_gather4,
+    )
+
+    if not GATHER4_AVAILABLE:
+        pytest.skip("gather4 requires CuTeDSL 4.8+")
+    data = make_inputs(heads=65, rope_dim=0, topk=257, local=False)
+    q, kv, idx, sink = data.query.detach(), data.sparse_kv.detach(), data.kv_indices, data.attention_sink.detach()
+    args = (q, kv, None, idx, sink, data.cu_seqlens, data.cu_seqlens_k, 0, True, 0.0625, False, "cute")
+    torch.library.opcheck(_gather_attn_fwd_op, args, {"autotune": False, "rescale_threshold": 8.0})
+
+    def step(fn, threshold=8.0):
+        out, aux = fn(
+            **data.kwargs(),
+            sliding_window_size=0,
+            scale=0.0625,
+            return_aux=AuxRequest(lse=True),
+            kernel_options={"backend": "cute", "rescale_threshold": threshold},
+        )
+        return out, aux.lse
+
+    compile_sparse_mla_fwd_gather4.cache_clear()
+    compiled = torch.compile(gather_attn, fullgraph=True, dynamic=True)
+    actual, lse = step(compiled, 6.0)
+    actual_t8, lse_t8 = step(compiled, 8.0)
+    actual_t0, lse_t0 = step(compiled, 0.0)
+    assert compile_sparse_mla_fwd_gather4.cache_info().currsize == 1
+    with pytest.raises((ValueError, torch._dynamo.exc.Unsupported), match="rescale_threshold"):
+        step(compiled, float("inf"))
+    ref, aux = gather_attn(
+        **as_fp64(data).kwargs(), sliding_window_size=0, scale=0.0625, impl="reference", return_aux=AuxRequest(lse=True)
+    )
+    for label, got, got_lse in (("T=6", actual, lse), ("T=8", actual_t8, lse_t8), ("T=0", actual_t0, lse_t0)):
+        assert_numerics(got, ref, f"gather4 inference {label}")
+        torch.testing.assert_close(got_lse.double(), aux.lse, atol=1e-5, rtol=1e-5)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = step(gather_attn)
+    idx.fill_(0)
+    expected = step(gather_attn)
+    for t in captured:
+        t.fill_(torch.nan)
+    graph.replay()
+    for got, want in zip(captured, expected, strict=True):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("recompute", [True, False], ids=["recompute-p", "save-p"])
-def test_fa4_cuda_graph_training_replay(fa4_launches, recompute):
+def test_cute_cuda_graph_training_replay(cute_launches, recompute):
     """Replay must refresh saved tensor buffers from changed selections."""
     inputs = make_inputs(
         heads=64,
@@ -264,18 +319,17 @@ def test_fa4_cuda_graph_training_replay(fa4_launches, recompute):
         torch.testing.assert_close(got, ref)
 
 
-def test_fa4_failure_does_not_retry_triton(fa4_launches, monkeypatch):
-    import flash_attn.cute.interface as fa4
-
+def test_cute_failure_does_not_retry_triton(cute_launches, monkeypatch):
+    from attn_gym.sparse.gather_attn.impl import warpdrive_mla_fwd
     from attn_gym.sparse.gather_attn.impl.triton import forward
 
     def failure(*args, **kwargs):
-        raise RuntimeError("intentional FA4 launch failure")
+        raise RuntimeError("intentional CuTe launch failure")
 
     def unexpected(*args, **kwargs):
-        raise AssertionError("FA4 failure retried Triton")
+        raise AssertionError("CuTe failure retried Triton")
 
-    monkeypatch.setattr(fa4, "_flash_attn_fwd", failure)
+    monkeypatch.setattr(warpdrive_mla_fwd, "sparse_mla_fwd", failure)
     monkeypatch.setattr(forward, "_launch_forward", unexpected)
     inputs = make_inputs(
         heads=64,
@@ -286,7 +340,7 @@ def test_fa4_failure_does_not_retry_triton(fa4_launches, monkeypatch):
         with_docs=True,
         with_sink=False,
     )
-    with pytest.raises(RuntimeError, match="intentional FA4 launch failure"):
+    with pytest.raises(RuntimeError, match="intentional CuTe launch failure"):
         torch.compile(gather_attn, fullgraph=True)(
             **inputs.kwargs(),
             sliding_window_size=0,
@@ -295,7 +349,8 @@ def test_fa4_failure_does_not_retry_triton(fa4_launches, monkeypatch):
 
 
 @pytest.mark.parametrize("warn_only", [False, True], ids=["strict", "warn-only"])
-def test_compiled_explicit_fa4_determinism(fa4_launches, warn_only):
+def test_compiled_cute_determinism(cute_launches, warn_only):
+    """Native warpdrive CuTe backward is bitwise deterministic under deterministic mode."""
     inputs = make_inputs(
         heads=64,
         latent_dim=512,
@@ -306,31 +361,37 @@ def test_compiled_explicit_fa4_determinism(fa4_launches, warn_only):
         with_sink=False,
     )
     compiled = torch.compile(gather_attn, fullgraph=True)
+    leaves = inputs.differentiable()
+    grad = torch.randn_like(latent(inputs.query))
     enabled = torch.are_deterministic_algorithms_enabled()
     old_warn = torch.is_deterministic_algorithms_warn_only_enabled()
     try:
-        # PyTorch itself disallows toggling deterministic mode between compiled forward and
-        # backward. Set it before capture; the opaque backward must enforce FA4's contract.
         torch.use_deterministic_algorithms(True, warn_only=warn_only)
-        out = compiled(
+        before = cute_launches.copy()
+        out1 = compiled(
             **inputs.kwargs(),
             sliding_window_size=0,
             scale=0.0625,
             kernel_options={"backend": "cute"},
         )
-        before = fa4_launches.copy()
-        if warn_only:
-            with pytest.warns(UserWarning, match="does not support deterministic backward"):
-                out.sum().backward()
-            assert fa4_launches["_flash_attn_bwd_sparse_mla"] > before["_flash_attn_bwd_sparse_mla"]
-        else:
-            with pytest.raises(RuntimeError, match="does not support deterministic backward"):
-                out.sum().backward()
+        grads1 = torch.autograd.grad(out1, leaves, grad)
+        out2 = compiled(
+            **inputs.kwargs(),
+            sliding_window_size=0,
+            scale=0.0625,
+            kernel_options={"backend": "cute"},
+        )
+        grads2 = torch.autograd.grad(out2, leaves, grad)
+        assert cute_launches["sparse_mla_fwd"] >= before["sparse_mla_fwd"] + 2
+        assert cute_launches["sparse_mla_bwd"] >= before["sparse_mla_bwd"] + 2
+        assert torch.equal(out1, out2)
+        for g1, g2 in zip(grads1, grads2, strict=True):
+            assert torch.equal(g1, g2)
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=old_warn)
 
 
-def test_reduce_overhead_captures_fa4_forward_and_backward(fa4_launches):
+def test_reduce_overhead_captures_cute_forward_and_backward(cute_launches):
     """Successful compilation is insufficient: Inductor must capture both opaque launches."""
     inputs = make_inputs(
         heads=64,
@@ -362,9 +423,9 @@ def test_reduce_overhead_captures_fa4_forward_and_backward(fa4_launches):
         out = compiled(q, kv, idx, cu)
         grads = torch.autograd.grad(out, tensor_leaves((q, kv)), grad)
         del out, grads
-    for name in ("_flash_attn_fwd", "_flash_attn_bwd_sparse_mla"):
-        assert fa4_launches[(name, "capturing")] > 0, f"{name} was never CUDA-graph captured"
-    launches_before = fa4_launches.copy()
+    for name in ("sparse_mla_fwd", "sparse_mla_bwd"):
+        assert cute_launches[(name, "capturing")] > 0, f"{name} was never CUDA-graph captured"
+    launches_before = cute_launches.copy()
     with torch.no_grad():
         for tensor in tensor_leaves(q):
             tensor.mul_(0.7)
@@ -372,10 +433,166 @@ def test_reduce_overhead_captures_fa4_forward_and_backward(fa4_launches):
     torch.compiler.cudagraph_mark_step_begin()
     out = compiled(q, kv, idx, cu)
     grads = torch.autograd.grad(out, tensor_leaves((q, kv)), grad)
-    # Replay launches GPU kernels without reentering the Python FA4 functions.
-    assert fa4_launches == launches_before
+    # Replay launches GPU kernels without reentering the Python warpdrive launchers.
+    assert cute_launches == launches_before
     expected = operation(q, kv, idx, cu)
     expected_grads = torch.autograd.grad(expected, tensor_leaves((q, kv)), grad)
     torch.testing.assert_close(out, expected)
     for got, ref in zip(grads, expected_grads, strict=True):
         torch.testing.assert_close(got, ref)
+
+
+def test_build_gather_indices_no_recompilation_across_lengths(triton_compiles):
+    """Clamping sliding_window_size to T must not trigger per-length Triton recompilations."""
+    skip_unsupported("cute")
+    from attn_gym.sparse.gather_attn.impl.indices import build_gather_indices
+
+    triton_compiles.clear()
+    for tokens in (33, 34, 35, 140):
+        idx = torch.zeros((1, tokens, 16), device="cuda", dtype=torch.int32)
+        window = min(512, tokens)
+        out = build_gather_indices(idx, None, None, window, tokens, has_local=True)
+        assert out.shape == (1, tokens, ((window + 16 + 127) // 128) * 128)
+    assert triton_compiles["_build_gather_indices_kernel"] == 1
+
+
+def test_compiled_deterministic_fixed_length_occurrence_int64_indices(cute_launches):
+    """Public fixed-length B=1 Sk>=8192 deterministic training routes through occurrence backward with int64 indices."""
+    skip_unsupported("cute")
+    torch.manual_seed(11)
+    B, Sq, Sk, H, Dv, Dr, K = 1, 8, 8192, 64, 512, 64, 128
+    q_lat = torch.randn(B, H, Sq, Dv, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    q_rope = torch.randn(B, H, Sq, Dr, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    kv_lat = torch.randn(B, 1, Sk, Dv, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k_rope = torch.randn(B, 1, Sk, Dr, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    # Include int64 OOB value 2**32 + 1 (must mask to OOB, NOT wrap to key 1!).
+    idx = torch.randint(0, 64, (B, Sq, K), device="cuda", dtype=torch.int64)
+    idx[0, 0, 0] = (1 << 32) + 1
+    idx[0, 1, :16] = -1
+    grad = torch.randn_like(q_lat)
+
+    def fn(ql, qr, kvl, kr, indices):
+        return gather_attn(
+            (ql, qr),
+            None,
+            (kvl, kr),
+            indices,
+            sliding_window_size=0,
+            scale=(Dv + Dr) ** -0.5,
+            kernel_options={"backend": "cute"},
+        )
+
+    enabled = torch.are_deterministic_algorithms_enabled()
+    old_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        compiled = torch.compile(fn, fullgraph=True)
+        out1 = compiled(q_lat, q_rope, kv_lat, k_rope, idx)
+        grads1 = torch.autograd.grad(out1, (q_lat, q_rope, kv_lat, k_rope), grad)
+        out2 = compiled(q_lat, q_rope, kv_lat, k_rope, idx)
+        grads2 = torch.autograd.grad(out2, (q_lat, q_rope, kv_lat, k_rope), grad)
+        assert torch.equal(out1, out2)
+        for g1, g2 in zip(grads1, grads2, strict=True):
+            assert torch.equal(g1, g2)
+        # Verify 2**32 + 1 matches explicit -1 masking identically.
+        idx_masked = idx.clone()
+        idx_masked[0, 0, 0] = -1
+        out_ref = fn(q_lat, q_rope, kv_lat, k_rope, idx_masked)
+        grads_ref = torch.autograd.grad(out_ref, (q_lat, q_rope, kv_lat, k_rope), grad)
+        assert torch.equal(out1, out_ref)
+        for g1, gr in zip(grads1, grads_ref, strict=True):
+            assert torch.equal(g1, gr)
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=old_warn)
+
+
+def test_compiled_training_with_auto_ds_chunking(monkeypatch, cute_launches):
+    """Fullgraph dynamic torch.compile training matches eager when dS auto-chunking splits backward."""
+    import importlib
+
+    bwd_mod = importlib.import_module("attn_gym.sparse.gather_attn.impl.warpdrive_mla_bwd")
+    monkeypatch.setattr(bwd_mod, "DEFAULT_DS_BUDGET_BYTES", 8 * 64 * 128 * 2)
+    seen_ds: list[tuple[int, ...]] = []
+    orig_compile_main = bwd_mod.compile_main_bwd
+
+    def _spy(op):
+        fn = orig_compile_main(op)
+
+        def _w(*args, **kwargs):
+            seen_ds.append(tuple(args[5].shape))
+            return fn(*args, **kwargs)
+
+        return _w
+
+    monkeypatch.setattr(bwd_mod, "compile_main_bwd", _spy)
+
+    def run(fn, tensors):
+        out = fn(
+            **tensors.kwargs(),
+            sliding_window_size=0,
+            scale=0.0625,
+            kernel_options={"backend": "cute", "bwd_recompute_p": True},
+        )
+        grad_out = torch.randn_like(out)
+        out.backward(grad_out)
+        leaves = [
+            tensors.query.latent,
+            tensors.query.rope,
+            tensors.sparse_kv.latent,
+            tensors.sparse_kv.rope,
+            tensors.attention_sink,
+        ]
+        return out, [t.grad for t in leaves]
+
+    enabled = torch.are_deterministic_algorithms_enabled()
+    old_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    # Deterministic mode eliminates non-deterministic FP32 atomicAdd rounding flips across
+    # BF16 midpoints (1 BF16 ULP at |x| ~ 9.5 is 0.0625), testing exact compile/eager parity.
+    torch.use_deterministic_algorithms(True)
+    try:
+        torch.manual_seed(123)
+        eager_data = make_inputs(batch=2, seq_len=24, heads=64, rope_dim=64, topk=128, with_docs=False, local=False)
+        eager_out, eager_grads = run(gather_attn, eager_data)
+
+        seen_ds.clear()
+        torch.manual_seed(123)
+        compiled_data = make_inputs(batch=2, seq_len=24, heads=64, rope_dim=64, topk=128, with_docs=False, local=False)
+        compiled = torch.compile(gather_attn, fullgraph=True, dynamic=True)
+        comp_out, comp_grads = run(compiled, compiled_data)
+
+        assert seen_ds == [(1, 8, 64, 128)] * 6
+        assert cute_launches["sparse_mla_fwd"] >= 2
+        assert cute_launches["sparse_mla_bwd"] >= 2
+        assert torch.equal(comp_out, eager_out)
+        for cg, eg in zip(comp_grads, eager_grads, strict=True):
+            assert torch.equal(cg, eg)
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=old_warn)
+
+    # Also verify default (non-deterministic) compiled chunked training: forward, dQ, and dSink
+    # are bitwise identical, while BF16 atomicAdd gradients (dKV latent/RoPE) can differ by 1 BF16
+    # ULP (up to 2^-7 = 7.8125e-3 relative at binary decade boundaries; observed rel RMS ~7e-5).
+    torch.use_deterministic_algorithms(False)
+    try:
+        torch.manual_seed(123)
+        eager_nd = make_inputs(batch=2, seq_len=24, heads=64, rope_dim=64, topk=128, with_docs=False, local=False)
+        eager_nd_out, eager_nd_grads = run(gather_attn, eager_nd)
+
+        seen_ds.clear()
+        torch.manual_seed(123)
+        comp_nd = make_inputs(batch=2, seq_len=24, heads=64, rope_dim=64, topk=128, with_docs=False, local=False)
+        compiled_nd = torch.compile(gather_attn, fullgraph=True, dynamic=True)
+        comp_nd_out, comp_nd_grads = run(compiled_nd, comp_nd)
+
+        assert seen_ds == [(1, 8, 64, 128)] * 6
+        assert torch.equal(comp_nd_out, eager_nd_out)
+        for idx, (cg, eg) in enumerate(zip(comp_nd_grads, eager_nd_grads, strict=True)):
+            if idx in (0, 1, 4):  # q_latent, q_rope, attention_sink
+                assert torch.equal(cg, eg)
+            else:  # sparse_kv latent/rope (BF16 casts of FP32 atomicAdd sums)
+                torch.testing.assert_close(cg.float(), eg.float(), atol=1e-4, rtol=1e-2)
+                diff = cg.float() - eg.float()
+                rel_rms = diff.pow(2).mean().sqrt().item() / max(eg.float().pow(2).mean().sqrt().item(), 1e-12)
+                assert rel_rms <= 1e-3, f"non-det dKV rel_rms={rel_rms:.3e} > 1e-3"
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=old_warn)
