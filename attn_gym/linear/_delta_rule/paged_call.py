@@ -81,20 +81,24 @@ def paged_output_rows(out: torch.Tensor, like: torch.Tensor, dtype: torch.dtype)
     if out.requires_grad:
         raise ValueError("out must not require grad: paged chunk calls are inference-only")
     batch, tokens, heads, dim_v = shape
-    batch_stride, row_stride, head_stride, value_stride = out.stride()
+    strides = out.stride()
+    batch_stride, row_stride, head_stride, value_stride = strides
     if value_stride != 1 or (heads > 1 and head_stride != dim_v):
         raise ValueError("out must be contiguous within each [H, V] token row")
     if batch > 1 and tokens > 1 and batch_stride != tokens * row_stride:
         raise ValueError("dense-batch out must pack its batch rows into one token axis")
-    rows = out if batch == 1 else out.view(1, batch * tokens, heads, dim_v)
-    token_stride = heads * dim_v if batch * tokens == 1 else rows.stride(1)
+    rows = out
+    if batch != 1:
+        rows = out.view(1, batch * tokens, heads, dim_v)
+        strides = rows.stride()
+    token_stride = heads * dim_v if batch * tokens == 1 else strides[1]
     if token_stride < heads * dim_v:
         raise ValueError("out token rows must not overlap")
-    strides = (token_stride, dim_v, 1)
     # Size-one axes get the strides the kernels expect; the leading one is never stepped.
-    if rows.stride()[1:] == strides:
+    expected = (token_stride, dim_v, 1)
+    if strides[1:] == expected:
         return rows
-    return rows.as_strided(rows.shape, (batch * tokens * token_stride, *strides))
+    return rows.as_strided(rows.shape, (batch * tokens * token_stride, *expected))
 
 
 def validate_paged_chunk_call(
@@ -130,24 +134,23 @@ def validate_paged_chunk_call(
             not isinstance(state_checkpoints, StateCheckpoints) or state_checkpoints.state_pool is None
         ):
             raise TypeError("state_checkpoints must be a StateCheckpoints instance of tensors")
-        paged_state = (
-            None if out is None else PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
-        )
     elif replay_state is not None:
         replay_state = ReplayState(*replay_state)
         # Pack sizes the replay caches from the pool and translates the checkpoint positions.
         validate_state_pool(state_cache, heads=v.shape[2], value_dim=v.shape[-1], key_dim=q.shape[3], device=q.device)
         validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
-        paged_state = PagedState(state_cache, state_indices, has_initial_state, state_checkpoints)
     else:
         validate_state_checkpoints(state_checkpoints, q, v, cu_seqlens)
-        paged_state = validate_paged_state(
-            q, v, state_cache, cu_seqlens, state_indices, has_initial_state, state_checkpoints
-        )
+        validate_paged_state(q, v, state_cache, cu_seqlens, state_indices, has_initial_state, state_checkpoints)
     if out is not None:
         rows = paged_output_rows(out, v, q.dtype)
-        extra = (*(raw_inputs or ())[:2], *(replay_state or ()))
-        operands = [q, k, v, gate, beta, cu_seqlens, *paged_state.operands, *extra]
+        operands = [q, k, v, gate, beta, cu_seqlens, state_cache, state_indices]
+        if has_initial_state is not None:
+            operands.append(has_initial_state)
+        operands.extend(state_checkpoints or ())
+        if raw_inputs is not None:
+            operands.extend(raw_inputs[:2])
+        operands.extend(replay_state or ())
         _validate_paged_output_op(rows, operands)
     return replay_state
 

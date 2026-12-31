@@ -127,11 +127,6 @@ class PagedState(NamedTuple):
         return (self.indices,) if self.has_initial_state is None else (self.indices, self.has_initial_state)
 
     @property
-    def operands(self) -> tuple[torch.Tensor, ...]:
-        """Every state tensor a paged call reads or writes: pool, routing and checkpoints."""
-        return (self.cache, *self.routing, *(self.checkpoints or ()))
-
-    @property
     def byte_mask(self) -> torch.Tensor | None:
         """Expose the bool mask through byte-oriented foreign-function ABIs."""
         return None if self.has_initial_state is None else self.has_initial_state.view(torch.uint8)
