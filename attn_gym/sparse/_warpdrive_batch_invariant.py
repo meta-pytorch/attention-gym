@@ -87,6 +87,8 @@ class BatchInvariantParams:
     sink: cute.Tensor | None  # (H,) f32/bf16
     out: cute.Tensor  # (R, H, Dv) bf16
     lse: cute.Tensor | None  # (R, H) f32
+    bwd_max: cute.Tensor | None  # (R, H) f32 unscaled max for general bwd
+    bwd_inv_sum: cute.Tensor | None  # (R, H) f32 centered inv-sum for general bwd
     sQ: cute.Tensor
     sK: cute.Tensor
     sV: cute.Tensor
@@ -152,6 +154,7 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         sink_dtype: str | None,
         return_lse: bool,
         share_kv: bool = False,
+        store_bwd_stats: bool = False,
     ):
         if share_kv and head_dim_v > head_dim:
             raise ValueError(f"share_kv=True requires head_dim_v <= head_dim, got {head_dim_v} > {head_dim}")
@@ -173,6 +176,7 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
             split=False,
             sink_dtype=norm_sink_dtype,
             return_lse=return_lse,
+            store_bwd_stats=store_bwd_stats,
         )
 
     def get_name(self) -> str:
@@ -185,6 +189,7 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
                 ("shkv", self.share_kv),
                 ("ovpr", self.overlap_p_rope),
                 ("lse", self.return_lse),
+                ("bstats", self.store_bwd_stats),
             )
             if on
         )
@@ -451,6 +456,8 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         sink: cute.Tensor | None,
         out: cute.Tensor,
         lse: cute.Tensor | None,
+        bwd_max: cute.Tensor | None,
+        bwd_inv_sum: cute.Tensor | None,
         sQ_layout: cute.ComposedLayout,
         sK_layout: cute.ComposedLayout,
         sV_layout: cute.ComposedLayout,
@@ -486,6 +493,8 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
             sink=sink,
             out=out,
             lse=lse,
+            bwd_max=bwd_max,
+            bwd_inv_sum=bwd_inv_sum,
             sKAddr=smem.allocate_tensor(Int64, addr_layout, 16),
             sVAddr=sVAddr,
             sRAddr=sRAddr,
@@ -515,6 +524,8 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
         sink: cute.Tensor | None,
         out: cute.Tensor,
         lse: cute.Tensor | None,
+        bwd_max: cute.Tensor | None,
+        bwd_inv_sum: cute.Tensor | None,
         scale: Float32,
         stream: cuda.CUstream,
     ):
@@ -543,6 +554,8 @@ class WarpdriveBatchInvariantAttnKernel(SwapABSparseFwdBase):
             sink,
             out,
             lse,
+            bwd_max,
+            bwd_inv_sum,
             sQ_layout,
             sK_layout,
             sV_layout,
@@ -592,6 +605,8 @@ def compile_batch_invariant_attn(op: WarpdriveBatchInvariantAttnKernel):
         sink,
         compact_fake(bf16, (rows, heads, dv)),
         compact_fake(Float32, (rows, heads)) if op.return_lse else None,
+        compact_fake(Float32, (rows, heads)) if op.store_bwd_stats else None,
+        compact_fake(Float32, (rows, heads)) if op.store_bwd_stats else None,
         Float32(1.0),
         opt_level=2,
         gpu_arch=get_compile_target().gpu_arch,
@@ -637,8 +652,9 @@ def _launch_warpdrive(
     wtable: torch.Tensor | None,
     scale: float,
     return_lse: bool,
+    return_bwd_stats: bool = False,
     checked: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Allocate outputs, align 16B-unaligned inputs once per alias, and invoke the compiled kernel."""
     rows, heads, head_dim = query.shape
     head_dim_v = value.shape[-1]
@@ -646,8 +662,10 @@ def _launch_warpdrive(
     rope_dim = 0 if query_rope is None else query_rope.shape[-1]
     out = query.new_empty(rows, heads, head_dim_v)
     lse = torch.empty(rows, heads, dtype=torch.float32, device=query.device) if return_lse else None
+    bwd_max = torch.empty(rows, heads, dtype=torch.float32, device=query.device) if return_bwd_stats else None
+    bwd_inv_sum = torch.empty(rows, heads, dtype=torch.float32, device=query.device) if return_bwd_stats else None
     if rows == 0:
-        return out, lse
+        return out, lse, bwd_max, bwd_inv_sum
     group = heads // kv_heads
     paged = table is not None
     idx_bits = 32 if rows_idx.dtype == torch.int32 else 64
@@ -657,8 +675,11 @@ def _launch_warpdrive(
         and is_prefix_alias(wkey, wvalue)
         and can_share_kv(group, head_dim + rope_dim, head_dim_v, addr_arrays=2 if rope_dim > 0 else 1)
     )
+    build_kwargs = {"checked": checked}
+    if return_bwd_stats:
+        build_kwargs["store_bwd_stats"] = True
     op = WarpdriveBatchInvariantAttnKernel.get_or_build(
-        group, head_dim, head_dim_v, rope_dim, paged, idx_bits, sink_dtype, return_lse, share_kv, checked=checked
+        group, head_dim, head_dim_v, rope_dim, paged, idx_bits, sink_dtype, return_lse, share_kv, **build_kwargs
     )
     with compile_target_scope(detect_compile_target(query.device.index)):
         fn = compile_batch_invariant_attn(op)
@@ -692,9 +713,11 @@ def _launch_warpdrive(
             None if sink is None else sink.detach(),
             out,
             lse,
+            bwd_max,
+            bwd_inv_sum,
             float(scale),
         )
-    return out, lse
+    return out, lse, bwd_max, bwd_inv_sum
 
 
 def gather_forward(
@@ -714,8 +737,9 @@ def gather_forward(
     query_rope: torch.Tensor | None = None,
     sparse_rope: torch.Tensor | None = None,
     local_rope: torch.Tensor | None = None,
+    return_bwd_stats: bool = False,
     checked: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Native warpdrive batch-invariant forward for ``gather_attn``."""
     # Host-only prep kernel: keep Triton gather modules out of the CuTe compile-key closure.
     resolve_selected_rows = importlib.import_module(
@@ -734,6 +758,13 @@ def gather_forward(
     if batch == 0 or tokens == 0:
         out = query.new_empty(batch, tokens, heads, head_dim_v).permute(0, 2, 1, 3).detach()
         lse = query.new_empty((batch, tokens, heads), dtype=torch.float32).permute(0, 2, 1).detach()
+        if return_bwd_stats:
+            return (
+                out,
+                lse,
+                query.new_empty(batch, heads, tokens, dtype=torch.float32),
+                query.new_empty(batch, heads, tokens, dtype=torch.float32),
+            )
         return out, lse
 
     if sparse_kv.shape[2] == 0 and (local_kv is None or window == 0):
@@ -743,6 +774,10 @@ def gather_forward(
             lse.fill_(float("-inf"))
         else:
             lse.copy_(sink.detach()[None, :, None])
+        if return_bwd_stats:
+            bwd_max = query.new_full((batch, heads, tokens), float("-inf"), dtype=torch.float32)
+            bwd_inv_sum = query.new_zeros((batch, heads, tokens), dtype=torch.float32)
+            return out, lse, bwd_max, bwd_inv_sum
         return out, lse
 
     with initialized_cuda_device(query):
@@ -768,18 +803,23 @@ def gather_forward(
             if query_rope is None
             else query_rope.permute(0, 2, 1, 3).contiguous().view(total_rows, heads, rope_dim)
         )
-        lk = _pool(local_kv)
-        sk = lk if sparse_kv.shape[2] == 0 else _pool(sparse_kv)
-        if lk is None:
-            lk = sk
-        lv = lk if local_v is None else _pool(local_v)
-        sv = lv if sparse_kv.shape[2] == 0 else (sk if sparse_v is None else _pool(sparse_v))
-        lkr = None if local_rope is None else _pool(local_rope)
-        skr = lkr if (sparse_rope is not None and sparse_kv.shape[2] == 0) else _pool(sparse_rope)
-        if lkr is None:
-            lkr = skr
 
-        out_flat, lse_flat = _launch_warpdrive(
+        def _pool_triple(
+            k_t: torch.Tensor | None, v_t: torch.Tensor | None, r_t: torch.Tensor | None
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+            if k_t is None:
+                return None
+            kp = _pool(k_t)
+            return kp, kp if v_t is None else _pool(v_t), _pool(r_t)
+
+        local_triple = _pool_triple(local_kv, local_v, local_rope)
+        sparse_triple = local_triple if sparse_kv.shape[2] == 0 else _pool_triple(sparse_kv, sparse_v, sparse_rope)
+        if local_triple is None:
+            local_triple = sparse_triple
+        sk, sv, skr = sparse_triple
+        lk, lv, lkr = local_triple
+
+        out_flat, lse_flat, bwd_max_flat, bwd_inv_sum_flat = _launch_warpdrive(
             q_flat,
             qr_flat,
             sk,
@@ -796,10 +836,18 @@ def gather_forward(
             wtable=None,
             scale=scale,
             return_lse=True,
+            return_bwd_stats=return_bwd_stats,
             checked=checked,
         )
     out = out_flat.view(batch, tokens, heads, head_dim_v).permute(0, 2, 1, 3).detach()
     lse = lse_flat.view(batch, tokens, heads).permute(0, 2, 1).detach()
+    if return_bwd_stats:
+
+        def _to_bht(flat: torch.Tensor) -> torch.Tensor:
+            # Canonical contiguous strides even when heads == 1 or tokens == 1.
+            return flat.view(batch, tokens, heads).permute(0, 2, 1).clone(memory_format=torch.contiguous_format)
+
+        return out, lse, _to_bht(bwd_max_flat), _to_bht(bwd_inv_sum_flat)
     return out, lse
 
 
@@ -866,7 +914,7 @@ def paged_forward(
             SHARED=shared_window,
             num_warps=4,
         )
-        return _launch_warpdrive(
+        out, lse, _, _ = _launch_warpdrive(
             query,
             None,
             key,
@@ -885,6 +933,7 @@ def paged_forward(
             return_lse=return_lse,
             checked=checked,
         )
+        return out, lse
 
 
 __all__ = [

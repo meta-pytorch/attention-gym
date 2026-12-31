@@ -314,7 +314,9 @@ def test_paired_expanded_heads_are_rejected_before_launch():
         kr = torch.empty(1, 1, 17, 64, device="cuda", dtype=q.dtype).expand(-1, 16, -1, -1)
         idx = torch.empty(1, 17, 8, device="cuda", dtype=torch.int32)
         with pytest.raises(ValueError, match="single shared KV head"):
-            gather_attn((q, qr), None, (kv, kr), idx, sliding_window_size=0, scale=0.2)
+            gather_attn(
+                (q, qr), None, (kv, kr), idx, sliding_window_size=0, scale=0.2, kernel_options={"backend": "triton"}
+            )
 
 
 def triton_step(inputs, window=0, operation=gather_attn):
