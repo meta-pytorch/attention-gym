@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TypedDict, overload
+from typing import Literal, TypedDict, overload
 
 import torch
 from torch import Tensor
@@ -20,10 +20,23 @@ from .ops import check_inputs, check_scalar_types, decode_op, decode_with_lse_op
 
 class PagedSparseDecodeKernelOptions(TypedDict, total=False):
     batch_invariant: bool
-    """Use fixed forward arithmetic shared with batch-invariant gather_attn. Defaults to False."""
+    """Use fixed forward arithmetic shared with batch-invariant gather_attn. Changes rounding.
+    Defaults to False."""
+    backend: Literal["cute", "triton"]
+    """Override the backend. Changes rounding across backends. The warpdrive (CuTe) kernel needs
+    an SM100-family GPU, bfloat16,
+    head dims that are multiples of 64 with ``head_dim <= 576`` and
+    ``head_dim_v <= min(head_dim, 512)``, and 16-byte aligned rows; explicit ``"cute"`` raises
+    otherwise, without CuTeDSL and with ``batch_invariant``. When omitted, eligible inputs use
+    warpdrive where Triton cannot run (head dims that are not powers of two, such as 576/512, or
+    more than 32 query heads per KV head at ``head_dim = 512``), for ``head_dim = 512`` with
+    more than one query row, at least 64 keys per row and 8192 row-keys, and for
+    ``head_dim = 128`` prefill that Triton would run as query tiles over at least 2048 selected
+    entries; everything else, and every input when CuTeDSL is not installed, uses Triton (see
+    ``impl/routing.py::auto_selects_warpdrive`` for the measurements)."""
 
 
-KERNEL_OPTION_SPEC: KernelOptionSpec = {"batch_invariant": (bool, False)}
+KERNEL_OPTION_SPEC: KernelOptionSpec = {"batch_invariant": (bool, False), "backend": (("cute", "triton"), None)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,16 +185,18 @@ def paged_sparse_decode(
             scaled. A +inf sink gives zero output and +inf LSE when values and computed
             scores (including any base-2 scaling) are finite.
         scale: Positive logit multiplier. Defaults to ``1 / sqrt(head_dim)``.
-        impl: ``Impl.FUSED`` (default) runs the Triton kernel on CUDA. ``Impl.REFERENCE`` runs
-            eager PyTorch on CPU or CUDA.
+        impl: ``Impl.FUSED`` (default) runs the Triton kernel, or the warpdrive kernel on the
+            SM100-family inputs ``kernel_options["backend"]`` describes.
+            ``Impl.REFERENCE`` runs eager PyTorch on CPU or CUDA.
         kernel_options: ``{"batch_invariant": True}`` uses fixed tiles without
             split reductions, independent of batch size and graph padding. It preserves
             output/LSE bits and matches batch-invariant ``gather_attn`` for the same
             ordered selected tokens followed by the window, Q/K/V, scale and sink.
             Head dimensions must be <= 512, and the expanded selection width
             (``indices.shape[1] * index_block_size``) must fit in int32 for nonempty launches.
-            Defaults to False. Reference validates and
-            ignores this option. The guarantee assumes one GPU model and software stack.
+            Defaults to False. The guarantee assumes one GPU model and software stack.
+            ``{"backend": "cute" | "triton"}`` selects the fused backend. Reference validates
+            and ignores these options.
         return_aux: If None (default), return only the output. If an AuxRequest, return
             ``(output, PagedSparseDecodeAux)`` with the requested outputs.
 
@@ -231,10 +246,11 @@ def paged_sparse_decode(
         if not query.is_cuda:
             raise ValueError("The fused paged_sparse_decode requires CUDA tensors.")
         # The operator checks its inputs.
+        flags = {"batch_invariant": options["batch_invariant"], "backend": options["backend"]}
         if return_lse:
-            out, lse = decode_with_lse_op(*args, batch_invariant=options["batch_invariant"])
+            out, lse = decode_with_lse_op(*args, **flags)
         else:
-            out, lse = decode_op(*args, batch_invariant=options["batch_invariant"]), None
+            out, lse = decode_op(*args, **flags), None
 
     if return_aux is None:
         return out
