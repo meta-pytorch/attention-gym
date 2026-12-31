@@ -6,6 +6,17 @@ import torch
 from torch import Tensor
 
 
+def score_tile_size(keys: Tensor, heads: int, *, scaled: bool) -> int:
+    """Target 64 MiB of score storage, with at least one query per tile."""
+    # Keys are in the accumulation dtype, with an optional batch dimension.
+    candidates = math.prod(keys.shape[:-1])
+    bytes_per_query = (heads + 1) * candidates * keys.element_size()
+    if scaled:
+        # Block-scaled scoring also holds per-head FP64 factors and products.
+        bytes_per_query += heads * candidates * 32
+    return max(1, (64 * 1024 * 1024) // max(1, bytes_per_query))
+
+
 def score_rows(
     q: Tensor,
     k: Tensor,
@@ -126,14 +137,8 @@ def launch(
     else:
         ends = torch.full_like(starts, candidates)
     key_positions = torch.arange(candidates, device=q.device)[None, :]
-    # Budget 64 MiB for the score tile, allowing one row when it exceeds the target.
-    dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
-    k = k.to(dtype)
-    bytes_per_query = max(1, batch * (q.shape[-2] + 1) * candidates * dtype.itemsize)
-    if q_scale is not None:
-        # Block-scaled scoring also holds per-head FP64 factors and products.
-        bytes_per_query += batch * q.shape[-2] * candidates * 32
-    tile_queries = max(1, (64 * 1024 * 1024) // bytes_per_query)
+    k = k.to(torch.float64 if q.dtype == torch.float64 else torch.float32)
+    tile_queries = score_tile_size(k, q.shape[-2], scaled=q_scale is not None)
     output = torch.full((batch, queries, topk), -1, dtype=torch.int32, device=q.device)
     for begin in range(0, queries, tile_queries):
         rows = slice(begin, begin + tile_queries)

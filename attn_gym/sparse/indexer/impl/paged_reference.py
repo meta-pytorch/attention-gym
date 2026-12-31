@@ -2,7 +2,7 @@
 
 import torch
 
-from .reference import score_and_select
+from .reference import score_and_select, score_tile_size
 
 
 def launch(
@@ -37,16 +37,22 @@ def launch(
             else query_positions[start:end].clamp_max(length - 1)
         )
         visible = ((positions + 1) // compress_ratio).clamp(min=0, max=candidates)
-        valid = logical[None, :] < visible[:, None]
-        selected = score_and_select(
-            query[start:end],
-            key_cache[physical],
-            weights[start:end],
-            topk,
-            valid,
-            deterministic=torch.are_deterministic_algorithms_enabled(),
-            q_scale=None if scales is None else scales[0][start:end],
-            k_scale=None if scales is None else scales[1][physical],
-        )
-        output[start:end, : selected.shape[1]] = selected
+        keys = key_cache[physical].to(torch.float64 if query.dtype == torch.float64 else torch.float32)
+        k_scale = None if scales is None else scales[1][physical]
+        tile_queries = score_tile_size(keys, query.shape[1], scaled=scales is not None)
+        for begin in range(start, end, tile_queries):
+            rows = slice(begin, min(begin + tile_queries, end))
+            valid = logical[None, :] < visible[begin - start : rows.stop - start, None]
+            selected = score_and_select(
+                query[rows],
+                keys,
+                weights[rows],
+                topk,
+                valid,
+                deterministic=torch.are_deterministic_algorithms_enabled(),
+                q_scale=None if scales is None else scales[0][rows],
+                k_scale=k_scale,
+            )
+            output[rows, : selected.shape[1]] = selected
+        del keys, k_scale  # Release gathered pages before materializing the next sequence.
     return output

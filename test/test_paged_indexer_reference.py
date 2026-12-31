@@ -42,11 +42,17 @@ def test_paged_selection(impl, device, dtype, ratio, topk):
 
 
 @pytest.mark.parametrize("permuted", [False, True])
-def test_positions_layouts_and_nondifferentiability(permuted):
+@pytest.mark.parametrize("tile_queries", [None, 2])
+def test_positions_layouts_and_nondifferentiability(permuted, tile_queries, monkeypatch):
+    if tile_queries is not None:
+        from attn_gym.sparse.indexer.impl import paged_reference
+
+        monkeypatch.setattr(paged_reference, "score_tile_size", lambda *args, **kwargs: tile_queries)
+
     args = make_paged_indexer_test_inputs(device="cpu", permuted=permuted)
     for tensor in args[:3]:
         tensor.requires_grad_(True)
-    positions = torch.tensor([2**31 - 1, -1, 3, 11, 23, 511], dtype=torch.int32)
+    positions = torch.tensor([2**31 - 1, -1, 3, 35, 23, 511], dtype=torch.int32)
     actual = paged_lightning_indexer(*args, topk=3, query_positions=positions, impl="reference")
     assert_paged_indexer_selection(args, actual, 3, positions=positions)
 
