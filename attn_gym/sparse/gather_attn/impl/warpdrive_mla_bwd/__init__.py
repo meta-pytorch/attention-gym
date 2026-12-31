@@ -5,6 +5,7 @@ from __future__ import annotations
 from math import isqrt, prod
 
 import torch
+from cutlass import Int32, Int64
 
 from attn_gym._backends.arch import SM100_KERNELS_REQUIREMENT, device_runs_sm100_kernels, get_device_properties
 from attn_gym._backends.cute.utils import cute_dtype
@@ -220,8 +221,9 @@ def sparse_mla_bwd(
         qv: Latent query, same shape and dtype as ``dout``.
         v: Latent KV, shape ``(B, S_k, 1, 512)`` or ``(total_k, 1, 512)``, bf16.
         lse: Natural-log LSE from forward, shape ``(B, S_q, H)`` or ``(total_q, H)``, fp32.
-        gather_kv_indices: Top-k key indices, shape ``(B, S_q, top_k)`` or ``(total_q, top_k)``, int32.
-            ``top_k`` must be a positive multiple of 128; ``-1`` or ``>= seqlen_k`` are masked.
+        gather_kv_indices: Top-k key indices, shape ``(B, S_q, top_k)`` or ``(total_q, top_k)``,
+            int32 or int64 (``1 <= top_k <= 2**31 - 128``); ``-1`` or ``>= seqlen_k`` are masked.
+            Saved ``p`` and internal ``dS`` use ``padded_k = ceil(top_k / 128) * 128``.
         q: Optional RoPE query, shape ``(..., H, 64)``, bf16.
         k: Optional RoPE key, shape ``(..., 1, 64)``, bf16.
         p: Saved unnormalized attention weights (required when ``recompute_p=False``).
@@ -274,7 +276,9 @@ def sparse_mla_bwd(
     qv = _maybe_contiguous(qv)
     v = _maybe_contiguous(v)
     lse = _maybe_contiguous(lse)
-    gather_kv_indices = _maybe_contiguous(gather_kv_indices)
+    from attn_gym.sparse.gather_attn.impl.warpdrive_mla_fwd import _ensure_unit_inner_stride
+
+    gather_kv_indices = _ensure_unit_inner_stride(gather_kv_indices)
     q = _maybe_contiguous(q)
     k = _maybe_contiguous(k)
     p = _maybe_contiguous(p)
@@ -315,8 +319,9 @@ def sparse_mla_bwd(
         raise ValueError(f"sparse_mla_bwd: head_dim must be 0 or 64, got {head_dim}")
     if head_dim_v != 512:
         raise ValueError(f"sparse_mla_bwd: head_dim_v must be 512, got {head_dim_v}")
-    if top_k <= 0 or top_k % 128 != 0:
-        raise ValueError(f"sparse_mla_bwd: top_k must be a positive multiple of 128, got {top_k}")
+    if not 0 < top_k <= 2**31 - 128:
+        raise ValueError(f"sparse_mla_bwd: top_k must be in [1, 2**31 - 128], got {top_k}")
+    padded_k = cdiv(top_k, 128) * 128
     if v.shape[-2] != 1:
         raise ValueError(f"sparse_mla_bwd: MLA requires nheads_kv == 1, got {v.shape[-2]}")
     if k is not None and k.shape[-2] != 1:
@@ -334,8 +339,8 @@ def sparse_mla_bwd(
             if tensor.shape != expected_stats:
                 raise ValueError(f"sparse_mla_bwd: {name}.shape {tuple(tensor.shape)} must match {expected_stats}")
     if not recompute_p:
-        expected_p = (*lead_q, nheads, top_k)
-        expected_row_max = (*lead_q, top_k // 128, nheads)
+        expected_p = (*lead_q, nheads, padded_k)
+        expected_row_max = (*lead_q, padded_k // 128, nheads)
         if p.shape != expected_p:
             raise ValueError(f"sparse_mla_bwd: p.shape {tuple(p.shape)} must match {expected_p}")
         if row_max.shape != expected_row_max:
@@ -354,8 +359,9 @@ def sparse_mla_bwd(
         total_q = batch_size * seqlen_q
         seqlen_k = v.shape[1]
 
-    if gather_kv_indices.dtype != torch.int32:
-        raise ValueError(f"sparse_mla_bwd: gather_kv_indices must be int32, got {gather_kv_indices.dtype}")
+    if gather_kv_indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"sparse_mla_bwd: gather_kv_indices must be int32 or int64, got {gather_kv_indices.dtype}")
+    index_dtype_cute = Int32 if gather_kv_indices.dtype == torch.int32 else Int64
 
     prealloc_dq = dq is not None
     prealloc_dk = dk is not None
@@ -451,7 +457,7 @@ def sparse_mla_bwd(
         dqv = torch.empty_like(qv)
 
     n_tokens = total_q if varlen else seqlen_q
-    ds_bytes_per_token = nheads * top_k * 2
+    ds_bytes_per_token = nheads * padded_k * 2
     if token_chunk is None:
         max_ds_tokens = max(1, DEFAULT_DS_BUDGET_BYTES // ds_bytes_per_token)
         if varlen:
@@ -479,8 +485,8 @@ def sparse_mla_bwd(
     # A slot per gather avoids both key-sized clears and an underfilled static grid.
     # Keep the existing gradient scratch budget, and bound the sort and row coordinates
     # to int32. At higher density the private slices need much less memory on GB300.
-    # Note: visits * 512 * 4 <= 16 GiB implies dS <= 2 GiB < 4 GiB, so auto-chunking
-    # never disables per-occurrence mode.
+    # Note: padded dS (ceil(top_k / 128) * 128) can exceed the 4 GiB chunk budget on very
+    # long sequences with small top_k; ``not can_chunk`` safely falls back to private slices.
     use_occurrences = False
     un_use_occurrences = False
     visits = 0
@@ -568,9 +574,9 @@ def sparse_mla_bwd(
 
     # 2. Allocate transient dS (sized to one chunk when chunked) and deterministic partials
     if varlen:
-        ds = torch.empty(tok_chunk, nheads, top_k, dtype=dtype, device=device)
+        ds = torch.empty(tok_chunk, nheads, padded_k, dtype=dtype, device=device)
     else:
-        ds = torch.empty(batch_chunk, tok_chunk, nheads, top_k, dtype=dtype, device=device)
+        ds = torch.empty(batch_chunk, tok_chunk, nheads, padded_k, dtype=dtype, device=device)
 
     share_batch_det_scratch = (
         private_slices and chunked_batch and not chunked_tokens and unfused_dk_active and det_num_workers_dk > 1
@@ -601,6 +607,7 @@ def sparse_mla_bwd(
     main_kwargs = {"checked": checked, "store_occurrences": use_occurrences}
     if has_bwd_stats and recompute_p:
         main_kwargs["has_bwd_stats"] = True
+    idx_kwarg = {} if index_dtype_cute is Int32 else {"index_dtype": index_dtype_cute}
     main_op = SparseMlaBwdMainKernel.get_or_build(
         dtype_cute,
         nheads,
@@ -611,9 +618,10 @@ def sparse_mla_bwd(
         varlen,
         private_slices,
         **main_kwargs,
+        **idx_kwarg,
     )
     dq_dqv_op = SparseMlaBwdDqDqvKernel.get_or_build(
-        dtype_cute, nheads, head_dim, head_dim_v, varlen, is_causal=causal, checked=checked
+        dtype_cute, nheads, head_dim, head_dim_v, varlen, is_causal=causal, checked=checked, **idx_kwarg
     )
     dk_op = (
         SparseMlaBwdDkKernel.get_or_build(
@@ -625,6 +633,7 @@ def sparse_mla_bwd(
             is_causal=causal,
             checked=checked,
             store_occurrences=use_occurrences,
+            **idx_kwarg,
         )
         if unfused_dk_active
         else None
@@ -732,16 +741,16 @@ def sparse_mla_bwd(
                 elif chunked_tokens:
                     # b_len == 1: .view(1, tok_len, ...) is zero-copy and normalizes stride[0]
                     sl = (slice(b0, b1), slice(tok0, tok1))
-                    ds_c = ds.view(-1)[: tok_len * nheads * top_k].view(1, tok_len, nheads, top_k)
+                    ds_c = ds.view(-1)[: tok_len * nheads * padded_k].view(1, tok_len, nheads, padded_k)
                     cu_q_c = None
                     dout_c = dout[sl].view(1, tok_len, nheads, head_dim_v)
                     qv_c = qv[sl].view(1, tok_len, nheads, head_dim_v)
                     dpsum_c = dpsum[sl].view(1, tok_len, dpsum.shape[-1])
-                    idx_c = gather_kv_indices[sl].view(1, tok_len, top_k)
+                    idx_c = gather_kv_indices[sl]
                     q_c = q[sl].view(1, tok_len, nheads, head_dim) if q is not None else None
                     dq_c = dq[sl].view(1, tok_len, nheads, head_dim) if dq is not None else None
                     dqv_c = dqv[sl].view(1, tok_len, nheads, head_dim_v)
-                    p_c = p[sl].view(1, tok_len, nheads, top_k) if p is not None else None
+                    p_c = p[sl].view(1, tok_len, nheads, padded_k) if p is not None else None
                     scale_p_c = scale_p[sl].view(1, tok_len, *scale_p.shape[2:]) if scale_p is not None else None
                     lse_log2_c = lse_log2[sl].view(1, tok_len, lse_log2.shape[-1]) if lse_log2 is not None else None
                     inv_sum_c = bwd_inv_sum[sl].view(1, tok_len, nheads) if (recompute_p and has_bwd_stats) else None

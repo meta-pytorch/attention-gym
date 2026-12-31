@@ -139,11 +139,14 @@ def compile_reduce_occ(op: OccurrenceReduceKernel):
 
 def invert_indices(indices: torch.Tensor, seqlen_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Keep duplicate positions in query-major order; lower bounds exclude negative and positive OOB keys."""
-    if indices.dtype != torch.int32:
-        raise ValueError(f"Per-occurrence inverse requires int32 indices, got {indices.dtype}")
+    if indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"Per-occurrence inverse requires int32 or int64 indices, got {indices.dtype}")
     if seqlen_k < 0 or seqlen_k >= 2**31 - 1:
         raise ValueError(f"Per-occurrence inverse requires 0 <= seqlen_k < 2**31 - 1, got {seqlen_k}")
-    keys, order = torch.sort(indices.flatten(), stable=True)
+    flat = indices.reshape(-1)
+    if flat.dtype == torch.int64:
+        flat = torch.where((flat >= 0) & (flat < seqlen_k), flat, -1).to(torch.int32)
+    keys, order = torch.sort(flat, stable=True)
     boundaries = torch.arange(seqlen_k + 1, dtype=torch.int32, device=indices.device)
     starts = torch.searchsorted(keys, boundaries, out_int32=True)
     return order.int(), keys, starts

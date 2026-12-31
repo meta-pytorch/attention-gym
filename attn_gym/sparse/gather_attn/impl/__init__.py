@@ -168,7 +168,7 @@ def gather_attn(
                 "use impl='reference' for larger head counts."
             )
         query = query.contiguous()
-    kv_indices = kv_indices.contiguous()
+        kv_indices = kv_indices.contiguous()
     if attention_sink is not None:
         attention_sink = attention_sink.contiguous()
     if (
