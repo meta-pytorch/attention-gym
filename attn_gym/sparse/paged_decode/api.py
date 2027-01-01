@@ -213,7 +213,7 @@ def paged_sparse_decode(
     check_scalar_types(index_block_size, window_size)
     if selected_impl is Impl.REFERENCE:
         check_inputs(*args, fused=False)
-        with torch.no_grad():
+        with torch.no_grad(), torch.autocast(query.device.type, enabled=False):
             out, lse = reference.paged_sparse_decode(
                 query,
                 kv,

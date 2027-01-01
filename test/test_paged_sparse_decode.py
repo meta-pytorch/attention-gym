@@ -91,28 +91,30 @@ def test_reference_matches_explicit_key_sets():
     torch.testing.assert_close(aux.lse[0], expected_lse.float())
 
 
-def test_reference_separate_window_source():
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_reference_separate_window_source(dtype):
     """Separate sources retain overlapping logical positions and use independent page tables."""
     torch.manual_seed(1)
     sparse = PagedKV(
-        *(torch.randn(3, 4, 1, 8, dtype=torch.float64) for _ in range(2)),
+        *(torch.randn(3, 4, 1, 8, dtype=dtype) for _ in range(2)),
         torch.tensor([[2, 0]], dtype=torch.int32),
     )
     window = PagedKV(
-        *(torch.randn(5, 2, 1, 8, dtype=torch.float64) for _ in range(2)),
+        *(torch.randn(5, 2, 1, 8, dtype=dtype) for _ in range(2)),
         torch.tensor([[4, 3, 1, 0]], dtype=torch.int32),
     )
-    query = torch.randn(1, 2, 8, dtype=torch.float64)
-    out = paged_sparse_decode(
-        query,
-        sparse,
-        torch.tensor([[5, 1]], dtype=torch.int32),
-        torch.tensor([0, 1], dtype=torch.int32),
-        torch.tensor([7], dtype=torch.int32),
-        window_size=3,
-        window_kv=window,
-        impl="reference",
-    )
+    query = torch.randn(1, 2, 8, dtype=dtype)
+    with torch.autocast("cpu", enabled=dtype == torch.float32):
+        out = paged_sparse_decode(
+            query,
+            sparse,
+            torch.tensor([[5, 1]], dtype=torch.int32),
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.tensor([7], dtype=torch.int32),
+            window_size=3,
+            window_kv=window,
+            impl="reference",
+        )
     sparse_rows = [(sparse.block_table[0, e // 4], e % 4) for e in (5, 1)]
     window_rows = [(window.block_table[0, p // 2], p % 2) for p in (4, 5, 6)]
     keys = torch.stack(
