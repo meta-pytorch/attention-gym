@@ -593,7 +593,7 @@ class WarpSpecialized(metaclass=_KernelType):
     cluster: Cluster = SingleCta()  # or CtaPair() for 2-CTA MMAs
     # A cluster syncs at exit, with a release, because a thread's last remote arrival may be in
     # flight. False relaxes that sync, which saves a GPU-wide memory barrier: every producer of a
-    # cross-CTA channel then drains its stages (``tail()``) at role exit, and hangs if one is never
+    # two-way cross-CTA channel drains its stages (``tail()``) at role exit, and hangs if one is never
     # released. It states that the kernel's own remote accesses (raw arrivals, async copies, and
     # loads, stores and atomics through ``mapa``) complete before the roles of the CTA they target
     # return, and that no code after ``run_roles`` needs memory ordered by the sync. A single CTA
@@ -1022,7 +1022,7 @@ class WarpSpecialized(metaclass=_KernelType):
         for name, ch in chans.items():
             ch.cluster = cluster
             ch.derived_scope = derive_scope(ch, cluster)
-            if ch.derived_scope.pair and not self.exit_release:
+            if ch.derived_scope.pair and ch.empty and not self.exit_release:
                 ch.derived_scope.tail = True
             ch.scope = apply_overrides(ch, ch.derived_scope, cluster)
             if ch.scope.pair and ch.external:
@@ -1745,9 +1745,9 @@ class WarpSpecialized(metaclass=_KernelType):
         if cutlass.const_expr(clustered):
             # Remote arrivals into a CTA must land before it exits. Either each thread's remote
             # arrives precede its cluster arrive (a release, so a GPU-wide memory barrier), or
-            # every producer drained its stages above. A consumer releases a stage after its FULL
-            # wait, so that observes both sides' arrivals. Stages another CTA's tcgen05.commit
-            # releases are always drained: a release does not order that asynchronous arrival.
+            # every EMPTY was drained by a producer tail. Every FULL, including a one-way MMA
+            # commit, was observed by the target CTA's consumer. A release does not order an
+            # asynchronous tcgen05.commit, so remote UMMA releases always need the tail.
             if cutlass.const_expr(self.exit_release):
                 cute.arch.cluster_arrive()
             else:

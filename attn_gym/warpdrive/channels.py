@@ -246,8 +246,9 @@ class Channel:
 
     ``empty=False``: a one-way channel. Acquire advances without waiting; release runs the
     local fences but sends no signal. The author must order the next write and prevent phase
-    laps through another handoff. CTA-local mbarriers, managed consumer, no TMA or CpAsync
-    producer. There is no producer probe, tail or span on either side.
+    laps through another handoff. Requires mbarriers, a managed consumer and no TMA or CpAsync
+    producer. Only pair-local Umma -> Threads/Warps publications may cross CTAs. There is no
+    producer probe, tail or span on either side.
 
     ``producer_role``/``consumer_roles``: optional names of the roles allowed on each side,
     checked against the role annotations.
@@ -1029,6 +1030,8 @@ class Handle(_Stage):
         stage stays readable afterwards; writing it raises (``_check_live``).
         ``skip_fence="before"`` (``"after"``/``"both"`` with ``wait=True``) and ``reason``
         drop the tcgen05 thread-sync fences this signal emits (``thread_sync.py``)."""
+        if not signal and not self.rec.chan.empty and self.rec.chan.scope.pair:
+            raise ProtocolError(f"{self.rec.chan.name}: a one-way cross-CTA channel needs a managed Umma commit")
         if wait and not self._end._chan.named:
             raise ProtocolError(
                 f"{self._end._trace.role_name}: commit(wait=True) on {self.describe()}: only a "

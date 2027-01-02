@@ -216,10 +216,9 @@ the next **write**, every overlapping read must have completed and the writer mu
 observed its completion. Check both across branches, loop iterations and work items.
 [Verified liveness](guarantees.md#liveness) is not a proof of storage safety.
 
-`Ring` and `Slots` support `empty=False` on [CTA-local](clusters.md#which-channels-cross-ctas)
-mbarriers, including inside a cluster. In a cluster, both sides must run in the same CTAs and
-you cannot override `full_mask`: every commit must reach only its own CTA. Remote arrivals
-must land before the peer exits, and a one-way channel has no EMPTY tail to drain them.
+`Ring` and `Slots` support `empty=False` on CTA-local mbarriers, including inside a cluster,
+and on [UMMA publications to an MMA pair](clusters.md#one-way-mma-publications).
+A clustered one-way channel cannot override `full_mask`: every target must wait for FULL.
 
 Cluster liveness is `unverified`: the layer does not check phase laps. `releases=` still checks
 this role's reads, not the route back to the writer or its [memory scope](clusters.md#memory-scope).

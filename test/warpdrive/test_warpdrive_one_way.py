@@ -1,10 +1,9 @@
 """Layer and PTX tests for one-way channels: ``Ring(..., empty=False)`` and ``Slots(..., empty=False)``.
 
-Covers declaration validation, FULL-only barrier allocation and offsets, trace-time misuse
-rejection and valid operations, and offline PTX comparisons against normal channels (no return
-wait or arrival, consumer ``release_fence`` still emitted), and CTA-local channels in a
-cluster, including GPU runs. Liveness, alias ordering and
-``releases=`` are tested separately.
+Covers declarations, FULL-only barrier allocation, trace-time protocol checks and clustered
+GPU runs with CTA-local and pair-multicast handoffs. Offline PTX comparisons check that removing
+EMPTY drops the return wait and arrival but preserves the consumer's ``release_fence``.
+Liveness, alias ordering and ``releases=`` have separate tests.
 """
 
 import re
@@ -30,6 +29,7 @@ from attn_gym.warpdrive import (
     Producer,
     ProtocolError,
     Ring,
+    RoleConfig,
     SingleCta,
     Slots,
     SmemPlan,
@@ -77,7 +77,7 @@ def _ptx_counts(directory, op: WarpSpecialized) -> dict[str, int]:
     }
 
 
-def _declaration(cls, producer, *, cluster, empty=False, prod_cta="all", cons_cta="all", **channel):
+def _declaration(cls, producer, *, cluster, consumer=Threads, empty=False, prod_cta="all", cons_cta="all", **channel):
     """Use a second channel to check where the next barrier allocation starts."""
 
     @role(warps=0, cta=prod_cta)
@@ -91,7 +91,7 @@ def _declaration(cls, producer, *, cluster, empty=False, prod_cta="all", cons_ct
         return ch, after
 
     return probe_kernel(
-        {"ch": lambda: cls(3, producer, Threads, empty=empty, **channel), "after": lambda: Ring(1, Threads, Threads)},
+        {"ch": lambda: cls(3, producer, consumer, empty=empty, **channel), "after": lambda: Ring(1, Threads, Threads)},
         {"prod": prod, "cons": cons},
         cluster=cluster,
     )
@@ -130,20 +130,38 @@ def test_invalid_one_way_declarations_rejected(cls, kwargs, match):
 
 @pytest.mark.parametrize("cls", [Ring, Slots], ids=["ring", "slots"])
 @pytest.mark.parametrize(
-    "producer, cluster, prod_cta, cons_cta",
-    [
-        (Threads, CtaPair(), "all", "leader"),
-        (Threads, CtaPair(), "leader", "all"),
-        (Umma, CtaPair(), "leader", "all"),
-        (Umma, Cluster(2, 2, pair=True), "leader", "all"),
-    ],
-    ids=["join", "fan_out", "umma_fan_out", "umma_pairs"],
+    "producer, consumer, prod_cta, cons_cta",
+    [(Threads, Threads, "all", "leader"), (Threads, Warps, "leader", "all"), (Warps, Umma, "all", "leader")],
+    ids=["join", "fan_out", "mma_reader"],
 )
-def test_one_way_rejects_channels_that_cross_ctas(cls, producer, cluster, prod_cta, cons_cta):
-    placement = {"cluster": cluster, "prod_cta": prod_cta, "cons_cta": cons_cta}
+def test_one_way_rejects_cross_cta_thread_publications(cls, producer, consumer, prod_cta, cons_cta):
+    placement = {"cluster": CtaPair(), "consumer": consumer, "prod_cta": prod_cta, "cons_cta": cons_cta}
     _declaration(cls, producer, empty=True, **placement).describe()
     with pytest.raises(ProtocolError, match="crosses CTAs.*empty=False"):
         _declaration(cls, producer, **placement).describe()
+
+
+@pytest.mark.parametrize("cls, consumer", [(Ring, Threads), (Slots, Warps)])
+@pytest.mark.parametrize("cluster", [CtaPair(), Cluster(2, 2, pair=True)], ids=lambda c: c.get_key())
+def test_one_way_mma_publishes_to_each_pair_without_a_return(cls, consumer, cluster):
+    op = _declaration(cls, Umma, cluster=cluster, prod_cta="leader", consumer=consumer)
+    assert "empty     none (one-way)" in op.describe()
+    scope = op.ch.scope
+    assert scope.full_targets == {r: (r, r + 1) for r in range(0, cluster.size, 2)}
+    assert scope.full_mask == (0b11 if cluster.size == 2 else {0: 0b0011, 2: 0b1100})
+    assert not scope.empty_ctas and not scope.empty_targets and not scope.tail
+    assert op.barrier_offset("after") == 3 * 8
+    plan, total = op._barrier_plan()
+    assert plan[0][2] == {r: [1] * 3 for r in range(cluster.size)}
+    assert sum(count for _, count, _ in op._barrier_init_runs(plan)) == total
+    with pytest.raises(ValueError, match="no EMPTY barrier"):
+        op.barrier_offset("ch", "empty")
+
+
+@pytest.mark.parametrize("override", [{"full_counts": 2}, {"full_mask": 1}])
+def test_one_way_mma_requires_the_derived_multicast(override):
+    with pytest.raises(ProtocolError, match="empty=False.*override"):
+        _declaration(Ring, Umma, cluster=CtaPair(), prod_cta="leader", override=override).describe()
 
 
 @pytest.mark.parametrize("cls", [Ring, Slots], ids=["ring", "slots"])
@@ -598,28 +616,31 @@ def test_ptx_one_way_wait_modes(tmp_path, mode, expected_waits, has_timeout):
 
 
 # --------------------------------------------------------------------------- #
-# CTA-local one-way channels in a cluster
+# One-way channels in a cluster
 # --------------------------------------------------------------------------- #
 
 
 class _ClusterReplies(WarpSpecialized):
     """In each CTA, ``fill`` writes a stage and ``drain`` sums it; ``reply`` orders the refill.
 
-    ``note`` is a leader-only UMMA publication and ``join`` an ordinary cross-CTA channel allocated after
-    the one-way ones, so a wrong per-rank barrier count or offset hangs or miscounts.
+    With a leader-only counter, ``note`` stays local and ``join`` crosses CTAs. With a counter
+    in each CTA, ``note`` multicasts, ``note_free`` joins both replies, and ``join`` stays local.
     """
 
     exit_release = False
 
-    def __init__(self, cls, cluster):
+    def __init__(self, cls, cluster, *, multicast=False, raw_note=False):
         self.cluster = cluster
+        self.raw_note = raw_note
+        if multicast:
+            self.roles = {"count": RoleConfig(3)}
         self.smem_plan = SmemPlan()
         x = self.smem_plan.buffer("X", Int32)
         self.slot = None if cls is Ring else 0
         self.data = cls(1, Threads, Threads, buffer=x, empty=False, release_fence="smem_async")
         self.reply = cls(1, Threads, Threads, empty=False)
         self.note = cls(1, Umma, Threads, empty=False)
-        self.note_free = cls(1, Threads, Umma, empty=False)
+        self.note_free = cls(1, Threads, Umma, empty=multicast)
         self.join = Ring(2, Threads, Threads)
 
     @role(warps=0)
@@ -654,7 +675,7 @@ class _ClusterReplies(WarpSpecialized):
     @cute.jit
     def mma(self, ctx, *, note: Producer, note_free: Consumer):
         for _ in cutlass.range(ctx.n, unroll=1):
-            note.acquire(self.slot).commit()
+            note.acquire(self.slot).commit(signal=not self.raw_note)
             note_free.wait(self.slot).release()
         return note, note_free
 
@@ -692,7 +713,9 @@ def _compile_replies(op: WarpSpecialized):
     return compile_tvm_ffi(op, out, Int32(1), name=f"warpdrive_replies_{op.cluster.get_key()}")
 
 
-CLUSTERS = [CtaPair(), Cluster(1, 2), Cluster(2, 2, pair=True)]
+def test_one_way_mma_rejects_raw_multicast():
+    op = _ClusterReplies(Ring, CtaPair(), multicast=True, raw_note=True)
+    raises_protocol("managed Umma commit", lambda: _compile_replies(op))
 
 
 @pytest.mark.parametrize("cls", [Ring, Slots], ids=["ring", "slots"])
@@ -710,10 +733,22 @@ def test_clustered_one_way_signals_only_its_own_cta(tmp_path, cls):
 
 
 @pytest.mark.parametrize("cls", [Ring, Slots], ids=["ring", "slots"])
-@pytest.mark.parametrize("cluster", CLUSTERS, ids=lambda c: c.get_key())
-def test_clustered_one_way_runs(requires_blackwell, cls, cluster):
+@pytest.mark.parametrize(
+    "cluster, multicast",
+    [
+        (CtaPair(), False),
+        (Cluster(1, 2), False),
+        (Cluster(2, 2, pair=True), False),
+        (CtaPair(), True),
+        (Cluster(2, 2, pair=True), True),
+    ],
+    ids=["pair", "independent", "two_pairs", "multicast", "two_multicasts"],
+)
+def test_clustered_one_way_runs(requires_blackwell, cls, cluster, multicast):
     """Back-to-back launches with even, odd and zero trip counts, so both final phases occur."""
-    fn = _compile_replies(_ClusterReplies(cls, cluster))
+    op = _ClusterReplies(cls, cluster, multicast=multicast)
+    fn = _compile_replies(op)
+    assert not op.note.scope.tail and op.note_free.scope.tail == multicast
     trips = [0, 1, 2, 3, 64, 257] * 10
     outs = torch.full((len(trips), 3 * cluster.size * 2), -1, device="cuda", dtype=torch.int32)
     for out, n in zip(outs, trips):
@@ -722,4 +757,5 @@ def test_clustered_one_way_runs(requires_blackwell, cls, cluster):
     n = torch.tensor(trips)[:, None, None]
     want = 32 * (n * (n + 1) // 2 + n * torch.arange(cluster.size))
     assert (got[..., 0] == want).all()
-    assert (got[:, :, list(cluster.ctas("leader")), 1] == n).all()
+    counters = cluster.ctas("all" if multicast else "leader")
+    assert (got[:, :, list(counters), 1] == n).all()

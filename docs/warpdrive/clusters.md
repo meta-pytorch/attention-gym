@@ -48,8 +48,7 @@ Placement decides where roles run; channel scope decides which barriers their si
 | [Multicast](#multicast) reaches another CTA | Cross-CTA even with the same placement |
 
 With no multicast, all/all gives one local channel per CTA; leader/leader gives
-one per pair leader. Only local channels can be [one-way](channels.md#one-way-channels).
-Pair GEMM's two main channels cross CTAs:
+one per pair leader. Pair GEMM's two main channels cross CTAs:
 
 ```text
 ab:   both CTAs issue TMA -> leader's FULL barrier -> leader issues MMA
@@ -65,6 +64,32 @@ counts yourself. Every UMMA signaler in a `CtaPair` must be leader-only, even on
 
 `print(op.describe())` shows the counts, targets, masks and bytes. The
 [placement rules](#placement-rules) give the full derivation.
+
+### One-way MMA publications
+
+A [one-way channel](channels.md#one-way-channels) can be CTA-local or publish from a pair
+leader to both CTAs with `Umma -> Threads` or `Umma -> Warps`. Each leader's commit signals
+only its pair. Keep the derived counts and masks and use a managed commit, not `signal=False`.
+The reverse direction still needs EMPTY: a leader's FULL wait does not finish its MMA reads
+of the peer's operands.
+
+In [sparse MLA forward](https://github.com/meta-pytorch/attention-gym/blob/main/attn_gym/sparse/gather_attn/impl/warpdrive_mla_fwd.py),
+the leader can issue two scores before it needs the first slot back:
+
+```text
+leader:    S0 -> S1 ----------------------> wait P0 -> PV0 -> S2 (slot 0)
+           |                                   ^
+both CTAs: wait S0 -> finish TMEM loads -> publish P0
+```
+
+Both softmax groups publish P only after finishing their S loads. The leader already waits
+for both groups on `p_ready`, so `s` needs no EMPTY. The last PV consumes the last P before
+the next work item. The reader's `commit(releases=s)` checks the load completion, not the
+leader's schedule. Cluster liveness stays `unverified`.
+
+Every target CTA must wait for every FULL, including the last one, before teardown. Those
+waits observe the asynchronous multicast arrivals; the exit barrier alone cannot drain them.
+There is no return arrival and no producer tail, even with `exit_release = False`.
 
 ## Work and exit
 
@@ -97,9 +122,9 @@ class PairKernel(WarpSpecialized):
     exit_release = False  # the only remote accesses are the channels' own
 ```
 
-The layer then drains every cross-CTA channel with a tail, so that each CTA waits for the arrivals
-sent to it. The option affects clusters only: a single CTA has no exit barrier and ignores it, so a
-kernel that supports both can always set it. [Persistent GEMM](examples.md) does.
+The layer then drains every two-way cross-CTA channel with a tail, so that each CTA waits for the
+arrivals sent to it. A single CTA has no exit barrier and ignores the option, so a kernel
+that supports both can always set it. [Persistent GEMM](examples.md) does.
 
 Set it when all three hold, and keep the default if you are not sure:
 
@@ -322,8 +347,8 @@ For a cross-CTA channel, rank `r`'s unit is:
 2. `r`'s MMA pair if each participant runs somewhere in every pair.
 3. The whole cluster otherwise, when a participant is restricted to rank 0.
 
-A producer targets the consumer CTAs in its unit with FULL signals; a consumer targets the
-producer CTAs in its unit with EMPTY signals. **User TMA channels use the next subsection
+A producer targets the consumer CTAs in its unit with FULL signals. On a two-way channel,
+a consumer targets the producer CTAs in its unit with EMPTY signals. **User TMA channels use the next subsection
 instead.** In a `CtaPair`, mixed placement therefore targets the consumer/producer union.
 
 For each target and stage, count the signaling instances and CTAs:
