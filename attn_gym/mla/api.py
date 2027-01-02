@@ -167,7 +167,7 @@ def paged_mla_decode(
     check_bound_types(max_seqlen_q, max_seqlen_k)
     if selected_impl is Impl.REFERENCE:
         check_inputs(*tensors, max_seqlen_q, max_seqlen_k, scale)
-        with torch.no_grad():
+        with torch.no_grad(), torch.autocast(q_latent.device.type, enabled=False):
             out, lse = reference.paged_mla_decode(*tensors, scale=scale)
     else:
         if not q_latent.is_cuda:
