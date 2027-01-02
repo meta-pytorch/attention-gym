@@ -14,6 +14,7 @@ from test_warpdrive_alias_models import Model
 
 from attn_gym.testing.warpdrive import raises_protocol
 from attn_gym.warpdrive import (
+    Cluster,
     Consumer,
     Producer,
     Ring,
@@ -194,6 +195,18 @@ def test_unproven_claim_is_rejected(case):
 def test_read_after_the_publication_is_a_strict_hazard(case):
     op = reuse(case, alias_check="strict")
     raises_protocol("no channel path orders them", lambda: compile_probe(op))
+
+
+@pytest.mark.parametrize("storage", ["tmem", "smem"])
+def test_cluster_keeps_the_hazard_but_never_reports_a_clean_alias(storage):
+    """The path that orders a refill may cross CTAs, which the diagnostic does not model."""
+    line = reuse(f"{storage}-line", cluster=Cluster(1, 2), alias_check="strict")
+    compile_probe(line)
+    assert line.checks().aliases["X", "X"] == "unverified"
+    early = reuse(f"{storage}-early", cluster=Cluster(1, 2), alias_check="strict")
+    raises_protocol("no channel path orders them", lambda: compile_probe(early))
+    unfenced = reuse(f"{storage}-line-none", cluster=Cluster(1, 2))
+    raises_protocol("releases=", lambda: compile_probe(unfenced))
 
 
 @pytest.mark.parametrize("storage", ["tmem", "smem"])

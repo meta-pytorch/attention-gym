@@ -246,7 +246,7 @@ class Channel:
 
     ``empty=False``: a one-way channel. Acquire advances without waiting; release runs the
     local fences but sends no signal. The author must order the next write and prevent phase
-    laps through another handoff. Single CTA, mbarriers, managed consumer, no TMA or CpAsync
+    laps through another handoff. CTA-local mbarriers, managed consumer, no TMA or CpAsync
     producer. There is no producer probe, tail or span on either side.
 
     ``producer_role``/``consumer_roles``: optional names of the roles allowed on each side,

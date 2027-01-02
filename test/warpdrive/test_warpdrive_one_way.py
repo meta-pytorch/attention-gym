@@ -2,7 +2,8 @@
 
 Covers declaration validation, FULL-only barrier allocation and offsets, trace-time misuse
 rejection and valid operations, and offline PTX comparisons against normal channels (no return
-wait or arrival, consumer ``release_fence`` still emitted). Liveness, alias ordering and
+wait or arrival, consumer ``release_fence`` still emitted), and CTA-local channels in a
+cluster, including GPU runs. Liveness, alias ordering and
 ``releases=`` are tested separately.
 """
 
@@ -10,6 +11,7 @@ import re
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 pytest.importorskip("cutlass.cute")
 
@@ -40,7 +42,7 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from attn_gym.warpdrive.kernel import TMEM_TEARDOWN_BARRIER_ID
-from attn_gym.warpdrive.ptx_check import check_tcgen05_sync
+from attn_gym.warpdrive.ptx_check import check_cluster_arrivals, check_tcgen05_sync
 
 ARCH = "sm_100a"
 
@@ -75,21 +77,21 @@ def _ptx_counts(directory, op: WarpSpecialized) -> dict[str, int]:
     }
 
 
-def _declaration(cls, producer, *, cluster, empty=False):
+def _declaration(cls, producer, *, cluster, empty=False, prod_cta="all", cons_cta="all", **channel):
     """Use a second channel to check where the next barrier allocation starts."""
 
-    @role(warps=0)
+    @role(warps=0, cta=prod_cta)
     @cute.jit
     def prod(self, ctx, *, ch: Producer, after: Producer):
         return ch, after
 
-    @role(warps=1)
+    @role(warps=1, cta=cons_cta)
     @cute.jit
     def cons(self, ctx, *, ch: Consumer, after: Consumer):
         return ch, after
 
     return probe_kernel(
-        {"ch": lambda: cls(3, producer, Threads, empty=empty), "after": lambda: Ring(1, Threads, Threads)},
+        {"ch": lambda: cls(3, producer, Threads, empty=empty, **channel), "after": lambda: Ring(1, Threads, Threads)},
         {"prod": prod, "cons": cons},
         cluster=cluster,
     )
@@ -127,42 +129,74 @@ def test_invalid_one_way_declarations_rejected(cls, kwargs, match):
 
 
 @pytest.mark.parametrize("cls", [Ring, Slots], ids=["ring", "slots"])
-@pytest.mark.parametrize("cluster", [CtaPair(), Cluster(2, 1)], ids=["cta_pair", "cluster_2x1"])
-def test_one_way_rejects_multi_cta_clusters(cls, cluster):
-    op = _declaration(cls, Threads, cluster=cluster)
-    with pytest.raises(ProtocolError, match="single CTA"):
-        op.describe()
+@pytest.mark.parametrize(
+    "producer, cluster, prod_cta, cons_cta",
+    [
+        (Threads, CtaPair(), "all", "leader"),
+        (Threads, CtaPair(), "leader", "all"),
+        (Umma, CtaPair(), "leader", "all"),
+        (Umma, Cluster(2, 2, pair=True), "leader", "all"),
+    ],
+    ids=["join", "fan_out", "umma_fan_out", "umma_pairs"],
+)
+def test_one_way_rejects_channels_that_cross_ctas(cls, producer, cluster, prod_cta, cons_cta):
+    placement = {"cluster": cluster, "prod_cta": prod_cta, "cons_cta": cons_cta}
+    _declaration(cls, producer, empty=True, **placement).describe()
+    with pytest.raises(ProtocolError, match="crosses CTAs.*empty=False"):
+        _declaration(cls, producer, **placement).describe()
 
 
 @pytest.mark.parametrize("cls", [Ring, Slots], ids=["ring", "slots"])
-def test_one_way_accepts_single_cta_and_allocates_only_full_barriers(cls):
-    normal = _declaration(cls, Umma, cluster=SingleCta(), empty=True)
-    one_way = _declaration(cls, Umma, cluster=SingleCta())
+def test_clustered_one_way_rejects_a_commit_mask_override(cls):
+    """The mask could reach a peer where nothing waits. One CTA has no peer."""
+    override = {"full_mask": 0b11}
+    leaders = {"prod_cta": "leader", "cons_cta": "leader"}
+    with pytest.raises(ProtocolError, match="no full_mask override in a cluster"):
+        _declaration(cls, Umma, cluster=CtaPair(), override=override, **leaders).describe()
+    _declaration(cls, Umma, cluster=SingleCta(), override={"full_mask": 1}).describe()
+
+
+@pytest.mark.parametrize("cls", [Ring, Slots], ids=["ring", "slots"])
+@pytest.mark.parametrize(
+    "producer, cluster, cta",
+    [
+        (Umma, SingleCta(), "all"),
+        (Threads, CtaPair(), "all"),
+        (Threads, CtaPair(), "leader"),
+        (Umma, CtaPair(), "leader"),
+        (Umma, Cluster(1, 2), "all"),
+        (Umma, Cluster(2, 2, pair=True), "leader"),
+    ],
+    ids=["single", "threads", "leader_threads", "leader_umma", "umma_no_pair", "umma_pairs"],
+)
+def test_one_way_allocates_only_full_barriers(cls, producer, cluster, cta):
+    """The next ring must start just after FULL on every rank, including idle peers."""
+    placement = {"cluster": cluster, "prod_cta": cta, "cons_cta": cta}
+    normal, one_way = (_declaration(cls, producer, empty=empty, **placement) for empty in (True, False))
+    normal_desc, one_way_desc = normal.describe(), one_way.describe()
     stages = one_way.ch.n
-    normal_desc = normal.describe()
-    one_way_desc = one_way.describe()
+    ranks = range(cluster.size)
+    full = [1 if producer is Umma else 32] * stages
+    scope = one_way.ch.scope
+    assert not scope.pair and not scope.tail and not scope.empty_targets
+    assert scope.full_mask == normal.ch.scope.full_mask
+    assert scope.full_counts == normal.ch.scope.full_counts == {r: full for r in ranks}
+    assert scope.empty_counts == {r: [] for r in ranks}
 
     normal_plan, normal_total = normal._barrier_plan()
-    one_way_plan, one_way_total = one_way._barrier_plan()
-    assert normal_total - one_way_total == stages
-    assert normal_plan[0] == ("ch", 0, {0: [1, 1, 1, 32, 32, 32]})
-    assert one_way_plan[0] == ("ch", 0, {0: [1, 1, 1]})
-
-    assert one_way.ch.scope.full_counts == normal.ch.scope.full_counts == {0: [1, 1, 1]}
-    assert one_way.ch.scope.empty_counts == {0: []}
-    assert one_way.ch.scope.empty_targets == {}
-    assert one_way.ch.scope.tail is False
-
-    assert normal.barrier_offset("ch", "full") == one_way.barrier_offset("ch", "full") == 0
-    assert normal.barrier_offset("ch", "empty") == stages * 8
-    assert normal.barrier_offset("after", "full") == 2 * stages * 8
-    assert one_way.barrier_offset("after", "full") == stages * 8
+    plan, total = one_way._barrier_plan()
+    assert normal_plan[0] == ("ch", 0, {r: full + [32] * stages for r in ranks})
+    assert plan[0] == ("ch", 0, scope.full_counts)
+    assert sum(count for _, count, _ in one_way._barrier_init_runs(plan)) == total == normal_total - stages
+    assert normal.barrier_offset("ch") == one_way.barrier_offset("ch") == 0
+    assert normal.barrier_offset("ch", "empty") == one_way.barrier_offset("after") == stages * 8
+    assert normal.barrier_offset("after") == 2 * stages * 8
     with pytest.raises(ValueError, match="no EMPTY barrier"):
         one_way.barrier_offset("ch", "empty")
 
     assert "empty     32 x3" in normal_desc
     assert "empty     none (one-way)" in one_way_desc
-    assert "full      1 x3" in one_way_desc
+    assert f"full      {full[0]} x3" in one_way_desc
     assert "one-way" in one_way.describe(format="html")
 
 
@@ -561,3 +595,131 @@ def test_ptx_one_way_wait_modes(tmp_path, mode, expected_waits, has_timeout):
     assert counts["arrive"] == 0
     assert counts["wait"] == expected_waits
     assert counts["suspend"] == (expected_waits if has_timeout else 0)
+
+
+# --------------------------------------------------------------------------- #
+# CTA-local one-way channels in a cluster
+# --------------------------------------------------------------------------- #
+
+
+class _ClusterReplies(WarpSpecialized):
+    """In each CTA, ``fill`` writes a stage and ``drain`` sums it; ``reply`` orders the refill.
+
+    ``note`` is a leader-only UMMA publication and ``join`` an ordinary cross-CTA channel allocated after
+    the one-way ones, so a wrong per-rank barrier count or offset hangs or miscounts.
+    """
+
+    exit_release = False
+
+    def __init__(self, cls, cluster):
+        self.cluster = cluster
+        self.smem_plan = SmemPlan()
+        x = self.smem_plan.buffer("X", Int32)
+        self.slot = None if cls is Ring else 0
+        self.data = cls(1, Threads, Threads, buffer=x, empty=False, release_fence="smem_async")
+        self.reply = cls(1, Threads, Threads, empty=False)
+        self.note = cls(1, Umma, Threads, empty=False)
+        self.note_free = cls(1, Threads, Umma, empty=False)
+        self.join = Ring(2, Threads, Threads)
+
+    @role(warps=0)
+    @cute.jit
+    def fill(self, ctx, *, data: Producer, reply: Consumer):
+        rank = self.cluster.rank()
+        for i in cutlass.range(ctx.n, unroll=1):
+            with data.produce(self.slot) as h:
+                h.view(write=True)[cute.arch.lane_idx()] = i + 1 + rank
+            with reply.consume(self.slot):
+                pass
+        return data, reply
+
+    @role(warps=1)
+    @cute.jit
+    def drain(self, ctx, *, data: Consumer, reply: Producer, join: Producer):
+        total = Int32(0)
+        for _ in cutlass.range(ctx.n, unroll=1):
+            with data.consume(self.slot) as h:
+                x = h.view(read=True)
+                for lane in cutlass.range_constexpr(32):
+                    total += x[lane]
+            if cutlass.const_expr(self.slot is None):
+                reply.acquire().commit(releases=data)
+            else:
+                reply.acquire(self.slot).commit()
+            join.acquire().commit()
+        self._write(ctx, 0, total)
+        return data, reply, join
+
+    @role(warps=2, cta="leader")
+    @cute.jit
+    def mma(self, ctx, *, note: Producer, note_free: Consumer):
+        for _ in cutlass.range(ctx.n, unroll=1):
+            note.acquire(self.slot).commit()
+            note_free.wait(self.slot).release()
+        return note, note_free
+
+    @role(warps=3, cta="leader")
+    @cute.jit
+    def count(self, ctx, *, note: Consumer, note_free: Producer, join: Consumer):
+        seen = Int32(0)
+        for _ in cutlass.range(ctx.n, unroll=1):
+            note.wait(self.slot).release()
+            note_free.acquire(self.slot).commit()
+            with join.consume():
+                seen += 1
+        self._write(ctx, 1, seen)
+        return note, note_free, join
+
+    @cute.jit
+    def _write(self, ctx, row, value):
+        index = 2 * cute.arch.block_idx()[0] + row
+        if cute.arch.lane_idx() == 0:
+            ctx.out[index] = value
+
+    @cute.kernel
+    def kernel(self, out: cute.Tensor, n: Int32):
+        self.begin_roles(layouts={"X": cute.make_layout((32, 1))})
+        self.run_roles(SimpleNamespace(out=out, n=n))
+
+    @cute.jit
+    def __call__(self, out: cute.Tensor, n: Int32, stream):
+        self.kernel(out, n).launch(**self.launch_config(grid=(3 * self.cluster.size, 1, 1)), stream=stream)
+
+
+@jit_cache
+def _compile_replies(op: WarpSpecialized):
+    out = make_fake_compact_tensor(Int32, (cute.sym_int(),), assumed_align=4)
+    return compile_tvm_ffi(op, out, Int32(1), name=f"warpdrive_replies_{op.cluster.get_key()}")
+
+
+CLUSTERS = [CtaPair(), Cluster(1, 2), Cluster(2, 2, pair=True)]
+
+
+@pytest.mark.parametrize("cls", [Ring, Slots], ids=["ring", "slots"])
+def test_clustered_one_way_signals_only_its_own_cta(tmp_path, cls):
+    op = _ClusterReplies(cls, CtaPair())
+    ptx = compile_ptx(tmp_path, _compile_replies, op)
+    assert not check_tcgen05_sync(ptx, teardown_barrier=TMEM_TEARDOWN_BARRIER_ID)
+    assert not check_cluster_arrivals(ptx)
+    assert op.checks().liveness == "unverified"
+    # data, reply, note_free and half of join's release arrive in this CTA; join's commit and the
+    # other half of its release may arrive in the peer.
+    assert len(re.findall(r"\bmbarrier\.arrive\.shared\.b64", ptx)) == 4
+    assert len(re.findall(r"\bmbarrier\.arrive\.shared::cluster\.b64", ptx)) == 2
+    assert op.note.scope.full_mask == 0b1  # note's commit reaches only the leader
+
+
+@pytest.mark.parametrize("cls", [Ring, Slots], ids=["ring", "slots"])
+@pytest.mark.parametrize("cluster", CLUSTERS, ids=lambda c: c.get_key())
+def test_clustered_one_way_runs(requires_blackwell, cls, cluster):
+    """Back-to-back launches with even, odd and zero trip counts, so both final phases occur."""
+    fn = _compile_replies(_ClusterReplies(cls, cluster))
+    trips = [0, 1, 2, 3, 64, 257] * 10
+    outs = torch.full((len(trips), 3 * cluster.size * 2), -1, device="cuda", dtype=torch.int32)
+    for out, n in zip(outs, trips):
+        fn(out, n)
+    got = outs.cpu().view(len(trips), 3, cluster.size, 2)
+    n = torch.tensor(trips)[:, None, None]
+    want = 32 * (n * (n + 1) // 2 + n * torch.arange(cluster.size))
+    assert (got[..., 0] == want).all()
+    assert (got[:, :, list(cluster.ctas("leader")), 1] == n).all()

@@ -48,7 +48,8 @@ Placement decides where roles run; channel scope decides which barriers their si
 | [Multicast](#multicast) reaches another CTA | Cross-CTA even with the same placement |
 
 With no multicast, all/all gives one local channel per CTA; leader/leader gives
-one per pair leader. Pair GEMM's two main channels cross CTAs:
+one per pair leader. Only local channels can be [one-way](channels.md#one-way-channels).
+Pair GEMM's two main channels cross CTAs:
 
 ```text
 ab:   both CTAs issue TMA -> leader's FULL barrier -> leader issues MMA

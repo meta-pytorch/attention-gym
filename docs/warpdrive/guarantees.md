@@ -215,7 +215,8 @@ What the layer supplies, checks and leaves to you:
 
     For a one-way channel the model never assumes a return edge. In straight-line traces
     it also checks conflicting accesses to the same named storage under that channel's
-    producer and consumer handles, even without a declared alias. This extra check skips
+    producer and consumer handles, even without a declared alias. In a cluster it still reports
+    a missing edge as a hazard, but an ordered pair stays `unverified`. This extra check skips
     external, rotating and exclusive channels and traces with dynamic handles or accesses.
     Commit-to-wait edges assume matching phases; an unverified liveness result leaves that
     assumption unchecked.
