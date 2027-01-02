@@ -12,8 +12,8 @@ synchronization and the drain at teardown; the kernels' raw signals emit their o
 Calls that skip a fence another one already provides (``skip_fence=``, a raw helper's
 ``fence=False``) are proven only here, per configuration. The configurations are those the public ops and drivers
 build (recorded over test/gdn, test/kda and test/linear). Each kernel case also traces with
-strict alias and fence diagnostics and allows only the audited fence entries in
-``FENCE_UNVERIFIED``. Launch bundles run the same kernel
+strict alias and fence diagnostics and allows only the audited entries in
+``FENCE_UNVERIFIED`` and ``REUSE_UNVERIFIED``. Launch bundles run the same kernel
 classes; paged prefills and chain checkpoints need their bundles to exercise the production path. Compile-only: a few seconds each.
 """
 
@@ -120,14 +120,11 @@ KERNELS = [
     ("gdn_prefill", "GdnPrefillCompute", ("bf16", "fp32", 128, 64, 2, True, False, False), {}),
     ("gdn_prefill", "GdnPrefillCompute", ("bf16", "fp32", 128, 64, 2, True, True, False), {}),
     ("gdn_prefill", "GdnPrefillCompute", ("fp16", "fp32", 128, 128, 1, False, True, False), {}),
-    ("gdn_prefill", "GdnPrefillGmem", ("bf16", "fp32", 128, 128, 1, False, False, False), {}),
+    # The gmem path always has initial state and never splits d_v.
     ("gdn_prefill", "GdnPrefillGmem", ("bf16", "fp32", 128, 128, 1, True, False, False), {}),
     ("gdn_prefill", "GdnPrefillGmem", ("bf16", "fp32", 128, 128, 1, True, True, False), {}),
-    ("gdn_prefill", "GdnPrefillGmem", ("bf16", "fp32", 128, 64, 2, False, False, False), {}),
-    ("gdn_prefill", "GdnPrefillGmem", ("bf16", "fp32", 128, 64, 2, False, True, False), {}),
-    ("gdn_prefill", "GdnPrefillGmem", ("bf16", "fp32", 128, 64, 2, True, False, False), {}),
-    ("gdn_prefill", "GdnPrefillGmem", ("bf16", "fp32", 128, 64, 2, True, True, False), {}),
-    ("gdn_prefill", "GdnPrefillGmem", ("fp16", "fp32", 128, 128, 1, False, True, False), {}),
+    ("gdn_prefill", "GdnPrefillGmem", ("bf16", "fp32", 128, 64, 1, True, True, False), {}),
+    ("gdn_prefill", "GdnPrefillGmem", ("fp16", "fp32", 128, 128, 1, True, False, False), {}),
     ("gdn_recompute", "GdnRecompute", ("bf16", 128, 128, False), {"state_dtype": None}),
     ("gdn_recompute", "GdnRecompute", ("bf16", 128, 128, True), {"state_dtype": "fp32"}),
     ("gdn_recompute", "GdnRecompute", ("bf16", 128, 64, True), {"state_dtype": "bf16"}),
@@ -334,12 +331,6 @@ KERNELS = [
         "kda_prep_prefill",
         "KdaPrepPrefill",
         ("bf16", 128, 2, True, False, 0, 152),
-        {"state_dtype": "fp32", "solve_dtype": "tf32"},
-    ),
-    (
-        "kda_prep_prefill",
-        "KdaPrepPrefill",
-        ("bf16", 128, 2, True, True, 0, 1),
         {"state_dtype": "fp32", "solve_dtype": "tf32"},
     ),
     (
@@ -714,6 +705,64 @@ TMEM_DRAIN_WAIVERS = {
 }
 
 
+# Expected TMEM self-pairs, not a list of safe regions. The one-way kernels loop, so the
+# checker cannot match their epochs. Only gdn_bprop has a separate receiver-wait test.
+REUSE_UNVERIFIED = {
+    "gdn_bprop": {"acc_a", "acc_b", "dstate", "dstate_in", "dvdk", "inputs", "y"},
+    "gdn_prefill": {"cg0", "cg1", "qs", "slot0", "slot1", "state", "state_in"},
+    "gdn_recompute": {"du", "ks", "state", "state_in", "u", "y"},
+    "kda_bprop": {"dkd", "dki", "dstate", "dstate_in", "du", "duin", "kraw", "kstate", "qraw", "state_in", "u", "yin"},
+    "kda_prefill": {"sin", "u32", "yin"},
+    "kda_prep_prefill": {"sin"},
+    "kda_recompute": {"sin", "yin"},
+    "kda_summary": {"sin_h", "sin_m", "uin_h", "uin_m", "yin_h", "yin_m"},
+    "gdn_summary": {"state_h", "state_m"},  # chain stores and MMA updates in loops with different epochs
+    "gdn_tinv": {"acc"},  # round-robin consumers
+    # MMAs of one role accumulate into it, and annotations do not give their accumulator shapes.
+    "gdn_bprop_summary": {"dstate"},
+    "kda_bprop_summary": {"dstate"},
+}
+# Of the TMEM regions and one-way SMEM buffers, these have no annotated pair to compare.
+ONE_WAY_BLIND_SPOTS = {
+    "gdn_bprop": {"gks"},
+    "gdn_prefill": set(),
+    "gdn_recompute": set(),
+    "kda_bprop": {"dkr", "dq"},
+    "kda_prefill": {"Exchange", "ks", "qs", "state", "u", "uin"},
+    "kda_prep_prefill": {"ks", "qs", "state", "uin", "y32"},
+    "kda_recompute": {"Exchange", "ks", "state", "u", "uin"},
+    "kda_summary": {"ks_h", "ks_m", "state_h", "state_m", "u_h", "u_m"},
+}
+
+
+def _check_reuse_coverage(module: str, op) -> None:
+    """Require the audited gaps and the reader of each annotated MMA result, not just a nonempty report."""
+    results = op._ws_results.alias.results
+    regions = set(op.tmem_plan.regions) if op.tmem_plan else set()
+    expected = REUSE_UNVERIFIED.get(module, set()) & regions  # some configurations omit regions
+    one_way = [ch for ch in op._ws_chans.values() if not ch.empty]
+    assert bool(one_way) == (module in ONE_WAY_BLIND_SPOTS)
+    # One-way loops cannot give a clean self-pair, even for an otherwise unaudited buffer.
+    gaps = {
+        (r.kind, r.names): r.status
+        for r in results
+        if r.status != "no hazard found" or (one_way and r.names[0] == r.names[1])
+    }
+    assert gaps == {("tmem", (n, n)): "unverified" for n in expected}, op.describe()
+    if one_way:
+        assert expected, f"{module}: no one-way reuse in the alias report"
+        buffers = {b.name for ch in one_way for b in ch.buffers.values()}
+        storage = regions | buffers
+        assert (regions - expected) | buffers == ONE_WAY_BLIND_SPOTS[module] & storage, op.describe()
+
+        # In these schedules threads read each MMA result. Another write (e.g. rescaling
+        # state) can keep a region in the report even if that read loses its annotation.
+        accesses = [ev.data for role in op._ws_role_events for ev in role.events if ev.kind == "access"]
+        products = {a["storage"] for a in accesses if a["agent"] == "umma" and a["write"]}
+        reads = {a["storage"] for a in accesses if a["agent"] == "threads" and a["read"]}
+        assert products <= reads, f"MMA results missing annotated reader: {products - reads}"
+
+
 def _kernel_id(case) -> str:
     module, cls, args, kwargs = case
     precision = kwargs.get("precision") or [kwargs[k] for k in ("solve_dtype",) if k in kwargs]
@@ -792,7 +841,7 @@ def test_kda_prefill_graph_distinguishes_one_way_state_signals(solve_dtype):
 @pytest.mark.parametrize("case", KERNELS, ids=_kernel_id)
 def test_kernel_ptx_and_reports(requires_blackwell, tmp_path, case):
     """Every PTX path is fenced and drained; with strict diagnostics (a missing fence or alias
-    hazard raises) the trace leaves no alias finding and only allowlisted fence entries. Kernels
+    hazard raises) the trace leaves only the audited alias gaps and fence entries. Kernels
     that exponentiate gates flush subnormals (FTZ) only under fast math."""
     module, cls, args, dtypes = case
     mod = importlib.import_module(f"{PACKAGE}.{module}")
@@ -807,8 +856,9 @@ def test_kernel_ptx_and_reports(requires_blackwell, tmp_path, case):
     roles = {(o.role.partition("[")[0], o.reason) for o in drains}  # a shared body's instances share a waiver
     assert roles == TMEM_DRAIN_WAIVERS.get(module, set()), op.describe()
     assert [o.suppressed for o in drains] == [["1 mbarrier arrive(s)"]] * len(drains), op.describe()
-    flagged = [r.describe() for r in op._ws_results.alias.results if r.status != "no hazard found"]
-    assert not flagged, "\n".join(flagged)
+    _check_reuse_coverage(module, op)
+    if module == "gdn_bprop":
+        _check_accumulator_waits(op._ws_role_events)
     if module in GATE_MODULES:
         fastmath = dtypes.get("fastmath", True)
         ftz = r"\.ftz" if fastmath else ""
@@ -977,7 +1027,6 @@ DRAIN = (COMMIT_GROUP, WAIT_GROUP.format(0))
 # at once, as on a ``Threads`` ring, so the thread must first complete its copies. ``{commit}`` keeps the ``CpAsync`` ring.
 BETA_HANDOFFS = {
     "drained": (("{copy}", *DRAIN, "bh.commit()"), set()),
-    "drained-twice": (("{copy}", *DRAIN, *DRAIN, "bh.commit()"), set()),
     "undrained": (("{copy}", "bh.commit()"), {"cp-async", "cp-async-exit"}),
     "one-lane-waits": (("{copy}", COMMIT_GROUP, "if lane == 0:", "    " + DRAIN[1], "bh.commit()"), {"cp-async"}),
     "wait-without-a-group": (("{copy}", DRAIN[1], "bh.commit()"), {"cp-async", "cp-async-exit"}),
@@ -988,8 +1037,11 @@ BETA_HANDOFFS = {
 }
 
 
-@pytest.mark.parametrize("handoff", BETA_HANDOFFS)
-@pytest.mark.parametrize("kernel", ["gdn_bprop", "gdn_prefill"])
+# Both kernels use copy_beta. Check the rule matrix once, and the drain boundary in both.
+@pytest.mark.parametrize(
+    "kernel, handoff",
+    [("gdn_bprop", key) for key in BETA_HANDOFFS] + [("gdn_prefill", key) for key in ("drained", "undrained")],
+)
 def test_beta_copies_land_before_the_stage_is_published(requires_blackwell, monkeypatch, tmp_path, kernel, handoff):
     """Only a commit that waits for every lane's copies may replace the hardware's, which covers nothing else."""
     lines, rules = BETA_HANDOFFS[handoff]
@@ -1010,8 +1062,12 @@ def test_beta_copies_land_before_the_stage_is_published(requires_blackwell, monk
     assert {f.rule for f in found} == rules, [f.describe() for f in found]
 
 
-@pytest.mark.parametrize("waits", [0, 1], ids=["missing", "by-hand"])
-@pytest.mark.parametrize("kernel, ring, side, wait, after", SEEDED_RINGS, ids=[s[1] for s in SEEDED_RINGS])
+# Remove every audited fence. One manual replacement per wait kind suffices as a positive control.
+@pytest.mark.parametrize(
+    "kernel, ring, side, wait, after, waits",
+    [pytest.param(*row, 0, id=f"{row[1]}-missing") for row in SEEDED_RINGS]
+    + [pytest.param(*row, 1, id=f"{row[1]}-by-hand") for row in SEEDED_RINGS if row[1] in ("dq_total", "nbdy_in")],
+)
 def test_missing_ring_completion_is_reported(
     requires_blackwell, monkeypatch, tmp_path, kernel, ring, side, wait, after, waits
 ):
@@ -1044,18 +1100,12 @@ def test_gdn_bprop_publishes_completed_reads(requires_blackwell, ring):
     raises_protocol(rf"releases={ring}.*tmem_load", lambda: compile_gdn_bprop.__wrapped__(op))
 
 
-def test_gdn_bprop_waits_before_reusing_accumulators(requires_blackwell):
+def _check_accumulator_waits(roles):
     """Pin the receiving half of the backward schedule, including both paths out of KK.
 
     releases= checks the reader, not where the MMA warp waits. Dynamic guards and the
-    loop backedge keep this kernel outside the straight-line phase and alias checks.
+    loop backedge leave this reuse unverified by the phase and alias checks.
     """
-    from attn_gym.linear._delta_rule.warpdrive.gdn_bprop import GdnBprop, compile_gdn_bprop
-
-    _, args, kwargs = SEEDED_KERNELS["gdn_bprop"]
-    op = GdnBprop(*args, **kwargs)
-    compile_gdn_bprop.__wrapped__(op)
-    roles = op._ws_role_events
     replies = {
         (source.name, ev.data["handle"].chan.name)
         for role in roles

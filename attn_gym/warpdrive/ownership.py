@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from attn_gym.warpdrive.channels import SIDES, RoundRobin, Sharing
-from attn_gym.warpdrive.protocol import ProtocolError
+from attn_gym.warpdrive.protocol import ProtocolError, RoleEvents
 
 OwnershipStatus = Literal["verified", "requires rendezvous", "unverified"]
 
@@ -29,18 +29,18 @@ class OwnershipReport:
     detail: str
 
 
-def check(kernel, epoch_seqs: dict) -> dict[str, OwnershipReport]:
-    """Each owned-epoch channel's report, by channel name. ``epoch_seqs`` maps
-    ``(channel, role instance)`` to that role's ``RoleTrace.epoch_sequence``."""
+def check(kernel, roles: list[RoleEvents]) -> dict[str, OwnershipReport]:
+    """Each owned-epoch channel's report, by channel name."""
+    by_name = {role.name: role for role in roles}
     persistent = any(st.schedule.persistent for st in kernel._ws_streams.values())
     reports = {}
     for name, ch in kernel._ws_chans.items():
         if ch.owned_epochs:
-            reports[name] = _epoch_ownership(name, ch, epoch_seqs, persistent)
+            reports[name] = _epoch_ownership(name, ch, by_name, persistent)
     return reports
 
 
-def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> OwnershipReport:
+def _epoch_ownership(name: str, ch, roles: dict[str, RoleEvents], persistent: bool) -> OwnershipReport:
     """``check``'s report for one channel."""
     if not any(isinstance(ch.sharing(side), RoundRobin) for side in SIDES):
         joined = [side for side in SIDES if ch.sharing(side) is Sharing.JOIN]
@@ -50,7 +50,7 @@ def _epoch_ownership(name: str, ch, epoch_seqs: dict, persistent: bool) -> Owner
         if len(ch.bound(joined[0])) != 1:
             return OwnershipReport("unverified", f"unverified (several joining {joined[0]}s)")
     walks = {side: [(ri.name, *ch.epoch_walk(side, ri)) for ri, _ in ch.bound(side)] for side in SIDES}
-    traced = {who: epoch_seqs[(name, who)] for side in SIDES for who, _, _ in walks[side]}
+    traced = {who: roles[who].epoch_sequence(name) for side in SIDES for who, _, _ in walks[side]}
     dynamic = [seq for seq in traced.values() if isinstance(seq, str)]
     if dynamic:
         return OwnershipReport("unverified", f"unverified ({dynamic[0]})")

@@ -159,11 +159,18 @@ What the layer supplies, checks and leaves to you:
     A one-way release runs its local fences but has no peer. `commit(releases=end)` checks
     this role's latest annotated read of that end, even with `alias_check="off"`. It requires
     completion against an async-proxy overwrite, including a proxy fence for generic SMEM.
-    For TMEM it also requires an overlapping annotated producer write. It matches the exact
-    producer ordinal in straight-line non-rotating code without raw resets. Otherwise it checks
-    the footprint only, not which dynamic publication supplied the value. The
-    assertion cannot match across loop boundaries, raw end state or skips. It adds no edge,
-    does not infer unannotated loads, and does not establish matching guards or that a writer
+    For TMEM it matches reads to annotated producer writes by overlapping lanes and columns,
+    even through an alias. An annotated read through a saved pointer invalidates the claim
+    between close and publication, as does a raw use of the same name. After publication
+    the check scans forward in trace order, not across the loop backedge. It rejects an
+    annotated read outside every handle unless it is in the opposite arm
+    of the same conditional or a possible handoff runs on the path to the read. Taking a span
+    is not a wait; `begin(i)` waits only on trip zero. Reads under another handle or after a possible
+    handoff (including a preview, two-way acquire or tail) need the [alias check](#aliases).
+    The claim matches the exact producer ordinal in straight-line
+    non-rotating code without raw resets. Otherwise it checks the footprint only, not which
+    dynamic publication supplied the value. The assertion cannot match across loop boundaries, raw end state or skips. It adds no
+    edge, does not infer unannotated loads, and does not establish matching guards or that a writer
     waits before reusing the bytes.
 
     The fence check compares
@@ -205,31 +212,58 @@ What the layer supplies, checks and leaves to you:
     handoffs; the layer never supplies peer addressing or sets the scope of raw signals.
 
 8. <a id="aliases"></a>**Aliases.** The alias diagnostic examines annotated conflicting pairs
-    of declared SMEM overlaps and TMEM aliases, not arbitrary kernel accesses. A buffer bound
-    by several channels is an overlap of itself (`X ~ X`), examined across those channels; two
-    of its accesses that no channel path orders are `unverified`, never a hazard, since what
+    of declared SMEM overlaps and TMEM aliases, and of storage reused under one name (below), not
+    arbitrary kernel accesses. An SMEM buffer bound by several channels is an overlap of itself
+    (`X ~ X`). For that buffer, two accesses through different channels with no ordering path are
+    `unverified`, never a hazard, since what
     the model does not order (barriers, branches, sub-stage footprints) may separate them. A
     `potential hazard` has a missing modeled ordering edge; `unverified` lacks enough
     information; `no hazard found` is not proof of safe aliasing. `alias_check="warn"` reports
     findings, `"strict"` raises on hazards, and `"off"` skips analysis.
 
-    For a one-way channel the model never assumes a return edge. In straight-line traces
-    it also checks conflicting accesses to the same named storage under that channel's
-    producer and consumer handles, even without a declared alias. In a cluster it still reports
-    a missing edge as a hazard, but an ordered pair stays `unverified`. This extra check skips
-    external, rotating and exclusive channels and traces with dynamic handles or accesses.
-    Commit-to-wait edges assume matching phases; an unverified liveness result leaves that
-    assumption unchecked.
+    A TMEM region reached through different channels, by several consumers or producers of one
+    channel, or outside every handle is examined under its own name (`X ~ X`), as if the second
+    use had a declared alias. Two pairs are not: opposite ends, or one role's successive handles, of
+    one two-way one-stage `Ring` or `Slots` slot, whose signals order them once their fences run,
+    and accesses that one thread's issue order keeps apart. A CpAsync refill cannot relay one
+    consumer's release to the next. The single-handoff exclusion assumes the required fences:
+    the separate fence check covers explicit overrides, not omitted TMEM fences. The diagnostic
+    compares distinct annotations, not a store with itself across warps or trips.
+    Annotate an accumulating MMA with
+    `read=True, write=True` together: a separate read counts as an operand read, which needs the
+    earlier write to complete. Two MMAs that write one region with no completion between them are
+    `unverified`: they are pipelined only with one accumulator shape, which annotations do not give.
+
+    A barrier over a role orders a TMEM load or store before another warp's conflicting access
+    only if the trace also shows completion before that barrier. A manual wait is invisible,
+    so a barrier alone leaves the pair `unverified`. A barrier cannot complete an MMA.
+
+    For a one-way channel the model never assumes a return edge, so conflicting accesses under
+    its producer and consumer handles, SMEM or TMEM, are examined too. Commit-to-wait edges assume
+    matching phases; an unverified liveness result leaves that assumption unchecked.
+    In clusters a missing edge for a straight-line one-way refill still reports a hazard, but
+    an ordered pair stays `unverified` because the path may cross CTAs.
+
+    Under one name, a missing path is a `potential hazard` only in a straight-line trace. With a
+    handoff or access in a runtime loop or branch it is `unverified`, and if the kernel also has
+    a one-way channel every such reuse is `unverified` without being compared, ordered or not.
+    So are pairs under a rotating or exclusive one-way channel, and a missing path between
+    channels when either access holds an external one or either role joins a barrier shared with
+    other roles or runs a `tail()` before its access. Storage that no annotated pair reaches is
+    not reported at all.
 
     The model covers single-CTA handoffs and cross-channel paths, unrolling dynamic loops twice
     and persistent work for two items. Ring reuse orders only its own statically disjoint stage
     spans (a one-stage ring has no other stage). Ring-stage SMEM across channels, round-robin
     matching, cross-channel paths through exclusive rings and unequal traced counts can remain
-    unverified. Channel edges pair the k-th commit with the k-th wait, and each two-way release with the
-    acquire a ring's stage count (or a slot's one) later, in trace order. For straight-line
-    one-way channels the commit ordinal is the stage's acquisition order and the first
-    preview of that stage already counts as its wait. A branch or loop that
-    holds an earlier exchange of a role but not a later one may shift the later one's epoch (a
+    unverified. Epochs follow the order in which each role takes stages. A preview can wait
+    before a take, a span can wait after it, and stages can close out of order. Commit k orders
+    wait k, and two-way release k orders the acquire a ring depth (one for a fixed slot) later.
+    In straight-line code the first preview counts as the wait. A TMA commit signals nothing:
+    the copy passes on waits up to and including its acquire, never those after its commit.
+    A wait in between is `unverified` because the trace does not show when the copy issues.
+
+    A branch or loop holding an earlier exchange but not a later one may shift the later epoch (a
     skipped optional acquire leaves a later one the initial credit), and so may an exchange's
     own branch when a loop repeats it. Such an edge is unverified unless both roles reach the
     channel through the same region shapes and every shifting region is a loop. Matching loops

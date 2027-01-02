@@ -48,8 +48,8 @@ cluster scope and multicast TMA loads; pin MMA to ``@role(..., cta="leader")``. 
 ``begin_roles(layouts=...)`` and channels bind buffers with ``buffer=``. ``h.data`` selects
 the handle's stage. ``end.views(A=StageView(tAsA, axis=1))`` registers partitions for
 ``h.view("A")`` at ``h.index``. The alias diagnostic checks annotated accesses
-(``tmem.access``/``h.view(..., read=...)``) to declared overlaps. ``alias_check`` can find
-potential hazards, not prove safety.
+(``tmem.access``/``h.view(..., read=...)``) to declared overlaps and same-name reuse.
+``alias_check`` can find potential hazards, not prove safety.
 
 Hide only decisions with one correct, checkable answer; leave algorithmic choices explicit.
 The layer owns counts per slot/CTA, phases, stages, armed TMA bytes, barrier storage/init/

@@ -18,6 +18,7 @@ import cutlass
 from cutlass import Int32, cute
 from kernel_ptx import compile_ptx
 from probe_kernels import probe_kernel
+from protocol_probe import probe_args, trace_probe
 
 from attn_gym.testing.warpdrive import raises_protocol
 from attn_gym.warpdrive import (
@@ -47,18 +48,9 @@ from attn_gym.warpdrive.ptx_check import check_cluster_arrivals, check_tcgen05_s
 ARCH = "sm_100a"
 
 
-def _fake_out():
-    return make_fake_compact_tensor(Int32, (1,), assumed_align=4)
-
-
-def _trace(op: WarpSpecialized) -> None:
-    """Run the CuTeDSL frontend and warpdrive protocol checks offline without a GPU."""
-    cute.compile[cute.GPUArch(ARCH)].to_precompiled_mlir(op, _fake_out(), Int32(1), cute.runtime.make_fake_stream())
-
-
 @jit_cache
 def _compile_op(op: WarpSpecialized):
-    return compile_tvm_ffi(op, _fake_out(), Int32(1), name=f"wd_one_way_{type(op).__name__.lower()}", gpu_arch=ARCH)
+    return compile_tvm_ffi(op, *probe_args(), name=f"wd_one_way_{type(op).__name__.lower()}", gpu_arch=ARCH)
 
 
 def _ptx_counts(directory, op: WarpSpecialized) -> dict[str, int]:
@@ -355,13 +347,13 @@ class _Operation(_OneWayBase):
     ],
 )
 def test_one_way_misuse_rejected(kind, mode, match):
-    raises_protocol(match, lambda: _trace(_Operation(kind, mode)))
+    raises_protocol(match, lambda: trace_probe(_Operation(kind, mode)))
 
 
 @pytest.mark.parametrize("kind", ["ring", "slots"])
 @pytest.mark.parametrize("mode", ["commit_signal_false", "retire", "try_wait", "peek", "consume_unread"])
 def test_one_way_valid_operations_trace(kind, mode):
-    _trace(_Operation(kind, mode))
+    trace_probe(_Operation(kind, mode))
 
 
 class _PerSlotOneWay(_OneWayBase):

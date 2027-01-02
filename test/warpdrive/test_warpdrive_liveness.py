@@ -6,10 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 from attn_gym.warpdrive import liveness
-from attn_gym.warpdrive.alias import RoleEvents
 from attn_gym.warpdrive.channels import Sharing, Threads, Tma, Umma
 from attn_gym.warpdrive.liveness import Channel, Op, analyze, check
-from attn_gym.warpdrive.protocol import Event
+from attn_gym.warpdrive.protocol import Event, RoleEvents
 
 
 def channel(producers=("p",), consumers=("q",), **kwargs):

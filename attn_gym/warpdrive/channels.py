@@ -936,11 +936,10 @@ class Handle(_Stage):
         if opened:
             self._open()
 
-    def _open(self, once: str | None = None):
-        """Register the handle as open. ``once`` ("first"/"last") marks a span's event that
-        runs in one iteration of its loop only, here and in ``_close``."""
+    def _open(self, span_trips: int | None = None):
+        """Record a span's trip count because its wait runs on the first trip only."""
         self._end._trace.opened(self.rec)
-        self._end._trace.event("open", handle=self.rec, once=once)
+        self._end._trace.event("open", handle=self.rec, once="first" if span_trips else None, span_trips=span_trips)
 
     # The preprocessor carries every name a loop or branch reassigns, so reusing a handle name
     # across a dynamic region boundary (``with kv.produce() as h`` before and inside a loop)
@@ -1190,10 +1189,10 @@ class Span(Handle):
         progress = self._progress
         if progress.begin_site is not None:
             raise ProtocolError(f"{self._where('begin()')} after begin() at {progress.begin_site}; a span waits once")
-        self._trips(i, "begin")
+        trips = self._trips(i, "begin")
         progress.begin_site, progress.loop = user_site(), current_block()
         self._end._check_hold(self.rec.slot, "span begin", self.rec.order)
-        self._open(once="first")
+        self._open(span_trips=trips)
         end, op = self._end, "acquire" if self._is_producer else "wait"
 
         def wait():

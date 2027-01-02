@@ -110,7 +110,7 @@ Read one channel at a time:
   `work.scheduler`, `work.relay`, `work_ring`, `work_cluster`, `work_clc`.
 - **Storage:** SMEM buffers hold data; barriers track readiness. `SmemPlan` adds sizes,
   stage modes, overlaps and channel bindings after layouts are traced, plus the
-  [alias diagnostic](storage.md#check-declared-aliases) for declared overlaps.
+  [alias diagnostic](storage.md#check-declared-aliases) for declared overlaps and same-name reuse.
 
 `describe()` returns a string, not a runtime history. Its [liveness report](guarantees.md#liveness)
 names the counts and assumptions checked. For a timeout, locate the stuck wait's CTA, role
@@ -124,14 +124,14 @@ Use `op.checks()` for structured verdicts from the same reports:
 checks = op.checks()
 checks.channels["ab"].tma  # "verified"
 checks.channels["acc"].tma  # None: no TMA check
-checks.aliases  # {("P", "S"): "no hazard found", ...}; ("X", "X") for a buffer several channels bind
+checks.aliases  # {("P", "S"): "no hazard found", ...}; ("X", "X") for storage reused under one name
 ```
 
 | Field | Values | `describe()` line |
 |---|---|---|
 | `channels[name].tma` | `"verified"`, `"unverified"`, `"opted out"`, `"no copies"`, `"not checked yet"`; `None` without a [TMA check](#tma-checks) | `tma` |
 | `channels[name].epochs` | `"verified"`, `"requires rendezvous"`, `"unverified"`, `"not checked yet"`; `None` without round-robin or exclusive sharing | `epochs` |
-| `aliases[(name, overlapped)]`, `(X, X)` for a buffer several channels bind | `"no hazard found"`, `"unverified"`, `"potential hazard"`; empty before a compile or with `alias_check="off"` | `name ~ overlapped` (`X ~ X`) in the alias diagnostic |
+| `aliases[(name, overlapped)]`, `(X, X)` for [storage reused under one name](guarantees.md#aliases) | `"no hazard found"`, `"unverified"`, `"potential hazard"`; empty before a compile or with `alias_check="off"` | `name ~ overlapped` (`X ~ X`) in the alias diagnostic |
 | `fences[(channel, "commit_fence" or "release_fence")]` | `"covered"`, `"unverified"`, `"missing fence"` per explicit fence; empty before a compile or with `alias_check="off"` | the [fence check](channels.md#checking-explicit-fences) |
 | `liveness` | `"verified"`, `"no deadlock found"`, `"unverified"`, `"possible deadlock"`, `"possible phase lap"`, `"error"`; `None` before compilation or with `liveness_check="off"` | `liveness` |
 | `unbound_buffers` | names of buffers role bodies take through `self.buffer()` without binding all their channels ([unbound buffer](guarantees.md#unbound-buffers), an inspection finding); empty before a compile or with `alias_check="off"` | `unbound buffer` in the alias diagnostic |

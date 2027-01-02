@@ -7,6 +7,7 @@ import os
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 from types import FrameType
 
 import cutlass
@@ -388,6 +389,45 @@ class Event:
     open: tuple
     opted_out: bool = False
 
+    @property
+    def end(self) -> tuple[str, int | None, bool]:
+        """Channel, literal slot (None for a ring), producer for a managed stage operation."""
+        d = self.data
+        if self.kind != "op":
+            h = d["handle"]
+            return h.chan.name, h.slot, h.producer
+        producer = d["op"] in ("acquire", "commit", "tail", "rendezvous", "tma pointer", "retire")
+        return d["chan"], d["slot"] if isinstance(d["slot"], int) else None, producer
+
+    def shared_barrier(self, role: RoleEvents) -> bool:
+        return self.kind == "barrier" and self.data["threads"] != 32 * len(role.warps)
+
+    def waits_for_peer(self, role: RoleEvents) -> bool:
+        """A possible handoff, not proof of ordering. A span waits at open, not at take."""
+        if self.kind == "open":
+            h = self.data["handle"]
+            return not h.producer or h.chan.empty
+        return self.shared_barrier(role) or (
+            self.kind == "op" and self.data["op"] in ("peek", "tail", "rendezvous", "turn")
+        )
+
+    @property
+    def stage_key(self) -> tuple:
+        """A take's identity in the trace, not its runtime epoch or its completion time."""
+        return (*self.end, self.data["order"] if self.kind == "op" else self.data["handle"].order)
+
+
+@dataclass(frozen=True, order=True)
+class Stage:
+    """Event positions in take order. A span opens late; a preview can wait early.
+    Close ends the handle but need not signal (e.g. a TMA copy or a retirement).
+    """
+
+    take: int
+    open: int
+    wait: int
+    close: int
+
 
 def _region_kind(block) -> str:
     try:
@@ -397,6 +437,114 @@ def _region_kind(block) -> str:
     if name in ("scf.for", "scf.while"):
         return "loop"
     return "if" if name == "scf.if" else "other"
+
+
+@dataclass
+class RoleEvents:
+    """One role instance's trace events without MLIR objects."""
+
+    name: str
+    warps: tuple[int, ...]
+    raw: bool
+    events: list[Event]
+    item_key: int | None
+    opposite_arms: dict[int, int] = field(default_factory=dict)
+
+    @cached_property
+    def ops(self) -> list[Event]:
+        return [e for e in self.events if e.kind == "op"]
+
+    @cached_property
+    def stages(self) -> dict[object, Stage]:
+        """Bind each handle once, before any check chooses how to unroll loops."""
+        previews, takes, opened, stages = {}, {}, {}, {}
+        for i, ev in enumerate(self.events):
+            if ev.kind == "op":
+                if ev.data["op"] == "peek" and not ev.where:
+                    previews.setdefault(ev.end, i)
+                elif ev.data["op"] in ("acquire", "wait"):
+                    takes[ev.stage_key] = i, previews.pop(ev.end, None)
+            elif ev.kind == "open":
+                h = ev.data["handle"]
+                if not h.chan.internal:
+                    take, preview = takes[ev.stage_key]
+                    opened[h] = take, i, preview if preview is not None and not ev.where else i
+            elif ev.kind == "close":
+                h = ev.data["handle"]
+                if not h.chan.internal:
+                    stages[h] = Stage(*opened.pop(h), i)
+        return stages
+
+    def close_after(self, handle, index: int) -> int | None:
+        stage = self.stages.get(handle)
+        return stage.close if stage and stage.close > index else None
+
+    def mutually_exclusive(self, a: Event, b: Event) -> bool:
+        """Different blocks need not be different arms of the same conditional."""
+        return any(self.opposite_arms.get(x) == y for (x, _), (y, _) in zip(a.where, b.where))
+
+    @cached_property
+    def raw_state_channels(self) -> set[str]:
+        # A raw access later in the trace may already have run on a previous loop trip.
+        return {e.data["chan"] for e in self.ops if e.data["op"] == "state"}
+
+    def epoch_walk(self, chan, producer: bool) -> tuple[int, int]:
+        side = "producer" if producer else "consumer"
+        ri = next(ri for ri, _ in chan.bound(side) if ri.name == self.name)
+        return chan.epoch_walk(side, ri)
+
+    @classmethod
+    def from_trace(cls, trace, ri) -> RoleEvents:
+        item = trace.block_key(trace.item_block) if trace.item_block is not None else None
+        return cls(ri.name, tuple(ri.warps), ri.raw, list(trace.events), item, trace.opposite_arms)
+
+    def uses_per_item(self) -> dict:
+        """``{channel: n}``: acquires/waits per work item, 0 when inside an inner loop."""
+        uses: dict = {}
+        item = self.item_key
+        if item is None:
+            return uses
+        for ev in self.ops:
+            chan, keys = ev.data["chan"], [key for key, _ in ev.where]
+            if ev.data["op"] not in ("acquire", "wait") or item not in keys:
+                continue
+            depth = len(keys) - 1 - keys.index(item)
+            if depth == 0 and uses.get(chan) != 0:
+                uses[chan] = uses.get(chan, 0) + 1
+            elif depth:  # nested inside the item loop: a dynamic count per item
+                uses[chan] = 0
+        return uses
+
+    def epoch_sequence(self, chan: str) -> tuple[bool | None, list[tuple[str, int]]] | str:
+        """Return ``(per_item, [(op, n)])`` for a channel, or why it is not static.
+
+        Acquires, retires, waits and skips must run directly in the role body or work-item
+        loop, not both. No other dynamic region or raw ``end.state`` access is allowed.
+        ``n`` is a skip's epoch count, a retire's acquire order, or 1. ``per_item`` is True
+        inside the work loop, False outside, and None when there are no ops.
+        """
+        if self.raw:
+            return "raw role: its waits are not visible"
+        seq, regions = [], set()
+        item = self.item_key
+        for ev in self.ops:
+            d = ev.data
+            op, count, order = d["op"], d["count"], d["order"]
+            if d["chan"] != chan or op not in ("acquire", "retire", "wait", "skip", "state"):
+                continue
+            if op == "state":
+                return f"{self.name} reads or assigns end.state"
+            inner = ev.where  # the enclosing regions below the role body
+            in_item = item is not None and len(inner) == 1 and inner[0][0] == item
+            if inner and not in_item:
+                return f"{self.name}'s {op} runs inside a dynamic loop or branch"
+            if count is None:
+                return f"{self.name}'s skip count is dynamic"
+            regions.add(bool(inner))
+            seq.append((op, order if op == "retire" else count))
+        if len(regions) > 1:
+            return f"{self.name} uses it both inside and outside the work-item loop"
+        return (regions.pop() if regions else None), seq
 
 
 class ProtocolLog:
@@ -481,6 +629,8 @@ class RoleTrace:
         # signals take the tcgen05 thread-sync fences (thread_sync.before_sync/after_sync).
         self.tcgen05 = False
         self.teardown_skip = None  # TmemView.skip_teardown_drain's FenceSkip
+        # Distinguish the two regions of one scf.if from consecutive independent ifs.
+        self.opposite_arms: dict[int, int] = {}
         self._blocks: list = []  # (block, key, kind) of every region an event was recorded in
         self.root = current_block()
 
@@ -491,6 +641,12 @@ class RoleTrace:
             entry = next((e for e in self._blocks if e[0] == block), None)
             if entry is None:
                 entry = (block, len(self._blocks), _region_kind(block))
+                if entry[2] == "if":
+                    for other, key, kind in self._blocks:
+                        if kind == "if" and other.owner.operation == block.owner.operation:
+                            self.opposite_arms[key] = entry[1]
+                            self.opposite_arms[entry[1]] = key
+                            break
                 self._blocks.append(entry)
             out.append(entry[1:])
         return tuple(out)
@@ -543,55 +699,6 @@ class RoleTrace:
 
     def channel_ops(self) -> list[Event]:
         return [ev for ev in self.events if ev.kind == "op"]
-
-    def _item_key(self) -> int | None:
-        return None if self.item_block is None else self.block_key(self.item_block)
-
-    def uses_per_item(self) -> dict:
-        """``{channel: n}``: acquires/waits per work item, 0 when inside an inner loop."""
-        uses: dict = {}
-        item = self._item_key()
-        if item is None:
-            return uses
-        for ev in self.channel_ops():
-            chan, keys = ev.data["chan"], [key for key, _ in ev.where]
-            if ev.data["op"] not in ("acquire", "wait") or item not in keys:
-                continue
-            depth = len(keys) - 1 - keys.index(item)
-            if depth == 0 and uses.get(chan) != 0:
-                uses[chan] = uses.get(chan, 0) + 1
-            elif depth:  # nested inside the item loop: a dynamic count per item
-                uses[chan] = 0
-        return uses
-
-    def epoch_sequence(self, chan: str) -> tuple[bool | None, list[tuple[str, int]]] | str:
-        """Return ``(per_item, [(op, n)])`` for a channel, or why it is not static.
-
-        Acquires, retires, waits and skips must run directly in the role body or work-item
-        loop, not both. No other dynamic region or raw ``end.state`` access is allowed.
-        ``n`` is a skip's epoch count, a retire's acquire order, or 1. ``per_item`` is True
-        inside the work loop, False outside, and None when there are no ops.
-        """
-        seq, regions = [], set()
-        item = self._item_key()
-        for ev in self.channel_ops():
-            d = ev.data
-            op, count, order = d["op"], d["count"], d["order"]
-            if d["chan"] != chan or op not in ("acquire", "retire", "wait", "skip", "state"):
-                continue
-            if op == "state":
-                return f"{self.role_name} reads or assigns end.state"
-            inner = ev.where  # the enclosing regions below the role body
-            in_item = item is not None and len(inner) == 1 and inner[0][0] == item
-            if inner and not in_item:
-                return f"{self.role_name}'s {op} runs inside a dynamic loop or branch"
-            if count is None:
-                return f"{self.role_name}'s skip count is dynamic"
-            regions.add(bool(inner))
-            seq.append((op, order if op == "retire" else count))
-        if len(regions) > 1:
-            return f"{self.role_name} uses it both inside and outside the work-item loop"
-        return (regions.pop() if regions else None), seq
 
     @property
     def open(self) -> list:

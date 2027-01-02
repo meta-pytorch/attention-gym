@@ -3,8 +3,9 @@
 The diagnostic models single-CTA kernels and accesses annotated with ``tmem.view/access``
 or ``handle.view/access``. Footprints cover regions or buffer stages, optionally narrowed
 by TMEM lanes and columns per warp. A conflict needs overlapping footprints, a write and
-two declared names, one buffer reached through different channels, or a straight-line
-one-way stage and its own refill.
+two declared names, or one name that no two-way handoff covers: a buffer or TMEM region
+reached through different channels (or, for TMEM, outside every handle), or a one-way stage
+and its own refill.
 
 Same-channel/slot handles order whole-region handoffs only when accesses complete before
 the closing signal. Other pairs use a happens-before graph: channel edges match epochs,
@@ -15,6 +16,7 @@ Reports distinguish:
 
 * ``potential hazard``: a conflicting pair with an established missing edge;
 * ``unverified``: an invisible access or edge, a cluster, or unknown epoch correspondence.
+  One name reused under one-way channels inside runtime loops or branches is always here.
   Prologues, peeled iterations, raw state, exclusive-ring skips, round-robin instances and
   branches (or unmatched loops) before an exchange can make traced epochs incomparable
   (``_Shift``);
@@ -29,7 +31,7 @@ ordering wrappers emit only the wrapped instruction. See ``docs/warpdrive/storag
 from __future__ import annotations
 
 import warnings
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import cache, cached_property
@@ -39,7 +41,7 @@ from typing import TYPE_CHECKING
 from cutlass import cute
 
 from attn_gym.warpdrive import fences
-from attn_gym.warpdrive.protocol import PTX, Event, ProtocolError, current_trace, fence_skip
+from attn_gym.warpdrive.protocol import PTX, Event, ProtocolError, RoleEvents, Stage, current_trace, fence_skip
 from attn_gym.warpdrive.thread_sync import after_sync, before_sync
 from attn_gym.warpdrive.tmem import footprint_span
 
@@ -118,8 +120,8 @@ RULES = {
     "barrier": Rule(
         "Warps of one role are ordered within a handle only by a barrier over the whole role "
         "between the two accesses (record it with named_barrier). Different warps are never "
-        "pipelined; PTX also requires tcgen05.wait::ld/st before that sync, which the "
-        "diagnostic assumes rather than checks, and tcgen05.fence::before/after_thread_sync "
+        "pipelined; PTX also requires tcgen05.wait::ld/st before that sync (manual waits are "
+        "invisible), and tcgen05.fence::before/after_thread_sync "
         "around it, which the recorded barriers of a tcgen05 role emit.",
         f"PTX ISA 9.5 9.7.18.6.2 and 9.7.18.6.3 ({PTX}#tcgen05-memory-consistency-model-inter-thread-sync)",
     ),
@@ -136,6 +138,8 @@ THREAD_SIGNALS = ("Threads", "Warps")
 HAZARD = "potential hazard"
 RAW_ONLY = "only a raw signal (signal=False) would order them, and it is not visible"
 UNVERIFIED = "unverified"
+LATE_COPY = "the trace does not show whether a TMA copy was issued after a wait that follows its acquire"
+OUTSIDE_PATHS = "ordering outside channel paths is not modeled"
 # Unknown epoch correspondence is a modeling gap, not a hazard finding (_order).
 EPOCHS = "epochs"
 
@@ -186,32 +190,6 @@ def named_barrier(barrier_id: int, number_of_threads: int, *, skip_fence=None, r
 
 
 # Per-role trace data
-
-
-@dataclass
-class RoleEvents:
-    """One role instance's trace events without MLIR objects."""
-
-    name: str
-    warps: tuple[int, ...]
-    raw: bool
-    events: list
-    item_key: int | None
-
-    @cached_property
-    def raw_state_channels(self) -> set[str]:
-        # A raw access later in the trace may already have run on a previous loop trip.
-        return {e.data["chan"] for e in self.events if e.kind == "op" and e.data["op"] == "state"}
-
-    def epoch_walk(self, chan, producer: bool) -> tuple[int, int]:
-        side = "producer" if producer else "consumer"
-        ri = next(ri for ri, _ in chan.bound(side) if ri.name == self.name)
-        return chan.epoch_walk(side, ri)
-
-    @classmethod
-    def from_trace(cls, trace, ri) -> RoleEvents:
-        item = trace.block_key(trace.item_block) if trace.item_block is not None else None
-        return cls(ri.name, tuple(ri.warps), ri.raw, list(trace.events), item)
 
 
 @dataclass
@@ -272,6 +250,28 @@ class AccessView:
     @cached_property
     def declared_pairs(self) -> list[tuple[str, tuple[str, str]]]:
         return declared_pairs(self.kernel)
+
+    @cached_property
+    def dynamic(self) -> bool:
+        """Whether a channel operation or an annotated access sits in a runtime loop or branch."""
+        return any(ev.where for r in self.roles for ev in r.events if ev.kind in ("open", "close", "op", "access"))
+
+    @cached_property
+    def dynamic_one_way(self) -> bool:
+        return self.dynamic and any(not ch.empty for ch in self.kernel._ws_chans.values())
+
+    @cached_property
+    def raw_epochs(self) -> dict[str, str]:
+        """Why each channel whose ``end.state`` some role touches has unknown epochs."""
+        out: dict[str, str] = {}
+        for role in self.roles:
+            # Any participant can redirect a counted arrival, even for two untouched ends.
+            # Named Slots ignore their phase bits and still use the caller's literal slot.
+            for name in role.raw_state_channels:
+                chan = self.kernel._ws_chans[name]
+                if not (chan.named and chan.fixed):
+                    out.setdefault(name, f"{name}: {role.name} reads or assigns end.state")
+        return out
 
     @cached_property
     def _accesses(self) -> list[Access]:
@@ -688,7 +688,7 @@ def _release_reads(view: AccessView, role: RoleEvents, pos: int, publish: int, w
     """A claim must describe real, completed reads of the cited stage, not a region-wide grant."""
     events = role.events
     rec = events[pos].data["handle"]
-    close = _close_after(role, pos, rec)
+    close = role.close_after(rec, pos)
     if close is None or close >= publish:
         raise ProtocolError(f"{where}: close the read at {rec.site} before publishing it")
     reads = [a for a in view.for_fence_side(rec.chan, False) if a.role is role and rec in a.owning_handles and a.read]
@@ -700,28 +700,22 @@ def _release_reads(view: AccessView, role: RoleEvents, pos: int, publish: int, w
         and not any(e.where and e.kind == "open" and e.data["handle"].chan is rec.chan for e in r.events)
         for r in view.roles
     )
-    writes = [
+    # SMEM views identify their stage. For TMEM, match the physical columns, including aliases,
+    # both for the claimed read and for a saved pointer that outlives the handle.
+    fill = [
         a
         for a in view.for_fence_side(rec.chan, True)
-        if a.write
+        if a.storage[0] == "tmem"
+        and a.write
         and (not exact or any(h.chan is rec.chan and h.producer and h.order == rec.order for h in a.owning_handles))
     ]
+
+    def reads_fill(access: Access) -> bool:
+        return access.storage[0] == "tmem" and any(_conflicts(w, access) for w in fill)
+
     for read in reads:
-        if read.handle is None and not any(w.storage == read.storage and _conflicts(w, read) for w in writes):
+        if read.handle is None and not reads_fill(read):
             raise ProtocolError(f"{where}: no matching producer write for {read.describe()}")
-        # A saved TMEM pointer is usable outside the handle. Don't let a fence on the
-        # closed handle stand in for a later read, or assume a raw view is read-free.
-        for j in range(pos + 1, publish):
-            event = events[j]
-            if event.kind == "open" and event.data["handle"].chan is rec.chan:
-                # The next candidate is checked separately (possibly the other branch arm).
-                break
-            if event.data.get("storage") != read.storage:
-                continue
-            if event.kind == "raw" or (
-                event.kind == "access" and event.data["read"] and (j > close or event.opted_out)
-            ):
-                raise ProtocolError(f"{where}: raw or later access to {read.storage[1]} at {event.site}")
         # Require completion even against an async-proxy overwrite.
         writer = replace(read, agent="umma", read=False, write=True)
         # A span close runs on the last trip only. It cannot drain an earlier publication.
@@ -732,6 +726,44 @@ def _release_reads(view: AccessView, role: RoleEvents, pos: int, publish: int, w
         ]
         if found := _completion(read, seq, 0, len(seq) - 1, writer):
             raise ProtocolError(f"{where}: {found.text}")
+
+    # Before the publication, a raw use or a read after close invalidates the claim. Another
+    # candidate wait (possibly the other arm) is checked separately.
+    names = {read.storage for read in reads}
+    for j in range(pos + 1, publish):
+        event = events[j]
+        if event.kind == "open" and event.data["handle"].chan is rec.chan:
+            break
+        if event.kind == "raw" and event.data["storage"] in names:
+            raise ProtocolError(f"{where}: raw or later access to {event.data['storage'][1]} at {event.site}")
+        if event.kind == "access" and event.data["read"] and (j > close or event.opted_out):
+            late = Access.from_event(view.kernel, role, j)
+            if late.storage in names or reads_fill(late):
+                raise ProtocolError(f"{where}: raw or later access to {late.storage[1]} at {late.site}")
+
+    # The producer may already overwrite the columns. A later synchronization can hand
+    # them back only on paths where it runs. Whether it actually does is an alias question.
+    published = events[publish]
+    waits = []
+    for j in range(publish + 1, len(events)):
+        event = events[j]
+        if event.waits_for_peer(role):
+            if event.data.get("once") == "first":
+                # A span waits exactly once. A publication inside its loop can repeat after
+                # the wait, but one outside it precedes the whole nonempty counted loop.
+                if event.data["span_trips"] > 1 and published.where[: len(event.where)] == event.where:
+                    continue
+                event = replace(event, where=event.where[:-1])
+            if published.where[: len(event.where)] == event.where:
+                return
+            waits.append(event)
+        if event.kind != "access" or not event.data["read"] or event.open:
+            continue
+        if role.mutually_exclusive(published, event) or any(_on_path(w, published, event) for w in waits):
+            continue
+        late = Access.from_event(view.kernel, role, j)
+        if reads_fill(late):
+            raise ProtocolError(f"{where}: later access to {late.storage[1]} at {event.site}, outside every handle")
 
 
 def check_releases(view: AccessView) -> None:
@@ -771,13 +803,21 @@ def check_releases(view: AccessView) -> None:
 def _pipelined(first: Access, second: Access) -> bool:
     if first.agent == second.agent == "threads":
         return True  # SMEM program order; TMEM st -> ld, st -> st, ld -> st
-    # Conflicts are between distinct declared names, never the same accumulator.
-    return (
-        first.storage[0] == "tmem"
-        and first.agent == second.agent == "umma"
-        and first.read
-        and not first.write  # A-operand read -> D write
-    )
+    # A-operand read -> D write. Annotations do not establish equal accumulator shapes for D -> D.
+    return first.storage[0] == "tmem" and first.agent == second.agent == "umma" and not first.write and second.write
+
+
+def _synced(first: Access, second: Access, path: list, barriers: list[int]) -> bool:
+    """Whether recorded waits complete TMEM ``first`` before a whole-role barrier in ``path``."""
+    kinds = _required("tmem", *((x.agent, x.read, x.write) for x in (first, second)))
+    for i in barriers:
+        ran = {kind for ev in path[:i] for kind in fences.event_fences(ev)}
+        if all(
+            kind in ran or (kind == "tmem_load" and _load_waited(first, path[:i], (), first.role.warps))
+            for kind in kinds
+        ):
+            return True
+    return False
 
 
 def _same_period(first: Access, second: Access, warp_pairs, between=None) -> Finding | None:
@@ -788,25 +828,38 @@ def _same_period(first: Access, second: Access, warp_pairs, between=None) -> Fin
     if between is None:
         between = first.role.events[first.index + 1 : second.index]
     ends = first.role.events[first.index], second.role.events[second.index]
-    barrier = any(
-        e.kind == "barrier" and e.data["threads"] == 32 * len(first.role.warps) and _on_path(e, *ends) for e in between
-    )
+    path = [e for e in between if _on_path(e, *ends)]
+    barriers = [
+        i for i, e in enumerate(path) if e.kind == "barrier" and e.data["threads"] == 32 * len(first.role.warps)
+    ]
+    pair = f"{first.describe()} then {second.describe()}"
     for wa, wb in warp_pairs:
-        if wa != wb:  # TMEM warp indices, or (None, None) for SMEM
-            if not barrier:
-                return Finding(
-                    UNVERIFIED,
-                    f"{first.describe()} and {second.describe()}: warps {wa} and {wb} touch the "
-                    "same TMEM lanes and columns in one handle with no applicable named_barrier "
-                    "between them",
-                    "barrier",
-                )
-        elif not _pipelined(first, second):
+        if wa == wb and _pipelined(first, second):  # TMEM warp indices, or (None, None) for SMEM
+            continue
+        if first.storage[0] == "tmem" and first.agent == "threads":
+            if _synced(first, second, path, barriers):
+                continue
             return Finding(
-                HAZARD,
-                f"{first.describe()} then {second.describe()}: not a pipelined pair in one "
-                "thread, and no completion wait between them",
-                "pipelined",
+                UNVERIFIED,
+                f"{pair}: warps {wa} and {wb} touch the same TMEM lanes and columns without a recorded "
+                "tcgen05.wait followed by a named_barrier over the role",
+                "barrier",
+            )
+        if wa != wb:
+            return Finding(UNVERIFIED, f"{pair}: a barrier between warps cannot complete an MMA", "barrier")
+        if (
+            first.storage == second.storage
+            and first.storage[0] == "tmem"
+            and first.agent == second.agent == "umma"
+            and first.write
+            and second.write
+        ):
+            return Finding(
+                UNVERIFIED, f"{pair}: pipelined only if both accumulators have one address and shape", "pipelined"
+            )
+        else:
+            return Finding(
+                HAZARD, f"{pair}: not a pipelined pair in one thread, and no completion wait between them", "pipelined"
             )
     return None
 
@@ -834,32 +887,21 @@ def _handle_on(acc: Access, chan, slot):
     return next((h for h in _handoff_handles(acc) if h.chan is chan and h.slot == slot), None)
 
 
-def _close_after(role: RoleEvents, index: int, rec) -> int | None:
-    for i in range(index + 1, len(role.events)):
-        ev = role.events[i]
-        if ev.kind == "close" and ev.data["handle"] is rec:
-            return i
-    return None
+def _round_trip(ha, hb) -> bool:
+    """One-way stages have no return. CpAsync cannot relay one consumer's release to the next."""
+    return ha.chan.empty and (ha.producer or hb.producer or mech_name(ha.chan.producer) != "CpAsync")
 
 
-def _open_before(role: RoleEvents, index: int, rec) -> int:
-    for i in range(index - 1, -1, -1):
-        ev = role.events[i]
-        if ev.kind == "open" and ev.data["handle"] is rec:
-            return i
-    return -1
-
-
-def _handoff(a: Access, b: Access, chan, slot, warp_pairs) -> list[Finding]:
-    """What keeps the shared handoff on ``chan``/``slot`` from ordering ``a`` and ``b``: one
+def _handoff(a: Access, b: Access, ha, hb, warp_pairs) -> list[Finding]:
+    """What keeps handles ``ha`` and ``hb`` on the same channel and slot from ordering the pair: one
     finding, or each access's failed completion (empty: ordered)."""
-    ha, hb = _handle_on(a, chan, slot), _handle_on(b, chan, slot)
+    chan = ha.chan
     if a.role is b.role:
         # Same-role handles separate accesses only when the first closes before the second
         # opens. Overlapping lifetimes share one period.
         first, hf, second, hs = (a, ha, b, hb) if a.index < b.index else (b, hb, a, ha)
-        close = _close_after(first.role, first.index, hf)
-        separated = hf is not hs and close is not None and close < _open_before(second.role, second.index, hs)
+        close = first.role.close_after(hf, first.index)
+        separated = hf is not hs and close is not None and close < second.role.stages[hs].open
         if not separated:
             found = _same_period(first, second, warp_pairs)
             if found is not None:
@@ -890,7 +932,7 @@ def _handoff(a: Access, b: Access, chan, slot, warp_pairs) -> list[Finding]:
     failed = []
     for x, hx, other in ((a, ha, b), (b, hb, a)):
         seq = list(range(len(x.role.events)))
-        close = _close_after(x.role, x.index, hx)
+        close = x.role.close_after(hx, x.index)
         if close is None:
             failed.append(Finding(UNVERIFIED, f"{x.describe()}: its {chan.name} handle never closes", "channel"))
             continue
@@ -990,7 +1032,7 @@ def _unroll(role: RoleEvents, items: int) -> tuple[list[tuple[int, int]], list[_
 class _Shift:
     """Whether an epoch edge between two roles' traced channel ops keeps its ordinal pairing.
 
-    Edges pair the k-th close with the open the same number of exchanges later, in trace order.
+    Edges match closes to waits in the order stages were taken, not necessarily closed.
     A region that holds an earlier op of a role without enclosing a later one (a branch, or a loop
     of any trip count) may run a different number of exchanges in each role and so shift that
     later op's runtime epoch: a skipped optional acquire leaves a later one the initial credit.
@@ -1078,48 +1120,55 @@ class _Graph:
         self.guess_edges: dict = {}  # (role id, pos) -> [(role, pos, reason)]
         self.steps = 0  # search work, bounded by SEARCH_LIMIT
         self.cache: dict = {}  # (access, position, other agent) -> (reachable, failures, any)
+        self.copies: dict[tuple[int, int], Stage] = {}  # TMA stages by either end of their issue window
+        self.cp_async: list[tuple[int, int]] = []
         self._link(items, raw_epochs)
         self._prune_guesses()
-        self._drop_copy_commits()
+        # CpAsync publishes only its own copies, never an annotated access or an earlier wait.
+        # Its waits still follow its commits, so keep those edges until after pruning.
+        for key in self.cp_async:
+            self.edges.pop(key, None)
+            self.guess_edges.pop(key, None)
 
-    def _ops(self, role, want):
-        """Group positions by ``(channel, slot, producer)`` and work item.
+    def _stages(self, role: RoleEvents) -> Iterator[Stage]:
+        """Project each handle's trace positions onto its successive unrolled invocations.
 
-        ``want`` selects opens or closes; retired stages publish nothing and are excluded.
+        Each take has one open and close, including spans (once on the first/last trip).
+        Only straight-line previews can move a wait ahead of its open.
         """
-        out: dict = {}
-        previews = {}
-        for p, (e, item) in enumerate(self.seq[id(role)]):
-            ev = role.events[e]
-            if ev.kind == "op" and ev.data["op"] == "peek" and not ev.where:
-                slot = ev.data["slot"]
-                previews.setdefault((ev.data["chan"], slot if isinstance(slot, int) else None), p)
-            if ev.kind != want:
-                continue
-            rec = ev.data["handle"]
-            if ev.data.get("retire"):  # a retired stage publishes nothing
-                continue
-            # A one-way channel has only commit -> wait edges, never release -> acquire.
-            on_return = rec.producer if want == "open" else not rec.producer
-            if rec.chan.internal or (not rec.chan.empty and on_return):
-                continue
-            key = (rec.chan.name, rec.slot, rec.producer)
-            if not rec.producer and want == "open":
-                first = previews.pop((rec.chan.name, rec.slot), p)
-                if not rec.chan.empty and not ev.where:
-                    p = first  # A preview already waited on this FULL.
-            out.setdefault(key, {}).setdefault(item, []).append(p)
-        return out
+        for stage in role.stages.values():
+            positions = [self.pos[id(role), i] for i in (stage.take, stage.open, stage.wait, stage.close)]
+            for invocation in zip(*positions, strict=True):
+                yield Stage(*invocation)
+
+    def _index_stages(self) -> tuple[dict, dict, dict]:
+        """Group waits and signals by (channel, slot, producer) and work item, in take order."""
+        opens, closes, chans = {}, {}, {}
+        for role in self.roles:
+            rid = id(role)
+            opens[rid], closes[rid] = {}, {}
+            for stage in sorted(self._stages(role)):
+                e, item = self.seq[rid][stage.close]
+                d = role.events[e].data
+                rec = d["handle"]
+                ch = rec.chan
+                chans[ch.name] = ch
+                key = role.events[e].end
+                # A one-way channel has only FULL edges, never release -> acquire.
+                if ch.empty or not rec.producer:
+                    _, opened_item = self.seq[rid][stage.open]
+                    opens[rid].setdefault(key, {}).setdefault(opened_item, []).append(stage.wait)
+                if d["retire"] or not (ch.empty or rec.producer):
+                    continue
+                closes[rid].setdefault(key, {}).setdefault(item, []).append(stage.close)
+                if rec.producer and mech_name(ch.producer) == "Tma":
+                    self.copies[rid, stage.wait] = self.copies[rid, stage.close] = stage
+                elif rec.producer and d["signal"] and mech_name(ch.producer) == "CpAsync":
+                    self.cp_async.append((rid, stage.close))
+        return opens, closes, chans
 
     def _link(self, items: int, raw_epochs: dict[str, str]):
-        opens = {id(r): self._ops(r, "open") for r in self.roles}
-        closes = {id(r): self._ops(r, "close") for r in self.roles}
-        chans = {
-            ev.data["handle"].chan.name: ev.data["handle"].chan
-            for r in self.roles
-            for ev in r.events
-            if ev.kind == "open"
-        }
+        opens, closes, chans = self._index_stages()
         span = range(-1, items + 1)
         for src in self.roles:
             for (name, slot, producer), by_item in closes[id(src)].items():
@@ -1153,11 +1202,6 @@ class _Graph:
                         for item in span:
                             cs, ws = by_item.get(item, []), waits.get(item, [])
                             if len(cs) == len(ws):
-                                # Distinct stages can be published out of acquisition order.
-                                if not chan.empty and all(not src.events[self.seq[id(src)][p][0]].where for p in cs):
-                                    cs = sorted(
-                                        cs, key=lambda p: src.events[self.seq[id(src)][p][0]].data["handle"].order
-                                    )
                                 for c, w in zip(cs, ws):
                                     shift.link(c, w)
                             elif cs:
@@ -1167,14 +1211,14 @@ class _Graph:
                                 # commit. Other pairings need guesses.
                                 why = _mismatch(label, src, by_item, "commits", dst, waits, "waits")
                                 self._guess(src, cs, dst, waits, item, why)
-                                if ws:
+                                if ws and cs == sorted(cs) and ws == sorted(ws):  # else the last taken is not the last
                                     shift.link_after_last(cs, ws[-1])
                     else:
                         self._reuse(src, by_item, dst, waits, chan, label, span)
 
     def _refills(self, chan, producer, acquires):
         stride = producer.epoch_walk(chan, True)[1]
-        credits = 1 if chan.fixed else chan.n // stride  # _ops groups Slots by literal slot
+        credits = 1 if chan.fixed else chan.n // stride  # Slots are grouped by literal slot
         refills = {}
         for item, positions in acquires.items():
             refills[item] = []
@@ -1235,20 +1279,6 @@ class _Graph:
         for p in closes:
             self.guess_edges.setdefault((id(src), p), []).extend((dst, q, why) for q in targets)
 
-    def _drop_copy_commits(self):
-        """Remove the edges of CpAsync commits, which publish cp.async copies (never annotated) and
-        nothing their thread waited for (RULES["cp_async_arrive"]). They order no recorded access,
-        but their waits do run later, which ``_prune_guesses`` uses first."""
-        for role in self.roles:
-            for p, (e, _) in enumerate(self.seq[id(role)]):
-                ev = role.events[e]
-                if ev.kind != "close" or not ev.data["signal"]:
-                    continue
-                rec = ev.data["handle"]
-                if rec.producer and mech_name(rec.chan.producer) == "CpAsync":
-                    self.edges.pop((id(role), p), None)
-                    self.guess_edges.pop((id(role), p), None)
-
     def _prune_guesses(self):
         """Drop guesses that contradict established or raw ordering.
 
@@ -1257,10 +1287,12 @@ class _Graph:
         after: dict = {}  # (role id, pos) -> what the established order puts after it
         for key, guesses in list(self.guess_edges.items()):
             kept = []
+            # A TMA stage can fill as soon as the producer's EMPTY wait finishes.
+            filled = (key[0], self.copies[key].wait) if key in self.copies else key
             for dst, q, why in guesses:
                 if (id(dst), q) not in after:
                     after[id(dst), q] = self._forward(id(dst), q)
-                if key not in after[id(dst), q]:
+                if filled not in after[id(dst), q]:
                     kept.append((dst, q, why))
             if kept:
                 self.guess_edges[key] = kept
@@ -1288,13 +1320,24 @@ class _Graph:
             nxt = []
             if p + 1 < (len(self.seq[rid]) if stop is None else stop):
                 nxt.append(((rid, p + 1, stop), reasons))
-            key = (rid, p)
+            key = rid, p
+            # First hop: check completion at close. A TMA relay carries every wait up to
+            # and including its EMPTY wait, but only possibly a later one before close.
+            relay = stop is not None or (check is None and not guess)
+            copy = self.copies.get(key) if relay else None
+            if copy is not None:
+                key = rid, copy.close
+            late = copy is not None and p == copy.close
             edges = self.edges.get(key, [])
             if raw:
                 edges = edges + self.raw_edges.get(key, [])
             if guess:
                 edges = edges + self.guess_edges.get(key, [])
+            elif late:
+                edges = []
             if edges and (stop is not None or check is None or check(p)):
+                if late and LATE_COPY not in reasons:
+                    reasons = (*reasons, LATE_COPY)
                 for dst, q, why in edges:
                     drid = id(dst)
                     if guess and drid == source and q <= pos:
@@ -1408,7 +1451,7 @@ def _reach(graph: _Graph, x: Access, px: int, other: Access) -> tuple:
 
         def guessed(target):
             if not search:
-                search.append(graph.guessed(x, px) if graph.guess_edges else lambda t: None)
+                search.append(graph.guessed(x, px) if graph.guess_edges or graph.copies else lambda t: None)
             return search[0](target)
 
         graph.cache[key] = (ordered, failures, anyway, raw, guessed)
@@ -1526,22 +1569,89 @@ def unbound_buffers(roles: list[RoleEvents]) -> list[UnboundBuffer]:
     ]
 
 
-def _one_way_pairs(view: AccessView) -> Iterator[tuple[Access, Access]]:
-    """A one-way stage and its refill need a real ordering path even under one name."""
-    if any(ev.where for r in view.roles for ev in r.events if ev.kind in ("open", "close", "access")):
-        return  # No static epoch correspondence across dynamic regions.
-    sides = {}
-    for a in view.all_accesses():  # unchecked("fence") must not suppress alias checks
-        for h in a.owning_handles:
-            ch = h.chan
-            if not (ch.empty or ch.external or ch.owned_epochs):
-                sides.setdefault((ch.name, a.storage), ([], []))[h.producer].append(a)
-    for reads, writes in sides.values():
-        for a in reads:
-            for b in writes:
-                if a.role is b.role or not (a.write or b.write):
+def _handed_over(view: AccessView, a: Access, b: Access, warp_pairs) -> bool:
+    """Whether one two-way handoff keeps both accesses apart, once their fences run (``fences``).
+
+    Two roles must hold opposite ends: a channel does not order its consumers (or producers) with
+    each other. One role's different handles on a channel are different epochs, but nothing is handed
+    over inside one handle. The channel's signals must be managed and able to complete the accesses."""
+    for h in _handoff_handles(a):
+        other = _handle_on(b, h.chan, h.slot)
+        if other is None or not _round_trip(h, other) or h.chan.name in view.raw_epochs:
+            continue
+        if h is other or (a.role is not b.role and h.producer == other.producer):
+            continue
+        failed = _handoff(a, b, h, other, warp_pairs)
+        if all(f.severity != HAZARD and f.rule != "channel" for f in failed):
+            return True
+    return False
+
+
+def _refills(a: Access, b: Access) -> bool:
+    """Whether two roles access the ends of one managed one-way channel."""
+    return a.role is not b.role and any(
+        not h.chan.empty and not h.chan.external and h.chan is o.chan and h.producer != o.producer
+        for h in a.owning_handles
+        for o in b.owning_handles
+    )
+
+
+def _reuse_pairs(view: AccessView, accesses: list[Access]) -> Iterator[tuple[Access, Access, list[tuple]]]:
+    """Same-name conflicts not already ordered by issue or a single two-way handoff.
+
+    SMEM stage views belong to a specific channel. Different bindings are declared overlaps;
+    only one-way refills need this extra check. TMEM has no such binding.
+    """
+    groups = defaultdict(list)
+    for access in accesses:  # unchecked("fence") must not suppress alias checks
+        groups[access.storage].append(access)
+    for (kind, _), group in groups.items():
+        for a, b in combinations(group, 2):
+            if not (a.write or b.write):
+                continue
+            warps = _conflicts(a, b)
+            if not warps:
+                continue
+            if _refills(a, b):
+                yield a, b, warps
+            elif kind == "tmem":
+                # Issue order must suffice in both directions (including the loop backedge).
+                if a.role is b.role and a.agent == b.agent == "threads" and all(x == y for x, y in warps):
                     continue
-                yield a, b
+                if not _handed_over(view, a, b, warps):
+                    yield a, b, warps
+
+
+def _other_sync(a: Access, b: Access) -> bool:
+    """Whether synchronization outside the graph may order the pair: an external side's signals, a
+    shared or native barrier, or a turn, tail or rendezvous before an access."""
+    for x in (a, b):
+        if any(h.chan.external for h in x.owning_handles):
+            return True
+        for i, ev in enumerate(x.role.events):
+            if ev.shared_barrier(x.role) or ev.kind == "barrier_native":
+                return True
+            if i < x.index and ev.kind == "op" and ev.data["op"] in ("tail", "rendezvous", "turn"):
+                return True
+    return False
+
+
+def _reuse_gap(view: AccessView, a: Access, b: Access) -> str | None:
+    """Why the model cannot compare a reuse pair at all, if it cannot."""
+    for x in (a, b):
+        if x.role.raw:
+            return f"raw role {x.role.name}: its synchronization is not visible"
+        for h in x.owning_handles:
+            if h.chan.owned_epochs and not h.chan.empty:
+                return f"one-way channel {h.chan.name}: roles take turns, so its epochs are not matched"
+    if view.dynamic_one_way:
+        # Without a return edge nothing keeps a loop's trips in step, and liveness checks phase
+        # laps only in straight-line protocols, so even a modeled path is not evidence.
+        return (
+            "reuse under one-way channels with runtime loops or branches is not compared: the trace does not "
+            "establish which fill each access belongs to"
+        )
+    return None
 
 
 def check(view: AccessView) -> AliasReport:
@@ -1550,18 +1660,7 @@ def check(view: AccessView) -> AliasReport:
     results = {}
     unbound = unbound_buffers(roles)
     pairs = view.declared_pairs
-    one_way = any(not ch.empty for ch in kernel._ws_chans.values())
-    if not pairs and not one_way:
-        return AliasReport([], unbound)
-    raw_epochs: dict[str, str] = {}
-    for role in roles:
-        # Any participant can redirect a counted arrival, even for two untouched ends.
-        # Named Slots ignore their phase bits and still use the caller's literal slot.
-        for name in role.raw_state_channels:
-            chan = kernel._ws_chans[name]
-            if not (chan.named and chan.fixed):
-                raw_epochs.setdefault(name, f"{name}: {role.name} reads or assigns end.state")
-    accesses = view.all_accesses()
+    raw_epochs = view.raw_epochs
     streams = getattr(kernel, "_ws_streams", {})
     items = 2 if any(st.schedule.persistent for st in streams.values()) else 1
 
@@ -1572,25 +1671,34 @@ def check(view: AccessView) -> AliasReport:
         except _TooLarge as exc:
             return f"{exc}; not modeled"
 
-    if one_way:
-        for a, b in _one_way_pairs(view):
-            kind, name = a.storage
-            key = kind, (name, name)
-            if key not in results:
-                res = results[key] = AliasResult(key[1], kind)
-                if kind == "smem" and key not in pairs:
-                    res.record(_stage_alignment(kernel, name, name))
-            res = results[key]
-            if kind == "smem":
-                ch = a.handle.chan
-                if ch.name in raw_epochs:
-                    res.record(raw_epochs[ch.name])
-                    continue
-                if not ch.fixed and a.handle.order % ch.n != b.handle.order % ch.n:
-                    continue  # Disjoint stages, or _stage_alignment reported the uncertainty.
-            if warp_pairs := _conflicts(a, b):
-                res.pairs += 1
-                res.record(_order(a, b, warp_pairs, get_graph, raw_epochs))
+    accesses = view.all_accesses()
+    for a, b, warp_pairs in _reuse_pairs(view, accesses):
+        kind, name = a.storage
+        key = kind, (name, name)
+        if key not in results:
+            res = results[key] = AliasResult(key[1], kind)
+            if kind == "smem" and key not in pairs:
+                res.record(_stage_alignment(kernel, name, name))
+        res = results[key]
+        if kernel.cluster.size > 1 and not _refills(a, b):
+            continue  # Only straight-line one-way refills are checked in clusters, below.
+        if gap := _reuse_gap(view, a, b):
+            if gap not in res.unverified:
+                res.unverified.append(gap)
+            continue
+        if kind == "smem":
+            ch = a.handle.chan
+            if ch.name in raw_epochs:
+                res.record(raw_epochs[ch.name])
+                continue
+            if not ch.fixed and a.handle.order % ch.n != b.handle.order % ch.n:
+                continue  # Disjoint stages, or _stage_alignment reported the uncertainty.
+        res.pairs += 1
+        found = _order(a, b, warp_pairs, get_graph, raw_epochs)
+        if isinstance(found, Finding) and (view.dynamic or (_other_sync(a, b) and not _refills(a, b))):
+            # The graph drops edges it cannot match across loops, and a wait inside one orders nothing after it.
+            found = f"{found.text}; {OUTSIDE_PATHS}"
+        res.record(found)
     if kernel.cluster.size > 1:
         # Keep one-way hazards, but never certify a path that may cross CTAs.
         for kind, names in pairs:
@@ -1640,7 +1748,7 @@ def check(view: AccessView) -> AliasReport:
             if x == y and isinstance(found, Finding):
                 # The graph orders accesses only through channels: barriers, branches or
                 # sub-stage footprints may still separate two channels binding one buffer.
-                found = f"{found.text}; ordering outside channel paths is not modeled"
+                found = f"{found.text}; {OUTSIDE_PATHS}"
             res.record(found)
     return AliasReport(list(results.values()), unbound)
 
@@ -1676,16 +1784,10 @@ def _order(a: Access, b: Access, warp_pairs, get_graph, raw_epochs: dict[str, st
     # covers one epoch.
     for ha in _handoff_handles(a) if a.role is not b.role or ring_stage else ():
         if (hb := _handle_on(b, ha.chan, ha.slot)) is not None:
-            if not ha.chan.empty:
-                # No round trip: only an actual later signal can order the next write.
+            if not _round_trip(ha, hb):
                 ring_stage = False
                 continue
-            if mech_name(ha.chan.producer) == "CpAsync" and not ha.producer and not hb.producer:
-                # Consumers meet only through the producer's commit, which relays nothing: only
-                # another channel can order them.
-                ring_stage = False
-                continue
-            failed = _handoff(a, b, ha.chan, ha.slot, warp_pairs)
+            failed = _handoff(a, b, ha, hb, warp_pairs)
             if not failed:
                 why = raw_epochs.get(ha.chan.name)
                 if why is None:
