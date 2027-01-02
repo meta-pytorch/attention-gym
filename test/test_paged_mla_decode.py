@@ -111,6 +111,35 @@ def test_reference_matches_bottom_right_causal_dense_attention():
         start += num_queries
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("autocast_dtype", [torch.float16, torch.bfloat16])
+def test_reference_ignores_autocast(dtype, autocast_dtype):
+    """Autocast must not narrow the reference's logits below its float32 accumulation dtype."""
+    inputs = _make_inputs(
+        [1, 3],
+        [5, 9],
+        num_heads=3,
+        latent_dim=16,
+        rope_dim=8,
+        block_size=4,
+        dtype=dtype,
+        device="cpu",
+    )
+    decode = functools.partial(
+        paged_mla_decode,
+        **inputs,
+        max_seqlen_q=3,
+        scale=1.0,
+        impl="reference",
+        return_aux=AuxRequest(lse=True),
+    )
+    expected, expected_aux = decode()
+    with torch.autocast("cpu", dtype=autocast_dtype):
+        actual, actual_aux = decode()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual_aux.lse, expected_aux.lse, rtol=0, atol=0)
+
+
 def test_rejects_mismatched_metadata():
     inputs = _make_inputs(
         [1, 1],
