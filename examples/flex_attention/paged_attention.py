@@ -104,7 +104,7 @@ class PagedAttention:
         # clean metadata
         self.capacity[batch_idx] = 0
         self.empty_pages += allocated_pages.tolist()
-        self.physical_to_logical[batch_idx][:, allocated_pages] = -1
+        self.physical_to_logical[batch_idx] = -1
         self.page_table[batch_idx] = -1
 
     def assign(
